@@ -28,6 +28,12 @@ module Format =
         | "image/webp" -> true
         | _ -> false
 
+    let isAudioMediaType (mediaType: string) =
+        not (isNull mediaType)
+        && mediaType.Length > "audio/".Length
+        && mediaType.Length <= 256
+        && mediaType.StartsWith("audio/", StringComparison.Ordinal)
+
     let partsText (parts: ContentPart list) : string =
         parts |> List.map ContentPart.render |> String.concat ""
 

@@ -44,19 +44,32 @@ module internal ShellWorker =
 
         let length = int (endOffset - startOffset)
 
-        if length = 0 then
-            [||]
-        else
-            use stream =
-                new FileStream(outputPath directory, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
+        let bytes = Array.zeroCreate<byte> length
+        let mutable copiedThrough = startOffset
 
-            if stream.Length < endOffset then
-                invalidOp "shell output is shorter than its durable state"
+        for segmentStart, path, segmentLength in outputSegments directory do
+            let segmentEnd = segmentStart + segmentLength
 
-            stream.Position <- startOffset
-            let bytes = Array.zeroCreate<byte> length
-            stream.ReadExactly bytes
-            bytes
+            if segmentEnd > copiedThrough && segmentStart < endOffset then
+                if segmentStart > copiedThrough then
+                    invalidOp "shell output has a missing durable segment"
+
+                let copyStart = max copiedThrough segmentStart
+                let copyEnd = min endOffset segmentEnd
+                let count = int (copyEnd - copyStart)
+
+                if count > 0 then
+                    use stream =
+                        new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
+
+                    stream.Position <- copyStart - segmentStart
+                    stream.ReadExactly(bytes.AsSpan(int (copyStart - startOffset), count))
+                    copiedThrough <- copyEnd
+
+        if copiedThrough <> endOffset then
+            invalidOp "shell output is shorter than its durable state"
+
+        bytes
 
     let private observationFor limits directory actionId (state: WorkerState) =
         let operationId = OperationId.toText actionId
@@ -106,6 +119,20 @@ module internal ShellWorker =
             readState directory
         else
             state
+
+    let private activeSessionCount root maximum =
+        if Directory.Exists root then
+            Directory.EnumerateDirectories(root, "session_*")
+            |> Seq.filter (fun directory ->
+                if File.Exists(statePath directory) then
+                    let state = refreshState directory
+                    state.status = "starting" || state.status = "running"
+                else
+                    false)
+            |> Seq.truncate maximum
+            |> Seq.length
+        else
+            0
 
     let private waitUntil
         (cancellation: CancellationToken)
@@ -158,12 +185,11 @@ module internal ShellWorker =
                 |> Option.defaultWith (fun () -> raise (TimeoutException "shell session is busy"))
         }
 
-    let private reconcileConsumption limits (store: AgentStore) directory =
+    let private reconcileConsumption (store: AgentStore) directory =
         let mutable consumed = readConsumed directory
 
         let observations =
             Directory.EnumerateFiles(observationDirectory directory, "*.json")
-            |> Seq.truncate (int (ShellWorkerLimits.maximumRequests limits) + 1)
             |> Seq.map readObservation
             |> Seq.sortBy (fun value -> value.startOffset, value.endOffset, OperationId.toText value.actionId)
             |> List.ofSeq
@@ -175,7 +201,7 @@ module internal ShellWorker =
                 observations
                 |> List.filter (fun value -> value.startOffset <= consumed && value.endOffset > consumed)
                 |> List.choose (fun value ->
-                    match AgentStore.hasReturnedObservation store (OperationId.toText value.actionId) with
+                    match AgentStore.hasReturnedAttempt store (OperationId.toText value.actionId) with
                     | Ok true -> Some value.endOffset
                     | Ok false -> None
                     | Error failure -> invalidOp (sprintf "could not reconcile shell output consumption: %A" failure))
@@ -234,16 +260,24 @@ module internal ShellWorker =
             match ack.status with
             | "applied" -> ShellOperationState.Applied
             | "refused" -> ShellOperationState.Refused(ack.reason |> Option.defaultValue "operation refused")
-            | "uncertain" -> ShellOperationState.Uncertain(ack.reason |> Option.defaultValue "operation uncertain")
+            | "indeterminate" ->
+                ShellOperationState.Indeterminate(ack.reason |> Option.defaultValue "operation is indeterminate")
             | _ -> invalidOp "stored shell acknowledgement is invalid"
         elif existingRequest directory operationId |> Option.isSome then
             ShellOperationState.Queued
         else
             ShellOperationState.Absent
 
-    type Backend(root: string, program: string, arguments: string list, limits: ShellWorkerLimits, store: AgentStore) =
+    type Backend
+        (
+            root: string,
+            planCommand: string -> string -> Result<ShellCommandPlan, string>,
+            limits: ShellWorkerLimits,
+            store: AgentStore
+        ) =
 
         let root = Path.GetFullPath root
+        let startGate = obj ()
 
         let requireSession (session: string) =
             if not (validSession session) then
@@ -265,7 +299,7 @@ module internal ShellWorker =
             =
             task {
                 use! _sessionLock = acquireClientLock cancellation directory
-                reconcileConsumption limits store directory
+                reconcileConsumption store directory
                 let before = refreshState directory
 
                 let predicate (state: WorkerState) =
@@ -275,6 +309,19 @@ module internal ShellWorker =
                 let! state = waitUntil cancellation waitMs predicate directory
                 return observationFor limits directory actionId state
             }
+
+        new(root: string, program: string, arguments: string list, limits: ShellWorkerLimits, store: AgentStore) =
+            Backend(
+                root,
+                (fun workingDirectory command ->
+                    Ok
+                        { program = program
+                          arguments = arguments @ [ command ]
+                          hostWorkingDirectory = workingDirectory
+                          terminationIsConclusive = true }),
+                limits,
+                store
+            )
 
         member _.StartAsync
             (
@@ -293,76 +340,82 @@ module internal ShellWorker =
                     return Error(ShellBackendFailure.Refused "shell command exceeds the configured bound")
                 elif waitMs < 0 || waitMs > ShellWorkerLimits.maximumWaitMilliseconds limits then
                     return Error(ShellBackendFailure.Refused "shell wait exceeds the configured bound")
-                elif Directory.Exists directory then
-                    return Error(ShellBackendFailure.Uncertain "the stable shell session already exists")
-                elif
-                    Directory.Exists root
-                    && (Directory.EnumerateDirectories(root, "session_*")
-                        |> Seq.truncate (ShellWorkerLimits.maximumSessions limits)
-                        |> Seq.length)
-                       >= ShellWorkerLimits.maximumSessions limits
-                then
-                    return Error(ShellBackendFailure.Refused "shell session limit reached")
                 else
-                    try
-                        Durable.ensureDirectory root
-                        Durable.ensureDirectory directory
-                        Durable.ensureDirectory (requestDirectory directory)
-                        Durable.ensureDirectory (acknowledgementDirectory directory)
-                        Durable.ensureDirectory (observationDirectory directory)
+                    let admitted =
+                        lock startGate (fun () ->
+                            if Directory.Exists directory then
+                                Error(ShellBackendFailure.Indeterminate "the stable shell session already exists")
+                            elif
+                                activeSessionCount root (ShellWorkerLimits.maximumSessions limits)
+                                >= ShellWorkerLimits.maximumSessions limits
+                            then
+                                Error(ShellBackendFailure.Refused "shell session limit reached")
+                            else
+                                match planCommand workingDirectory command with
+                                | Error failure -> Error(ShellBackendFailure.Refused failure)
+                                | Ok plan ->
+                                    try
+                                        Durable.ensureDirectory root
+                                        Durable.ensureDirectory directory
+                                        Durable.ensureDirectory (requestDirectory directory)
+                                        Durable.ensureDirectory (acknowledgementDirectory directory)
+                                        Durable.ensureDirectory (observationDirectory directory)
+                                        Durable.ensureDirectory (outputDirectory directory)
 
-                        let createOutput () =
-                            use output =
-                                new FileStream(
-                                    outputPath directory,
-                                    FileMode.CreateNew,
-                                    FileAccess.Write,
-                                    FileShare.Read
-                                )
+                                        let launch =
+                                            { session = session
+                                              actionId = actionId
+                                              program = plan.program
+                                              arguments = plan.arguments
+                                              workingDirectory = plan.hostWorkingDirectory
+                                              terminationIsConclusive = plan.terminationIsConclusive
+                                              maximumBufferedOutputBytes =
+                                                ShellWorkerLimits.maximumBufferedOutputBytes limits
+                                              maximumInputBytes = ShellWorkerLimits.maximumInputUtf8Bytes limits }
 
-                            output.Flush true
+                                        launchJson launch |> Durable.writeJsonNew (launchPath directory)
+                                        initialState () |> writeState directory
+                                        controlJson 1L |> Durable.writeJsonNew (controlPath directory)
+                                        consumerJson 0L |> Durable.writeJsonNew (consumerPath directory)
+                                        Ok()
+                                    with failure ->
+                                        if File.Exists(statePath directory) then
+                                            Error(
+                                                ShellBackendFailure.Indeterminate(
+                                                    "shell launch initialization failed: " + failure.Message
+                                                )
+                                            )
+                                        else
+                                            Error(
+                                                ShellBackendFailure.Refused(
+                                                    "shell launch initialization failed: " + failure.Message
+                                                )
+                                            ))
 
-                        createOutput ()
+                    match admitted with
+                    | Error failure -> return Error failure
+                    | Ok() ->
+                        try
+                            use worker = new Process(StartInfo = workerProcessStartInfo directory)
 
-                        let launch =
-                            { session = session
-                              actionId = actionId
-                              program = program
-                              arguments = arguments @ [ command ]
-                              workingDirectory = workingDirectory
-                              maximumOutputBytes = ShellWorkerLimits.maximumRetainedOutputBytes limits
-                              maximumInputBytes = ShellWorkerLimits.maximumInputUtf8Bytes limits
-                              maximumSessionMilliseconds = ShellWorkerLimits.maximumSessionMilliseconds limits
-                              maximumRequests = ShellWorkerLimits.maximumRequests limits }
-
-                        launchJson launch |> Durable.writeJsonNew (launchPath directory)
-                        initialState () |> writeState directory
-                        controlJson 1L |> Durable.writeJsonNew (controlPath directory)
-                        consumerJson 0L |> Durable.writeJsonNew (consumerPath directory)
-
-                        use worker = new Process(StartInfo = workerProcessStartInfo directory)
-
-                        if not (worker.Start()) then
-                            setLost directory "shell supervisor did not start"
-                            return Error(ShellBackendFailure.Refused "shell supervisor did not start")
-                        else
-                            workerStarted <- true
-                            worker.StandardInput.Dispose()
-                            worker.StandardOutput.Dispose()
-                            worker.StandardError.Dispose()
-                            let! observed = snapshot cancellation directory actionId waitMs false
-                            return Ok observed
-                    with failure ->
-                        if File.Exists(statePath directory) then
+                            if not (worker.Start()) then
+                                setLost directory "shell supervisor did not start"
+                                return Error(ShellBackendFailure.Refused "shell supervisor did not start")
+                            else
+                                workerStarted <- true
+                                worker.StandardInput.Dispose()
+                                worker.StandardOutput.Dispose()
+                                worker.StandardError.Dispose()
+                                let! observed = snapshot cancellation directory actionId waitMs false
+                                return Ok observed
+                        with failure ->
                             if not workerStarted then
                                 try
                                     setLost directory ("shell launch failed: " + failure.Message)
                                 with _ ->
                                     ()
 
-                            return Error(ShellBackendFailure.Uncertain("shell launch failed: " + failure.Message))
-                        else
-                            return Error(ShellBackendFailure.Refused("shell launch failed: " + failure.Message))
+                            return Error(ShellBackendFailure.Indeterminate("shell launch failed: " + failure.Message))
             }
 
         member _.InteractAsync
@@ -389,7 +442,7 @@ module internal ShellWorker =
                     else
                         try
                             use! _sessionLock = acquireClientLock cancellation directory
-                            reconcileConsumption limits store directory
+                            reconcileConsumption store directory
                             let state = refreshState directory
                             let operationId = OperationId.toText actionId
 
@@ -415,13 +468,13 @@ module internal ShellWorker =
                                             | ShellOperationState.Applied -> Ok()
                                             | ShellOperationState.Refused reason ->
                                                 Error(ShellBackendFailure.Refused reason)
-                                            | ShellOperationState.Uncertain reason ->
-                                                Error(ShellBackendFailure.Uncertain reason)
+                                            | ShellOperationState.Indeterminate reason ->
+                                                Error(ShellBackendFailure.Indeterminate reason)
                                             | ShellOperationState.Absent
                                             | ShellOperationState.SessionMissing
                                             | ShellOperationState.Queued ->
                                                 Error(
-                                                    ShellBackendFailure.Uncertain
+                                                    ShellBackendFailure.Indeterminate
                                                         "shell input acknowledgement is unavailable"
                                                 )
                                 }
@@ -437,7 +490,7 @@ module internal ShellWorker =
                                 let! observed = waitUntil cancellation waitMs predicate directory
                                 return Ok(observationFor limits directory actionId observed)
                         with failure ->
-                            return Error(ShellBackendFailure.Uncertain failure.Message)
+                            return Error(ShellBackendFailure.Indeterminate failure.Message)
             }
 
         member _.TerminateAsync(actionId: OperationId, session: string, waitMs: int, cancellation: CancellationToken) =
@@ -450,7 +503,7 @@ module internal ShellWorker =
                     else
                         try
                             use! _sessionLock = acquireClientLock cancellation directory
-                            reconcileConsumption limits store directory
+                            reconcileConsumption store directory
                             let state = refreshState directory
                             let operationId = OperationId.toText actionId
 
@@ -474,13 +527,13 @@ module internal ShellWorker =
                                             | ShellOperationState.Applied -> Ok()
                                             | ShellOperationState.Refused reason ->
                                                 Error(ShellBackendFailure.Refused reason)
-                                            | ShellOperationState.Uncertain reason ->
-                                                Error(ShellBackendFailure.Uncertain reason)
+                                            | ShellOperationState.Indeterminate reason ->
+                                                Error(ShellBackendFailure.Indeterminate reason)
                                             | ShellOperationState.Absent
                                             | ShellOperationState.SessionMissing
                                             | ShellOperationState.Queued ->
                                                 Error(
-                                                    ShellBackendFailure.Uncertain
+                                                    ShellBackendFailure.Indeterminate
                                                         "shell termination acknowledgement is unavailable"
                                                 )
                                 }
@@ -495,9 +548,18 @@ module internal ShellWorker =
                                         (fun current -> current.status <> "running" && current.status <> "starting")
                                         directory
 
-                                return Ok(observationFor limits directory actionId observed)
+                                let snapshot = observationFor limits directory actionId observed
+
+                                if ShellSnapshot.ownershipComplete snapshot then
+                                    return Ok snapshot
+                                else
+                                    return
+                                        Error(
+                                            ShellBackendFailure.Indeterminate
+                                                "sandbox command termination could not be confirmed"
+                                        )
                         with failure ->
-                            return Error(ShellBackendFailure.Uncertain failure.Message)
+                            return Error(ShellBackendFailure.Indeterminate failure.Message)
             }
 
         member _.Inspect(session: string) =
@@ -508,7 +570,7 @@ module internal ShellWorker =
                     let state = refreshState directory
                     Ok(commandState state, captureState state, state.ownershipComplete)
                 with failure ->
-                    Error(ShellBackendFailure.Uncertain failure.Message)
+                    Error(ShellBackendFailure.Indeterminate failure.Message)
 
         member _.LaunchAction(session: string) =
             match requireSession session with
@@ -517,7 +579,7 @@ module internal ShellWorker =
                 try
                     Ok((readLaunch directory).actionId)
                 with failure ->
-                    Error(ShellBackendFailure.Uncertain failure.Message)
+                    Error(ShellBackendFailure.Indeterminate failure.Message)
 
         member _.SessionExists(session: string) =
             let directory = sessionPath root session
@@ -546,7 +608,7 @@ module internal ShellWorker =
                         let! observed = snapshot cancellation directory actionId waitMs true
                         return Ok observed
                     with failure ->
-                        return Error(ShellBackendFailure.Uncertain failure.Message)
+                        return Error(ShellBackendFailure.Indeterminate failure.Message)
             }
 
         member _.SessionRoot = root

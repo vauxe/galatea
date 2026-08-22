@@ -33,15 +33,16 @@ type ConfiguredMcp =
       callTimeoutMilliseconds: int
       transport: ConfiguredMcpTransport }
 
-type ConfiguredShell =
-    { program: string
-      arguments: string list }
+type ConfiguredSandbox =
+    { cli: string
+      name: string
+      workspace: string }
 
 type ConfiguredLocal =
     { root: string
       excluded: string list
       files: bool
-      shell: ConfiguredShell option }
+      shell: bool }
 
 type ConfiguredSubagents =
     { environment: string
@@ -68,19 +69,21 @@ type LimitSettings =
       maximumPendingEvents: int
       maximumActiveOperations: int
       maximumReminders: int
-      maximumThreads: int
       maximumSubagents: int
+      maximumConcurrentCalls: int
       maximumTools: int
       maximumCadenceSteps: int
       maximumContextUtf8Bytes: int64
       maximumHistoryFacts: int
-      retainedHistoryPositions: int64
-      maximumEffects: int
+      maximumHistoryBytes: int64 option
+      maximumActions: int
       maximumGoals: int
       maximumMemories: int }
 
 type HostConfig =
     { model: ConfiguredModel
+      sandbox: ConfiguredSandbox option
+      plugins: string list
       tools: ConfiguredTools
       peers: ConfiguredPeer list
       limits: LimitSettings }
@@ -98,14 +101,14 @@ module HostConfig =
           maximumPendingEvents = 128
           maximumActiveOperations = 512
           maximumReminders = 64
-          maximumThreads = 64
           maximumSubagents = 8
+          maximumConcurrentCalls = 8
           maximumTools = 256
           maximumCadenceSteps = 256
           maximumContextUtf8Bytes = 8L * 1024L * 1024L
           maximumHistoryFacts = 256
-          retainedHistoryPositions = 100_000L
-          maximumEffects = 64
+          maximumHistoryBytes = None
+          maximumActions = 64
           maximumGoals = 64
           maximumMemories = 256 }
 
@@ -169,6 +172,11 @@ module HostConfig =
         match value.TryGetProperty name with
         | false, _ -> fallback
         | true, field -> positiveInt64 (path + "." + name) field
+
+    let private optionalPositiveInt64Value path (name: string) (value: JsonElement) =
+        match value.TryGetProperty name with
+        | false, _ -> None
+        | true, field -> Some(positiveInt64 (path + "." + name) field)
 
     let private optionalPositiveInt path (name: string) fallback (value: JsonElement) =
         match value.TryGetProperty name with
@@ -353,13 +361,11 @@ module HostConfig =
     let private parseShell value =
         let path = "tools.local.shell"
         let value = objectValue path value
-        known path (set [ "program"; "arguments" ]) value
+        known path (set [ "kind" ]) value
 
-        { program = required path "program" value |> absolutePath (path + ".program")
-          arguments =
-            match value.TryGetProperty "arguments" with
-            | false, _ -> []
-            | true, arguments -> strings (path + ".arguments") 64 arguments }
+        match required path "kind" value |> nonBlank (path + ".kind") with
+        | "docker-sandbox" -> true
+        | _ -> invalid (path + ".kind") "docker-sandbox"
 
     let private parseLocal value =
         let path = "tools.local"
@@ -374,8 +380,8 @@ module HostConfig =
           files = optionalBoolean path "files" true value
           shell =
             match value.TryGetProperty "shell" with
-            | false, _ -> None
-            | true, shell -> Some(parseShell shell) }
+            | false, _ -> false
+            | true, shell -> parseShell shell }
 
     let private parseSubagents value =
         let path = "tools.subagents"
@@ -463,6 +469,70 @@ module HostConfig =
                   agentDirectory = required peerPath "agent" peer |> absolutePath (peerPath + ".agent") })
             |> List.sortBy _.name
 
+    let private validPluginName path (value: string) =
+        if
+            value.Length < 1
+            || value.Length > 64
+            || not (Char.IsAsciiLetterOrDigit value[0])
+            || not (Char.IsAsciiLetterOrDigit value[value.Length - 1])
+            || value.Contains("--", StringComparison.Ordinal)
+            || value.Contains("..", StringComparison.Ordinal)
+            || (value
+                |> Seq.exists (fun character ->
+                    not (
+                        Char.IsAsciiLetterLower character
+                        || Char.IsAsciiDigit character
+                        || character = '-'
+                        || character = '.'
+                    )))
+        then
+            invalid path "a valid Agent Plugins package name"
+
+        value
+
+    let private parsePlugins (root: JsonElement) =
+        match root.TryGetProperty "plugins" with
+        | false, _ -> []
+        | true, value ->
+            let selected =
+                strings "plugins" 128 value
+                |> List.mapi (fun index -> validPluginName (sprintf "plugins[%d]" index))
+
+            if selected.Length <> (selected |> List.distinct |> List.length) then
+                invalid "plugins" "an array without duplicate names"
+
+            selected
+
+    let private validSandboxName path (value: string) =
+        if
+            value.Length < 2
+            || value.Length > 64
+            || String.Equals(value, "default", StringComparison.Ordinal)
+            || not (Char.IsAsciiLetterOrDigit value[0])
+            || (value
+                |> Seq.exists (fun character ->
+                    not (Char.IsAsciiLetterOrDigit character || character = '-' || character = '.')))
+        then
+            invalid path "a valid Docker Sandbox name"
+
+        value
+
+    let private parseSandbox (root: JsonElement) =
+        match root.TryGetProperty "sandbox" with
+        | false, _ -> None
+        | true, raw ->
+            let path = "sandbox"
+            let value = objectValue path raw
+            known path (set [ "cli"; "name"; "workspace" ]) value
+
+            Some
+                { cli = required path "cli" value |> absolutePath (path + ".cli")
+                  name =
+                    required path "name" value
+                    |> nonBlank (path + ".name")
+                    |> validSandboxName (path + ".name")
+                  workspace = required path "workspace" value |> absolutePath (path + ".workspace") }
+
     let private parseLimits (root: JsonElement) =
         match root.TryGetProperty "limits" with
         | false, _ -> defaults
@@ -483,14 +553,14 @@ module HostConfig =
                       "max_pending_events"
                       "max_active_operations"
                       "max_reminders"
-                      "max_threads"
                       "max_subagents"
+                      "max_concurrent_calls"
                       "max_tools"
                       "max_cadence_steps"
                       "max_context_bytes"
                       "max_history_facts"
-                      "retained_history_positions"
-                      "max_effects"
+                      "max_history_bytes"
+                      "max_actions"
                       "max_goals"
                       "max_memories" ])
                 value
@@ -512,26 +582,28 @@ module HostConfig =
               maximumActiveOperations =
                 optionalPositiveInt path "max_active_operations" defaults.maximumActiveOperations value
               maximumReminders = optionalPositiveInt path "max_reminders" defaults.maximumReminders value
-              maximumThreads = optionalPositiveInt path "max_threads" defaults.maximumThreads value
               maximumSubagents = optionalPositiveInt path "max_subagents" defaults.maximumSubagents value
+              maximumConcurrentCalls =
+                optionalPositiveInt path "max_concurrent_calls" defaults.maximumConcurrentCalls value
               maximumTools = optionalPositiveInt path "max_tools" defaults.maximumTools value
               maximumCadenceSteps = optionalPositiveInt path "max_cadence_steps" defaults.maximumCadenceSteps value
               maximumContextUtf8Bytes =
                 optionalPositiveInt64 path "max_context_bytes" defaults.maximumContextUtf8Bytes value
               maximumHistoryFacts = optionalPositiveInt path "max_history_facts" defaults.maximumHistoryFacts value
-              retainedHistoryPositions =
-                optionalPositiveInt64 path "retained_history_positions" defaults.retainedHistoryPositions value
-              maximumEffects = optionalPositiveInt path "max_effects" defaults.maximumEffects value
+              maximumHistoryBytes = optionalPositiveInt64Value path "max_history_bytes" value
+              maximumActions = optionalPositiveInt path "max_actions" defaults.maximumActions value
               maximumGoals = optionalPositiveInt path "max_goals" defaults.maximumGoals value
               maximumMemories = optionalPositiveInt path "max_memories" defaults.maximumMemories value }
 
     let parse config =
         try
             let root = AgentConfig.json config
-            known "$" (set [ "model"; "tools"; "peers"; "limits" ]) root
+            known "$" (set [ "model"; "sandbox"; "plugins"; "tools"; "peers"; "limits" ]) root
 
             let parsed =
                 { model = parseModel root
+                  sandbox = parseSandbox root
+                  plugins = parsePlugins root
                   tools = parseTools root
                   peers = parsePeers root
                   limits = parseLimits root }
@@ -553,6 +625,23 @@ module HostConfig =
 
             if parsed.tools.mcp.Length > parsed.limits.maximumTools then
                 invalid "tools.mcp" "within max_tools"
+
+            let sandboxShell = parsed.tools.local |> Option.exists _.shell
+
+            if sandboxShell && parsed.sandbox.IsNone then
+                invalid "sandbox" "present when tools.local.shell is enabled"
+
+            match parsed.tools.local, parsed.sandbox with
+            | Some local, Some sandbox when sandboxShell ->
+                let comparison =
+                    if OperatingSystem.IsWindows() then
+                        StringComparison.OrdinalIgnoreCase
+                    else
+                        StringComparison.Ordinal
+
+                if not (String.Equals(local.root, sandbox.workspace, comparison)) then
+                    invalid "sandbox.workspace" "the same path as tools.local.root"
+            | _ -> ()
 
             parsed.tools.mcp
             |> List.countBy _.prefix

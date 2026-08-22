@@ -16,7 +16,7 @@ module StateTools =
         ExactText.tryCreate limits.maxInlineUtf8Bytes value
         |> Result.mapError (sprintf "%A")
         |> Result.bind (fun text ->
-            StateContent.tryCreate limits [ AgentContent.Text text ]
+            AgentContent.tryCreate limits [ ContentPart.Text text ]
             |> Result.mapError (sprintf "%A"))
 
     let private diagnostic limits reason =
@@ -31,19 +31,19 @@ module StateTools =
     let private contentNode content =
         let values = JsonArray()
 
-        for part in StateContent.content content do
+        for part in AgentContent.content content do
             let item = JsonObject()
 
             match part with
-            | AgentContent.Text text ->
+            | ContentPart.Text text ->
                 item["type"] <- JsonValue.Create "text"
                 item["text"] <- JsonValue.Create(ExactText.value text)
-            | AgentContent.Media reference
-            | AgentContent.Reference reference ->
+            | ContentPart.Media reference
+            | ContentPart.Reference reference ->
                 item["type"] <-
                     JsonValue.Create(
                         match part with
-                        | AgentContent.Media _ -> "media"
+                        | ContentPart.Media _ -> "media"
                         | _ -> "reference"
                     )
 
@@ -87,13 +87,12 @@ module StateTools =
 
         item
 
-    let private page includeItems maximum items render =
+    let private page includeItems maximum (total: int64) items render =
         let root = JsonObject()
-        root["total"] <- JsonValue.Create(List.length items)
+        root["total"] <- JsonValue.Create total
         let selected = items |> List.truncate maximum
 
-        root["truncated"] <-
-            JsonValue.Create((not includeItems && not (List.isEmpty items)) || selected.Length < items.Length)
+        root["truncated"] <- JsonValue.Create((not includeItems && total > 0L) || int64 selected.Length < total)
 
         let values = JsonArray()
 
@@ -106,50 +105,37 @@ module StateTools =
 
     let private eventState =
         function
-        | EventState.Ready -> "ready"
-        | EventState.Running -> "running"
-        | EventState.Settled -> "settled"
+        | EventProgress.Pending -> "pending"
+        | EventProgress.Blocked -> "blocked"
+        | EventProgress.Handled -> "handled"
 
     let private eventKind =
         function
         | EventKind.Input -> "input"
         | EventKind.Startup -> "startup"
         | EventKind.Reminder -> "reminder"
-        | EventKind.OperationChange -> "operation_change"
+        | EventKind.CapabilityResult -> "capability_result"
         | EventKind.Continuation -> "continuation"
 
     let private operationState =
         function
-        | OperationState.Ready -> "ready"
-        | OperationState.Running -> "running"
-        | OperationState.Waiting -> "waiting"
+        | OperationState.Open -> "open"
         | OperationState.Settled -> "settled"
-        | OperationState.Uncertain -> "uncertain"
+        | OperationState.Blocked -> "blocked"
 
     let private operationKind =
         function
         | OperationKind.Model -> "model"
-        | OperationKind.ReplaceProfile -> "replace_profile"
-        | OperationKind.CreateGoal -> "create_goal"
-        | OperationKind.ReviseGoal -> "revise_goal"
-        | OperationKind.ChangeGoalStatus -> "change_goal_status"
-        | OperationKind.CreateMemory -> "create_memory"
-        | OperationKind.ReviseMemory -> "revise_memory"
-        | OperationKind.SetMemoryPin -> "set_memory_pin"
-        | OperationKind.RetireMemory -> "retire_memory"
-        | OperationKind.Reply -> "reply"
-        | OperationKind.CallTool -> "call_tool"
-        | OperationKind.ScheduleReminder -> "schedule_reminder"
-        | OperationKind.CancelReminder -> "cancel_reminder"
-        | OperationKind.Continue -> "continue"
+        | OperationKind.Capability -> "capability"
 
-    let private eventNode (event: EventRow) =
+    let private eventNode (status: AgentEventStatus) =
+        let event = status.event
         let item = JsonObject()
         item["id"] <- JsonValue.Create event.id
         item["position"] <- JsonValue.Create event.position
         item["thread"] <- JsonValue.Create event.threadId
         item["kind"] <- JsonValue.Create(eventKind event.kind)
-        item["state"] <- JsonValue.Create(eventState event.state)
+        item["state"] <- JsonValue.Create(eventState status.progress)
         item["created_at"] <- JsonValue.Create event.createdAt
         item
 
@@ -164,8 +150,7 @@ module StateTools =
         operation.subjectId
         |> Option.iter (fun value -> item["subject"] <- JsonValue.Create value)
 
-        operation.dueAt
-        |> Option.iter (fun value -> item["due_at"] <- JsonValue.Create value)
+        item["ready_at"] <- JsonValue.Create operation.readyAt
 
         item["updated_at"] <- JsonValue.Create operation.updatedAt
         item
@@ -191,7 +176,7 @@ module StateTools =
         includeItems
         includeContent
         (state: AgentState)
-        (threads: ThreadContext list)
+        (threads: int64 * ThreadContext list)
         (snapshot: AgentStoreStatus)
         =
         let root = JsonObject()
@@ -214,7 +199,7 @@ module StateTools =
 
         let views = AgentState.views state
         let goals = CurrentViews.goals views
-        root["goals"] <- page includeItems maximumItems goals (goalNode includeContent)
+        root["goals"] <- page includeItems maximumItems (int64 goals.Length) goals (goalNode includeContent)
 
         let memories = CurrentViews.memories views
         let memorySummary = JsonObject()
@@ -225,42 +210,29 @@ module StateTools =
 
         root["memories"] <- memorySummary
 
-        root["threads"] <- page includeItems maximumItems threads threadNode
+        let threadTotal, threadItems = threads
+        root["threads"] <- page includeItems maximumItems threadTotal threadItems threadNode
 
         let storeNode = JsonObject()
 
         storeNode["events"] <-
             countNode
                 snapshot.eventCounts
-                [ EventState.Ready, "ready"
-                  EventState.Running, "running"
-                  EventState.Settled, "settled" ]
+                [ EventProgress.Pending, "pending"
+                  EventProgress.Blocked, "blocked"
+                  EventProgress.Handled, "handled" ]
 
         storeNode["operations"] <-
             countNode
                 snapshot.operationCounts
-                [ OperationState.Ready, "ready"
-                  OperationState.Running, "running"
-                  OperationState.Waiting, "waiting"
+                [ OperationState.Open, "open"
                   OperationState.Settled, "settled"
-                  OperationState.Uncertain, "uncertain" ]
+                  OperationState.Blocked, "blocked" ]
 
         storeNode["attempts"] <-
             countNode
                 snapshot.attemptCounts
-                [ AttemptState.Running, "running"
-                  AttemptState.Returned, "returned"
-                  AttemptState.Failed, "failed"
-                  AttemptState.Unknown, "unknown" ]
-
-        storeNode["observations"] <-
-            countNode
-                snapshot.observationCounts
-                [ ObservationOutcome.Returned, "returned"
-                  ObservationOutcome.Refused, "refused"
-                  ObservationOutcome.Failed, "failed"
-                  ObservationOutcome.Unknown, "unknown"
-                  ObservationOutcome.Notification, "notification" ]
+                [ AttemptProgress.Running, "running"; AttemptProgress.Completed, "completed" ]
 
         storeNode["content_objects"] <- JsonValue.Create snapshot.contentObjectCount
         root["store"] <- storeNode
@@ -276,8 +248,12 @@ module StateTools =
         capacity["reminders"] <- capacityNode snapshot.activeReminderCount (AgentWorkLimits.maximumReminders workLimits)
 
         root["work_capacity"] <- capacity
-        root["pending_events"] <- page includeItems maximumItems snapshot.pendingEvents eventNode
-        root["open_operations"] <- page includeItems maximumItems snapshot.openOperations operationNode
+
+        root["pending_events"] <-
+            page includeItems maximumItems snapshot.pendingEventCount snapshot.pendingEvents eventNode
+
+        root["open_operations"] <-
+            page includeItems maximumItems snapshot.openOperationCount snapshot.openOperations operationNode
 
         snapshot.latestEvent
         |> Option.iter (fun value -> root["latest_event"] <- eventNode value)
@@ -290,10 +266,10 @@ module StateTools =
         root["offered_tools"] <- tools
         root.ToJsonString()
 
-    let private status limits maximumThreads viewLimits workLimits maximumItems offeredTools store =
+    let private status limits viewLimits workLimits maximumItems offeredTools store =
         match
-            AgentSession.read maximumThreads viewLimits store,
-            AgentSession.threads maximumThreads store,
+            AgentSession.read viewLimits store,
+            AgentSession.threads maximumItems store,
             AgentInspection.read maximumItems store
         with
         | Error failure, _, _
@@ -309,39 +285,33 @@ module StateTools =
                 payload workLimits maximumItems offeredTools false false state threads snapshot
                 |> textContent limits
 
-    let createStatus limits maximumThreads viewLimits workLimits maximumItems offeredTools store =
+    let createStatus limits viewLimits workLimits maximumItems offeredTools store =
         if maximumItems < 1 then
             Error StateToolsFailure.InvalidLimit
         else
             let handler =
                 { adapter = "state:status"
-                  policy = AttemptPolicy.Repeatable
-                  recover = None
+                  fingerprint = CapabilityFingerprint.derive [ "state:status" ]
+                  replayPolicy = ReplayPolicy.Repeatable
+                  createsResultEvent = true
+                  exclusionKey = fun _ _ -> Ok None
+                  reconcile = None
                   execute =
-                    fun _ effect (_: CancellationToken) ->
+                    fun _ call (_: CancellationToken) ->
                         task {
-                            match effect with
-                            | Effect.CallTool request ->
+                            match call with
+                            | CapabilityCall.Tool request ->
                                 match
                                     ToolJson.singleText "status" (ToolRequest.input request)
                                     |> Result.bind (MachineJson.parseObject "status arguments")
                                 with
-                                | Error failure -> return EffectResult.Refused(diagnostic limits failure)
+                                | Error failure -> return CallOutcome.Refused(diagnostic limits failure)
                                 | Ok root when root.EnumerateObject() |> Seq.isEmpty ->
-                                    match
-                                        status
-                                            limits
-                                            maximumThreads
-                                            viewLimits
-                                            workLimits
-                                            maximumItems
-                                            offeredTools
-                                            store
-                                    with
-                                    | Ok content -> return EffectResult.Returned(Some content)
-                                    | Error failure -> return EffectResult.Refused(diagnostic limits failure)
-                                | Ok _ -> return EffectResult.Refused(diagnostic limits "status does not accept fields")
-                            | _ -> return EffectResult.Refused(diagnostic limits "status handles only tool calls")
+                                    match status limits viewLimits workLimits maximumItems offeredTools store with
+                                    | Ok content -> return CallOutcome.Returned(Some content)
+                                    | Error failure -> return CallOutcome.Refused(diagnostic limits failure)
+                                | Ok _ -> return CallOutcome.Refused(diagnostic limits "status does not accept fields")
+                            | _ -> return CallOutcome.Refused(diagnostic limits "status handles only tool calls")
                         } }
 
             Ok

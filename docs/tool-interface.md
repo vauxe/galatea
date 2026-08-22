@@ -1,228 +1,222 @@
 # Tool Interface
 
-## One External Tool Path
+## One Capability Path
 
-Every published external tool becomes `Effect.CallTool`. Runtime handles each
-call through one path:
+Every model-visible external tool uses the same path:
 
 ```text
-published contract
-  -> CallTool
-  -> durable Operation
-  -> durable Attempt
-  -> EffectHandler
-  -> durable Observation
-  -> optional OperationChange Event
+ToolPublication
+  -> CapabilityCall.Tool
+  -> capability Operation
+  -> running Attempt
+  -> CapabilityAdapter
+  -> terminal Attempt
+  -> optional CapabilityResult Event
 ```
 
-Provider transports, built-in adapters, MCP mounts, and persistence share this
-Core contract. Adding a tool requires one publication and one handler, rather
-than a new persistence subsystem.
+Built-in tools and MCP-discovered tools share this contract. Replies and
+reminders are other `CapabilityCall` variants and use the same Operation and
+Attempt lifecycle. Profile, goal, and memory updates are pure `StateChange`
+values applied inside the Decision transaction.
 
-Profile, goal, memory, reminder, and continuation functions are semantic
-effects. Core validates them and Runtime applies or schedules them directly.
-They participate in the same ordered decision and operation history.
+## Publications and Registry
 
-Console reply delivery is an external effect handler. It uses the same attempt
-and observation lifecycle and writes the JSONL record selected by the committed
-reply operation.
-
-## Publications and Contracts
-
-A registration contains:
+App registers a tool with:
 
 ```fsharp
 type ToolRegistration =
     { name: string
       description: string
       inputSchema: string
-      handler: EffectHandler }
+      handler: CapabilityAdapter }
 ```
 
-`ToolRegistry` validates entry count, bounded nonblank fields, JSON object
-schemas, unique names, and handler adapters. It publishes these exact fields:
+`ToolRegistry` validates the configured count, bounded nonblank fields, JSON
+object schemas, unique names, unique contracts, and adapter identity. It derives
+the public contract from:
 
 ```text
 name + description + input schema -> ToolContractKey
 ```
 
-The provider receives the publication. A returned native tool call is decoded
-against that publication and becomes a `ToolRequest` carrying the same contract
-key. Runtime resolves the key to one handler. A contract field change produces
-a new key.
+The provider sees these exact fields. A native tool call becomes a
+`ToolRequest` carrying the same contract key and exact JSON object input.
+Runtime resolves only that key. Changing any public field creates a different
+contract.
 
-Names beginning with `galatea_` are reserved for semantic decision functions.
-External registrations use other names.
+The registry folds the public contract digest, adapter fingerprint, replay
+policy, and result-Event rule into the final capability fingerprint. Pending
+work therefore cannot silently move to a handler with different meaning.
+Names beginning with `galatea_` remain reserved for Core semantic functions.
 
-## Handler Contract
+## Adapter Contract
 
 ```fsharp
-type AttemptPolicy =
-    | Repeatable
-    | AtMostOnce
-
-type EffectResult =
-    | Returned of StateContent option
-    | Refused of StateContent
-    | Failed of StateContent
-    | Unknown of StateContent
-
-type EffectHandler =
+type CapabilityAdapter =
     { adapter: string
-      policy: AttemptPolicy
-      recover: (string -> Effect -> CancellationToken -> Task<EffectResult option>) option
-      execute: string -> Effect -> CancellationToken -> Task<EffectResult> }
+      fingerprint: CapabilityFingerprint
+      replayPolicy: ReplayPolicy
+      createsResultEvent: bool
+      exclusionKey:
+        OperationId -> CapabilityCall -> Result<ExclusionKey option, Problem>
+      reconcile:
+        (AttemptContext
+          -> CapabilityCall
+          -> CancellationToken
+          -> Task<CallOutcome<AgentContent option>>) option
+      execute:
+        AttemptContext
+          -> CapabilityCall
+          -> CancellationToken
+          -> Task<CallOutcome<AgentContent option>> }
 ```
 
-`execute` and `recover` receive the stable operation identity. Runtime has
-already stored the operation and running attempt when execution starts.
+Runtime validates the request and derives its exclusion key before committing
+the Operation. It stores a running Attempt before calling `execute` or
+`reconcile`. The adapter receives stable Operation and Attempt identities,
+Attempt kind, deadline, exact call, and cancellation.
 
-`Returned` records successful completion. `Refused` records a request the
-adapter did not accept. `Failed` records a known failed execution. `Unknown`
-records an outcome the boundary cannot determine. Handler exceptions and
-expired Runtime waits become `Unknown` with bounded diagnostics.
+The adapter returns one common outcome:
 
-Runtime checks every exact content reference in the observation transaction.
-An unavailable reference becomes an inline `Unknown` result. Reconciliation
-keeps an uncertain operation open until a conclusive result can be retained.
+| outcome | meaning |
+|---|---|
+| `Returned` | accepted completion, optionally with content |
+| `Refused` | execution did not begin |
+| `Failed` | execution began and failed conclusively |
+| `RetryAt` | safe to retry at or after an exact instant |
+| `Indeterminate` | the boundary cannot prove the external outcome |
 
-A content-bearing result creates an `OperationChange` event on the operation's
-thread. A content-free acknowledgment settles mechanically.
+A returned content value is persisted by digest before the terminal Attempt
+commits. When `createsResultEvent` is true, terminal completion and the derived
+Event commit together. A conclusive `Refused` or `Failed` outcome also settles
+such an Operation and sends its bounded problem through that Event, so the
+model can correct the request. A capability without a result Event blocks on a
+conclusive problem because it has no causal feedback path. Content-free
+completion can settle without another model turn.
 
-An interrupted `Repeatable` operation returns to `Ready`. An interrupted
-`AtMostOnce` operation becomes `Uncertain`. A recovery-capable handler may
-instead inspect its stable external resource and return a conclusive result.
-Runtime also asks it to reconcile previously uncertain operations on later
-starts.
+`Repeatable` permits execution after an interrupted Attempt. `AtMostOnce`
+requires a reconciliation function or blocks after an indeterminate outcome.
+Adapter exceptions and expired waits become indeterminate at the Runtime
+boundary. A late return is accepted only while its exact Attempt remains
+running.
 
-## Built-in Tool Surface
+An exclusion key serializes Operations that share a stateful resource. An
+adapter without a key promises that different calls may overlap safely or owns
+its own internal serialization.
 
-The host assembles one registry from enabled built-in and MCP tools:
+## Built-in Surface
 
-| tool | role | replay policy |
+The host composes one registry:
+
+| tool | purpose | replay policy |
 |---|---|---|
-| `status` | bounded current state, pending work, outcome counts, capacity, and offered tools | repeatable read |
-| `recall` | snapshot-paged search of history, current memory, and content metadata | repeatable read |
-| `skill` | catalog and load activated skill instructions or package resources | repeatable read |
-| `open` | open one exact local regular file | repeatable read |
-| `search` | bounded path or strict UTF-8 text search with snapshot-bound pagination | repeatable read |
+| `status` | bounded current state, work, capacity, and offered tools | repeatable |
+| `recall` | snapshot-paged history, memory, and content search | repeatable |
+| `skill` | list and load activated Skill instructions and resources | repeatable |
+| `open` | read an exact byte range from a local regular file | repeatable |
+| `search` | bounded path or strict UTF-8 text search | repeatable |
 | `apply_patch` | preconditioned file create, update, and delete | at most once |
-| `shell` | run, interact with, or terminate a durable pipe session | at most once with reconciliation |
-| `subagent` | start, steer, or cancel a bounded scratch context | repeatable with stable-handle deduplication |
-| `message` | deliver text to a configured persistent peer | repeatable with receiver-event deduplication |
-| `<prefix>_<name>` | call one discovered MCP server tool | at most once |
+| `shell` | run, interact with, or terminate a durable sandbox command session | at most once with reconciliation |
+| `subagent` | start, steer, or cancel a scratch context | repeatable with stable identities |
+| `message` | deliver bounded text to a configured peer | repeatable with Event deduplication |
+| `<prefix>_<name>` | invoke one discovered MCP tool | at most once |
 
-`status` and `recall` are always registered. `skill` appears when enabled and a
-valid package exists. Local, shell, subagent, peer, and MCP tools follow explicit
-configuration.
+`status` and `recall` are always published. Other entries follow host
+configuration and activation. Console reply is a capability adapter but is
+published through the semantic reply permission rather than the external tool
+catalog.
 
 ## Skills
 
-Skill activation reads up to 64 direct package directories. Each package binds
-its directory name, frontmatter name and description, exact `SKILL.md` digest,
-and bounded resource root.
+Skill activation accepts roots from `<agent>/skills/` and selected Agent Plugin
+`skills/` components. Each immediate package directory is processed in stable
+order. A valid package binds its directory, frontmatter name and description,
+and exact `SKILL.md` digest. Invalid individual packages produce notices and do
+not invalidate other packages.
 
-`catalog` returns stable names and descriptions. `load` returns the exact
-activated instruction file and rejects a file that changed after activation.
-`resource` reads a bounded direct path below `scripts/`, `references/`, or
-`assets/`. Strict UTF-8 resources return inline; binary resources become exact
-content references.
+The `skill` tool supports catalog, instruction load, and resource load. The
+activated adapter fingerprint binds each instruction digest. Instruction loads
+recheck that digest. Resource loads accept a package name and relative path;
+their result carries the resource digest observed by that call. The path must
+remain inside the package through every segment and cannot traverse links.
 
-Skill text enters the model only after an explicit tool call. Its package cannot
-publish another tool or expand host authority.
+Strict UTF-8 files return inline when they fit. Binary or larger resource bytes
+become exact content references. Skill instructions influence the model only
+after the model loads them; package content does not expand host authority.
 
 ## Local Files
 
-The local adapter is explicitly `unconfined` at the process level and enforces
-an application path authority. Every path resolves from the operation's
-recorded thread working directory, remains below the configured root, avoids
-configured exclusions, and satisfies link checks. The agent store is excluded
-automatically.
+The local authority is one root plus explicit exclusions. Every selected path
+resolves from the Operation's recorded thread working directory, remains below
+the root, avoids exclusions, and satisfies link checks. The agent store is an
+automatic exclusion. The root and sorted exclusions contribute to adapter
+fingerprints.
 
-`open` returns strict UTF-8 text inline when it fits. Binary or larger files
-become digest-addressed references. Result metadata contains the resolved path,
-digest, byte length, media type, and delivery form.
+`open` reads an offset and optional byte count. It returns strict UTF-8 inline
+when possible and otherwise returns a digest-addressed reference. Result
+metadata contains the resolved path, selected-range digest, whole-file length,
+range bounds, completion flag, media type, and delivery form.
 
-`search` supports path-name and strict UTF-8 text modes. It has entry, byte, hit,
-preview, and page bounds. A continuation is bound to the search request and one
-filesystem snapshot.
+`search` supports path-name and strict UTF-8 text modes. Entry, byte, hit,
+preview, and page limits bound each search. A continuation binds the exact
+request to one observed filesystem snapshot.
 
-`apply_patch` accepts a bounded list of distinct creates, updates, and deletes.
-Updates and deletes require the exact expected digest. Updates use ordered byte
-offsets plus exact old and new UTF-8 text. The adapter validates and stages all
-intended files before starting writes, then verifies each committed result.
-Filesystem failure after a write starts returns `Unknown` with confirmed and
-unresolved paths; Runtime does not repeat that at-most-once operation.
+`apply_patch` accepts distinct create, update, and delete items. Updates and
+deletes require the exact current digest. Updates carry ordered byte offsets
+with exact old and new UTF-8 text. The adapter validates and stages the complete
+request before writing, then verifies each changed path. A failure after writes
+begin returns `Indeterminate` with confirmed and unresolved path states; its
+at-most-once Operation is not executed again automatically.
 
 ## MCP Discovery
 
-Each configured mount owns one client and produces a list of registrations.
-Discovery is atomic:
+Each configured MCP mount activates atomically:
 
-1. send `initialize` for MCP revision `2025-11-25`;
-2. validate the negotiated revision, capabilities, and server identity;
+1. send `initialize` for revision `2025-11-25`;
+2. validate the negotiated revision, server identity, and capabilities;
 3. send `notifications/initialized`;
-4. follow every `tools/list` page when tool capability is present;
-5. validate and namespace every declaration;
-6. publish the complete list.
+4. follow every `tools/list` cursor;
+5. validate and namespace all declarations;
+6. publish the complete registration set.
 
-Pagination accepts at most 256 pages and 4,096 declarations. Repeated cursors,
-invalid result shapes, and duplicate public names reject discovery. A discovery
-deadline closes the physical client before returning failure.
+Discovery accepts at most 256 pages and 4,096 declarations. Repeated cursors,
+invalid shapes, duplicate names, or incomplete discovery reject the mount.
+For prefix `remote`, server tool `echo` becomes `remote_echo`.
 
-For prefix `remote`, server tool `echo` is published as `remote_echo`. The
-combined name matches `[a-zA-Z0-9_-]{1,64}`. Each declaration has a nonblank
-name and object `inputSchema`; description defaults to the server name.
+MCP calls use `AtMostOnce` because the protocol declaration does not establish
+idempotence. Galatea sends the original server name and exact JSON object as
+`arguments`. Text, image, audio, and `structuredContent` results are decoded in
+order under content bounds. `isError: true` becomes `Failed`. A malformed or
+unretainable post-call result becomes `Indeterminate` because the server may
+already have performed the call.
 
-## MCP Calls
+## MCP Transports
 
-MCP handlers use `AtMostOnce` because a general server declaration does not
-prove that its call is read-only or idempotent. The handler calls `tools/call`
-with the original server name and exact JSON object as `arguments`.
+Stdio starts the configured executable and exchanges newline-delimited JSON-RPC
+2.0 over pipes. Writes are serialized; one reader routes response identities;
+stderr is drained separately. Closing a failed or expired transport releases
+pending calls and terminates its process tree.
 
-The decoder accepts MCP text and image content. Text parts retain order. Text
-that exceeds the inline bound becomes a digest-addressed reference. Images use
-an image media type, valid base64, an 8 MiB decoded bound, and the configured
-referenced-content bound. Object `structuredContent` is retained as exact JSON
-text after ordinary content. An empty result becomes `{}`.
+Streamable HTTP sends one POST per JSON-RPC request. It accepts bounded JSON or
+SSE responses, sends `MCP-Protocol-Version`, and retains one validated
+`Mcp-Session-Id`. Owner calls are ordered for deterministic session assignment.
+Redirects and cookies are disabled. Supported reverse requests receive a
+protocol response; unsupported requests receive a JSON-RPC error.
 
-`isError: true` produces `Failed`. A valid ordinary result produces `Returned`.
-A result shape that cannot be retained exactly produces `Unknown`. An expired
-Streamable HTTP session produces `Refused` for that call and initializes a new
-session before a later call.
+## Console Reply
 
-## Stdio Transport
+The reply adapter uses `AtMostOnce`. It accepts text content, reads the
+Operation's global position, writes one JSONL object to stdout, and flushes
+before returning content-free success:
 
-Stdio starts the configured executable directly and writes newline-delimited
-JSON-RPC 2.0 to stdin. One reader routes response identifiers from stdout. Raw
-writes are serialized, and stderr is drained independently.
-
-Each message has a configured byte limit. A call deadline closes the transport,
-releasing its reader, pending calls, and child process. Disposal terminates the
-process tree and waits for the root process.
-
-## Streamable HTTP Transport
-
-Streamable HTTP sends one POST per JSON-RPC request. It accepts JSON and SSE
-responses, sends `MCP-Protocol-Version`, and retains one validated
-`Mcp-Session-Id`. Owner calls are ordered so session assignment is deterministic.
-
-Response bodies and SSE events use the configured byte bound. Redirects and
-cookies are disabled. Server `ping` requests receive a protocol response;
-unsupported reverse requests receive a JSON-RPC error. Each call has its own
-deadline and response disposal boundary.
-
-## Console Replies
-
-`Reply` resolves to the console handler with `AtMostOnce`. The handler requires
-text content and writes one JSONL object containing the operation's global
-position and reply text. It flushes stdout before returning `Returned None`, so
-the acknowledgment settles without another model event.
+```json
+{"sequence":12,"text":"reply text"}
+```
 
 ## Trust Boundary
 
-Tool inputs, declarations, results, files, process output, and peer content are
-untrusted bytes. Each adapter uses strict bounded decoders and keeps source
-identity in durable history. Configuration grants the adapter its effective
-host authority. Deployment guidance is in
-[Process and Network Boundary](sandbox.md).
+Tool arguments, declarations, results, files, process output, package content,
+and peer messages are untrusted input. Their owning adapters use strict bounded
+decoders, preserve source identity, and expose only explicitly configured
+authority. Runtime supplies durable intent and outcome; the App adapter and its
+execution environment supply external authority.

@@ -1,7 +1,6 @@
 namespace Galatea.Runtime
 
 open System
-open System.Globalization
 open System.IO
 open Galatea.Core
 open Microsoft.Data.Sqlite
@@ -68,37 +67,12 @@ type EventAdmission = { event: EventRow; created: bool }
 type ThreadAdmission =
     | Created of ThreadRow
     | Existing of ThreadRow
-    | LimitExceeded
-
-[<RequireQualifiedAccess>]
-type internal DecisionCommitRejection =
-    | StateChanged
-    | ThreadChanged
-    | ReminderChanged
-    | DecisionBlocked
-    | InvalidReference
-    | WorkLimit of AgentWorkLimit
-
-[<RequireQualifiedAccess>]
-type internal DecisionCommitResult =
-    | Committed
-    | Rejected of DecisionCommitRejection
-
-[<RequireQualifiedAccess>]
-type internal AgentWork =
-    | Event of EventRow
-    | Operation of OperationRow
 
 [<RequireQualifiedAccess>]
 type internal HistoryFact =
     | Event of EventRow
     | Operation of OperationRow
-    | Observation of ObservationRow * OperationRow
-
-type internal HistoryFactReference =
-    { category: string
-      id: string
-      position: int64 }
+    | Attempt of AttemptRow * OperationRow
 
 type internal HistoryWindow =
     { facts: HistoryFact list
@@ -109,14 +83,38 @@ type internal HistoryRangeWindow =
       nextPosition: int64
       hasMore: bool }
 
-type internal HistoryCeiling =
-    { events: int64
-      operations: int64
-      observations: int64 }
+type internal HistoryCeiling = { position: int64 }
 
 type internal AgentRecallSnapshot =
     { state: StateRow
       history: HistoryCeiling }
+
+[<RequireQualifiedAccess>]
+type internal OperationCompletion =
+    | Settle
+    | RetryAt of int64
+    | Block of byte[]
+
+type internal DecisionWrite =
+    { statePayload: byte[] option
+      threadId: string
+      threadRevision: int64
+      threadPayload: byte[]
+      calls: OperationRow list
+      continuation: EventRow option
+      contentReferences: ExactContentRef list }
+
+[<RequireQualifiedAccess>]
+type internal DecisionCommitRejection =
+    | Stale
+    | DecisionBlocked
+    | InvalidReference
+    | WorkLimit of AgentWorkLimit
+
+[<RequireQualifiedAccess>]
+type internal DecisionCommitResult =
+    | Applied
+    | NotApplied of DecisionCommitRejection
 
 module AgentStore =
 
@@ -172,6 +170,26 @@ module AgentStore =
         RowCodec.bind command row
         command.ExecuteNonQuery() |> ignore
 
+    let private execute (connection: SqliteConnection) transaction sql parameters =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- sql
+
+        for name, value in parameters do
+            command.Parameters.AddWithValue(name, value) |> ignore
+
+        command.ExecuteNonQuery()
+
+    let private scalarInt64 (connection: SqliteConnection) transaction sql parameters =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- sql
+
+        for name, value in parameters do
+            command.Parameters.AddWithValue(name, value) |> ignore
+
+        command.ExecuteScalar() |> Convert.ToInt64
+
     let private tryReadById<'row> table (connection: SqliteConnection) (transaction: SqliteTransaction) id =
         use command = connection.CreateCommand()
         command.Transaction <- transaction
@@ -192,146 +210,6 @@ module AgentStore =
     let private readById<'row> table connection transaction id =
         tryReadById<'row> table connection transaction id
         |> Option.defaultWith (fun () -> invalidOp "selected row disappeared")
-
-    let private readAllById<'row> table (connection: SqliteConnection) (transaction: SqliteTransaction) =
-        use command = connection.CreateCommand()
-        command.Transaction <- transaction
-        command.CommandText <- RowCodec.selectSql<'row> table + " ORDER BY id;"
-        use reader = command.ExecuteReader()
-        let rows = ResizeArray<'row>()
-
-        while reader.Read() do
-            rows.Add(RowCodec.read<'row> reader)
-
-        List.ofSeq rows
-
-    let private execute (connection: SqliteConnection) transaction sql parameters =
-        use command = connection.CreateCommand()
-        command.Transaction <- transaction
-        command.CommandText <- sql
-
-        for name, value in parameters do
-            command.Parameters.AddWithValue(name, value) |> ignore
-
-        command.ExecuteNonQuery()
-
-    let private runningAttempt (connection: SqliteConnection) (transaction: SqliteTransaction) operationId number =
-        use command = connection.CreateCommand()
-        command.Transaction <- transaction
-
-        command.CommandText <-
-            RowCodec.selectSql<AttemptRow> "attempts"
-            + " WHERE operation_id = @operation_id AND number = @number AND state = 'running';"
-
-        command.Parameters.AddWithValue("@operation_id", operationId) |> ignore
-        command.Parameters.AddWithValue("@number", number) |> ignore
-        use reader = command.ExecuteReader()
-
-        if not (reader.Read()) then
-            None
-        else
-            let attempt = RowCodec.read<AttemptRow> reader
-
-            if reader.Read() then
-                invalidOp "duplicate attempt identity"
-
-            Some attempt
-
-    let private stateAfterUnknown =
-        function
-        | AttemptPolicy.Repeatable -> OperationState.Ready
-        | AttemptPolicy.AtMostOnce -> OperationState.Uncertain
-
-    let private validEffectEvent (observation: ObservationRow) =
-        function
-        | None -> not observation.createsEvent
-        | Some(event: EventRow) ->
-            observation.createsEvent
-            && event.id = observation.id
-            && event.kind = EventKind.OperationChange
-            && event.state = EventState.Ready
-
-    let private exists (connection: SqliteConnection) (transaction: SqliteTransaction) (sql: string) (parameter: obj) =
-        use command = connection.CreateCommand()
-        command.Transaction <- transaction
-        command.CommandText <- sql
-        command.Parameters.AddWithValue("@reference", parameter) |> ignore
-        Convert.ToInt64(command.ExecuteScalar()) = 1L
-
-    let private contentReferenceExists
-        (connection: SqliteConnection)
-        (transaction: SqliteTransaction)
-        (reference: ExactContentRef)
-        =
-        use command = connection.CreateCommand()
-        command.Transaction <- transaction
-
-        command.CommandText <-
-            "SELECT EXISTS(SELECT 1 FROM content_objects WHERE digest = @digest AND media_type = @media_type AND byte_length = @byte_length);"
-
-        command.Parameters.AddWithValue("@digest", reference |> ExactContentRef.digest |> ContentDigest.toText)
-        |> ignore
-
-        command.Parameters.AddWithValue("@media_type", ExactContentRef.mediaType reference)
-        |> ignore
-
-        command.Parameters.AddWithValue("@byte_length", ExactContentRef.byteLength reference)
-        |> ignore
-
-        Convert.ToInt64(command.ExecuteScalar()) = 1L
-
-    let private contentReferencesExist
-        (connection: SqliteConnection)
-        (transaction: SqliteTransaction)
-        (references: ExactContentRef list)
-        =
-        references
-        |> List.distinct
-        |> List.forall (contentReferenceExists connection transaction)
-
-    let private evidenceReferenceExists (connection: SqliteConnection) (transaction: SqliteTransaction) =
-        function
-        | EvidenceRef.Event id ->
-            exists
-                connection
-                transaction
-                "SELECT EXISTS(SELECT 1 FROM events WHERE id = @reference);"
-                (EventId.toText id)
-        | EvidenceRef.Content digest ->
-            exists
-                connection
-                transaction
-                "SELECT EXISTS(SELECT 1 FROM content_objects WHERE digest = @reference);"
-                (ContentDigest.toText digest)
-        | EvidenceRef.History id ->
-            match HistoryId.record id with
-            | HistoryRecord.Event eventId ->
-                exists
-                    connection
-                    transaction
-                    "SELECT EXISTS(SELECT 1 FROM events WHERE id = @reference AND state = 'settled' AND kind <> 'operation_change');"
-                    (EventId.toText eventId)
-            | HistoryRecord.Operation operationId ->
-                exists
-                    connection
-                    transaction
-                    "SELECT EXISTS(SELECT 1 FROM operations WHERE id = @reference AND kind <> 'model');"
-                    (OperationId.toText operationId)
-            | HistoryRecord.Observation observationId ->
-                exists
-                    connection
-                    transaction
-                    "SELECT EXISTS(SELECT 1 FROM observations x JOIN operations o ON o.id = x.operation_id WHERE x.id = @reference AND o.kind <> 'model' AND x.outcome <> 'notification' AND (x.creates_event = 0 OR EXISTS(SELECT 1 FROM events e WHERE e.id = x.id AND e.state = 'settled')));"
-                    (EventId.toText observationId)
-
-    let private evidenceReferencesExist
-        (connection: SqliteConnection)
-        (transaction: SqliteTransaction)
-        (references: EvidenceRef list)
-        =
-        references
-        |> List.distinct
-        |> List.forall (evidenceReferenceExists connection transaction)
 
     let private protect (store: AgentStore) work =
         try
@@ -370,12 +248,47 @@ module AgentStore =
 
     let internal writeTransaction store work = protect store work
 
-    let private createState
-        (connection: SqliteConnection)
-        (payload: byte[])
-        (threads: ThreadRow list)
-        (updatedAt: int64)
-        =
+    let private reservePositionsIn (connection: SqliteConnection) (transaction: SqliteTransaction) count =
+        if count < 1L then
+            Error AgentStoreFailure.Conflict
+        else
+            let first =
+                scalarInt64 connection transaction "SELECT next_position FROM state WHERE id = 'current';" []
+
+            if first < 1L || first > Int64.MaxValue - count then
+                Error AgentStoreFailure.Conflict
+            else
+                let changed =
+                    execute
+                        connection
+                        transaction
+                        "UPDATE state SET next_position = @next WHERE id = 'current' AND next_position = @first;"
+                        [ "@next", box (first + count); "@first", box first ]
+
+                if changed = 1 then
+                    Ok first
+                else
+                    Error AgentStoreFailure.Conflict
+
+    let private retainPosition connection transaction position =
+        if position < 1L || position = Int64.MaxValue then
+            Error AgentStoreFailure.Conflict
+        else
+            execute
+                connection
+                transaction
+                "UPDATE state SET next_position = MAX(next_position, @next) WHERE id = 'current';"
+                [ "@next", box (position + 1L) ]
+            |> ignore
+
+            Ok()
+
+    let reservePositions count store =
+        protect store (fun connection transaction -> reservePositionsIn connection transaction count)
+
+    let nextPosition store = reservePositions 1L store
+
+    let private createState (connection: SqliteConnection) payload threads updatedAt =
         use transaction = connection.BeginTransaction()
 
         insert<StateRow>
@@ -385,14 +298,6 @@ module AgentStore =
             { id = "current"
               revision = 0L
               nextPosition = 1L
-              nextPublicationPosition = 1L
-              lastScheduledKind = None
-              eventSchedulePosition = 0L
-              eventScheduleCeiling = 0L
-              operationSchedulePosition = 0L
-              operationScheduleCeiling = 0L
-              reminderSchedulePosition = 0L
-              reminderScheduleCeiling = 0L
               payload = payload
               updatedAt = updatedAt }
 
@@ -410,30 +315,29 @@ module AgentStore =
 
                 match acquire lockPath with
                 | Error reason -> error databasePath reason
+                | Ok ownerLock when File.Exists databasePath || Directory.Exists databasePath ->
+                    ownerLock.Dispose()
+                    error databasePath AgentStoreFailure.AlreadyExists
                 | Ok ownerLock ->
-                    if File.Exists databasePath || Directory.Exists databasePath then
+                    try
+                        use connection = openConnection SqliteOpenMode.ReadWriteCreate databasePath
+                        TypedSchema.create connection
+                        createState connection payload threads updatedAt
+
+                        Ok
+                            { databasePathValue = databasePath
+                              ownerLock = ownerLock
+                              contentGate = obj () }
+                    with failure ->
                         ownerLock.Dispose()
-                        error databasePath AgentStoreFailure.AlreadyExists
-                    else
+
                         try
-                            use connection = openConnection SqliteOpenMode.ReadWriteCreate databasePath
-                            TypedSchema.create connection
-                            createState connection payload threads updatedAt
+                            if File.Exists databasePath then
+                                File.Delete databasePath
+                        with _ ->
+                            ()
 
-                            Ok
-                                { databasePathValue = databasePath
-                                  ownerLock = ownerLock
-                                  contentGate = obj () }
-                        with failure ->
-                            ownerLock.Dispose()
-
-                            try
-                                if File.Exists databasePath then
-                                    File.Delete databasePath
-                            with _ ->
-                                ()
-
-                            error databasePath (AgentStoreFailure.Storage failure.Message)
+                        error databasePath (AgentStoreFailure.Storage failure.Message)
             with
             | :? IOException as failure -> error databasePath (AgentStoreFailure.Storage failure.Message)
             | :? UnauthorizedAccessException as failure ->
@@ -448,8 +352,7 @@ module AgentStore =
     let openExisting directory =
         match paths directory with
         | Error reason -> error (if isNull directory then "" else directory) reason
-        | Ok(_, databasePath, lockPath) when not (File.Exists databasePath) ->
-            error databasePath AgentStoreFailure.Missing
+        | Ok(_, databasePath, _) when not (File.Exists databasePath) -> error databasePath AgentStoreFailure.Missing
         | Ok(_, databasePath, lockPath) ->
             match acquire lockPath with
             | Error reason -> error databasePath reason
@@ -478,347 +381,77 @@ module AgentStore =
                     error databasePath (AgentStoreFailure.Storage failure.Message)
 
     let databasePath store = store.databasePathValue
-
     let internal withContentLock store work = lock store.contentGate work
 
-    [<Literal>]
-    let private historyFacts =
-        "SELECT 'event' AS category, id, position FROM events WHERE thread_id = @thread_id AND state = 'settled' AND kind <> 'operation_change' AND history_position <= @events_through UNION ALL SELECT 'operation' AS category, id, position FROM operations WHERE thread_id = @thread_id AND kind <> 'model' AND operations.rowid <= @operations_through UNION ALL SELECT 'observation' AS category, observations.id, observations.position FROM observations JOIN operations ON operations.id = observations.operation_id WHERE operations.thread_id = @thread_id AND operations.kind <> 'model' AND observations.outcome <> 'notification' AND observations.rowid <= @observations_through AND (observations.creates_event = 0 OR EXISTS (SELECT 1 FROM events WHERE events.id = observations.id AND events.state = 'settled' AND events.history_position <= @events_through))"
-
-    let private bindHistoryCeiling (command: SqliteCommand) threadId (through: HistoryCeiling) =
-        command.Parameters.AddWithValue("@thread_id", threadId) |> ignore
-        command.Parameters.AddWithValue("@events_through", through.events) |> ignore
-
-        command.Parameters.AddWithValue("@operations_through", through.operations)
-        |> ignore
-
-        command.Parameters.AddWithValue("@observations_through", through.observations)
-        |> ignore
-
-    let private historyReference (reader: SqliteDataReader) =
-        { category = reader.GetString 0
-          id = reader.GetString 1
-          position = reader.GetInt64 2 }
-
-    let internal recallSnapshot store =
-        readSnapshot store (fun connection transaction ->
-            let state = readById<StateRow> "state" connection transaction "current"
-            use command = connection.CreateCommand()
-            command.Transaction <- transaction
-
-            command.CommandText <-
-                "SELECT COALESCE((SELECT MAX(rowid) FROM operations), 0), COALESCE((SELECT MAX(rowid) FROM observations), 0);"
-
-            use reader = command.ExecuteReader()
-
-            if not (reader.Read()) then
-                invalidOp "history ceiling query returned no row"
-
-            { state = state
-              history =
-                { events = state.nextPublicationPosition - 1L
-                  operations = reader.GetInt64 0
-                  observations = reader.GetInt64 1 } })
-
-    let private readHistoryFact
-        (connection: SqliteConnection)
-        (transaction: SqliteTransaction)
-        (reference: HistoryFactReference)
-        =
-        match reference.category with
-        | "event" ->
-            readById<EventRow> "events" connection transaction reference.id
-            |> HistoryFact.Event
-        | "operation" ->
-            readById<OperationRow> "operations" connection transaction reference.id
-            |> HistoryFact.Operation
-        | "observation" ->
-            let observation =
-                readById<ObservationRow> "observations" connection transaction reference.id
-
-            let operation =
-                readById<OperationRow> "operations" connection transaction observation.operationId
-
-            HistoryFact.Observation(observation, operation)
-        | value -> invalidOp ("invalid history fact category " + value)
-
-    let internal historyWindow maximumFacts threadId store =
-        if maximumFacts < 0 then
-            error store.databasePathValue AgentStoreFailure.Conflict
-        else
-            try
-                use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-                use transaction = connection.BeginTransaction()
-
-                let through: HistoryCeiling =
-                    { events = Int64.MaxValue
-                      operations = Int64.MaxValue
-                      observations = Int64.MaxValue }
-
-                use count = connection.CreateCommand()
-                count.Transaction <- transaction
-                count.CommandText <- "WITH facts AS (" + historyFacts + ") SELECT COUNT(*) FROM facts;"
-                bindHistoryCeiling count threadId through
-                let total = count.ExecuteScalar() |> Convert.ToInt64
-
-                use latest = connection.CreateCommand()
-                latest.Transaction <- transaction
-
-                latest.CommandText <-
-                    "WITH facts AS ("
-                    + historyFacts
-                    + ") SELECT category, id, position FROM facts ORDER BY position DESC, category, id LIMIT @limit;"
-
-                bindHistoryCeiling latest threadId through
-                latest.Parameters.AddWithValue("@limit", maximumFacts) |> ignore
-                use reader = latest.ExecuteReader()
-                let selected = ResizeArray<HistoryFactReference>()
-
-                while reader.Read() do
-                    selected.Add(historyReference reader)
-
-                reader.Close()
-                let selectedDescending = List.ofSeq selected
-                let omittedCount = total - int64 selectedDescending.Length
-
-                let facts =
-                    selectedDescending
-                    |> List.rev
-                    |> List.map (readHistoryFact connection transaction)
-
-                transaction.Commit()
-
-                Ok
-                    { facts = facts
-                      omittedCount = omittedCount }
-            with
-            | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-            | :? InvalidOperationException as failure ->
-                error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let internal historyRange maximumFacts threadId afterPosition (through: HistoryCeiling) store =
-        if
-            maximumFacts < 1
-            || afterPosition < 0L
-            || through.events < 0L
-            || through.operations < 0L
-            || through.observations < 0L
-        then
-            error store.databasePathValue AgentStoreFailure.Conflict
-        else
-            try
-                use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-                use transaction = connection.BeginTransaction()
-                use command = connection.CreateCommand()
-                command.Transaction <- transaction
-
-                command.CommandText <-
-                    "WITH facts AS ("
-                    + historyFacts
-                    + ") SELECT category, id, position FROM facts WHERE position > @after ORDER BY position, category, id LIMIT @limit;"
-
-                bindHistoryCeiling command threadId through
-                command.Parameters.AddWithValue("@after", afterPosition) |> ignore
-                command.Parameters.AddWithValue("@limit", int64 maximumFacts + 1L) |> ignore
-                use reader = command.ExecuteReader()
-                let selected = ResizeArray<HistoryFactReference>()
-
-                while reader.Read() do
-                    selected.Add(historyReference reader)
-
-                reader.Close()
-                let hasMore = selected.Count > maximumFacts
-                let page = selected |> Seq.truncate maximumFacts |> List.ofSeq
-
-                let facts = page |> List.map (readHistoryFact connection transaction)
-
-                let nextPosition =
-                    page
-                    |> List.tryLast
-                    |> Option.map _.position
-                    |> Option.defaultValue afterPosition
-
-                transaction.Commit()
-
-                Ok
-                    { facts = facts
-                      nextPosition = nextPosition
-                      hasMore = hasMore }
-            with
-            | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-            | :? InvalidOperationException as failure ->
-                error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let private reservePositionsIn (connection: SqliteConnection) (transaction: SqliteTransaction) count =
-        if count < 1L then
-            Error AgentStoreFailure.Conflict
-        else
-            use read = connection.CreateCommand()
-            read.Transaction <- transaction
-            read.CommandText <- "SELECT next_position FROM state WHERE id = 'current';"
-            let first = read.ExecuteScalar() |> Convert.ToInt64
-
-            if first < 1L || first > Int64.MaxValue - count then
-                Error AgentStoreFailure.Conflict
-            else
-                let updated =
-                    execute
-                        connection
-                        transaction
-                        "UPDATE state SET next_position = @next WHERE id = 'current' AND next_position = @first;"
-                        [ "@next", box (first + count); "@first", box first ]
-
-                if updated = 1 then
-                    Ok first
-                else
-                    Error AgentStoreFailure.Conflict
-
-    let reservePositions count store =
-        protect store (fun connection transaction -> reservePositionsIn connection transaction count)
-
-    let nextPosition store = reservePositions 1L store
-
-    let private reservePublicationPositionIn (connection: SqliteConnection) (transaction: SqliteTransaction) =
-        use read = connection.CreateCommand()
-        read.Transaction <- transaction
-        read.CommandText <- "SELECT next_publication_position FROM state WHERE id = 'current';"
-        let position = read.ExecuteScalar() |> Convert.ToInt64
-
-        if position < 1L || position = Int64.MaxValue then
-            Error AgentStoreFailure.Conflict
-        else
-            let updated =
-                execute
-                    connection
-                    transaction
-                    "UPDATE state SET next_publication_position = @next WHERE id = 'current' AND next_publication_position = @position;"
-                    [ "@next", box (position + 1L); "@position", box position ]
-
-            if updated = 1 then
-                Ok position
-            else
-                Error AgentStoreFailure.Conflict
-
-    let private settleEventIn (connection: SqliteConnection) (transaction: SqliteTransaction) id expectedState =
-        if expectedState = EventState.Settled then
-            Error AgentStoreFailure.Conflict
-        else
-            reservePublicationPositionIn connection transaction
-            |> Result.bind (fun historyPosition ->
-                let updated =
-                    execute
-                        connection
-                        transaction
-                        "UPDATE events SET state = 'settled', history_position = @history_position WHERE id = @id AND state = @expected_state AND history_position IS NULL;"
-                        [ "@history_position", box historyPosition
-                          "@id", box id
-                          "@expected_state", box (RowCodec.unionText expectedState) ]
-
-                if updated = 1 then
-                    Ok()
-                else
-                    Error AgentStoreFailure.Conflict)
-
-    let private retainPosition connection transaction position =
-        if position < 1L || position = Int64.MaxValue then
-            Error AgentStoreFailure.Conflict
-        else
-            execute
-                connection
-                transaction
-                "UPDATE state SET next_position = MAX(next_position, @next) WHERE id = 'current';"
-                [ "@next", box (position + 1L) ]
-            |> ignore
-
-            Ok()
-
-    let private retainPositions connection transaction positions =
-        positions
-        |> List.fold
-            (fun retained position ->
-                retained
-                |> Result.bind (fun () -> retainPosition connection transaction position))
-            (Ok())
-
     let readState store =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-            use command = connection.CreateCommand()
-            command.CommandText <- RowCodec.selectSql<StateRow> "state" + " WHERE id = 'current';"
-            use reader = command.ExecuteReader()
-
-            if not (reader.Read()) then
-                error store.databasePathValue AgentStoreFailure.Conflict
-            else
-                let state = RowCodec.read<StateRow> reader
-
-                if reader.Read() then
-                    error store.databasePathValue AgentStoreFailure.Conflict
-                else
-                    Ok state
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
+        readSnapshot store (fun connection transaction -> readById<StateRow> "state" connection transaction "current")
 
     let readThread store id =
         readSnapshot store (fun connection transaction -> tryReadById<ThreadRow> "threads" connection transaction id)
 
-    let readThreads store =
-        readSnapshot store (fun connection transaction -> readAllById<ThreadRow> "threads" connection transaction)
+    let readThreads maximumItems store =
+        if maximumItems < 0 then
+            error store.databasePathValue AgentStoreFailure.Conflict
+        else
+            readSnapshot store (fun connection transaction ->
+                let total = scalarInt64 connection transaction "SELECT COUNT(*) FROM threads;" []
+                use command = connection.CreateCommand()
+                command.Transaction <- transaction
+                command.CommandText <- RowCodec.selectSql<ThreadRow> "threads" + " ORDER BY id LIMIT @limit;"
+                command.Parameters.AddWithValue("@limit", maximumItems) |> ignore
+                use reader = command.ExecuteReader()
+                let rows = ResizeArray<ThreadRow>()
 
-    let admitThread store maximumThreads (thread: ThreadRow) =
+                while reader.Read() do
+                    rows.Add(RowCodec.read<ThreadRow> reader)
+
+                total, List.ofSeq rows)
+
+    let admitThread store (thread: ThreadRow) =
         protect store (fun connection transaction ->
-            if maximumThreads < 1 || thread.revision <> 0L then
+            if thread.revision <> 0L then
                 Error AgentStoreFailure.Conflict
             else
-                use existing = connection.CreateCommand()
-                existing.Transaction <- transaction
-                existing.CommandText <- RowCodec.selectSql<ThreadRow> "threads" + " WHERE id = @id;"
-                existing.Parameters.AddWithValue("@id", thread.id) |> ignore
-                use reader = existing.ExecuteReader()
-
-                let current =
-                    if reader.Read() then
-                        Some(RowCodec.read<ThreadRow> reader)
-                    else
-                        None
-
-                reader.Close()
-
-                match current with
+                match tryReadById<ThreadRow> "threads" connection transaction thread.id with
                 | Some row -> Ok(ThreadAdmission.Existing row)
                 | None ->
-                    use count = connection.CreateCommand()
-                    count.Transaction <- transaction
-                    count.CommandText <- "SELECT COUNT(*) FROM threads;"
-
-                    if Convert.ToInt64(count.ExecuteScalar()) >= int64 maximumThreads then
-                        Ok ThreadAdmission.LimitExceeded
-                    else
-                        insert<ThreadRow> "threads" connection transaction thread
-                        Ok(ThreadAdmission.Created thread))
+                    insert<ThreadRow> "threads" connection transaction thread
+                    Ok(ThreadAdmission.Created thread))
 
     let updateThread store id expectedRevision payload =
         protect store (fun connection transaction ->
-            let updated =
+            let changed =
                 execute
                     connection
                     transaction
-                    "UPDATE threads SET revision = revision + 1, payload = @payload WHERE id = @id AND revision = @expected_revision;"
-                    [ "@id", box id
-                      "@expected_revision", box expectedRevision
-                      "@payload", box payload ]
+                    "UPDATE threads SET revision = revision + 1, payload = @payload WHERE id = @id AND revision = @expected;"
+                    [ "@id", box id; "@expected", box expectedRevision; "@payload", box payload ]
 
-            if updated = 1 then
+            if changed = 1 then
+                Ok()
+            else
+                Error AgentStoreFailure.Conflict)
+
+    let updateState store expectedRevision payload updatedAt =
+        protect store (fun connection transaction ->
+            let changed =
+                execute
+                    connection
+                    transaction
+                    "UPDATE state SET revision = revision + 1, payload = @payload, updated_at = @updated_at WHERE id = 'current' AND revision = @expected;"
+                    [ "@payload", box payload
+                      "@updated_at", box updatedAt
+                      "@expected", box expectedRevision ]
+
+            if changed = 1 then
                 Ok()
             else
                 Error AgentStoreFailure.Conflict)
 
     let readContentObject store digest =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
+        readSnapshot store (fun connection transaction ->
             use command = connection.CreateCommand()
+            command.Transaction <- transaction
 
             command.CommandText <-
                 RowCodec.selectSql<ContentObjectRow> "content_objects"
@@ -827,16 +460,10 @@ module AgentStore =
             command.Parameters.AddWithValue("@digest", digest) |> ignore
             use reader = command.ExecuteReader()
 
-            Ok(
-                if reader.Read() then
-                    Some(RowCodec.read<ContentObjectRow> reader)
-                else
-                    None
-            )
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
+            if reader.Read() then
+                Some(RowCodec.read<ContentObjectRow> reader)
+            else
+                None)
 
     let retainContentObject store digest mediaType byteLength createdAt =
         protect store (fun connection transaction ->
@@ -859,17 +486,12 @@ module AgentStore =
             reader.Close()
 
             match existing with
-            | Some value when
-                value.digest = digest
-                && value.mediaType = mediaType
-                && value.byteLength = byteLength
-                ->
-                Ok value
+            | Some row when row.mediaType = mediaType && row.byteLength = byteLength -> Ok row
             | Some _ -> Error AgentStoreFailure.Conflict
             | None ->
-                reservePublicationPositionIn connection transaction
+                reservePositionsIn connection transaction 1L
                 |> Result.map (fun position ->
-                    let row: ContentObjectRow =
+                    let row =
                         { position = position
                           digest = digest
                           mediaType = mediaType
@@ -879,147 +501,137 @@ module AgentStore =
                     insert<ContentObjectRow> "content_objects" connection transaction row
                     row))
 
-    let updateState store expectedRevision payload updatedAt =
-        protect store (fun connection transaction ->
-            let updated =
-                execute
-                    connection
-                    transaction
-                    "UPDATE state SET revision = revision + 1, payload = @payload, updated_at = @updated_at WHERE id = 'current' AND revision = @expected_revision;"
-                    [ "@payload", box payload
-                      "@updated_at", box updatedAt
-                      "@expected_revision", box expectedRevision ]
-
-            if updated = 1 then
-                Ok()
-            else
-                Error AgentStoreFailure.Conflict)
-
-    let appendEvent store (event: EventRow) =
-        protect store (fun connection transaction ->
-            retainPosition connection transaction event.position
-            |> Result.bind (fun () ->
-                match event.state, event.historyPosition with
-                | EventState.Settled, None ->
-                    reservePublicationPositionIn connection transaction
-                    |> Result.map (fun historyPosition ->
-                        { event with
-                            historyPosition = Some historyPosition })
-                | (EventState.Ready | EventState.Running), None -> Ok event
-                | _ -> Error AgentStoreFailure.Conflict)
-            |> Result.map (insert<EventRow> "events" connection transaction))
-
-    let private admitEventIn
+    let private contentReferenceExists
         (connection: SqliteConnection)
         (transaction: SqliteTransaction)
-        maximumPendingEvents
-        id
-        threadId
-        kind
-        source
-        payload
-        contentReferences
-        createdAt
+        (reference: ExactContentRef)
         =
-        let payloadDigest = PayloadDigest.compute payload
-        use existingCommand = connection.CreateCommand()
-        existingCommand.Transaction <- transaction
-        existingCommand.CommandText <- RowCodec.selectSql<EventRow> "events" + " WHERE id = @id;"
-        existingCommand.Parameters.AddWithValue("@id", id) |> ignore
-        use reader = existingCommand.ExecuteReader()
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
 
-        let existing =
-            if reader.Read() then
-                Some(RowCodec.read<EventRow> reader)
-            else
-                None
+        command.CommandText <-
+            "SELECT EXISTS(SELECT 1 FROM content_objects WHERE digest = @digest AND media_type = @media_type AND byte_length = @byte_length);"
 
-        let duplicate = reader.Read()
-        reader.Close()
+        command.Parameters.AddWithValue("@digest", reference |> ExactContentRef.digest |> ContentDigest.toText)
+        |> ignore
 
-        match existing with
-        | _ when duplicate -> Error AgentStoreFailure.Conflict
-        | Some event when
-            event.threadId = threadId
-            && event.kind = kind
-            && event.source.AsSpan().SequenceEqual((source: byte[]).AsSpan())
-            && event.payloadDigest = payloadDigest
-            ->
-            Ok { event = event; created = false }
+        command.Parameters.AddWithValue("@media_type", ExactContentRef.mediaType reference)
+        |> ignore
+
+        command.Parameters.AddWithValue("@byte_length", ExactContentRef.byteLength reference)
+        |> ignore
+
+        Convert.ToInt64(command.ExecuteScalar()) = 1L
+
+    let private contentReferencesExist connection transaction references =
+        references
+        |> List.distinct
+        |> List.forall (contentReferenceExists connection transaction)
+
+    let private modelOperationId eventId =
+        OperationId.derive [ eventId; "model" ]
+        |> Result.map OperationId.toText
+        |> Result.mapError (fun _ -> AgentStoreFailure.Conflict)
+
+    let private modelOperation (event: EventRow) position createdAt =
+        modelOperationId event.id
+        |> Result.map (fun id ->
+            { id = id
+              position = position
+              threadId = event.threadId
+              eventId = event.id
+              subjectId = None
+              parentAttemptId = None
+              parentPosition = None
+              kind = OperationKind.Model
+              payload = None
+              state = OperationState.Open
+              problem = None
+              readyAt = createdAt
+              adapter = None
+              fingerprint = None
+              replayPolicy = ReplayPolicy.Repeatable
+              createsResultEvent = false
+              exclusionKey = None
+              createdAt = createdAt
+              updatedAt = createdAt })
+
+    let private countOpen connection transaction condition =
+        scalarInt64
+            connection
+            transaction
+            ("SELECT COUNT(*) FROM operations WHERE state <> 'settled' AND "
+             + condition
+             + ";")
+            []
+
+    let private ensureCapacity limits pendingChange activeChange reminderChange connection transaction =
+        let pending =
+            countOpen connection transaction "kind = 'model' OR (kind = 'capability' AND creates_result_event = 1)"
+
+        let active = countOpen connection transaction "kind = 'capability'"
+        let reminderCount = countOpen connection transaction "subject_id IS NOT NULL"
+
+        if pending + int64 pendingChange > int64 (AgentWorkLimits.maximumPendingEvents limits) then
+            Error AgentWorkLimit.PendingEvents
+        elif active + int64 activeChange > int64 (AgentWorkLimits.maximumActiveOperations limits) then
+            Error AgentWorkLimit.ActiveOperations
+        elif reminderCount + int64 reminderChange > int64 (AgentWorkLimits.maximumReminders limits) then
+            Error AgentWorkLimit.Reminders
+        else
+            Ok()
+
+    let private sameEvent threadId kind source digest (row: EventRow) =
+        row.threadId = threadId
+        && row.kind = kind
+        && row.source = source
+        && row.payloadDigest = digest
+
+    let private admitEventIn limits id threadId kind source payload references createdAt connection transaction =
+        let digest = PayloadDigest.compute payload
+
+        match tryReadById<EventRow> "events" connection transaction id with
+        | Some row when sameEvent threadId kind source digest row -> Ok { event = row; created = false }
         | Some _ -> Error AgentStoreFailure.Conflict
+        | None when
+            tryReadById<ThreadRow> "threads" connection transaction threadId
+            |> Option.isNone
+            ->
+            Error AgentStoreFailure.InvalidReference
+        | None when not (contentReferencesExist connection transaction references) ->
+            Error AgentStoreFailure.InvalidReference
         | None ->
-            let pendingLimit =
-                maximumPendingEvents
-                |> Option.bind (fun maximum ->
-                    use command = connection.CreateCommand()
-                    command.Transaction <- transaction
-                    command.CommandText <- "SELECT COUNT(*) FROM events WHERE state <> 'settled';"
-                    let pending = command.ExecuteScalar() |> Convert.ToInt64
+            ensureCapacity limits 1 0 0 connection transaction
+            |> Result.mapError AgentStoreFailure.LimitExceeded
+            |> Result.bind (fun () -> reservePositionsIn connection transaction 2L)
+            |> Result.bind (fun first ->
+                let event: EventRow =
+                    { id = id
+                      position = first
+                      threadId = threadId
+                      kind = kind
+                      source = source
+                      payloadDigest = digest
+                      payload = Some payload
+                      createdAt = createdAt }
 
-                    if pending >= int64 maximum then
-                        Some AgentWorkLimit.PendingEvents
-                    else
-                        None)
+                modelOperation event (first + 1L) createdAt
+                |> Result.map (fun operation ->
+                    insert<EventRow> "events" connection transaction event
+                    insert<OperationRow> "operations" connection transaction operation
+                    { event = event; created = true }))
 
-            match pendingLimit with
-            | Some limit -> Error(AgentStoreFailure.LimitExceeded limit)
-            | None ->
-                if not (contentReferencesExist connection transaction contentReferences) then
-                    Error AgentStoreFailure.InvalidReference
-                else
-                    use positionCommand = connection.CreateCommand()
-                    positionCommand.Transaction <- transaction
-                    positionCommand.CommandText <- "SELECT next_position FROM state WHERE id = 'current';"
-                    let position = positionCommand.ExecuteScalar() |> Convert.ToInt64
+    let admitEvent limits store id threadId kind source payload references createdAt =
+        protect store (admitEventIn limits id threadId kind source payload references createdAt)
 
-                    if position < 1L || position = Int64.MaxValue then
-                        Error AgentStoreFailure.Conflict
-                    else
-                        let updated =
-                            execute
-                                connection
-                                transaction
-                                "UPDATE state SET next_position = @next WHERE id = 'current' AND next_position = @position;"
-                                [ "@next", box (position + 1L); "@position", box position ]
+    let admitDerivedEvent store id threadId kind source payload references createdAt =
+        let unlimited =
+            AgentWorkLimits.tryCreate Int32.MaxValue Int32.MaxValue Int32.MaxValue
+            |> Result.defaultWith (fun _ -> invalidOp "unbounded work limits are invalid")
 
-                        if updated <> 1 then
-                            Error AgentStoreFailure.Conflict
-                        else
-                            let event: EventRow =
-                                { id = id
-                                  position = position
-                                  historyPosition = None
-                                  threadId = threadId
-                                  kind = kind
-                                  source = source
-                                  payloadDigest = payloadDigest
-                                  payload = payload
-                                  detailAvailable = true
-                                  state = EventState.Ready
-                                  createdAt = createdAt }
+        protect store (admitEventIn unlimited id threadId kind source payload references createdAt)
 
-                            insert<EventRow> "events" connection transaction event
-                            Ok { event = event; created = true }
-
-    let admitEvent limits store id threadId kind source payload contentReferences createdAt =
-        protect store (fun connection transaction ->
-            admitEventIn
-                connection
-                transaction
-                (Some(AgentWorkLimits.maximumPendingEvents limits))
-                id
-                threadId
-                kind
-                source
-                payload
-                contentReferences
-                createdAt)
-
-    let admitDerivedEvent store id threadId kind source payload contentReferences createdAt =
-        protect store (fun connection transaction ->
-            admitEventIn connection transaction None id threadId kind source payload contentReferences createdAt)
-
-    let admitExternalEvent limits directory id threadId kind source payload contentReferences createdAt =
+    let admitExternalEvent limits directory id threadId kind source payload references createdAt =
         match paths directory with
         | Error reason -> error (if isNull directory then "" else directory) reason
         | Ok(_, databasePath, _) when not (File.Exists databasePath) -> error databasePath AgentStoreFailure.Missing
@@ -1033,22 +645,12 @@ module AgentStore =
                     use transaction = connection.BeginTransaction()
 
                     match
-                        admitEventIn
-                            connection
-                            transaction
-                            (Some(AgentWorkLimits.maximumPendingEvents limits))
-                            id
-                            threadId
-                            kind
-                            source
-                            payload
-                            contentReferences
-                            createdAt
+                        admitEventIn limits id threadId kind source payload references createdAt connection transaction
                     with
                     | Error reason -> error databasePath reason
-                    | Ok value ->
+                    | Ok admitted ->
                         transaction.Commit()
-                        Ok value
+                        Ok admitted
             with
             | :? SqliteException as failure when failure.SqliteErrorCode = 19 ->
                 error databasePath AgentStoreFailure.Conflict
@@ -1056,7 +658,6 @@ module AgentStore =
             | :? IOException as failure -> error databasePath (AgentStoreFailure.Storage failure.Message)
             | :? UnauthorizedAccessException as failure ->
                 error databasePath (AgentStoreFailure.Storage failure.Message)
-            | :? InvalidOperationException as failure -> error databasePath (AgentStoreFailure.Storage failure.Message)
 
     let readExternalState directory =
         match paths directory with
@@ -1068,402 +669,726 @@ module AgentStore =
 
                 match TypedSchema.validate connection with
                 | Error reason -> error databasePath (AgentStoreFailure.InvalidSchema reason)
-                | Ok() ->
-                    use command = connection.CreateCommand()
-                    command.CommandText <- RowCodec.selectSql<StateRow> "state" + " WHERE id = 'current';"
-                    use reader = command.ExecuteReader()
-
-                    if not (reader.Read()) then
-                        error databasePath AgentStoreFailure.Conflict
-                    else
-                        let state = RowCodec.read<StateRow> reader
-
-                        if reader.Read() then
-                            error databasePath AgentStoreFailure.Conflict
-                        else
-                            Ok state
+                | Ok() -> Ok(readById<StateRow> "state" connection null "current")
             with
             | :? SqliteException as failure -> error databasePath (AgentStoreFailure.Storage failure.Message)
             | :? IOException as failure -> error databasePath (AgentStoreFailure.Storage failure.Message)
             | :? UnauthorizedAccessException as failure ->
                 error databasePath (AgentStoreFailure.Storage failure.Message)
-            | :? InvalidOperationException as failure -> error databasePath (AgentStoreFailure.Storage failure.Message)
 
-    let private scheduledKinds =
-        [ ScheduledWorkKind.Event
-          ScheduledWorkKind.Operation
-          ScheduledWorkKind.Reminder ]
-
-    let private kindsAfter =
-        function
-        | None -> scheduledKinds
-        | Some last ->
-            let index = scheduledKinds |> List.findIndex ((=) last)
-
-            scheduledKinds[index + 1 ..] @ scheduledKinds[..index]
-
-    let private scheduleCursor (state: StateRow) =
-        function
-        | ScheduledWorkKind.Event -> state.eventSchedulePosition, state.eventScheduleCeiling
-        | ScheduledWorkKind.Operation -> state.operationSchedulePosition, state.operationScheduleCeiling
-        | ScheduledWorkKind.Reminder -> state.reminderSchedulePosition, state.reminderScheduleCeiling
-
-    let private excludedThreadParameters threadIds =
-        threadIds
-        |> List.distinct
-        |> List.sort
-        |> List.mapi (fun index value -> "@excluded_thread_" + index.ToString(CultureInfo.InvariantCulture), value)
-
-    let private excludedThreadClause parameters =
-        match parameters with
-        | [] -> ""
-        | values -> " AND thread_id NOT IN (" + (values |> List.map fst |> String.concat ", ") + ")"
-
-    let private scheduledCandidate
-        kind
-        cursor
-        ceiling
-        threadId
-        excludedThreadIds
-        now
-        (connection: SqliteConnection)
-        (transaction: SqliteTransaction)
-        =
-        let table, predicate =
-            match kind with
-            | ScheduledWorkKind.Event -> "events", "state = 'ready'"
-            | ScheduledWorkKind.Operation -> "operations", "state = 'ready'"
-            | ScheduledWorkKind.Reminder -> "operations", "state = 'waiting' AND due_at <= @now"
-
-        let excludedParameters = excludedThreadParameters excludedThreadIds
-        let excludedClause = excludedThreadClause excludedParameters
-
-        let query range =
-            use command = connection.CreateCommand()
-            command.Transaction <- transaction
-
-            command.CommandText <-
-                "SELECT id, position, MAX(position) OVER () FROM "
-                + table
-                + " WHERE "
-                + predicate
-                + " AND (@thread_id IS NULL OR thread_id = @thread_id)"
-                + excludedClause
-                + range
-                + " ORDER BY position, id LIMIT 1;"
-
-            command.Parameters.AddWithValue("@now", now) |> ignore
-
-            command.Parameters.AddWithValue(
-                "@thread_id",
-                threadId |> Option.map box |> Option.defaultValue (box DBNull.Value)
-            )
-            |> ignore
-
-            command.Parameters.AddWithValue("@cursor", cursor) |> ignore
-            command.Parameters.AddWithValue("@ceiling", ceiling) |> ignore
-
-            for name, value in excludedParameters do
-                command.Parameters.AddWithValue(name, value) |> ignore
-
-            use reader = command.ExecuteReader()
-
-            if not (reader.Read()) then
-                None
-            else
-                let value = reader.GetString 0, reader.GetInt64 1, reader.GetInt64 2
-
-                if reader.Read() then
-                    invalidOp "scheduled work identity is duplicated"
-
-                Some value
-
-        if ceiling = 0L then
-            query ""
-        else
-            match query " AND position > @cursor AND position <= @ceiling" with
-            | Some(id, position, _) -> Some(id, position, ceiling)
-            | None -> query ""
-
-    let private updateScheduleCursor
-        (connection: SqliteConnection)
-        (transaction: SqliteTransaction)
-        (state: StateRow)
-        kind
-        position
-        ceiling
-        =
-        let next =
-            match kind with
-            | ScheduledWorkKind.Event ->
-                { state with
-                    lastScheduledKind = Some kind
-                    eventSchedulePosition = position
-                    eventScheduleCeiling = ceiling }
-            | ScheduledWorkKind.Operation ->
-                { state with
-                    lastScheduledKind = Some kind
-                    operationSchedulePosition = position
-                    operationScheduleCeiling = ceiling }
-            | ScheduledWorkKind.Reminder ->
-                { state with
-                    lastScheduledKind = Some kind
-                    reminderSchedulePosition = position
-                    reminderScheduleCeiling = ceiling }
-
-        execute
-            connection
-            transaction
-            "UPDATE state SET last_scheduled_kind = @kind, event_schedule_position = @event_position, event_schedule_ceiling = @event_ceiling, operation_schedule_position = @operation_position, operation_schedule_ceiling = @operation_ceiling, reminder_schedule_position = @reminder_position, reminder_schedule_ceiling = @reminder_ceiling WHERE id = 'current';"
-            [ "@kind", box (RowCodec.unionText kind)
-              "@event_position", box next.eventSchedulePosition
-              "@event_ceiling", box next.eventScheduleCeiling
-              "@operation_position", box next.operationSchedulePosition
-              "@operation_ceiling", box next.operationScheduleCeiling
-              "@reminder_position", box next.reminderSchedulePosition
-              "@reminder_ceiling", box next.reminderScheduleCeiling ]
-
-    let private claimNextWorkIn threadId excludedThreadIds now store =
+    let appendEvent store (event: EventRow) =
         protect store (fun connection transaction ->
-            let state = readById<StateRow> "state" connection transaction "current"
-
-            let rec choose =
-                function
-                | [] -> None
-                | kind :: tail ->
-                    let cursor, ceiling = scheduleCursor state kind
-
-                    match
-                        scheduledCandidate kind cursor ceiling threadId excludedThreadIds now connection transaction
-                    with
-                    | Some(id, position, nextCeiling) -> Some(kind, id, position, nextCeiling)
-                    | None -> choose tail
-
-            match choose (kindsAfter state.lastScheduledKind) with
-            | None -> Ok None
-            | Some(kind, id, position, ceiling) ->
-                if updateScheduleCursor connection transaction state kind position ceiling <> 1 then
-                    Error AgentStoreFailure.Conflict
-                else
-                    let work =
-                        match kind with
-                        | ScheduledWorkKind.Event ->
-                            readById<EventRow> "events" connection transaction id |> AgentWork.Event
-                        | ScheduledWorkKind.Operation
-                        | ScheduledWorkKind.Reminder ->
-                            readById<OperationRow> "operations" connection transaction id
-                            |> AgentWork.Operation
-
-                    Ok(Some work))
-
-    let internal claimNextWork store (now: int64) = claimNextWorkIn None [] now store
-
-    let internal claimNextWorkExcluding store excludedThreadIds (now: int64) =
-        claimNextWorkIn None excludedThreadIds now store
-
-    let internal claimNextWorkInThread store (threadId: string) (now: int64) =
-        claimNextWorkIn (Some threadId) [] now store
-
-    let internal claimNextEffectInThread store (threadId: string) (now: int64) =
-        protect store (fun connection transaction ->
-            use command = connection.CreateCommand()
-            command.Transaction <- transaction
-
-            command.CommandText <-
-                RowCodec.selectSql<OperationRow> "operations"
-                + " WHERE thread_id = @thread_id AND kind <> 'model' AND (state = 'ready' OR (state = 'waiting' AND due_at <= @now)) ORDER BY position, id LIMIT 1;"
-
-            command.Parameters.AddWithValue("@thread_id", threadId) |> ignore
-            command.Parameters.AddWithValue("@now", now) |> ignore
-            use reader = command.ExecuteReader()
-
-            Ok(
-                if reader.Read() then
-                    Some(AgentWork.Operation(RowCodec.read<OperationRow> reader))
-                else
-                    None
-            ))
-
-    let nextReadyEvent store =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-            use command = connection.CreateCommand()
-
-            command.CommandText <-
-                RowCodec.selectSql<EventRow> "events"
-                + " WHERE state = 'ready' ORDER BY position LIMIT 1;"
-
-            use reader = command.ExecuteReader()
-
-            Ok(
-                if reader.Read() then
-                    Some(RowCodec.read<EventRow> reader)
-                else
-                    None
-            )
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let nextReadyEventInThread store threadId =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-            use command = connection.CreateCommand()
-
-            command.CommandText <-
-                RowCodec.selectSql<EventRow> "events"
-                + " WHERE state = 'ready' AND thread_id = @thread_id ORDER BY position LIMIT 1;"
-
-            command.Parameters.AddWithValue("@thread_id", threadId) |> ignore
-            use reader = command.ExecuteReader()
-
-            Ok(
-                if reader.Read() then
-                    Some(RowCodec.read<EventRow> reader)
-                else
-                    None
-            )
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let readEvent store (id: string) =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-            use command = connection.CreateCommand()
-            command.CommandText <- RowCodec.selectSql<EventRow> "events" + " WHERE id = @id;"
-            command.Parameters.AddWithValue("@id", id) |> ignore
-            use reader = command.ExecuteReader()
-
-            if not (reader.Read()) then
-                error store.databasePathValue AgentStoreFailure.Missing
-            else
-                let event = RowCodec.read<EventRow> reader
-
-                if reader.Read() then
-                    error store.databasePathValue AgentStoreFailure.Conflict
-                else
-                    Ok event
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let tryReadEvent store id =
-        match readEvent store id with
-        | Ok event -> Ok(Some event)
-        | Error { reason = AgentStoreFailure.Missing } -> Ok None
-        | Error failure -> Error failure
+            retainPosition connection transaction event.position
+            |> Result.map (fun () -> insert<EventRow> "events" connection transaction event))
 
     let appendOperation store (operation: OperationRow) =
         protect store (fun connection transaction ->
             retainPosition connection transaction operation.position
             |> Result.map (fun () -> insert<OperationRow> "operations" connection transaction operation))
 
-    let nextReadyOperation store =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
+    let readEvent store id =
+        readSnapshot store (fun connection transaction -> tryReadById<EventRow> "events" connection transaction id)
+        |> Result.bind (function
+            | Some row -> Ok row
+            | None -> error store.databasePathValue AgentStoreFailure.Missing)
+
+    let tryReadEvent store id =
+        readSnapshot store (fun connection transaction -> tryReadById<EventRow> "events" connection transaction id)
+
+    let readOperation store id =
+        readSnapshot store (fun connection transaction ->
+            tryReadById<OperationRow> "operations" connection transaction id)
+        |> Result.bind (function
+            | Some row -> Ok row
+            | None -> error store.databasePathValue AgentStoreFailure.Missing)
+
+    let readAttempt store id =
+        readSnapshot store (fun connection transaction -> tryReadById<AttemptRow> "attempts" connection transaction id)
+        |> Result.bind (function
+            | Some row -> Ok row
+            | None -> error store.databasePathValue AgentStoreFailure.Missing)
+
+    let attemptsByOperation store operationId =
+        readSnapshot store (fun connection transaction ->
             use command = connection.CreateCommand()
+            command.Transaction <- transaction
 
             command.CommandText <-
-                RowCodec.selectSql<OperationRow> "operations"
-                + " WHERE state = 'ready' ORDER BY position LIMIT 1;"
+                RowCodec.selectSql<AttemptRow> "attempts"
+                + " WHERE operation_id = @id ORDER BY number;"
+
+            command.Parameters.AddWithValue("@id", operationId) |> ignore
+            use reader = command.ExecuteReader()
+            let rows = ResizeArray<AttemptRow>()
+
+            while reader.Read() do
+                rows.Add(RowCodec.read<AttemptRow> reader)
+
+            List.ofSeq rows)
+
+    let hasReturnedAttempt store operationId =
+        attemptsByOperation store operationId
+        |> Result.bind (fun attempts ->
+            attempts
+            |> List.rev
+            |> List.tryPick _.outcome
+            |> Option.map (fun payload ->
+                Codec.decode<CallOutcome<RecordedOutput>> payload
+                |> Result.mapError AgentStoreFailure.Storage
+                |> Result.map (function
+                    | CallOutcome.Returned _ -> true
+                    | _ -> false))
+            |> Option.defaultValue (Ok false)
+            |> Result.mapError (fun reason ->
+                { databasePath = store.databasePathValue
+                  reason = reason }))
+
+    let runningAttempts store =
+        readSnapshot store (fun connection transaction ->
+            use command = connection.CreateCommand()
+            command.Transaction <- transaction
+
+            command.CommandText <-
+                RowCodec.selectSql<AttemptRow> "attempts"
+                + " WHERE completed_at IS NULL ORDER BY position;"
 
             use reader = command.ExecuteReader()
+            let rows = ResizeArray<AttemptRow>()
 
-            Ok(
-                if reader.Read() then
-                    Some(RowCodec.read<OperationRow> reader)
-                else
-                    None
-            )
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
+            while reader.Read() do
+                rows.Add(RowCodec.read<AttemptRow> reader)
 
-    let nextReadyOperationInThread store threadId =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
+            List.ofSeq rows)
+
+    let private excludedThreadParameters excluded =
+        excluded
+        |> List.mapi (fun index value ->
+            "@excluded_" + index.ToString(Globalization.CultureInfo.InvariantCulture), value)
+
+    let private nextEligibleIn threadId capabilityOnly excluded now store =
+        readSnapshot store (fun connection transaction ->
             use command = connection.CreateCommand()
+            command.Transaction <- transaction
+            let excludedParameters = excludedThreadParameters excluded
+
+            let filters =
+                [ yield "o.state = 'open'"
+                  yield "o.ready_at <= @now"
+                  yield
+                      "NOT EXISTS (SELECT 1 FROM attempts running WHERE running.operation_id = o.id AND running.completed_at IS NULL)"
+                  yield
+                      "(o.exclusion_key IS NULL OR NOT EXISTS (SELECT 1 FROM operations prior WHERE prior.id <> o.id AND prior.exclusion_key = o.exclusion_key AND prior.state <> 'settled' AND prior.position < o.position))"
+
+                  match threadId with
+                  | Some _ -> yield "o.thread_id = @thread_id"
+                  | None -> ()
+
+                  if capabilityOnly then
+                      yield "o.kind = 'capability'"
+
+                  for name, _ in excludedParameters do
+                      yield "o.thread_id <> " + name ]
 
             command.CommandText <-
                 RowCodec.selectSql<OperationRow> "operations"
-                + " WHERE state = 'ready' AND thread_id = @thread_id ORDER BY position LIMIT 1;"
-
-            command.Parameters.AddWithValue("@thread_id", threadId) |> ignore
-            use reader = command.ExecuteReader()
-
-            Ok(
-                if reader.Read() then
-                    Some(RowCodec.read<OperationRow> reader)
-                else
-                    None
-            )
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let nextDueOperation store now =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-            use command = connection.CreateCommand()
-
-            command.CommandText <-
-                RowCodec.selectSql<OperationRow> "operations"
-                + " WHERE state = 'waiting' AND due_at <= @now ORDER BY due_at, position LIMIT 1;"
+                + " o WHERE "
+                + String.concat " AND " filters
+                + " ORDER BY o.ready_at, o.position LIMIT 1;"
 
             command.Parameters.AddWithValue("@now", now) |> ignore
+
+            threadId
+            |> Option.iter (fun value -> command.Parameters.AddWithValue("@thread_id", value) |> ignore)
+
+            for name, value in excludedParameters do
+                command.Parameters.AddWithValue(name, value) |> ignore
+
             use reader = command.ExecuteReader()
 
-            Ok(
-                if reader.Read() then
-                    Some(RowCodec.read<OperationRow> reader)
-                else
-                    None
-            )
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
+            if reader.Read() then
+                Some(RowCodec.read<OperationRow> reader)
+            else
+                None)
 
-    let nextDueOperationInThread store threadId now =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
+    let nextEligible store now = nextEligibleIn None false [] now store
+
+    let nextEligibleExcluding store excluded now =
+        nextEligibleIn None false excluded now store
+
+    let nextEligibleInThread store threadId now =
+        nextEligibleIn (Some threadId) false [] now store
+
+    let nextCapabilityInThread store threadId now =
+        nextEligibleIn (Some threadId) true [] now store
+
+    let nextDueAtExcluding excluded store =
+        readSnapshot store (fun connection transaction ->
             use command = connection.CreateCommand()
+            command.Transaction <- transaction
+            let excludedParameters = excludedThreadParameters excluded
 
             command.CommandText <-
-                RowCodec.selectSql<OperationRow> "operations"
-                + " WHERE state = 'waiting' AND due_at <= @now AND thread_id = @thread_id ORDER BY due_at, position LIMIT 1;"
+                "SELECT MIN(ready_at) FROM operations WHERE state = 'open'"
+                + (excludedParameters
+                   |> List.map (fun (name, _) -> " AND thread_id <> " + name)
+                   |> String.concat "")
+                + ";"
 
-            command.Parameters.AddWithValue("@thread_id", threadId) |> ignore
-            command.Parameters.AddWithValue("@now", now) |> ignore
-            use reader = command.ExecuteReader()
+            for name, value in excludedParameters do
+                command.Parameters.AddWithValue(name, value) |> ignore
 
-            Ok(
-                if reader.Read() then
-                    Some(RowCodec.read<OperationRow> reader)
+            let value = command.ExecuteScalar()
+
+            if isNull value || Convert.IsDBNull value then
+                None
+            else
+                Some(Convert.ToInt64 value))
+
+    let nextDueAt store = nextDueAtExcluding [] store
+
+    let private insertAttemptIn
+        connection
+        transaction
+        (operation: OperationRow)
+        kind
+        adapter
+        startedAt
+        deadline
+        completedAt
+        outcome
+        modelRequest
+        =
+        let number =
+            scalarInt64
+                connection
+                transaction
+                "SELECT COALESCE(MAX(number), 0) + 1 FROM attempts WHERE operation_id = @id;"
+                [ "@id", box operation.id ]
+
+        reservePositionsIn connection transaction 1L
+        |> Result.bind (fun position ->
+            OperationId.tryParse operation.id
+            |> Result.mapError (fun _ -> AgentStoreFailure.Conflict)
+            |> Result.bind (fun operationIdentity ->
+                AttemptId.derive operationIdentity number
+                |> Result.mapError (fun _ -> AgentStoreFailure.Conflict)
+                |> Result.map (fun attemptIdentity ->
+                    let attempt =
+                        { id = AttemptId.toText attemptIdentity
+                          position = position
+                          operationId = operation.id
+                          number = number
+                          kind = kind
+                          adapter = adapter
+                          modelThreadId = modelRequest |> Option.map (fun _ -> operation.threadId)
+                          exclusionKey = operation.exclusionKey
+                          startedAt = startedAt
+                          deadline = deadline
+                          completedAt = completedAt
+                          outcome = outcome
+                          modelRequest = modelRequest
+                          decision = None
+                          decisionOutcome = None }
+
+                    insert<AttemptRow> "attempts" connection transaction attempt
+                    attempt)))
+
+    let startAttempt store operationId kind adapter startedAt deadline modelRequest =
+        if String.IsNullOrWhiteSpace adapter || deadline < startedAt then
+            error store.databasePathValue AgentStoreFailure.Conflict
+        else
+            protect store (fun connection transaction ->
+                match tryReadById<OperationRow> "operations" connection transaction operationId with
+                | None -> Error AgentStoreFailure.Missing
+                | Some operation when operation.state <> OperationState.Open || operation.readyAt > startedAt ->
+                    Error AgentStoreFailure.Conflict
+                | Some operation ->
+                    let running =
+                        scalarInt64
+                            connection
+                            transaction
+                            "SELECT COUNT(*) FROM attempts WHERE operation_id = @id AND completed_at IS NULL;"
+                            [ "@id", box operationId ]
+
+                    if running <> 0L then
+                        Error AgentStoreFailure.Conflict
+                    elif operation.kind = OperationKind.Model && Option.isNone modelRequest then
+                        Error AgentStoreFailure.Conflict
+                    elif operation.kind = OperationKind.Capability && Option.isSome modelRequest then
+                        Error AgentStoreFailure.Conflict
+                    elif operation.kind = OperationKind.Capability && operation.adapter <> Some adapter then
+                        Error AgentStoreFailure.Conflict
+                    else
+                        insertAttemptIn
+                            connection
+                            transaction
+                            operation
+                            kind
+                            adapter
+                            startedAt
+                            deadline
+                            None
+                            None
+                            modelRequest
+                        |> Result.map (fun attempt -> operation, attempt))
+
+    let private completeAttemptIn
+        connection
+        transaction
+        attemptId
+        completedAt
+        outcome
+        decision
+        decisionOutcome
+        completion
+        =
+        match tryReadById<AttemptRow> "attempts" connection transaction attemptId with
+        | None -> Error AgentStoreFailure.Missing
+        | Some row when Option.isSome row.completedAt -> Error AgentStoreFailure.Conflict
+        | Some row ->
+            let attemptChanged =
+                execute
+                    connection
+                    transaction
+                    "UPDATE attempts SET completed_at = @completed_at, outcome = @outcome, decision = @decision, decision_outcome = @decision_outcome WHERE id = @id AND completed_at IS NULL;"
+                    [ "@completed_at", box completedAt
+                      "@outcome", box outcome
+                      "@decision", decision |> Option.map box |> Option.defaultValue (box DBNull.Value)
+                      "@decision_outcome", decisionOutcome |> Option.map box |> Option.defaultValue (box DBNull.Value)
+                      "@id", box attemptId ]
+
+            if attemptChanged <> 1 then
+                Error AgentStoreFailure.Conflict
+            else
+                let state, problem, readyAt =
+                    match completion with
+                    | OperationCompletion.Settle -> "settled", box DBNull.Value, completedAt
+                    | OperationCompletion.RetryAt readyAt -> "open", box DBNull.Value, readyAt
+                    | OperationCompletion.Block problem -> "blocked", box problem, completedAt
+
+                let operationChanged =
+                    execute
+                        connection
+                        transaction
+                        "UPDATE operations SET state = @state, problem = @problem, ready_at = @ready_at, updated_at = @updated_at WHERE id = @id AND state = 'open';"
+                        [ "@state", box state
+                          "@problem", problem
+                          "@ready_at", box readyAt
+                          "@updated_at", box completedAt
+                          "@id", box row.operationId ]
+
+                if operationChanged = 1 then
+                    Ok row
                 else
-                    None
-            )
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
+                    Error AgentStoreFailure.Conflict
+
+    let internal completeAttempt store attemptId completedAt outcome decision decisionOutcome completion =
+        protect store (fun connection transaction ->
+            completeAttemptIn connection transaction attemptId completedAt outcome decision decisionOutcome completion
+            |> Result.map ignore)
+
+    let private insertDerivedEvent connection transaction (draft: EventRow) createdAt =
+        reservePositionsIn connection transaction 2L
+        |> Result.bind (fun position ->
+            let event = { draft with position = position }
+
+            modelOperation event (position + 1L) createdAt
+            |> Result.map (fun operation ->
+                insert<EventRow> "events" connection transaction event
+                insert<OperationRow> "operations" connection transaction operation
+                event))
+
+    let internal resolveBlockedOperation
+        store
+        operationId
+        adapter
+        resolvedAt
+        outcome
+        completion
+        references
+        resultEvent
+        =
+        let target =
+            match completion with
+            | OperationCompletion.Settle -> Ok("settled", resolvedAt)
+            | OperationCompletion.RetryAt readyAt -> Ok("open", readyAt)
+            | OperationCompletion.Block _ -> Error AgentStoreFailure.Conflict
+
+        if String.IsNullOrWhiteSpace adapter then
+            error store.databasePathValue AgentStoreFailure.Conflict
+        else
+            match target with
+            | Error failure -> error store.databasePathValue failure
+            | Ok(state, readyAt) ->
+                protect store (fun connection transaction ->
+                    match tryReadById<OperationRow> "operations" connection transaction operationId with
+                    | None -> Error AgentStoreFailure.Missing
+                    | Some operation when operation.state <> OperationState.Blocked -> Error AgentStoreFailure.Conflict
+                    | Some operation ->
+                        let running =
+                            scalarInt64
+                                connection
+                                transaction
+                                "SELECT COUNT(*) FROM attempts WHERE operation_id = @id AND completed_at IS NULL;"
+                                [ "@id", box operationId ]
+
+                        let expectsResult =
+                            operation.kind = OperationKind.Capability
+                            && operation.createsResultEvent
+                            && completion = OperationCompletion.Settle
+
+                        if running <> 0L || Option.isSome resultEvent <> expectsResult then
+                            Error AgentStoreFailure.Conflict
+                        elif not (contentReferencesExist connection transaction references) then
+                            Error AgentStoreFailure.InvalidReference
+                        else
+                            insertAttemptIn
+                                connection
+                                transaction
+                                operation
+                                AttemptKind.Reconcile
+                                adapter
+                                resolvedAt
+                                resolvedAt
+                                (Some resolvedAt)
+                                (Some outcome)
+                                None
+                            |> Result.bind (fun _ ->
+                                let changed =
+                                    execute
+                                        connection
+                                        transaction
+                                        "UPDATE operations SET state = @state, problem = NULL, ready_at = @ready_at, updated_at = @at WHERE id = @id AND state = 'blocked' AND NOT EXISTS (SELECT 1 FROM attempts WHERE operation_id = @id AND completed_at IS NULL);"
+                                        [ "@state", box state
+                                          "@ready_at", box readyAt
+                                          "@at", box resolvedAt
+                                          "@id", box operationId ]
+
+                                if changed <> 1 then
+                                    Error AgentStoreFailure.Conflict
+                                else
+                                    match resultEvent with
+                                    | Some event ->
+                                        insertDerivedEvent connection transaction event resolvedAt |> Result.map Some
+                                    | None -> Ok None))
+
+    let private cancelReminders connection transaction ids completedAt =
+        ids
+        |> List.fold
+            (fun result id ->
+                result
+                |> Result.bind (fun () ->
+                    let changed =
+                        execute
+                            connection
+                            transaction
+                            "UPDATE operations SET state = 'settled', ready_at = @at, updated_at = @at WHERE subject_id = @id AND state = 'open';"
+                            [ "@id", box id; "@at", box completedAt ]
+
+                    if changed = 1 then
+                        Ok()
+                    else
+                        Error AgentStoreFailure.InvalidReference))
+            (Ok())
+
+    let internal completeCapability
+        store
+        attemptId
+        completedAt
+        outcome
+        completion
+        references
+        canceledReminder
+        resultEvent
+        =
+        protect store (fun connection transaction ->
+            if not (contentReferencesExist connection transaction references) then
+                Error AgentStoreFailure.InvalidReference
+            else
+                Ok()
+                |> Result.bind (fun () ->
+                    match canceledReminder, completion with
+                    | Some id, OperationCompletion.Settle -> cancelReminders connection transaction [ id ] completedAt
+                    | None, _ -> Ok()
+                    | Some _, _ -> Error AgentStoreFailure.Conflict)
+                |> Result.bind (fun () ->
+                    completeAttemptIn connection transaction attemptId completedAt outcome None None completion)
+                |> Result.bind (fun _ ->
+                    match resultEvent, completion with
+                    | Some event, OperationCompletion.Settle ->
+                        insertDerivedEvent connection transaction event completedAt |> Result.map Some
+                    | None, _ -> Ok None
+                    | Some _, _ -> Error AgentStoreFailure.Conflict))
+
+    let internal commitDecision
+        limits
+        store
+        attemptId
+        completedAt
+        returnedOutcome
+        decision
+        appliedOutcome
+        rejectionOutcome
+        prepare
+        =
+        protect store (fun connection transaction ->
+            match tryReadById<AttemptRow> "attempts" connection transaction attemptId with
+            | None -> Error AgentStoreFailure.Missing
+            | Some attempt when Option.isSome attempt.completedAt -> Error AgentStoreFailure.Conflict
+            | Some attempt ->
+                let operation =
+                    readById<OperationRow> "operations" connection transaction attempt.operationId
+
+                if operation.kind <> OperationKind.Model || operation.state <> OperationState.Open then
+                    Error AgentStoreFailure.Conflict
+                else
+                    let state = readById<StateRow> "state" connection transaction "current"
+                    let thread = readById<ThreadRow> "threads" connection transaction operation.threadId
+
+                    match prepare state thread with
+                    | Error rejection ->
+                        let encodedOutcome, retryAt = rejectionOutcome rejection
+
+                        completeAttemptIn
+                            connection
+                            transaction
+                            attemptId
+                            completedAt
+                            returnedOutcome
+                            (Some decision)
+                            (Some encodedOutcome)
+                            (OperationCompletion.RetryAt retryAt)
+                        |> Result.map (fun _ -> DecisionCommitResult.NotApplied rejection)
+                    | Ok write when write.threadId <> operation.threadId -> Error AgentStoreFailure.Conflict
+                    | Ok write ->
+                        let reject rejection =
+                            let encodedOutcome, retryAt = rejectionOutcome rejection
+
+                            completeAttemptIn
+                                connection
+                                transaction
+                                attemptId
+                                completedAt
+                                returnedOutcome
+                                (Some decision)
+                                (Some encodedOutcome)
+                                (OperationCompletion.RetryAt retryAt)
+                            |> Result.map (fun _ -> DecisionCommitResult.NotApplied rejection)
+
+                        let activeCalls =
+                            write.calls
+                            |> List.filter (fun row -> row.state <> OperationState.Settled)
+                            |> List.length
+
+                        let reminders =
+                            write.calls
+                            |> List.filter (fun row -> row.subjectId.IsSome && row.state <> OperationState.Settled)
+                            |> List.length
+
+                        let resultEvents = write.calls |> List.filter _.createsResultEvent |> List.length
+
+                        let validation =
+                            if not (contentReferencesExist connection transaction write.contentReferences) then
+                                Error DecisionCommitRejection.InvalidReference
+                            else
+                                ensureCapacity
+                                    limits
+                                    (resultEvents + (if Option.isSome write.continuation then 1 else 0) - 1)
+                                    activeCalls
+                                    reminders
+                                    connection
+                                    transaction
+                                |> Result.mapError DecisionCommitRejection.WorkLimit
+
+                        match validation with
+                        | Error rejection -> reject rejection
+                        | Ok() ->
+                            let stateResult =
+                                match write.statePayload with
+                                | None -> Ok()
+                                | Some payload ->
+                                    let changed =
+                                        execute
+                                            connection
+                                            transaction
+                                            "UPDATE state SET revision = revision + 1, payload = @payload, updated_at = @at WHERE id = 'current';"
+                                            [ "@payload", box payload; "@at", box completedAt ]
+
+                                    if changed = 1 then
+                                        Ok()
+                                    else
+                                        Error AgentStoreFailure.Conflict
+
+                            stateResult
+                            |> Result.bind (fun () ->
+                                let changed =
+                                    execute
+                                        connection
+                                        transaction
+                                        "UPDATE threads SET revision = revision + 1, payload = @payload WHERE id = @id AND revision = @revision;"
+                                        [ "@payload", box write.threadPayload
+                                          "@id", box write.threadId
+                                          "@revision", box write.threadRevision ]
+
+                                if changed = 1 then
+                                    Ok()
+                                else
+                                    Error AgentStoreFailure.Conflict)
+                            |> Result.bind (fun () ->
+                                let factCount =
+                                    int64 write.calls.Length + (if Option.isSome write.continuation then 2L else 0L)
+
+                                if factCount = 0L then
+                                    Ok 0L
+                                else
+                                    reservePositionsIn connection transaction factCount)
+                            |> Result.bind (fun firstPosition ->
+                                write.calls
+                                |> List.iteri (fun index draft ->
+                                    let row =
+                                        { draft with
+                                            position = firstPosition + int64 index }
+
+                                    insert<OperationRow> "operations" connection transaction row)
+
+                                match write.continuation with
+                                | None -> Ok()
+                                | Some draft ->
+                                    let eventPosition = firstPosition + int64 write.calls.Length
+                                    let event: EventRow = { draft with position = eventPosition }
+
+                                    modelOperation event (eventPosition + 1L) completedAt
+                                    |> Result.map (fun model ->
+                                        insert<EventRow> "events" connection transaction event
+                                        insert<OperationRow> "operations" connection transaction model))
+                            |> Result.bind (fun () ->
+                                completeAttemptIn
+                                    connection
+                                    transaction
+                                    attemptId
+                                    completedAt
+                                    returnedOutcome
+                                    (Some decision)
+                                    (Some appliedOutcome)
+                                    OperationCompletion.Settle)
+                            |> Result.map (fun _ -> DecisionCommitResult.Applied))
+
+    [<Literal>]
+    let private historyFacts =
+        "SELECT category, id, position FROM ("
+        + "SELECT 'event' AS category, e.id, e.position FROM events e WHERE e.thread_id = @thread_id "
+        + "UNION ALL SELECT 'operation', o.id, o.position FROM operations o WHERE o.thread_id = @thread_id AND o.kind = 'capability' "
+        + "UNION ALL SELECT 'attempt', a.id, a.position FROM attempts a JOIN operations o ON o.id = a.operation_id WHERE o.thread_id = @thread_id AND a.completed_at IS NOT NULL"
+        + ") WHERE position <= @through"
+
+    let private historyReference (reader: SqliteDataReader) =
+        reader.GetString 0, reader.GetString 1, reader.GetInt64 2
+
+    let private readHistoryFact connection transaction (category, id, _) =
+        match category with
+        | "event" -> readById<EventRow> "events" connection transaction id |> HistoryFact.Event
+        | "operation" ->
+            readById<OperationRow> "operations" connection transaction id
+            |> HistoryFact.Operation
+        | "attempt" ->
+            let attempt = readById<AttemptRow> "attempts" connection transaction id
+
+            let operation =
+                readById<OperationRow> "operations" connection transaction attempt.operationId
+
+            HistoryFact.Attempt(attempt, operation)
+        | value -> invalidOp ("unknown history fact " + value)
+
+    let internal recallSnapshot store =
+        readSnapshot store (fun connection transaction ->
+            let state = readById<StateRow> "state" connection transaction "current"
+
+            { state = state
+              history = { position = state.nextPosition - 1L } })
+
+    let internal historyWindow maximumFacts threadId store =
+        if maximumFacts < 0 then
+            error store.databasePathValue AgentStoreFailure.Conflict
+        else
+            readSnapshot store (fun connection transaction ->
+                let state = readById<StateRow> "state" connection transaction "current"
+                let through = state.nextPosition - 1L
+
+                let count =
+                    scalarInt64
+                        connection
+                        transaction
+                        ("SELECT COUNT(*) FROM (" + historyFacts + ");")
+                        [ "@thread_id", box threadId; "@through", box through ]
+
+                use command = connection.CreateCommand()
+                command.Transaction <- transaction
+                command.CommandText <- historyFacts + " ORDER BY position DESC, category, id LIMIT @limit;"
+                command.Parameters.AddWithValue("@thread_id", threadId) |> ignore
+                command.Parameters.AddWithValue("@through", through) |> ignore
+                command.Parameters.AddWithValue("@limit", maximumFacts) |> ignore
+                use reader = command.ExecuteReader()
+                let selected = ResizeArray<string * string * int64>()
+
+                while reader.Read() do
+                    selected.Add(historyReference reader)
+
+                reader.Close()
+
+                let facts =
+                    selected
+                    |> Seq.rev
+                    |> Seq.map (readHistoryFact connection transaction)
+                    |> List.ofSeq
+
+                { facts = facts
+                  omittedCount = max 0L (count - int64 facts.Length) })
+
+    let internal historyRange maximumFacts threadId afterPosition through store =
+        if maximumFacts < 1 || afterPosition < 0L || through.position < afterPosition then
+            error store.databasePathValue AgentStoreFailure.Conflict
+        else
+            readSnapshot store (fun connection transaction ->
+                use command = connection.CreateCommand()
+                command.Transaction <- transaction
+
+                command.CommandText <-
+                    historyFacts
+                    + " AND position > @after ORDER BY position, category, id LIMIT @limit;"
+
+                command.Parameters.AddWithValue("@thread_id", threadId) |> ignore
+                command.Parameters.AddWithValue("@through", through.position) |> ignore
+                command.Parameters.AddWithValue("@after", afterPosition) |> ignore
+                command.Parameters.AddWithValue("@limit", int64 maximumFacts + 1L) |> ignore
+                use reader = command.ExecuteReader()
+                let selected = ResizeArray<string * string * int64>()
+
+                while reader.Read() do
+                    selected.Add(historyReference reader)
+
+                reader.Close()
+                let hasMore = selected.Count > maximumFacts
+                let page = selected |> Seq.truncate maximumFacts |> List.ofSeq
+                let facts = page |> List.map (readHistoryFact connection transaction)
+
+                { facts = facts
+                  nextPosition =
+                    page
+                    |> List.tryLast
+                    |> Option.map (fun (_, _, value) -> value)
+                    |> Option.defaultValue afterPosition
+                  hasMore = hasMore })
 
     let operationIdsByAdapter maximumItems adapter store =
         if maximumItems < 0 || String.IsNullOrWhiteSpace adapter then
             error store.databasePathValue AgentStoreFailure.Conflict
         else
-            try
-                use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
+            readSnapshot store (fun connection transaction ->
                 use command = connection.CreateCommand()
+                command.Transaction <- transaction
 
                 command.CommandText <-
-                    "SELECT operation_id FROM attempts WHERE adapter = @adapter GROUP BY operation_id ORDER BY MIN(started_at), operation_id LIMIT @limit;"
+                    "SELECT operation_id FROM attempts WHERE adapter = @adapter GROUP BY operation_id ORDER BY MIN(position) LIMIT @limit;"
 
                 command.Parameters.AddWithValue("@adapter", adapter) |> ignore
                 command.Parameters.AddWithValue("@limit", maximumItems) |> ignore
@@ -1473,72 +1398,44 @@ module AgentStore =
                 while reader.Read() do
                     values.Add(reader.GetString 0)
 
-                Ok(List.ofSeq values)
-            with
-            | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-            | :? InvalidOperationException as failure ->
-                error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
+                List.ofSeq values)
 
-    let threadsByFirstEventAdapter maximumItems adapter store =
-        if maximumItems < 0 || String.IsNullOrWhiteSpace adapter then
+    let activeThreadsByFirstEventAdapter adapter store =
+        if String.IsNullOrWhiteSpace adapter then
             error store.databasePathValue AgentStoreFailure.Conflict
         else
-            try
-                use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
+            readSnapshot store (fun connection transaction ->
                 use command = connection.CreateCommand()
+                command.Transaction <- transaction
 
                 command.CommandText <-
-                    "SELECT events.thread_id, events.source FROM events JOIN (SELECT thread_id, MIN(position) AS first_position FROM events GROUP BY thread_id) first_events ON first_events.thread_id = events.thread_id AND first_events.first_position = events.position ORDER BY events.thread_id LIMIT @limit;"
-
-                command.Parameters.AddWithValue("@limit", int64 maximumItems + 1L) |> ignore
+                    "SELECT e.thread_id, e.source FROM events e JOIN (SELECT thread_id, MIN(position) AS first_position FROM events GROUP BY thread_id) first ON first.thread_id = e.thread_id AND first.first_position = e.position WHERE EXISTS (SELECT 1 FROM operations o WHERE o.thread_id = e.thread_id AND o.state <> 'settled') ORDER BY e.thread_id;"
 
                 use reader = command.ExecuteReader()
-                let rows = ResizeArray<string * byte[]>()
+                let values = ResizeArray<string * EventSource>()
 
                 while reader.Read() do
-                    rows.Add(reader.GetString 0, reader.GetFieldValue<byte[]>(1))
+                    match Codec.decode<EventSource> (reader.GetFieldValue<byte[]> 1) with
+                    | Ok source when String.Equals(EventSource.adapter source, adapter, StringComparison.Ordinal) ->
+                        values.Add(reader.GetString 0, source)
+                    | Ok _ -> ()
+                    | Error failure -> invalidOp failure
 
-                reader.Close()
-
-                if rows.Count > maximumItems then
-                    error store.databasePathValue AgentStoreFailure.Conflict
-                else
-                    rows
-                    |> Seq.fold
-                        (fun result (threadId, encodedSource) ->
-                            result
-                            |> Result.bind (fun threads ->
-                                Codec.decode<EventSource> encodedSource
-                                |> Result.mapError (fun failure ->
-                                    { databasePath = store.databasePathValue
-                                      reason = AgentStoreFailure.InvalidSchema failure })
-                                |> Result.map (fun source ->
-                                    if
-                                        String.Equals(EventSource.adapter source, adapter, StringComparison.Ordinal)
-                                    then
-                                        (threadId, source) :: threads
-                                    else
-                                        threads)))
-                        (Ok [])
-                    |> Result.map List.rev
-            with
-            | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-            | :? InvalidOperationException as failure ->
-                error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
+                List.ofSeq values)
 
     let bindOperationSubject store operationId subjectId =
         if String.IsNullOrWhiteSpace operationId || String.IsNullOrWhiteSpace subjectId then
             error store.databasePathValue AgentStoreFailure.Conflict
         else
             protect store (fun connection transaction ->
-                let updated =
+                let changed =
                     execute
                         connection
                         transaction
-                        "UPDATE operations SET subject_id = @subject_id WHERE id = @operation_id AND (subject_id IS NULL OR subject_id = @subject_id);"
-                        [ "@subject_id", box subjectId; "@operation_id", box operationId ]
+                        "UPDATE operations SET subject_id = @subject WHERE id = @id AND (subject_id IS NULL OR subject_id = @subject);"
+                        [ "@subject", box subjectId; "@id", box operationId ]
 
-                if updated = 1 then
+                if changed = 1 then
                     Ok()
                 else
                     Error AgentStoreFailure.Conflict)
@@ -1547,12 +1444,12 @@ module AgentStore =
         if String.IsNullOrWhiteSpace adapter then
             error store.databasePathValue AgentStoreFailure.Conflict
         else
-            try
-                use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
+            readSnapshot store (fun connection transaction ->
                 use command = connection.CreateCommand()
+                command.Transaction <- transaction
 
                 command.CommandText <-
-                    "SELECT o.id FROM operations o WHERE o.subject_id IS NOT NULL AND EXISTS (SELECT 1 FROM attempts a WHERE a.operation_id = o.id AND a.adapter = @adapter) AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = o.subject_id) ORDER BY o.created_at, o.id;"
+                    "SELECT o.id FROM operations o WHERE o.adapter = @adapter AND o.subject_id IS NOT NULL AND o.state <> 'settled' ORDER BY o.position;"
 
                 command.Parameters.AddWithValue("@adapter", adapter) |> ignore
                 use reader = command.ExecuteReader()
@@ -1561,821 +1458,53 @@ module AgentStore =
                 while reader.Read() do
                     values.Add(reader.GetString 0)
 
-                Ok(List.ofSeq values)
-            with
-            | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-            | :? InvalidOperationException as failure ->
-                error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let private nextDueAtIn excludedThreadIds store =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-            use command = connection.CreateCommand()
-
-            let excludedParameters = excludedThreadParameters excludedThreadIds
-            let excludedClause = excludedThreadClause excludedParameters
-
-            command.CommandText <-
-                "SELECT MIN(due_at) FROM operations WHERE state = 'waiting'"
-                + excludedClause
-                + ";"
-
-            for name, value in excludedParameters do
-                command.Parameters.AddWithValue(name, value) |> ignore
-
-            let value = command.ExecuteScalar()
-
-            Ok(
-                if isNull value || Convert.IsDBNull value then
-                    None
-                else
-                    Some(Convert.ToInt64 value)
-            )
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let nextDueAt store = nextDueAtIn [] store
-
-    let nextDueAtExcluding excludedThreadIds store = nextDueAtIn excludedThreadIds store
+                List.ofSeq values)
 
     let closeThreadModelWork store threadId updatedAt =
-        if String.IsNullOrWhiteSpace threadId then
-            error store.databasePathValue AgentStoreFailure.Conflict
-        else
-            protect store (fun connection transaction ->
-                use invalid = connection.CreateCommand()
-                invalid.Transaction <- transaction
+        protect store (fun connection transaction ->
+            execute
+                connection
+                transaction
+                "UPDATE operations SET state = 'settled', ready_at = @at, updated_at = @at WHERE thread_id = @thread AND kind = 'model' AND state = 'open' AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.operation_id = operations.id AND a.completed_at IS NULL);"
+                [ "@thread", box threadId; "@at", box updatedAt ]
+            |> ignore
 
-                invalid.CommandText <-
-                    "SELECT EXISTS(SELECT 1 FROM operations WHERE thread_id = @thread_id AND state = 'running') OR EXISTS(SELECT 1 FROM attempts JOIN operations ON operations.id = attempts.operation_id WHERE operations.thread_id = @thread_id AND attempts.state = 'running') OR EXISTS(SELECT 1 FROM operations WHERE thread_id = @thread_id AND kind = 'model' AND state NOT IN ('ready', 'settled'));"
+            Ok())
 
-                invalid.Parameters.AddWithValue("@thread_id", threadId) |> ignore
-
-                if Convert.ToInt64(invalid.ExecuteScalar()) = 1L then
-                    Error AgentStoreFailure.Conflict
-                else
-                    use pending = connection.CreateCommand()
-                    pending.Transaction <- transaction
-
-                    pending.CommandText <-
-                        "SELECT id, state FROM events WHERE thread_id = @thread_id AND state IN ('ready', 'running') ORDER BY position;"
-
-                    pending.Parameters.AddWithValue("@thread_id", threadId) |> ignore
-                    use reader = pending.ExecuteReader()
-                    let pendingEvents = ResizeArray<string * EventState>()
-
-                    while reader.Read() do
-                        pendingEvents.Add(
-                            reader.GetString 0,
-                            match reader.GetString 1 with
-                            | "ready" -> EventState.Ready
-                            | "running" -> EventState.Running
-                            | value -> invalidOp ("invalid pending event state " + value)
-                        )
-
-                    reader.Close()
-
-                    let models =
-                        execute
-                            connection
-                            transaction
-                            "UPDATE operations SET state = 'settled', updated_at = @updated_at WHERE thread_id = @thread_id AND kind = 'model' AND state = 'ready';"
-                            [ "@updated_at", box updatedAt; "@thread_id", box threadId ]
-
-                    pendingEvents
-                    |> Seq.fold
-                        (fun result (id, state) ->
-                            result
-                            |> Result.bind (fun count ->
-                                settleEventIn connection transaction id state
-                                |> Result.map (fun () -> count + 1)))
-                        (Ok 0)
-                    |> Result.map (fun events -> models + events))
-
-    let hasEffectWorkInThread store threadId now =
-        if String.IsNullOrWhiteSpace threadId then
-            error store.databasePathValue AgentStoreFailure.Conflict
-        else
-            try
-                use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-                use command = connection.CreateCommand()
-
-                command.CommandText <-
-                    "SELECT EXISTS(SELECT 1 FROM operations WHERE thread_id = @thread_id AND kind <> 'model' AND (state = 'ready' OR (state = 'waiting' AND due_at <= @now)));"
-
-                command.Parameters.AddWithValue("@thread_id", threadId) |> ignore
-                command.Parameters.AddWithValue("@now", now) |> ignore
-                Ok(Convert.ToInt64(command.ExecuteScalar()) = 1L)
-            with
-            | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-            | :? InvalidOperationException as failure ->
-                error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
+    let hasCapabilityWorkInThread store threadId now =
+        readSnapshot store (fun connection transaction ->
+            (scalarInt64
+                connection
+                transaction
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE thread_id = @thread AND kind = 'capability' AND state = 'open' AND ready_at <= @now);"
+                [ "@thread", box threadId; "@now", box now ]) = 1L)
 
     let threadNeedsTerminalCleanup store threadId =
-        if String.IsNullOrWhiteSpace threadId then
-            error store.databasePathValue AgentStoreFailure.Conflict
-        else
-            try
-                use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-                use command = connection.CreateCommand()
-
-                command.CommandText <-
-                    "SELECT EXISTS(SELECT 1 FROM events WHERE thread_id = @thread_id AND state <> 'settled') OR EXISTS(SELECT 1 FROM operations WHERE thread_id = @thread_id AND kind = 'model' AND state <> 'settled') OR EXISTS(SELECT 1 FROM operations WHERE thread_id = @thread_id AND kind <> 'model' AND state IN ('ready', 'running', 'waiting'));"
-
-                command.Parameters.AddWithValue("@thread_id", threadId) |> ignore
-                Ok(Convert.ToInt64(command.ExecuteScalar()) = 1L)
-            with
-            | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-            | :? InvalidOperationException as failure ->
-                error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
+        readSnapshot store (fun connection transaction ->
+            (scalarInt64
+                connection
+                transaction
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE thread_id = @thread AND state <> 'settled');"
+                [ "@thread", box threadId ]) = 1L)
 
     let hasWaitingReminder store reminderId =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-            use command = connection.CreateCommand()
+        readSnapshot store (fun connection transaction ->
+            (scalarInt64
+                connection
+                transaction
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE subject_id = @id AND state = 'open');"
+                [ "@id", box reminderId ]) = 1L)
 
-            command.CommandText <-
-                "SELECT EXISTS(SELECT 1 FROM operations WHERE subject_id = @id AND kind = 'schedule_reminder' AND state = 'waiting');"
-
-            command.Parameters.AddWithValue("@id", reminderId) |> ignore
-            Ok(Convert.ToInt64(command.ExecuteScalar()) = 1L)
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let private decisionLimitIn
-        limits
-        canceledReminders
-        addedActiveOperations
-        addedReminders
-        (connection: SqliteConnection)
-        (transaction: SqliteTransaction)
-        =
-        let count condition =
-            use command = connection.CreateCommand()
-            command.Transaction <- transaction
-            command.CommandText <- "SELECT COUNT(*) FROM operations WHERE " + condition + ";"
-            command.ExecuteScalar() |> Convert.ToInt64
-
-        let active = count "kind <> 'model' AND state <> 'settled'"
-        let reminders = count "kind = 'schedule_reminder' AND state = 'waiting'"
-        let canceled = int64 canceledReminders
-
-        let exceeds maximum current removed added =
-            let maximum = int64 maximum
-            let added = int64 added
-
-            current < removed || added > maximum || current - removed > maximum - added
-
-        if exceeds (AgentWorkLimits.maximumReminders limits) reminders canceled addedReminders then
-            Some AgentWorkLimit.Reminders
-        elif exceeds (AgentWorkLimits.maximumActiveOperations limits) active canceled addedActiveOperations then
-            Some AgentWorkLimit.ActiveOperations
-        else
-            None
-
-    let decisionLimit limits canceledReminders addedActiveOperations addedReminders store =
-        if canceledReminders < 0 || addedActiveOperations < 0 || addedReminders < 0 then
-            error store.databasePathValue AgentStoreFailure.Conflict
-        else
-            readSnapshot store (decisionLimitIn limits canceledReminders addedActiveOperations addedReminders)
-
-    let beginModel store eventId (operation: OperationRow) =
+    let blockOperation store operationId problem updatedAt =
         protect store (fun connection transaction ->
-            let claimed =
+            let changed =
                 execute
                     connection
                     transaction
-                    "UPDATE events SET state = 'running' WHERE id = @id AND state = 'ready';"
-                    [ "@id", box eventId ]
+                    "UPDATE operations SET state = 'blocked', problem = @problem, ready_at = @at, updated_at = @at WHERE id = @id AND state = 'open' AND NOT EXISTS (SELECT 1 FROM attempts WHERE operation_id = @id AND completed_at IS NULL);"
+                    [ "@problem", box problem; "@at", box updatedAt; "@id", box operationId ]
 
-            if
-                claimed <> 1
-                || operation.state <> OperationState.Ready
-                || operation.eventId <> eventId
-                || operation.parentId.IsSome
-            then
-                Error AgentStoreFailure.Conflict
-            else
-                retainPosition connection transaction operation.position
-                |> Result.map (fun () -> insert<OperationRow> "operations" connection transaction operation))
-
-    let internal discardStaleModel store eventId modelId updatedAt =
-        protect store (fun connection transaction ->
-            let modelUpdated =
-                execute
-                    connection
-                    transaction
-                    "UPDATE operations SET state = 'settled', updated_at = @updated_at WHERE id = @id AND kind = 'model' AND state = 'ready';"
-                    [ "@updated_at", box updatedAt; "@id", box modelId ]
-
-            let eventUpdated =
-                execute
-                    connection
-                    transaction
-                    "UPDATE events SET state = 'ready' WHERE id = @id AND state = 'running';"
-                    [ "@id", box eventId ]
-
-            if modelUpdated = 1 && eventUpdated = 1 then
+            if changed = 1 then
                 Ok()
             else
                 Error AgentStoreFailure.Conflict)
-
-    let private orderedEffects eventId modelId (effects: OperationRow list) =
-        effects
-        |> List.mapi (fun index effect ->
-            effect.eventId = eventId
-            && effect.parentId = Some modelId
-            && effect.parentPosition = Some(int64 index))
-        |> List.forall id
-
-    let internal commitDecision
-        store
-        limits
-        decisionBlocker
-        eventId
-        modelId
-        expectedStateRevision
-        statePayload
-        threadId
-        expectedThreadRevision
-        threadPayload
-        updatedAt
-        (modelObservation: ObservationRow)
-        (effects: OperationRow list)
-        (continuation: EventRow option)
-        (canceledOperations: string list)
-        (contentReferences: ExactContentRef list)
-        (evidenceReferences: EvidenceRef list)
-        =
-        protect store (fun connection transaction ->
-            match modelObservation.attemptNumber with
-            | Some attemptNumber when
-                modelObservation.operationId = modelId
-                && modelObservation.outcome = ObservationOutcome.Returned
-                && not modelObservation.createsEvent
-                && orderedEffects eventId modelId effects
-                ->
-                use revision = connection.CreateCommand()
-                revision.Transaction <- transaction
-                revision.CommandText <- "SELECT revision FROM state WHERE id = 'current';"
-                let currentRevision = revision.ExecuteScalar() |> Convert.ToInt64
-
-                use threadRevision = connection.CreateCommand()
-                threadRevision.Transaction <- transaction
-                threadRevision.CommandText <- "SELECT revision FROM threads WHERE id = @id;"
-                threadRevision.Parameters.AddWithValue("@id", threadId) |> ignore
-
-                let currentThreadRevision =
-                    threadRevision.ExecuteScalar() |> Option.ofObj |> Option.map Convert.ToInt64
-
-                let distinctCancellations = canceledOperations |> List.distinct
-
-                let decisionIsBlocked =
-                    decisionBlocker
-                    |> Option.exists (fun blockerId ->
-                        use command = connection.CreateCommand()
-                        command.Transaction <- transaction
-                        command.CommandText <- "SELECT EXISTS(SELECT 1 FROM events WHERE id = @id);"
-                        command.Parameters.AddWithValue("@id", blockerId) |> ignore
-                        Convert.ToInt64(command.ExecuteScalar()) = 1L)
-
-                let cancellationsRemainActive =
-                    distinctCancellations.Length = canceledOperations.Length
-                    && (distinctCancellations
-                        |> List.forall (fun reminderId ->
-                            use command = connection.CreateCommand()
-                            command.Transaction <- transaction
-
-                            command.CommandText <-
-                                "SELECT EXISTS(SELECT 1 FROM operations WHERE subject_id = @id AND kind = 'schedule_reminder' AND state = 'waiting');"
-
-                            command.Parameters.AddWithValue("@id", reminderId) |> ignore
-                            Convert.ToInt64(command.ExecuteScalar()) = 1L))
-
-                let addedActiveOperations =
-                    effects
-                    |> List.filter (fun effect ->
-                        effect.kind <> OperationKind.Model && effect.state <> OperationState.Settled)
-                    |> List.length
-
-                let addedReminders =
-                    effects
-                    |> List.filter (fun effect ->
-                        effect.kind = OperationKind.ScheduleReminder
-                        && effect.state = OperationState.Waiting)
-                    |> List.length
-
-                if decisionIsBlocked then
-                    Ok(DecisionCommitResult.Rejected DecisionCommitRejection.DecisionBlocked)
-                elif expectedStateRevision |> Option.exists ((<>) currentRevision) then
-                    Ok(DecisionCommitResult.Rejected DecisionCommitRejection.StateChanged)
-                elif currentThreadRevision <> Some expectedThreadRevision then
-                    Ok(DecisionCommitResult.Rejected DecisionCommitRejection.ThreadChanged)
-                elif not cancellationsRemainActive then
-                    Ok(DecisionCommitResult.Rejected DecisionCommitRejection.ReminderChanged)
-                elif
-                    not (contentReferencesExist connection transaction contentReferences)
-                    || not (evidenceReferencesExist connection transaction evidenceReferences)
-                then
-                    Ok(DecisionCommitResult.Rejected DecisionCommitRejection.InvalidReference)
-                else
-                    match
-                        decisionLimitIn
-                            limits
-                            distinctCancellations.Length
-                            addedActiveOperations
-                            addedReminders
-                            connection
-                            transaction
-                    with
-                    | Some limit -> Ok(DecisionCommitResult.Rejected(DecisionCommitRejection.WorkLimit limit))
-                    | None ->
-                        let attemptUpdated =
-                            execute
-                                connection
-                                transaction
-                                "UPDATE attempts SET state = 'returned', completed_at = @completed_at WHERE operation_id = @operation_id AND number = @number AND state = 'running';"
-                                [ "@completed_at", box updatedAt
-                                  "@operation_id", box modelId
-                                  "@number", box attemptNumber ]
-
-                        let stateUpdated =
-                            match statePayload, expectedStateRevision with
-                            | None, _ -> 1
-                            | Some payload, Some expectedRevision ->
-                                execute
-                                    connection
-                                    transaction
-                                    "UPDATE state SET revision = revision + 1, payload = @payload, updated_at = @updated_at WHERE id = 'current' AND revision = @expected_revision;"
-                                    [ "@payload", box payload
-                                      "@updated_at", box updatedAt
-                                      "@expected_revision", box expectedRevision ]
-                            | Some _, None -> 0
-
-                        let threadUpdated =
-                            execute
-                                connection
-                                transaction
-                                "UPDATE threads SET revision = revision + 1, payload = @payload WHERE id = @id AND revision = @expected_revision;"
-                                [ "@payload", box threadPayload
-                                  "@id", box threadId
-                                  "@expected_revision", box expectedThreadRevision ]
-
-                        let eventSettled = settleEventIn connection transaction eventId EventState.Running
-
-                        let modelUpdated =
-                            execute
-                                connection
-                                transaction
-                                "UPDATE operations SET state = 'settled', updated_at = @updated_at WHERE id = @id AND state = 'running';"
-                                [ "@id", box modelId; "@updated_at", box updatedAt ]
-
-                        match eventSettled with
-                        | Error reason -> Error reason
-                        | Ok() when
-                            attemptUpdated <> 1
-                            || stateUpdated <> 1
-                            || threadUpdated <> 1
-                            || modelUpdated <> 1
-                            ->
-                            Error AgentStoreFailure.Conflict
-                        | Ok() ->
-                            let positions =
-                                modelObservation.position
-                                :: ((effects |> List.map _.position)
-                                    @ (continuation
-                                       |> Option.map (fun event -> [ event.position ])
-                                       |> Option.defaultValue []))
-
-                            retainPositions connection transaction positions
-                            |> Result.bind (fun () ->
-                                insert<ObservationRow> "observations" connection transaction modelObservation
-
-                                for effect in effects do
-                                    insert<OperationRow> "operations" connection transaction effect
-
-                                let mutable canceled = true
-
-                                for operationId in distinctCancellations do
-                                    let updated =
-                                        execute
-                                            connection
-                                            transaction
-                                            "UPDATE operations SET state = 'settled', due_at = NULL, updated_at = @updated_at WHERE subject_id = @id AND kind = 'schedule_reminder' AND state = 'waiting';"
-                                            [ "@updated_at", box updatedAt; "@id", box operationId ]
-
-                                    canceled <- canceled && updated = 1
-
-                                if not canceled then
-                                    Error AgentStoreFailure.Conflict
-                                else
-                                    continuation |> Option.iter (insert<EventRow> "events" connection transaction)
-
-                                    Ok DecisionCommitResult.Committed)
-            | _ -> Error AgentStoreFailure.Conflict)
-
-    let recordModelObservation store eventId completedAt (observation: ObservationRow) =
-        protect store (fun connection transaction ->
-            match observation.attemptNumber with
-            | Some attemptNumber when not observation.createsEvent ->
-                let states =
-                    runningAttempt connection transaction observation.operationId attemptNumber
-                    |> Option.bind (fun attempt ->
-                        match observation.outcome with
-                        | ObservationOutcome.Refused ->
-                            Some(AttemptState.Returned, OperationState.Settled, EventState.Ready)
-                        | ObservationOutcome.Failed ->
-                            Some(AttemptState.Failed, OperationState.Settled, EventState.Ready)
-                        | ObservationOutcome.Unknown ->
-                            Some(AttemptState.Unknown, stateAfterUnknown attempt.policy, EventState.Running)
-                        | _ -> None)
-
-                match states with
-                | None -> Error AgentStoreFailure.Conflict
-                | Some(attemptState, operationState, eventState) ->
-                    let attemptUpdated =
-                        execute
-                            connection
-                            transaction
-                            "UPDATE attempts SET state = @state, completed_at = @completed_at WHERE operation_id = @operation_id AND number = @number AND state = 'running';"
-                            [ "@state", box (RowCodec.unionText attemptState)
-                              "@completed_at", box completedAt
-                              "@operation_id", box observation.operationId
-                              "@number", box attemptNumber ]
-
-                    let operationUpdated =
-                        execute
-                            connection
-                            transaction
-                            "UPDATE operations SET state = @state, updated_at = @completed_at WHERE id = @operation_id AND event_id = @event_id AND kind = 'model' AND state = 'running';"
-                            [ "@state", box (RowCodec.unionText operationState)
-                              "@completed_at", box completedAt
-                              "@operation_id", box observation.operationId
-                              "@event_id", box eventId ]
-
-                    let eventUpdated =
-                        execute
-                            connection
-                            transaction
-                            "UPDATE events SET state = @state WHERE id = @event_id AND state = 'running';"
-                            [ "@state", box (RowCodec.unionText eventState); "@event_id", box eventId ]
-
-                    if attemptUpdated <> 1 || operationUpdated <> 1 || eventUpdated <> 1 then
-                        Error AgentStoreFailure.Conflict
-                    else
-                        retainPosition connection transaction observation.position
-                        |> Result.map (fun () ->
-                            insert<ObservationRow> "observations" connection transaction observation)
-            | _ -> Error AgentStoreFailure.Conflict)
-
-    let readOperation store (id: string) =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-            use command = connection.CreateCommand()
-            command.CommandText <- RowCodec.selectSql<OperationRow> "operations" + " WHERE id = @id;"
-            command.Parameters.AddWithValue("@id", id) |> ignore
-            use reader = command.ExecuteReader()
-
-            if not (reader.Read()) then
-                error store.databasePathValue AgentStoreFailure.Missing
-            else
-                let operation = RowCodec.read<OperationRow> reader
-
-                if reader.Read() then
-                    error store.databasePathValue AgentStoreFailure.Conflict
-                else
-                    Ok operation
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let attemptsByOperation store (operationId: string) =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-            use command = connection.CreateCommand()
-
-            command.CommandText <-
-                RowCodec.selectSql<AttemptRow> "attempts"
-                + " WHERE operation_id = @operation_id ORDER BY number;"
-
-            command.Parameters.AddWithValue("@operation_id", operationId) |> ignore
-            use reader = command.ExecuteReader()
-            let rows = ResizeArray<AttemptRow>()
-
-            while reader.Read() do
-                rows.Add(RowCodec.read<AttemptRow> reader)
-
-            Ok(List.ofSeq rows)
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let runningAttempts store =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-            use command = connection.CreateCommand()
-
-            command.CommandText <-
-                RowCodec.selectSql<AttemptRow> "attempts"
-                + " WHERE state = 'running' ORDER BY started_at, operation_id, number;"
-
-            use reader = command.ExecuteReader()
-            let rows = ResizeArray<AttemptRow>()
-
-            while reader.Read() do
-                rows.Add(RowCodec.read<AttemptRow> reader)
-
-            Ok(List.ofSeq rows)
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let uncertainAttempts store =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-            use command = connection.CreateCommand()
-
-            command.CommandText <-
-                RowCodec.selectSql<AttemptRow> "attempts"
-                + " WHERE state = 'unknown' AND EXISTS (SELECT 1 FROM operations WHERE operations.id = attempts.operation_id AND operations.state = 'uncertain') AND number = (SELECT MAX(latest.number) FROM attempts latest WHERE latest.operation_id = attempts.operation_id) ORDER BY started_at, operation_id;"
-
-            use reader = command.ExecuteReader()
-            let rows = ResizeArray<AttemptRow>()
-
-            while reader.Read() do
-                rows.Add(RowCodec.read<AttemptRow> reader)
-
-            Ok(List.ofSeq rows)
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let startAttempt store (attempt: AttemptRow) =
-        protect store (fun connection transaction ->
-            if
-                attempt.state <> AttemptState.Running
-                || attempt.completedAt.IsSome
-                || String.IsNullOrWhiteSpace attempt.adapter
-                || (EventSource.tryCreate attempt.adapter "operation" None |> Result.isError)
-            then
-                Error AgentStoreFailure.Conflict
-            else
-                let updated =
-                    execute
-                        connection
-                        transaction
-                        "UPDATE operations SET state = 'running', updated_at = @started_at WHERE id = @id AND state = 'ready';"
-                        [ "@id", box attempt.operationId; "@started_at", box attempt.startedAt ]
-
-                if updated <> 1 then
-                    Error AgentStoreFailure.Conflict
-                else
-                    insert<AttemptRow> "attempts" connection transaction attempt
-                    Ok())
-
-    let recoverAttempt
-        store
-        recoveredAt
-        nextState
-        (observation: ObservationRow)
-        contentReferences
-        (event: EventRow option)
-        =
-        protect store (fun connection transaction ->
-            let validNextState =
-                nextState = OperationState.Ready || nextState = OperationState.Uncertain
-
-            if
-                not validNextState
-                || observation.outcome <> ObservationOutcome.Unknown
-                || not (validEffectEvent observation event)
-            then
-                Error AgentStoreFailure.Conflict
-            elif not (contentReferencesExist connection transaction contentReferences) then
-                Error AgentStoreFailure.InvalidReference
-            else
-                match observation.attemptNumber with
-                | None -> Error AgentStoreFailure.Conflict
-                | Some attemptNumber ->
-                    match runningAttempt connection transaction observation.operationId attemptNumber with
-                    | Some attempt when stateAfterUnknown attempt.policy = nextState ->
-                        let attemptUpdated =
-                            execute
-                                connection
-                                transaction
-                                "UPDATE attempts SET state = 'unknown', completed_at = @recovered_at WHERE operation_id = @operation_id AND number = @number AND state = 'running';"
-                                [ "@recovered_at", box recoveredAt
-                                  "@operation_id", box observation.operationId
-                                  "@number", box attemptNumber ]
-
-                        let operationUpdated =
-                            execute
-                                connection
-                                transaction
-                                "UPDATE operations SET state = @state, updated_at = @recovered_at WHERE id = @operation_id AND state = 'running';"
-                                [ "@state", box (RowCodec.unionText nextState)
-                                  "@recovered_at", box recoveredAt
-                                  "@operation_id", box observation.operationId ]
-
-                        if attemptUpdated <> 1 || operationUpdated <> 1 then
-                            Error AgentStoreFailure.Conflict
-                        else
-                            let positions =
-                                observation.position
-                                :: (event |> Option.map (fun value -> [ value.position ]) |> Option.defaultValue [])
-
-                            retainPositions connection transaction positions
-                            |> Result.map (fun () ->
-                                insert<ObservationRow> "observations" connection transaction observation
-
-                                match event with
-                                | Some value -> insert<EventRow> "events" connection transaction value
-                                | None -> ())
-                    | _ -> Error AgentStoreFailure.Conflict)
-
-    let private settledStates policy outcome =
-        match outcome with
-        | ObservationOutcome.Unknown -> Some(AttemptState.Unknown, stateAfterUnknown policy)
-        | ObservationOutcome.Returned
-        | ObservationOutcome.Refused -> Some(AttemptState.Returned, OperationState.Settled)
-        | ObservationOutcome.Failed -> Some(AttemptState.Failed, OperationState.Settled)
-        | ObservationOutcome.Notification -> None
-
-    let recordObservation store completedAt (observation: ObservationRow) contentReferences (event: EventRow option) =
-        protect store (fun connection transaction ->
-            if not (validEffectEvent observation event) then
-                Error AgentStoreFailure.Conflict
-            elif not (contentReferencesExist connection transaction contentReferences) then
-                Error AgentStoreFailure.InvalidReference
-            else
-                match observation.attemptNumber with
-                | Some attemptNumber ->
-                    let states =
-                        runningAttempt connection transaction observation.operationId attemptNumber
-                        |> Option.bind (fun attempt -> settledStates attempt.policy observation.outcome)
-
-                    match states with
-                    | None -> Error AgentStoreFailure.Conflict
-                    | Some(attemptState, operationState) ->
-                        let attemptUpdated =
-                            execute
-                                connection
-                                transaction
-                                "UPDATE attempts SET state = @state, completed_at = @completed_at WHERE operation_id = @operation_id AND number = @number AND state = 'running';"
-                                [ "@state", box (RowCodec.unionText attemptState)
-                                  "@completed_at", box completedAt
-                                  "@operation_id", box observation.operationId
-                                  "@number", box attemptNumber ]
-
-                        let operationUpdated =
-                            execute
-                                connection
-                                transaction
-                                "UPDATE operations SET state = @state, updated_at = @completed_at WHERE id = @operation_id AND state = 'running';"
-                                [ "@state", box (RowCodec.unionText operationState)
-                                  "@completed_at", box completedAt
-                                  "@operation_id", box observation.operationId ]
-
-                        if attemptUpdated <> 1 || operationUpdated <> 1 then
-                            Error AgentStoreFailure.Conflict
-                        else
-                            let positions =
-                                observation.position
-                                :: (event |> Option.map (fun value -> [ value.position ]) |> Option.defaultValue [])
-
-                            retainPositions connection transaction positions
-                            |> Result.map (fun () ->
-                                insert<ObservationRow> "observations" connection transaction observation
-
-                                match event with
-                                | Some value -> insert<EventRow> "events" connection transaction value
-                                | None -> ())
-                | _ -> Error AgentStoreFailure.Conflict)
-
-    let recordReconciliation store completedAt (observation: ObservationRow) contentReferences (event: EventRow) =
-        protect store (fun connection transaction ->
-            if
-                observation.outcome = ObservationOutcome.Unknown
-                || observation.outcome = ObservationOutcome.Notification
-                || not (validEffectEvent observation (Some event))
-            then
-                Error AgentStoreFailure.Conflict
-            elif not (contentReferencesExist connection transaction contentReferences) then
-                Error AgentStoreFailure.InvalidReference
-            else
-                match observation.attemptNumber with
-                | None -> Error AgentStoreFailure.Conflict
-                | Some attemptNumber ->
-                    use command = connection.CreateCommand()
-                    command.Transaction <- transaction
-
-                    command.CommandText <-
-                        RowCodec.selectSql<AttemptRow> "attempts"
-                        + " WHERE operation_id = @operation_id AND number = @number AND state = 'unknown';"
-
-                    command.Parameters.AddWithValue("@operation_id", observation.operationId)
-                    |> ignore
-
-                    command.Parameters.AddWithValue("@number", attemptNumber) |> ignore
-                    use reader = command.ExecuteReader()
-                    let attemptExists = reader.Read()
-                    let duplicate = attemptExists && reader.Read()
-                    reader.Close()
-
-                    if not attemptExists || duplicate then
-                        Error AgentStoreFailure.Conflict
-                    else
-                        let operationUpdated =
-                            execute
-                                connection
-                                transaction
-                                "UPDATE operations SET state = 'settled', updated_at = @completed_at WHERE id = @operation_id AND state = 'uncertain';"
-                                [ "@completed_at", box completedAt
-                                  "@operation_id", box observation.operationId ]
-
-                        if operationUpdated <> 1 then
-                            Error AgentStoreFailure.Conflict
-                        else
-                            retainPositions connection transaction [ observation.position; event.position ]
-                            |> Result.map (fun () ->
-                                insert<ObservationRow> "observations" connection transaction observation
-                                insert<EventRow> "events" connection transaction event))
-
-    let observationCount store (operationId: string) =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-            use command = connection.CreateCommand()
-            command.CommandText <- "SELECT COUNT(*) FROM observations WHERE operation_id = @operation_id;"
-            command.Parameters.AddWithValue("@operation_id", operationId) |> ignore
-            Ok(command.ExecuteScalar() |> Convert.ToInt64)
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let hasReturnedObservation store (operationId: string) =
-        try
-            use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
-            use command = connection.CreateCommand()
-
-            command.CommandText <-
-                "SELECT EXISTS(SELECT 1 FROM observations WHERE operation_id = @operation_id AND outcome = 'returned');"
-
-            command.Parameters.AddWithValue("@operation_id", operationId) |> ignore
-            Ok(Convert.ToInt64(command.ExecuteScalar()) = 1L)
-        with
-        | :? SqliteException as failure -> error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-        | :? InvalidOperationException as failure ->
-            error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
-
-    let deliverReminder
-        store
-        now
-        (nextDue: int64 option)
-        (observation: ObservationRow)
-        contentReferences
-        (event: EventRow)
-        =
-        protect store (fun connection transaction ->
-            if
-                observation.attemptNumber.IsSome
-                || observation.outcome <> ObservationOutcome.Notification
-                || not observation.createsEvent
-                || event.state <> EventState.Ready
-                || event.kind <> EventKind.Reminder
-            then
-                Error AgentStoreFailure.Conflict
-            elif not (contentReferencesExist connection transaction contentReferences) then
-                Error AgentStoreFailure.InvalidReference
-            else
-                let nextState =
-                    if nextDue.IsSome then
-                        OperationState.Waiting
-                    else
-                        OperationState.Settled
-
-                let updated =
-                    execute
-                        connection
-                        transaction
-                        "UPDATE operations SET state = @state, due_at = @due_at, updated_at = @now WHERE id = @id AND kind = 'schedule_reminder' AND state = 'waiting' AND due_at <= @now;"
-                        [ "@state", box (RowCodec.unionText nextState)
-                          "@due_at", nextDue |> Option.map box |> Option.defaultValue (box DBNull.Value)
-                          "@now", box now
-                          "@id", box observation.operationId ]
-
-                if updated <> 1 then
-                    Error AgentStoreFailure.Conflict
-                else
-                    retainPositions connection transaction [ observation.position; event.position ]
-                    |> Result.map (fun () ->
-                        insert<ObservationRow> "observations" connection transaction observation
-                        insert<EventRow> "events" connection transaction event))

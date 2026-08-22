@@ -29,8 +29,8 @@ module internal LocalFileOpen =
         with :? DecoderFallbackException ->
             None
 
-    let openPath limits authority workingDirectory requested =
-        match resolve limits authority workingDirectory requested with
+    let openPath limits authority workingDirectory (request: LocalOpenRequest) =
+        match resolve limits authority workingDirectory request.path with
         | Error failure -> Error failure
         | Ok path ->
             try
@@ -48,11 +48,11 @@ module internal LocalFileOpen =
                         error (Some path) LocalFileFailure.NotRegularFile
                     else
                         try
-                            let bytes =
-                                BoundedIO.readDirectFile
-                                    (LocalFileLimits.maximumOpenBytes limits)
-                                    "local open value"
-                                    path
+                            let maximum = LocalFileLimits.maximumOpenBytes limits
+                            let requested = request.maximumBytes |> Option.defaultValue maximum
+
+                            let fileLength, bytes =
+                                BoundedIO.readDirectFileRange maximum "local open value" path request.offset requested
 
                             let snapshot = Array.copy bytes
 
@@ -67,10 +67,13 @@ module internal LocalFileOpen =
                                 { pathValue = path
                                   digestValue = digest
                                   mediaTypeValue = mediaType path text
+                                  fileByteLengthValue = fileLength
+                                  rangeStartValue = request.offset
                                   bytesValue = snapshot
                                   textValue = text }
-                        with :? InvalidDataException ->
-                            error (Some path) LocalFileFailure.LimitExceeded
+                        with
+                        | :? ArgumentException -> error (Some path) LocalFileFailure.InvalidRequest
+                        | :? InvalidDataException -> error (Some path) LocalFileFailure.LimitExceeded
             with
             | :? FileNotFoundException
             | :? DirectoryNotFoundException -> error (Some path) LocalFileFailure.Missing

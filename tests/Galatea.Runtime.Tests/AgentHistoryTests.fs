@@ -17,223 +17,245 @@ let private limits: ContentLimits =
       maxReferencedBytes = 4096L
       maxPreviewUtf8Bytes = 512L }
 
+let private viewLimits: CurrentViewLimits = { maxGoals = 4; maxMemoryItems = 4 }
+
+let private workLimits =
+    AgentWorkLimits.tryCreate 16 16 4 |> requireOk "work limits"
+
+let private exact value =
+    ExactText.tryCreate limits.maxInlineUtf8Bytes value |> requireOk "text"
+
+let private nonBlank value =
+    exact value |> NonBlankText.tryCreate |> requireOk "nonblank"
+
 let private content value =
-    ExactText.tryCreate limits.maxInlineUtf8Bytes value
-    |> requireOk "text"
-    |> AgentContent.Text
-    |> List.singleton
-    |> StateContent.tryCreate limits
+    AgentContent.tryCreate limits [ ContentPart.Text(exact value) ]
     |> requireOk "content"
 
 let private directory () =
-    Path.Combine(Path.GetTempPath(), "galatea-agent-history-test-" + Guid.NewGuid().ToString("N"))
+    Path.Combine(Path.GetTempPath(), "galatea-history-test-" + Guid.NewGuid().ToString("N"))
 
-let ``history is derived from recent facts in one position order`` () =
-    use store = AgentStore.create (directory ()) [| 0uy |] 1L |> requireOk "create"
+let private createStore () =
+    let store =
+        AgentSession.create (directory ()) (exact "profile") (nonBlank "/workspace") (Instant 1L) limits
+        |> requireOk "session"
 
-    let agent = AgentId.derive [ "history-agent" ] |> requireOk "agent"
-    let thread = ThreadId.derive [ "history-thread" ] |> requireOk "thread"
-    let eventId = EventId.derive [ "history-event" ] |> requireOk "event"
-    let source = EventSource.tryCreate "test" "input" None |> requireOk "source"
+    let state = AgentSession.read viewLimits store |> requireOk "state"
+    store, state, AgentState.defaultThread state
 
-    let event =
-        AgentEvent.tryAdmit limits eventId thread source EventKind.Input (content "input" |> StateContent.content)
-        |> requireOk "event"
+let private source =
+    EventSource.tryCreate "test" "history" None |> requireOk "source"
 
-    AgentStore.appendEvent
+let private modelId event =
+    OperationId.derive [ EventId.toText event; "model" ]
+    |> requireOk "model id"
+    |> OperationId.toText
+
+let private settleModel store event =
+    let _, attempt =
+        AgentStore.startAttempt store (modelId event) AttemptKind.Execute "model" 3L 10L (Some [| 1uy |])
+        |> requireOk "model attempt"
+
+    AgentStore.completeAttempt
         store
-        { id = EventId.toText eventId
-          position = 1L
-          threadId = ThreadId.toText thread
-          kind = EventKind.Input
-          source = Codec.encode source
-          payloadDigest = PayloadDigest.compute (Codec.encode event)
-          payload = Codec.encode event
-          detailAvailable = true
-          state = EventState.Settled
-          historyPosition = None
-          createdAt = 10L }
-    |> requireOk "append event"
+        attempt.id
+        4L
+        (Codec.encode (CallOutcome.Returned RecordedOutput.NoContent))
+        None
+        None
+        OperationCompletion.Settle
+    |> requireOk "settle model"
 
-    let model: OperationRow =
-        { id = "model-1"
-          position = 2L
-          threadId = ThreadId.toText thread
-          eventId = EventId.toText eventId
-          subjectId = None
-          parentId = None
-          parentPosition = None
-          kind = OperationKind.Model
-          payload = [||]
-          detailAvailable = true
-          state = OperationState.Settled
-          dueAt = None
-          createdAt = 11L
-          updatedAt = 11L }
+    attempt
 
-    AgentStore.appendOperation store model |> requireOk "append model"
+let private child parent event thread kind call identity position =
+    { id =
+        OperationId.derive [ identity ]
+        |> requireOk "operation id"
+        |> OperationId.toText
+      position = position
+      threadId = ThreadId.toText thread
+      eventId = EventId.toText event
+      subjectId = None
+      parentAttemptId = Some parent
+      parentPosition = Some position
+      kind = kind
+      payload = Some(Codec.encode call)
+      state = OperationState.Open
+      problem = None
+      readyAt = 1L
+      adapter = Some "test"
+      fingerprint = Some(String.replicate 64 "a")
+      replayPolicy = ReplayPolicy.Repeatable
+      createsResultEvent = false
+      exclusionKey = None
+      createdAt = position
+      updatedAt = position }
 
-    let replyId = OperationId.derive [ "history-reply" ] |> requireOk "reply id"
+let ``history is projected from events operations and terminal attempts`` () =
+    let store, state, thread = createStore ()
+    use store = store
+    let event = EventId.derive [ "history-event" ] |> requireOk "event"
 
-    AgentStore.appendOperation
+    AgentInbox.admit
+        limits
+        workLimits
         store
-        { id = OperationId.toText replyId
-          position = 3L
-          threadId = ThreadId.toText thread
-          eventId = EventId.toText eventId
-          subjectId = None
-          parentId = Some model.id
-          parentPosition = Some 0L
-          kind = OperationKind.Reply
-          payload = Codec.encode (Effect.Reply(content "answer"))
-          detailAvailable = true
-          state = OperationState.Settled
-          dueAt = None
-          createdAt = 11L
-          updatedAt = 11L }
-    |> requireOk "append reply"
+        event
+        thread
+        source
+        EventKind.Input
+        (content "input" |> AgentContent.content)
+        2L
+    |> requireOk "admit"
+    |> ignore
 
-    let toolId = OperationId.derive [ "history-tool" ] |> requireOk "tool id"
+    let modelAttempt = settleModel store event
+    let replyPosition = AgentStore.nextPosition store |> requireOk "reply position"
+
+    let reply =
+        child
+            modelAttempt.id
+            event
+            thread
+            OperationKind.Capability
+            (CapabilityCall.Reply(content "answer"))
+            "history-reply"
+            replyPosition
+
+    AgentStore.appendOperation store reply |> requireOk "reply"
+    let toolPosition = AgentStore.nextPosition store |> requireOk "tool position"
+
+    let contract =
+        ToolContractKey.create (nonBlank "lookup") (ContentDigest.compute 1L [| 1uy |] |> requireOk "contract digest")
 
     let tool =
-        { id = OperationId.toText toolId
-          position = 4L
-          threadId = ThreadId.toText thread
-          eventId = EventId.toText eventId
-          subjectId = None
-          parentId = Some model.id
-          parentPosition = Some 1L
-          kind = OperationKind.CallTool
-          payload =
-            Codec.encode (
-                Effect.CallTool(
-                    ToolRequest.create
-                        (ToolContractKey.create
-                            (ExactText.tryCreate 64L "lookup"
-                             |> requireOk "tool name"
-                             |> NonBlankText.tryCreate
-                             |> requireOk "nonblank tool name")
-                            (ContentDigest.compute 1L [| 1uy |] |> requireOk "digest"))
-                        (content "query")
-                )
-            )
-          detailAvailable = true
-          state = OperationState.Ready
-          dueAt = None
-          createdAt = 12L
-          updatedAt = 12L }
+        child
+            modelAttempt.id
+            event
+            thread
+            OperationKind.Capability
+            (CapabilityCall.Tool(ToolRequest.create contract (content "query")))
+            "history-tool"
+            toolPosition
 
-    AgentStore.appendOperation store tool |> requireOk "append tool"
+    AgentStore.appendOperation store tool |> requireOk "tool"
 
-    AgentStore.startAttempt
+    let _, toolAttempt =
+        AgentStore.startAttempt store tool.id AttemptKind.Execute "test" 20L 30L None
+        |> requireOk "tool attempt"
+
+    let resultBytes = Codec.encode (content "result")
+
+    let resultRef =
+        AgentContentStore.publish 4096L 21L store "application/vnd.galatea.agent-content+json" resultBytes
+        |> requireOk "result content"
+
+    AgentStore.completeAttempt
         store
-        { operationId = tool.id
-          number = 1L
-          adapter = "test-tool"
-          policy = AttemptPolicy.Repeatable
-          state = AttemptState.Running
-          startedAt = 13L
-          completedAt = None }
-    |> requireOk "start tool"
-
-    AgentStore.recordObservation
-        store
-        14L
-        { id =
-            EventId.derive [ "history-observation" ]
-            |> requireOk "observation id"
-            |> EventId.toText
-          position = 5L
-          operationId = tool.id
-          attemptNumber = Some 1L
-          outcome = ObservationOutcome.Returned
-          payload = Codec.encode (Some(content "result"))
-          detailAvailable = true
-          createsEvent = false
-          recordedAt = 14L }
-        []
+        toolAttempt.id
+        22L
+        (Codec.encode (CallOutcome.Returned(RecordedOutput.Content(ExactContentRef.digest resultRef))))
         None
-    |> requireOk "record result"
+        None
+        OperationCompletion.Settle
+    |> requireOk "tool completion"
 
-    let page = AgentHistory.read limits 3 agent thread store |> requireOk "history page"
-
-    let history = page.items
-
-    Expect.sequenceEqual
-        (history |> List.map (HistoryCandidate.position >> HistoryPosition.toInt64))
-        [ 3L; 4L; 5L ]
-        "the latest bounded window retains durable order"
+    let page =
+        AgentHistory.read limits 8 (AgentState.agent state) thread store
+        |> requireOk "history"
 
     Expect.sequenceEqual
-        (history |> List.map HistoryCandidate.kind)
-        [ HistoryCandidateKind.Reply
+        (page.items |> List.map HistoryCandidate.kind)
+        [ HistoryCandidateKind.Event EventKind.Input
+          HistoryCandidateKind.Result
+          HistoryCandidateKind.Reply
           HistoryCandidateKind.Operation
-          HistoryCandidateKind.Observation ]
-        "row meaning is derived without a history projection table"
+          HistoryCandidateKind.Result ]
+        "one ordered projection covers semantic causes, intents, and physical outcomes"
 
-    Expect.equal page.omitted 1L "the bounded page exposes the older fact"
+    Expect.equal page.omitted 0L "the complete bounded page reports no hidden fact"
 
-    let through =
-        AgentStore.recallSnapshot store |> requireOk "history ceiling" |> _.history
+    let last = page.items |> List.last
 
-    let firstRange =
-        AgentHistory.readRange limits 1 agent thread 1L through store
-        |> requireOk "first history range"
+    Expect.equal
+        (HistoryCandidate.detail last)
+        (HistoryDetail.Available(content "result"))
+        "result content resolves by digest"
 
-    Expect.sequenceEqual
-        (firstRange.items
-         |> List.map (HistoryCandidate.position >> HistoryPosition.toInt64))
-        [ 3L ]
-        "range recall starts strictly after its cursor"
+    let through = AgentStore.recallSnapshot store |> requireOk "ceiling" |> _.history
 
-    Expect.equal firstRange.nextPosition 3L "the cursor advances to the scanned fact"
-    Expect.isTrue firstRange.hasMore "the bounded range reports remaining retained facts"
+    let first =
+        AgentHistory.readRange limits 2 (AgentState.agent state) thread 0L through store
+        |> requireOk "range"
 
-    let secondRange =
-        AgentHistory.readRange limits 8 agent thread firstRange.nextPosition through store
-        |> requireOk "second history range"
+    Expect.equal first.items.Length 2 "range pagination uses the shared causal position"
+    Expect.isTrue first.hasMore "the ceiling remains stable across pages"
 
-    Expect.sequenceEqual
-        (secondRange.items
-         |> List.map (HistoryCandidate.position >> HistoryPosition.toInt64))
-        [ 4L; 5L ]
-        "the next page continues without duplicates"
+let ``missing result bytes change resolution but not the stored invocation outcome`` () =
+    let store, state, thread = createStore ()
+    use store = store
+    let event = EventId.derive [ "missing-result-event" ] |> requireOk "event"
 
-    Expect.isFalse secondRange.hasMore "the high-water range closes exactly"
+    AgentInbox.admit limits workLimits store event thread source EventKind.Input [] 2L
+    |> requireOk "admit"
+    |> ignore
 
-let ``an event without content is a valid history fact`` () =
-    use store = AgentStore.create (directory ()) [| 0uy |] 1L |> requireOk "create"
+    let modelAttempt = settleModel store event
 
-    let agent = AgentId.derive [ "empty-event-agent" ] |> requireOk "agent"
-    let thread = ThreadId.derive [ "empty-event-thread" ] |> requireOk "thread"
-    let eventId = EventId.derive [ "empty-event" ] |> requireOk "event"
-    let source = EventSource.tryCreate "test" "startup" None |> requireOk "source"
+    let operationPosition =
+        AgentStore.nextPosition store |> requireOk "operation position"
 
-    let event =
-        AgentEvent.tryAdmit limits eventId thread source EventKind.Startup []
-        |> requireOk "event"
+    let operation =
+        child
+            modelAttempt.id
+            event
+            thread
+            OperationKind.Capability
+            (CapabilityCall.Reply(content "reply"))
+            "missing-result-operation"
+            operationPosition
 
-    AgentStore.appendEvent
+    AgentStore.appendOperation store operation |> requireOk "operation"
+
+    let _, attempt =
+        AgentStore.startAttempt store operation.id AttemptKind.Execute "test" 20L 30L None
+        |> requireOk "attempt"
+
+    let bytes = Codec.encode (content "temporary")
+
+    let reference =
+        AgentContentStore.publish 4096L 21L store "application/vnd.galatea.agent-content+json" bytes
+        |> requireOk "content"
+
+    let recorded = RecordedOutput.Content(ExactContentRef.digest reference)
+
+    AgentStore.completeAttempt
         store
-        { id = EventId.toText eventId
-          position = 1L
-          threadId = ThreadId.toText thread
-          kind = EventKind.Startup
-          source = Codec.encode source
-          payloadDigest = PayloadDigest.compute (Codec.encode event)
-          payload = Codec.encode event
-          detailAvailable = true
-          state = EventState.Settled
-          historyPosition = None
-          createdAt = 10L }
-    |> requireOk "append event"
+        attempt.id
+        22L
+        (Codec.encode (CallOutcome.Returned recorded))
+        None
+        None
+        OperationCompletion.Settle
+    |> requireOk "complete"
 
-    let page = AgentHistory.read limits 1 agent thread store |> requireOk "history page"
+    File.Delete(AgentContentStore.absolutePath store (ExactContentRef.digest reference))
 
-    match page.items with
-    | [ candidate ] ->
-        Expect.equal (HistoryCandidate.detail candidate) HistoryDetail.Empty "empty event content remains empty"
-    | candidates -> failtestf "unexpected history candidates: %A" candidates
+    let page =
+        AgentHistory.read limits 16 (AgentState.agent state) thread store
+        |> requireOk "history"
+
+    let result = page.items |> List.last
+    Expect.equal (HistoryCandidate.detail result) HistoryDetail.Unavailable "lookup reports current availability"
+
+    let stored = AgentStore.readAttempt store attempt.id |> requireOk "stored attempt"
+
+    Expect.equal
+        (stored.outcome
+         |> Option.map (Codec.decode<CallOutcome<RecordedOutput>> >> requireOk "outcome"))
+        (Some(CallOutcome.Returned recorded))
+        "external deletion cannot rewrite what the invocation returned"
 
 let tests =
     testList
@@ -241,8 +263,8 @@ let tests =
         [ testList
               "unit"
               [ testCase
-                    "history is derived from recent facts in one position order"
-                    ``history is derived from recent facts in one position order``
+                    "history is projected from events operations and terminal attempts"
+                    ``history is projected from events operations and terminal attempts``
                 testCase
-                    "an event without content is a valid history fact"
-                    ``an event without content is a valid history fact`` ] ]
+                    "missing result bytes change resolution but not the stored invocation outcome"
+                    ``missing result bytes change resolution but not the stored invocation outcome`` ] ]

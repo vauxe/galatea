@@ -49,6 +49,7 @@ module AgentDirectory =
     let seedPath directory = Path.Combine(path directory, "seed.md")
     let storeDirectory directory = Path.Combine(path directory, "store")
     let skillsDirectory directory = Path.Combine(path directory, "skills")
+    let pluginsDirectory directory = Path.Combine(path directory, "plugins")
 
     let select value =
         if String.IsNullOrWhiteSpace value then

@@ -15,8 +15,8 @@ let private contentLimits: ContentLimits =
       maxPreviewUtf8Bytes = 512L }
 
 let private content value =
-    [ ExactText.tryCreate 4096L value |> requireOk |> AgentContent.Text ]
-    |> StateContent.tryCreate contentLimits
+    [ ExactText.tryCreate 4096L value |> requireOk |> ContentPart.Text ]
+    |> AgentContent.tryCreate contentLimits
     |> requireOk
 
 let private nonBlank value =
@@ -37,14 +37,15 @@ let private event =
         threadId
         source
         EventKind.Input
-        [ ExactText.tryCreate 4096L "decide" |> requireOk |> AgentContent.Text ]
+        [ ExactText.tryCreate 4096L "decide" |> requireOk |> ContentPart.Text ]
     |> requireOk
 
 let private thread =
     ThreadContext.tryCreate threadId 9L (nonBlank "/work/galatea") |> requireOk
 
-let private capabilities =
-    EffectCapabilities.tryCreate 1 [ EffectCapability.Reply ] |> requireOk
+let private permissions =
+    DecisionPermissions.tryCreate 1 [ DecisionPermission.Call Capability.Reply ]
+    |> requireOk
 
 let private evidence =
     Evidence.tryCreate 1 [ EvidenceRef.Event eventId ] |> requireOk
@@ -73,7 +74,7 @@ let private build maximum currentViews historyValues omitted =
         thread
         currentViews
         event
-        capabilities
+        permissions
         historyValues
         omitted
 
@@ -84,7 +85,7 @@ let ``context always includes required input and reports invalid bounds`` () =
     Expect.equal (ModelContext.thread context) thread "thread context is retained"
     Expect.equal (ModelContext.profile context) (CurrentViews.profile currentViews) "profile is retained"
     Expect.equal (ModelContext.event context) event "the triggering event is retained"
-    Expect.equal (ModelContext.capabilities context) capabilities "offered effects are retained"
+    Expect.equal (ModelContext.permissions context) permissions "decision permissions are retained"
     Expect.equal (ModelContext.omissions context).history 3L "older durable facts remain counted"
     Expect.equal (build 0L currentViews [] 0L) (Error ContextBuildError.InvalidLimit) "zero is not a budget"
 
@@ -106,7 +107,7 @@ let ``context rejects an event from another thread`` () =
             thread
             (views [] [])
             wrong
-            capabilities
+            permissions
             []
             0L
 

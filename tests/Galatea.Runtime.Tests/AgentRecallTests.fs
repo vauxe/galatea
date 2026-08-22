@@ -13,329 +13,201 @@ let private requireOk label =
 
 let private contentLimits: ContentLimits =
     { maxParts = 8
-      maxInlineUtf8Bytes = 16_384L
-      maxReferencedBytes = 1024L * 1024L
-      maxPreviewUtf8Bytes = 1024L }
+      maxInlineUtf8Bytes = 4096L
+      maxReferencedBytes = 4096L
+      maxPreviewUtf8Bytes = 512L }
 
-let private viewLimits: CurrentViewLimits = { maxGoals = 8; maxMemoryItems = 8 }
+let private viewLimits: CurrentViewLimits = { maxGoals = 4; maxMemoryItems = 4 }
+
+let private workLimits =
+    AgentWorkLimits.tryCreate 16 16 4 |> requireOk "work limits"
+
+let private recallLimits =
+    { maximumPageSize = 16
+      maximumScannedItems = 128 }
+
+let private exact value =
+    ExactText.tryCreate contentLimits.maxInlineUtf8Bytes value |> requireOk "text"
+
+let private nonBlank value =
+    exact value |> NonBlankText.tryCreate |> requireOk "nonblank"
 
 let private content value =
-    ExactText.tryCreate contentLimits.maxInlineUtf8Bytes value
-    |> requireOk "text"
-    |> AgentContent.Text
-    |> List.singleton
-    |> StateContent.tryCreate contentLimits
+    AgentContent.tryCreate contentLimits [ ContentPart.Text(exact value) ]
     |> requireOk "content"
 
-let private directory () =
-    Path.Combine(Path.GetTempPath(), "galatea-recall-test-" + Guid.NewGuid().ToString("N"))
+let private emptyFilter =
+    { scope = None
+      text = None
+      source = None
+      kind = None
+      identity = None
+      fromInclusive = None
+      untilInclusive = None }
 
-let private createStore state thread =
-    let row: ThreadRow =
-        { id = thread |> ThreadContext.id |> ThreadId.toText
-          revision = 0L
-          payload = Codec.encode thread }
+let private createFixture () =
+    let directory =
+        Path.Combine(Path.GetTempPath(), "galatea-recall-test-" + Guid.NewGuid().ToString("N"))
 
-    AgentStore.createWithThreads (directory ()) (Codec.encode state) [ row ] 1L
-    |> requireOk "store"
+    let store =
+        AgentSession.create directory (exact "profile") (nonBlank "/workspace") (Instant 1L) contentLimits
+        |> requireOk "session"
 
-let ``recall pages history memory and retained content in canonical order`` () =
-    let agent = AgentId.derive [ "recall-agent" ] |> requireOk "agent"
-    let thread = ThreadId.derive [ "recall-thread" ] |> requireOk "thread"
-    let eventId = EventId.derive [ "recall-event" ] |> requireOk "event"
+    let state = AgentSession.read viewLimits store |> requireOk "state"
+    let agent = AgentState.agent state
+    let thread = AgentState.defaultThread state
+    let source = EventSource.tryCreate "test" "recall" None |> requireOk "source"
+    let event = EventId.derive [ "recall-event" ] |> requireOk "event"
 
-    let historyId = HistoryId.ofEvent eventId
-
-    let memoryId = MemoryItemId.derive [ "recall-memory" ] |> requireOk "memory"
+    AgentInbox.admit
+        contentLimits
+        workLimits
+        store
+        event
+        thread
+        source
+        EventKind.Input
+        (content "historical alpha" |> AgentContent.content)
+        10L
+    |> requireOk "event"
+    |> ignore
 
     let evidence =
-        Evidence.tryCreate 4 [ EvidenceRef.History historyId ] |> requireOk "evidence"
+        Evidence.tryCreate 1 [ EvidenceRef.Event event ] |> requireOk "evidence"
 
     let memory =
-        Memory.create memoryId (MemoryBody.create (content "memory alpha") evidence MemoryKind.Note) MemoryPin.Pinned
+        Memory.create
+            (MemoryItemId.derive [ "recall-memory" ] |> requireOk "memory id")
+            (MemoryBody.create (content "remember beta") evidence MemoryKind.Note)
+            MemoryPin.Pinned
 
     let views =
-        CurrentViews.tryCreate viewLimits (Profile.create (content "profile")) [] [ memory ]
+        CurrentViews.tryCreate viewLimits (state |> AgentState.views |> CurrentViews.profile) [] [ memory ]
         |> requireOk "views"
 
-    let context =
-        ThreadContext.tryCreate
-            thread
-            0L
-            (ExactText.tryCreate 4096L "/workspace"
-             |> requireOk "working directory"
-             |> NonBlankText.tryCreate
-             |> requireOk "working directory")
-        |> requireOk "thread"
+    let row = AgentStore.readState store |> requireOk "state row"
 
-    let state = AgentState.create agent thread views
+    AgentStore.updateState store row.revision (Codec.encode (AgentState.withViews views state)) 11L
+    |> requireOk "state update"
 
-    use store = createStore state context
+    let retained =
+        AgentContentStore.publish 4096L 12L store "text/plain" (Utf8.encode "content gamma")
+        |> requireOk "content"
 
-    let source = EventSource.tryCreate "test" "input" None |> requireOk "source"
+    store, agent, thread, source, retained
 
-    let event =
-        AgentEvent.tryAdmit
-            contentLimits
-            eventId
-            thread
-            source
-            EventKind.Input
-            (content "history alpha" |> StateContent.content)
-        |> requireOk "event"
+let ``recall searches history memory and retained content through one contract`` () =
+    let store, agent, thread, _, retained = createFixture ()
+    use store = store
 
-    AgentStore.appendEvent
-        store
-        { id = EventId.toText eventId
-          position = 1L
-          threadId = ThreadId.toText thread
-          kind = EventKind.Input
-          source = Codec.encode source
-          payloadDigest = PayloadDigest.compute (Codec.encode event)
-          payload = Codec.encode event
-          detailAvailable = true
-          state = EventState.Settled
-          historyPosition = None
-          createdAt = 10L }
-    |> requireOk "append event"
-
-    AgentContentStore.publish contentLimits.maxReferencedBytes 11L store "application/octet-stream" [| 0uy; 255uy |]
-    |> requireOk "content object"
-    |> ignore
-
-    let limits: AgentRecallLimits =
-        { maximumPageSize = 4
-          maximumScannedItems = 64 }
-
-    let filter: AgentRecallFilter =
-        { scope = None
-          text = None
-          source = None
-          kind = None
-          identity = None
-          fromInclusive = None
-          untilInclusive = None }
-
-    let search continuation =
+    let page =
         AgentRecall.search
             contentLimits
             viewLimits
-            limits
+            recallLimits
             agent
             thread
-            { filter = filter
-              continuation = continuation
-              pageSize = 1 }
+            { filter = emptyFilter
+              continuation = None
+              pageSize = 16 }
             store
         |> requireOk "recall"
-
-    let historyPage = search None
-    Expect.sequenceEqual (historyPage.items |> List.map _.scope) [ AgentRecallScope.History ] "history is first"
-    let memoryPage = search historyPage.continuation
-    Expect.sequenceEqual (memoryPage.items |> List.map _.scope) [ AgentRecallScope.Memory ] "memory is second"
-    let contentPage = search memoryPage.continuation
-    Expect.sequenceEqual (contentPage.items |> List.map _.scope) [ AgentRecallScope.Content ] "content is third"
-    Expect.isNone contentPage.continuation "the final page closes the snapshot"
-
-    let changed = { filter with text = Some "different" }
-
-    match
-        AgentRecall.search
-            contentLimits
-            viewLimits
-            limits
-            agent
-            thread
-            { filter = changed
-              continuation = historyPage.continuation
-              pageSize = 1 }
-            store
-    with
-    | Error AgentRecallFailure.InvalidContinuation -> ()
-    | result -> failtestf "changed filters reused a continuation: %A" result
-
-let ``recall snapshot excludes history published after its first page`` () =
-    let agent = AgentId.derive [ "recall-snapshot-agent" ] |> requireOk "agent"
-    let thread = ThreadId.derive [ "recall-snapshot-thread" ] |> requireOk "thread"
-
-    let context =
-        ThreadContext.tryCreate
-            thread
-            0L
-            (ExactText.tryCreate 4096L "/workspace"
-             |> requireOk "working directory"
-             |> NonBlankText.tryCreate
-             |> requireOk "working directory")
-        |> requireOk "thread"
-
-    let views =
-        CurrentViews.tryCreate viewLimits (Profile.create (content "profile")) [] []
-        |> requireOk "views"
-
-    let state = AgentState.create agent thread views
-
-    use store = createStore state context
-
-    let source = EventSource.tryCreate "test" "input" None |> requireOk "source"
-
-    let firstPosition =
-        AgentStore.reservePositions 4L store |> requireOk "reserve positions"
-
-    let append state label offset =
-        let id = EventId.derive [ "recall-snapshot"; label ] |> requireOk (label + " id")
-
-        let event =
-            AgentEvent.tryAdmit contentLimits id thread source EventKind.Input (content label |> StateContent.content)
-            |> requireOk (label + " event")
-
-        AgentStore.appendEvent
-            store
-            { id = EventId.toText id
-              position = firstPosition + offset
-              historyPosition = None
-              threadId = ThreadId.toText thread
-              kind = EventKind.Input
-              source = Codec.encode source
-              payloadDigest = PayloadDigest.compute (Codec.encode event)
-              payload = Codec.encode event
-              detailAvailable = true
-              state = state
-              createdAt = 10L + offset }
-        |> requireOk (label + " append")
-
-        id
-
-    let first = append EventState.Settled "first" 0L
-    let hidden = append EventState.Ready "hidden" 1L
-    let fourth = append EventState.Settled "fourth" 3L
-
-    let filter: AgentRecallFilter =
-        { scope = Some AgentRecallScope.History
-          text = None
-          source = None
-          kind = None
-          identity = None
-          fromInclusive = None
-          untilInclusive = None }
-
-    let search continuation =
-        AgentRecall.search
-            contentLimits
-            viewLimits
-            { maximumPageSize = 4
-              maximumScannedItems = 64 }
-            agent
-            thread
-            { filter = filter
-              continuation = continuation
-              pageSize = 1 }
-            store
-        |> requireOk "recall"
-
-    let firstPage = search None
 
     Expect.sequenceEqual
-        (firstPage.items |> List.map _.identity)
-        [ first |> HistoryId.ofEvent |> HistoryId.toText ]
-        "the first committed fact starts the snapshot"
+        (page.items |> List.map _.scope)
+        [ AgentRecallScope.History; AgentRecallScope.Memory; AgentRecallScope.Content ]
+        "the three projections share one deterministic search order"
 
-    append EventState.Settled "inserted" 2L |> ignore
-    let historyPosition = AgentStore.nextPosition store |> requireOk "history position"
+    let contentItem = page.items |> List.last
 
-    AgentStore.writeTransaction store (fun connection transaction ->
-        use command = connection.CreateCommand()
-        command.Transaction <- transaction
+    Expect.equal
+        contentItem.exactness
+        AgentRecallExactness.Reference
+        "large retained bytes are returned by exact reference"
 
-        command.CommandText <-
-            "UPDATE events SET state = 'settled', history_position = @history_position WHERE id = @id;"
+    Expect.equal contentItem.contentReference (Some retained) "content metadata preserves its digest identity"
 
-        command.Parameters.AddWithValue("@history_position", historyPosition) |> ignore
-        command.Parameters.AddWithValue("@id", EventId.toText hidden) |> ignore
-        command.ExecuteNonQuery() |> ignore
-        Ok())
-    |> requireOk "settle hidden event"
-
-    let secondPage = search firstPage.continuation
-
-    Expect.sequenceEqual
-        (secondPage.items |> List.map _.identity)
-        [ fourth |> HistoryId.ofEvent |> HistoryId.toText ]
-        "later insertion and settlement cannot enter an existing page sequence"
-
-let ``recall snapshot excludes content inserted after row reuse`` () =
-    let agent = AgentId.derive [ "recall-content-agent" ] |> requireOk "agent"
-    let thread = ThreadId.derive [ "recall-content-thread" ] |> requireOk "thread"
-
-    let context =
-        ThreadContext.tryCreate
-            thread
-            0L
-            (ExactText.tryCreate 4096L "/workspace"
-             |> requireOk "working directory"
-             |> NonBlankText.tryCreate
-             |> requireOk "working directory")
-        |> requireOk "thread"
-
-    let views =
-        CurrentViews.tryCreate viewLimits (Profile.create (content "profile")) [] []
-        |> requireOk "views"
-
-    let state = AgentState.create agent thread views
-
-    use store = createStore state context
-
-    AgentContentStore.publish contentLimits.maxReferencedBytes 1L store "application/octet-stream" [| 1uy |]
-    |> requireOk "first content"
-    |> ignore
-
-    let removed =
-        AgentContentStore.publish contentLimits.maxReferencedBytes 2L store "application/octet-stream" [| 2uy |]
-        |> requireOk "second content"
-
-    let filter: AgentRecallFilter =
-        { scope = Some AgentRecallScope.Content
-          text = None
-          source = None
-          kind = None
-          identity = None
-          fromInclusive = None
-          untilInclusive = None }
-
-    let search continuation =
+    let filtered =
         AgentRecall.search
             contentLimits
             viewLimits
-            { maximumPageSize = 4
-              maximumScannedItems = 64 }
+            recallLimits
             agent
             thread
-            { filter = filter
-              continuation = continuation
-              pageSize = 1 }
+            { filter =
+                { emptyFilter with
+                    scope = Some AgentRecallScope.Memory
+                    text = Some "BETA" }
+              continuation = None
+              pageSize = 4 }
             store
-        |> requireOk "recall"
+        |> requireOk "filtered recall"
 
-    let firstPage = search None
+    Expect.equal filtered.items.Length 1 "text matching is case-insensitive and scope-aware"
+    Expect.equal filtered.items.Head.kind "note" "memory meaning is preserved"
 
-    AgentStore.writeTransaction store (fun connection transaction ->
-        use command = connection.CreateCommand()
-        command.Transaction <- transaction
-        command.CommandText <- "DELETE FROM content_objects WHERE digest = @digest;"
+let ``recall continuation binds the filter and original causal ceiling`` () =
+    let store, agent, thread, source, _ = createFixture ()
+    use store = store
 
-        command.Parameters.AddWithValue("@digest", removed |> ExactContentRef.digest |> ContentDigest.toText)
-        |> ignore
+    let request =
+        { filter = emptyFilter
+          continuation = None
+          pageSize = 1 }
 
-        command.ExecuteNonQuery() |> ignore
-        Ok())
-    |> requireOk "remove second content"
+    let first =
+        AgentRecall.search contentLimits viewLimits recallLimits agent thread request store
+        |> requireOk "first page"
 
-    AgentContentStore.publish contentLimits.maxReferencedBytes 3L store "application/octet-stream" [| 3uy |]
-    |> requireOk "later content"
+    let continuation =
+        first.continuation
+        |> Option.defaultWith (fun () -> failtest "continuation is missing")
+
+    let later = EventId.derive [ "later-recall-event" ] |> requireOk "later event"
+
+    AgentInbox.admit contentLimits workLimits store later thread source EventKind.Input [] 20L
+    |> requireOk "later event"
     |> ignore
 
-    Expect.isEmpty
-        (search firstPage.continuation).items
-        "a reused SQLite row slot cannot add content to an existing snapshot"
+    let rec collect token items =
+        let page =
+            AgentRecall.search
+                contentLimits
+                viewLimits
+                recallLimits
+                agent
+                thread
+                { request with
+                    continuation = Some token }
+                store
+            |> requireOk "next page"
+
+        let accumulated = items @ page.items
+
+        match page.continuation with
+        | Some next -> collect next accumulated
+        | None -> accumulated
+
+    let remaining = collect continuation []
+
+    Expect.isFalse
+        (remaining
+         |> List.exists (fun item -> item.identity.Contains(EventId.toText later, StringComparison.Ordinal)))
+        "new facts enter a later search instead of changing this page sequence"
+
+    Expect.equal
+        (AgentRecall.search
+            contentLimits
+            viewLimits
+            recallLimits
+            agent
+            thread
+            { filter = { emptyFilter with kind = Some "input" }
+              continuation = Some continuation
+              pageSize = 1 }
+            store)
+        (Error AgentRecallFailure.InvalidContinuation)
+        "a continuation cannot be replayed under another filter"
 
 let tests =
     testList
@@ -343,11 +215,8 @@ let tests =
         [ testList
               "unit"
               [ testCase
-                    "recall pages history memory and retained content in canonical order"
-                    ``recall pages history memory and retained content in canonical order``
+                    "recall searches history memory and retained content through one contract"
+                    ``recall searches history memory and retained content through one contract``
                 testCase
-                    "recall snapshot excludes history published after its first page"
-                    ``recall snapshot excludes history published after its first page``
-                testCase
-                    "recall snapshot excludes content inserted after row reuse"
-                    ``recall snapshot excludes content inserted after row reuse`` ] ]
+                    "recall continuation binds the filter and original causal ceiling"
+                    ``recall continuation binds the filter and original causal ceiling`` ] ]

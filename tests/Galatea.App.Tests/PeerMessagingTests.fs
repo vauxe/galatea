@@ -16,9 +16,9 @@ let private requireOk label =
 
 let private resultJson =
     function
-    | EffectResult.Returned(Some content) ->
-        match StateContent.content content with
-        | [ AgentContent.Text text ] ->
+    | CallOutcome.Returned(Some content) ->
+        match AgentContent.content content with
+        | [ ContentPart.Text text ] ->
             use document = JsonDocument.Parse(ExactText.value text)
             document.RootElement.Clone()
         | value -> failtestf "unexpected message result: %A" value
@@ -49,13 +49,12 @@ let ``peer delivery is atomic and deduplicated while the receiver is open`` () =
         |> requireOk "working directory"
 
     let content value =
-        StateContent.tryCreate resolved.content [ AgentContent.Text(exact resolved.content.maxInlineUtf8Bytes value) ]
+        AgentContent.tryCreate resolved.content [ ContentPart.Text(exact resolved.content.maxInlineUtf8Bytes value) ]
         |> requireOk "content"
 
     try
         use sender =
             AgentSession.create
-                HostConfig.defaults.maximumThreads
                 (Path.Combine(senderDirectory, "store"))
                 (exact resolved.content.maxInlineUtf8Bytes "sender")
                 (working senderDirectory)
@@ -65,7 +64,6 @@ let ``peer delivery is atomic and deduplicated while the receiver is open`` () =
 
         use receiver =
             AgentSession.create
-                HostConfig.defaults.maximumThreads
                 (Path.Combine(receiverDirectory, "store"))
                 (exact resolved.content.maxInlineUtf8Bytes "receiver")
                 (working receiverDirectory)
@@ -74,8 +72,7 @@ let ``peer delivery is atomic and deduplicated while the receiver is open`` () =
             |> requireOk "receiver"
 
         let senderState =
-            AgentSession.read HostConfig.defaults.maximumThreads resolved.currentViews sender
-            |> requireOk "sender state"
+            AgentSession.read resolved.currentViews sender |> requireOk "sender state"
 
         let registration =
             PeerMessaging.create
@@ -95,8 +92,8 @@ let ``peer delivery is atomic and deduplicated while the receiver is open`` () =
             |> List.exactlyOne
             |> ToolPublication.contract
 
-        let effect message =
-            Effect.CallTool(
+        let call message =
+            CapabilityCall.Tool(
                 ToolRequest.create
                     contract
                     (content ("{\"peer\":\"reviewer\",\"message\":" + JsonSerializer.Serialize message + "}"))
@@ -108,17 +105,32 @@ let ``peer delivery is atomic and deduplicated while the receiver is open`` () =
             |> OperationId.toText
 
         let first =
-            registration.handler.execute operation (effect "review this") CancellationToken.None
+            registration.handler.execute
+                (Galatea.TestSupport.attemptContext operation)
+                (call "review this")
+                CancellationToken.None
             |> _.GetAwaiter().GetResult()
             |> resultJson
 
+        File.WriteAllText(
+            Path.Combine(receiverDirectory, "config.json"),
+            "{\n  \"limits\": { \"max_pending_events\": 1 },\n  \"model\": { \"kind\": \"stub\" }\n}"
+        )
+
         let second =
-            registration.handler.execute operation (effect "review this") CancellationToken.None
+            registration.handler.execute
+                (Galatea.TestSupport.attemptContext operation)
+                (call "review this")
+                CancellationToken.None
             |> _.GetAwaiter().GetResult()
             |> resultJson
 
         Expect.equal (first.GetProperty("status").GetString()) "delivered" "the first call creates one event"
-        Expect.equal (second.GetProperty("status").GetString()) "existing" "the retry reopens that event"
+
+        Expect.equal
+            (second.GetProperty("status").GetString())
+            "existing"
+            "irrelevant configuration representation does not change peer authority"
 
         Expect.equal
             (second.GetProperty("event").GetString())
@@ -127,13 +139,19 @@ let ``peer delivery is atomic and deduplicated while the receiver is open`` () =
 
         let receiverStatus = AgentInspection.read 8 receiver |> requireOk "receiver status"
 
-        Expect.equal receiverStatus.eventCounts[EventState.Ready] 1L "delivery works while the receiver owns its store"
+        Expect.equal
+            receiverStatus.eventCounts[EventProgress.Pending]
+            1L
+            "delivery works while the receiver owns its store"
 
         match
-            registration.handler.execute operation (effect "different content") CancellationToken.None
+            registration.handler.execute
+                (Galatea.TestSupport.attemptContext operation)
+                (call "different content")
+                CancellationToken.None
             |> _.GetAwaiter().GetResult()
         with
-        | EffectResult.Refused _ -> ()
+        | CallOutcome.Refused _ -> ()
         | result -> failtestf "identity reuse with changed content was not refused: %A" result
 
         let anotherOperation =
@@ -142,14 +160,17 @@ let ``peer delivery is atomic and deduplicated while the receiver is open`` () =
             |> OperationId.toText
 
         match
-            registration.handler.execute anotherOperation (effect "another message") CancellationToken.None
+            registration.handler.execute
+                (Galatea.TestSupport.attemptContext anotherOperation)
+                (call "another message")
+                CancellationToken.None
             |> _.GetAwaiter().GetResult()
         with
-        | EffectResult.Refused _ -> ()
+        | CallOutcome.Refused _ -> ()
         | result -> failtestf "receiver event capacity was not enforced: %A" result
 
         let unchanged = AgentInspection.read 8 receiver |> requireOk "unchanged receiver"
-        Expect.equal unchanged.eventCounts[EventState.Ready] 1L "refused deliveries do not change the receiver"
+        Expect.equal unchanged.eventCounts[EventProgress.Pending] 1L "refused deliveries do not change the receiver"
     finally
         if Directory.Exists root then
             Directory.Delete(root, true)

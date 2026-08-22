@@ -15,8 +15,8 @@ let private contentLimits: ContentLimits =
       maxPreviewUtf8Bytes = 64L }
 
 let private content value =
-    [ ExactText.tryCreate 128L value |> requireOk |> AgentContent.Text ]
-    |> StateContent.tryCreate contentLimits
+    [ ExactText.tryCreate 128L value |> requireOk |> ContentPart.Text ]
+    |> AgentContent.tryCreate contentLimits
     |> requireOk
 
 let private nonBlank value =
@@ -81,6 +81,15 @@ let ``current views retain typed values and enforce collection bounds`` () =
     Expect.isError
         (CurrentViews.tryCreate { limits with maxGoals = 0 } profile [ goal ] [ memory ])
         "goal count is bounded"
+
+    for terminal in
+        [ GoalStatus.Completed(nonBlank "done", evidence)
+          GoalStatus.Retired(nonBlank "obsolete") ] do
+        let historical = Goal.create goalId (content "historical goal") terminal
+
+        Expect.isError
+            (CurrentViews.tryCreate limits profile [ historical ] [ memory ])
+            "terminal goals belong to causal history"
 
     Expect.isError
         (CurrentViews.validate { limits with maxGoals = 0 } views)

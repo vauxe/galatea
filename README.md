@@ -1,12 +1,11 @@
 # Galatea
 
-Galatea is a persistent agent runtime. It keeps current state and a causal
-record of events, operations, attempts, and observations in one agent store.
-The store owner schedules typed decisions and their external effects. Model and
-tool waits may overlap; SQLite transactions order their durable commits.
+Galatea is a persistent agent runtime for long, tool-assisted work. It keeps
+semantic state and causal history across model calls and host restarts. Model
+and capability waits may overlap; short SQLite transactions order every
+durable change.
 
-The target design contract is [ARCHITECTURE.md](ARCHITECTURE.md). This README
-reports the current checkout.
+[ARCHITECTURE.md](ARCHITECTURE.md) defines the design and invariants.
 
 ## Quick Start
 
@@ -30,6 +29,12 @@ Reopen the default thread:
 dotnet run --project src/Galatea.App --no-build -- open --agent ./agent
 ```
 
+Run the scheduler until it receives a shutdown signal:
+
+```sh
+dotnet run --project src/Galatea.App --no-build -- serve --agent ./agent
+```
+
 Select or create a thread explicitly:
 
 ```sh
@@ -38,29 +43,31 @@ dotnet run --project src/Galatea.App --no-build -- open --agent ./agent --new-th
 ```
 
 `--agent` selects one directory. `create` reads `config.json` and `seed.md` and
-creates `store/`. `open` reads the configuration and existing store. `--cwd`
-sets the selected thread's working directory.
+creates `store/`. `open` and `serve` read the configuration and existing store.
+`--cwd` sets the selected thread's working directory.
 
-Each nonblank stdin line becomes an input event. A console reply is one stdout
+Each nonblank stdin line becomes an input Event. A console reply is one stdout
 JSONL object:
 
 ```json
 {"sequence":12,"text":"reply text"}
 ```
 
-Diagnostics and the selected thread identity go to stderr. EOF performs one
-final drain and retention pass. Ready work remains durable for the next `open`.
+Startup reports and the selected thread identity go to stderr. In `open`, EOF
+performs a final drain and retention pass. In `serve`, EOF disconnects console
+input while scheduling and recovery continue until cancellation.
 
 ## Configuration
 
-`config.json` is strict UTF-8 JSON with four top-level sections:
+`config.json` is strict UTF-8 JSON. Its top-level fields are:
 
-- `model` selects the provider;
-- `tools` enables skills, local files, durable shell, scratch subagents, and
+- `model`: the model provider;
+- `sandbox`: one verified Docker Sandbox binding;
+- `plugins`: selected Agent Plugins packages;
+- `tools`: Skills, local files, Docker Sandbox shell, scratch subagents, and
   MCP mounts;
-- `peers` binds persistent-agent aliases to agent directories;
-- `limits` overrides bounded defaults for content, attempts, unfinished work,
-  context, state, and retention.
+- `peers`: persistent-agent aliases;
+- `limits`: value, context, storage, and concurrency bounds.
 
 Supported model kinds are `stub`, `openai-chat`, `openai-responses`,
 `anthropic`, `openai-chatgpt`, and `openai-chatgpt-lite`.
@@ -69,56 +76,65 @@ API-key providers read the environment variable named by `key_env`. ChatGPT
 providers read a Codex authentication file. Configuration stores credential
 locations rather than credential values.
 
-See [Layout and Configuration](docs/layout-and-config.md) for the complete
-schema and examples.
+See [Layout and Configuration](docs/layout-and-config.md) for the exact schema
+and examples.
 
 ## Implemented Design
 
-- Pure Core types and validation for decisions, state transitions, reminders,
-  tool contracts, and bounded contexts.
-- A fair Runtime scheduler with serialized commits, atomic decisions, logical
-  work capacity, hard attempt deadlines, and restart reconciliation.
-- One generated and validated seven-table SQLite schema.
-- Digest-addressed content, bounded retention, readable generated state views,
-  and validated store backup and restore APIs.
-- Profile, goal, memory, reminder, continuation, reply, status, recall, and
-  external-tool effects.
-- Agent skills and bounded local `open`, `search`, and preconditioned `apply_patch`
-  tools.
-- Durable Linux pipe sessions with `run`, `interact`, `terminate`, and recovery.
-- Scratch subagents represented as ordinary child threads and operations.
-- Idempotent messaging between configured persistent agent stores.
-- MCP discovery and execution over stdio and Streamable HTTP.
+- Pure Core types for bounded content, decisions, state changes, capability
+  calls, reminders, context selection, and transition validation.
+- One Runtime lifecycle for model and capability Operations, with terminal
+  Attempts, per-attempt deadlines, concurrent external waits, conditional late
+  completion, recovery, exclusion keys, and `ready_at` scheduling.
+- Six generated and validated SQLite tables: `state`, `threads`, `events`,
+  `operations`, `attempts`, and `content_objects`.
+- Atomic Decision application: state changes, capability Operations, and an
+  optional continuation commit together.
+- Digest-addressed content, explicit content resolution, optional history byte
+  retention, generated state views, and validated backup and restore.
+- Profile, goal, memory, reminder, continuation, reply, status, and recall
+  behavior on the common contracts.
+- Agent Skills from the agent directory and selected Agent Plugins 1.0
+  packages. Package and skill activation problems are reported at startup.
+- Bounded local `open`, `search`, and preconditioned `apply_patch` tools.
+- Durable Linux pipe sessions whose model-selected commands run through one
+  verified Docker Sandbox.
+- Scratch subagents as child threads and ordinary Operations, plus idempotent
+  messages between configured persistent agent stores.
+- MCP discovery and calls over stdio and Streamable HTTP.
 - OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and standard
   and Lite ChatGPT/Codex transports.
-- Deterministic stub, fake-provider, recovery, integration, and end-to-end
-  tests.
+- Deterministic, fake-provider, recovery, integration, and end-to-end tests.
 
-Ordinary tests use local and fake providers. Real-provider checks require
-separate authorization and credentials.
+Ordinary tests use local and fake providers. Live-provider checks use separate
+authorization and credentials.
 
-## Design Alignment
+## Extension Boundaries
 
-The current checkout materializes attempt results and reminder notifications in
-`observations`, giving seven application tables. It schedules ready work with
-durable frozen sweeps, uses separate model and effect result unions, and runs
-bounded retention passes after recovery and clean close.
+The App layer composes four directions without adding feature-specific Runtime
+state:
 
-The target contract records each terminal result on its attempt, keeps events
-immutable and derives their progress from model operations, represents
-asynchronous notifications as events, schedules retries by `ready_at`, uses one
-call-outcome algebra, derives completion capacity from unfinished operations,
-and makes semantic compaction explicit. Those changes are design
-work until their Runtime, target-schema, and conformance tests are implemented.
-Subsystem notes continue to describe the current behavior.
+| direction | contract | examples |
+|---|---|---|
+| environment to agent | sourced, deduplicated Event admission | console input, ASR, webhooks, external schedules |
+| agent to environment | `CapabilityAdapter` | tools, replies, TTS, notifications, devices, peers |
+| client to and from agent | admission plus bounded projections and host actions | CLI, TUI, web, desktop, voice |
+| agent to model | `ModelAdapter` | hosted APIs and local model services |
+
+`AgentActivation` validates one agent directory, resolves limits, validates
+selected packages, and verifies the Docker Sandbox before the store opens.
+Runtime then recovers interrupted model work, App freezes one capability
+registry, and Runtime recovers capability work by stored fingerprint. New
+adapters reuse Events, Operations, Attempts, and content objects; a new Core
+semantic transition is the reason to change Core or Runtime.
 
 ## Repository Map
 
 | path | responsibility |
 |---|---|
 | `src/Galatea.Core` | pure semantic types, decisions, transitions, pending-work rules, and context selection |
-| `src/Galatea.Runtime` | loop, serialized commits, store, history, content, scheduling, recovery, retention, views, and backup |
-| `src/Galatea.App` | CLI, configuration, providers, built-in tools, output, MCP, subagents, peers, and process adapters |
+| `src/Galatea.Runtime` | ordered persistence, scheduling, attempts, recovery, history, retention, views, and backup |
+| `src/Galatea.App` | host activation, CLI, providers, built-in tools, packages, Docker Sandbox, MCP, subagents, and peers |
 | `mcp/` | project-owned external MCP adapters |
 | `seed/` | seed material used when an agent is created |
 | `tests/` | Core, Runtime, and App test executables |
@@ -128,7 +144,7 @@ Subsystem notes continue to describe the current behavior.
 | question | document |
 |---|---|
 | Why is the agent loop structured this way? | [Architecture](ARCHITECTURE.md) |
-| How do directories, configuration, credentials, and limits work? | [Layout and Configuration](docs/layout-and-config.md) |
+| How do directories, configuration, packages, and limits work? | [Layout and Configuration](docs/layout-and-config.md) |
 | How are state, history, memory, recall, and retention handled? | [State, History, and Context](docs/memory.md) |
 | How are provider messages converted to decisions? | [Provider Boundary](docs/providers.md) |
 | How are built-in and MCP tools published and executed? | [Tool Interface](docs/tool-interface.md) |

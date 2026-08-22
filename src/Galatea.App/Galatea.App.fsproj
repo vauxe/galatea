@@ -24,8 +24,11 @@
     <Compile Include="Cli.fs" />
     <Compile Include="AgentDirectory.fs" />
     <Compile Include="Config.fs" />
+    <Compile Include="DockerSandbox.fs" />
+    <Compile Include="AgentPlugins.fs" />
     <Compile Include="Model/DecisionProjection.fs" />
     <Compile Include="LimitWiring.fs" />
+    <Compile Include="AgentActivation.fs" />
     <Compile Include="ToolRegistry.fs" />
     <Compile Include="PeerMessaging.fs" />
     <Compile Include="LocalTools.fs" />
@@ -60,6 +63,7 @@
   <ItemGroup>
     <!-- pure-managed zstd (no native deps): compresses the ChatGPT-subscription request body the backend accepts -->
     <PackageReference Include="ZstdSharp.Port" />
+    <PackageReference Include="YamlDotNet" />
   </ItemGroup>
 
   <ItemGroup>

@@ -11,7 +11,8 @@
     <Compile Include="Reminders.fs" />
     <Compile Include="StateChanges.fs" />
     <Compile Include="CurrentViews.fs" />
-    <Compile Include="Effects.fs" />
+    <Compile Include="Decisions.fs" />
+    <Compile Include="Outcomes.fs" />
     <Compile Include="Transition.fs" />
     <Compile Include="ContextTypes.fs" />
     <Compile Include="Context.fs" />

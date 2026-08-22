@@ -82,11 +82,12 @@ let tests =
                 testCase "history identities retain their causal record kind" (fun () ->
                     let event = EventId.derive [ "history-event" ] |> requireOk
                     let operation = OperationId.derive [ "history-operation" ] |> requireOk
+                    let attempt = AttemptId.derive operation 1L |> requireOk
 
                     for expected in
                         [ HistoryId.ofEvent event
                           HistoryId.ofOperation operation
-                          HistoryId.ofObservation event ] do
+                          HistoryId.ofAttempt attempt ] do
                         Expect.equal
                             (expected |> HistoryId.toText |> HistoryId.tryParse)
                             (Ok expected)

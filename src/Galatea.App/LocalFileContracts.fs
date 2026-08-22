@@ -95,9 +95,6 @@ module LocalFileLimits =
     let maximumPatchUtf8Bytes limits = limits.maximumPatchUtf8BytesValue
 
 [<RequireQualifiedAccess>]
-type LocalExecutionMode = Unconfined
-
-[<RequireQualifiedAccess>]
 type LocalAuthorityFailure =
     | InvalidRoot
     | RootIsLink
@@ -145,7 +142,6 @@ module LocalAuthority =
 
     let root authority = authority.rootValue
     let excluded authority = authority.excludedValues
-    let mode _ = LocalExecutionMode.Unconfined
 
 [<RequireQualifiedAccess>]
 type LocalFileFailure =
@@ -165,11 +161,18 @@ type LocalFileError =
     { path: string option
       reason: LocalFileFailure }
 
+type LocalOpenRequest =
+    { path: string
+      offset: int64
+      maximumBytes: int option }
+
 type LocalOpen =
     private
         { pathValue: string
           digestValue: ContentDigest
           mediaTypeValue: string
+          fileByteLengthValue: int64
+          rangeStartValue: int64
           bytesValue: byte[]
           textValue: string option }
 
@@ -178,6 +181,15 @@ module LocalOpen =
     let digest value = value.digestValue
     let mediaType value = value.mediaTypeValue
     let byteLength value = value.bytesValue.LongLength
+    let fileByteLength value = value.fileByteLengthValue
+    let rangeStart value = value.rangeStartValue
+
+    let rangeEnd value =
+        value.rangeStartValue + value.bytesValue.LongLength
+
+    let complete value =
+        rangeEnd value = value.fileByteLengthValue
+
     let bytes value = Array.copy value.bytesValue
     let text value = value.textValue
 
@@ -267,7 +279,7 @@ module LocalPatchReport =
 type LocalPatchOutcome =
     | Applied of LocalPatchReport
     | Refused of LocalFileError
-    | Uncertain of LocalPatchReport
+    | Indeterminate of LocalPatchReport
 
 [<RequireQualifiedAccess>]
 type LocalPatchObservedState =

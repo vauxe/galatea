@@ -1,34 +1,25 @@
 namespace Galatea.Runtime
 
 open System
+open System.Diagnostics
 open System.Globalization
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
 
-[<RequireQualifiedAccess>]
-type AgentModelResult =
-    | Decided of decision: Decision * evidence: byte[]
-    | Refused of evidence: byte[]
-    | Failed of evidence: byte[]
-    | Unknown of evidence: byte[]
-
-type AgentModel =
+type ModelAdapter =
     { adapter: string
-      decide: string -> ModelContext -> CancellationToken -> Task<AgentModelResult> }
+      decide: AttemptContext -> ModelContext -> CancellationToken -> Task<CallOutcome<Galatea.Core.ModelResponse>> }
 
-[<RequireQualifiedAccess>]
-type EffectResult =
-    | Returned of StateContent option
-    | Refused of StateContent
-    | Failed of StateContent
-    | Unknown of StateContent
-
-type EffectHandler =
+type CapabilityAdapter =
     { adapter: string
-      policy: AttemptPolicy
-      recover: (string -> Effect -> CancellationToken -> Task<EffectResult option>) option
-      execute: string -> Effect -> CancellationToken -> Task<EffectResult> }
+      fingerprint: CapabilityFingerprint
+      replayPolicy: ReplayPolicy
+      createsResultEvent: bool
+      exclusionKey: OperationId -> CapabilityCall -> Result<ExclusionKey option, Problem>
+      reconcile:
+          (AttemptContext -> CapabilityCall -> CancellationToken -> Task<CallOutcome<AgentContent option>>) option
+      execute: AttemptContext -> CapabilityCall -> CancellationToken -> Task<CallOutcome<AgentContent option>> }
 
 type AgentLoopSettings =
     { contentLimits: ContentLimits
@@ -39,14 +30,13 @@ type AgentLoopSettings =
       operationAttemptTimeout: TimeSpan
       clock: unit -> int64
       buildContext: AgentState -> AgentEvent -> Result<AgentContextSnapshot, string>
-      model: AgentModel
-      resolveEffect: Effect -> EffectHandler option }
+      model: ModelAdapter
+      resolveCapability: CapabilityCall -> CapabilityAdapter option }
 
 [<RequireQualifiedAccess>]
 type AgentLoopStep =
     | Idle
     | RetryLater
-    | EventProcessed
     | OperationProcessed
 
 [<RequireQualifiedAccess>]
@@ -54,583 +44,487 @@ type AgentLoopFailure =
     | Store of AgentStoreError
     | StatePayload of string
     | EventPayload of string
-    | EffectPayload of string
+    | CallPayload of string
+    | AttemptPayload of string
     | Context of string
     | Thread of ThreadContextError
     | Identity of IdentityError
     | Transition of TransitionError
-    | MissingHandler of string
+    | MissingAdapter of string
     | InvalidAdapter
 
 module AgentLoop =
 
-    let private store (result: Result<'value, AgentStoreError>) : Result<'value, AgentLoopFailure> =
+    let private store result =
         Result.mapError AgentLoopFailure.Store result
 
-    let private effectSource adapter =
+    let private contentFromText (limits: ContentLimits) message =
+        let create value =
+            match ExactText.tryCreate limits.maxInlineUtf8Bytes value with
+            | Error error -> Error(sprintf "%A" error)
+            | Ok text ->
+                AgentContent.tryCreate limits [ ContentPart.Text text ]
+                |> Result.mapError (sprintf "%A")
+
+        match create message with
+        | Ok content -> content
+        | Error _ ->
+            create "operation could not be completed"
+            |> Result.defaultWith (fun error -> invalidOp (sprintf "diagnostic content is invalid: %A" error))
+
+    let private problem limits message =
+        contentFromText limits message |> Problem.create
+
+    let private exceptionProblem limits (failure: exn) =
+        let message =
+            if String.IsNullOrWhiteSpace failure.Message then
+                failure.GetType().Name
+            else
+                failure.Message
+
+        problem limits message
+
+    let private adapterSource adapter channel =
         if String.IsNullOrWhiteSpace adapter then
             Error AgentLoopFailure.InvalidAdapter
         else
-            EventSource.tryCreate adapter "operation" None
+            EventSource.tryCreate adapter channel None
             |> Result.mapError (fun _ -> AgentLoopFailure.InvalidAdapter)
 
-    let private isExternal =
-        function
-        | Effect.Reply _
-        | Effect.CallTool _ -> true
-        | _ -> false
+    let private deadline startedAt (timeout: TimeSpan) =
+        let milliseconds = int64 timeout.TotalMilliseconds
 
-    let private reservesActiveOperation effect =
-        isExternal effect
-        || (match effect with
-            | Effect.ScheduleReminder _ -> true
-            | _ -> false)
+        if milliseconds < 1L || startedAt > Int64.MaxValue - milliseconds then
+            Error(AgentLoopFailure.Context "attempt deadline is invalid")
+        else
+            Ok(startedAt + milliseconds)
 
-    let private workLimitMessage =
-        function
-        | AgentWorkLimit.PendingEvents -> "pending event capacity is exhausted"
-        | AgentWorkLimit.ActiveOperations -> "active operation capacity is exhausted"
-        | AgentWorkLimit.Reminders -> "reminder capacity is exhausted"
+    let private after delta value =
+        if delta < 0L || value > Int64.MaxValue - delta then
+            Int64.MaxValue
+        else
+            value + delta
 
-    let private dueAt acceptedAt =
-        function
-        | Effect.ScheduleReminder(request, _) ->
-            ReminderSchedule.resolve (Instant acceptedAt) request
-            |> Result.mapError (fun _ -> AgentLoopFailure.EffectPayload "invalid reminder schedule")
-            |> Result.bind (fun schedule ->
-                ReminderSchedule.tryOccurrence schedule 1L
-                |> Result.mapError (fun _ -> AgentLoopFailure.EffectPayload "invalid reminder occurrence"))
-            |> Result.bind (function
-                | Some(Instant value) -> Ok(Some value)
-                | None -> Error(AgentLoopFailure.EffectPayload "empty reminder schedule"))
-        | _ -> Ok None
-
-    let private operationId eventId (position: int64) =
-        OperationId.derive [ eventId; "model"; position.ToString(CultureInfo.InvariantCulture) ]
-        |> Result.map OperationId.toText
-        |> Result.mapError AgentLoopFailure.Identity
-
-    let private effectRow eventId threadId modelId position createdAt (effect: ValidatedEffect, due) =
-        let value = ValidatedEffect.effect effect
-
-        let positionText =
-            (ValidatedEffect.position effect).ToString(CultureInfo.InvariantCulture)
-
-        let id =
-            OperationId.derive [ eventId; positionText ]
-            |> Result.map OperationId.toText
-            |> Result.mapError AgentLoopFailure.Identity
-
-        let subject =
-            match value with
-            | Effect.ScheduleReminder _ ->
-                ReminderId.derive [ eventId; positionText ]
-                |> Result.map (ReminderId.toText >> Some)
-                |> Result.mapError AgentLoopFailure.Identity
-            | _ -> Ok None
-
-        match id, subject with
-        | Ok id, Ok subjectId ->
+    let private attemptContext (row: AttemptRow) =
+        match OperationId.tryParse row.operationId, AttemptId.tryParse row.id with
+        | Ok operationId, Ok attemptId ->
             Ok
-                { id = id
-                  position = position
-                  threadId = ThreadId.toText threadId
-                  eventId = eventId
-                  subjectId = subjectId
-                  parentId = Some modelId
-                  parentPosition = Some(int64 (ValidatedEffect.position effect))
-                  kind = OperationKind.ofEffect value
-                  payload = Codec.encode value
-                  detailAvailable = true
-                  state =
-                    match due with
-                    | Some _ -> OperationState.Waiting
-                    | None when isExternal value -> OperationState.Ready
-                    | None -> OperationState.Settled
-                  dueAt = due
-                  createdAt = createdAt
-                  updatedAt = createdAt }
-        | Error failure, _
-        | _, Error failure -> Error failure
+                { operationId = operationId
+                  attemptId = attemptId
+                  kind = row.kind
+                  deadline = Instant row.deadline }
+        | Error error, _
+        | _, Error error -> Error(AgentLoopFailure.Identity error)
 
-    let private effectRows eventId threadId modelId firstPosition createdAt effects =
-        let rec build position rows =
-            function
-            | [] -> Ok(List.rev rows)
-            | effect :: tail ->
-                effectRow eventId threadId modelId position createdAt effect
-                |> Result.bind (fun row -> build (position + 1L) (row :: rows) tail)
+    let private observeLate attemptId (work: Task<'value>) =
+        work.ContinueWith(
+            (fun (completed: Task<'value>) ->
+                if completed.IsFaulted then
+                    ignore completed.Exception
 
-        build firstPosition [] effects
-
-    let private resolveEffects acceptedAt transition =
-        let rec resolve values =
-            function
-            | [] -> Ok(List.rev values)
-            | effect :: tail ->
-                effect
-                |> ValidatedEffect.effect
-                |> dueAt acceptedAt
-                |> Result.bind (fun due -> resolve ((effect, due) :: values) tail)
-
-        transition |> ValidatedTransition.effects |> resolve []
-
-    let private cancellationTargets transition =
-        transition
-        |> ValidatedTransition.effects
-        |> List.choose (
-            ValidatedEffect.effect
-            >> function
-                | Effect.CancelReminder id -> Some(ReminderId.toText id)
-                | _ -> None
+                Trace.TraceInformation(sprintf "late adapter completion ignored for attempt %s" attemptId)),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
         )
+        |> ignore
 
-    let private effectContent =
-        function
-        | Effect.ReplaceProfile content
-        | Effect.CreateGoal content
-        | Effect.ReviseGoal(_, content)
-        | Effect.Reply content
-        | Effect.ScheduleReminder(_, content)
-        | Effect.Continue content -> Some content
-        | Effect.CreateMemory(body, _)
-        | Effect.ReviseMemory(_, body) -> Some(MemoryBody.content body)
-        | Effect.CallTool request -> Some(ToolRequest.input request)
-        | Effect.ChangeGoalStatus _
-        | Effect.SetMemoryPin _
-        | Effect.RetireMemory _
-        | Effect.CancelReminder _ -> None
-
-    let private transitionContentReferences transition =
-        [ yield! transition |> ValidatedTransition.nextViews |> CurrentViews.contentReferences
-
-          for effect in ValidatedTransition.effects transition do
-              match effect |> ValidatedEffect.effect |> effectContent with
-              | Some content -> yield! StateContent.references content
-              | None -> () ]
-        |> List.distinct
-
-    let private validCancellations storeHandle targets =
-        let rec validate seen =
-            function
-            | [] -> Ok true
-            | id :: _ when Set.contains id seen -> Ok false
-            | id :: tail ->
-                AgentStore.hasWaitingReminder storeHandle id
-                |> store
-                |> Result.bind (function
-                    | false -> Ok false
-                    | true -> validate (Set.add id seen) tail)
-
-        validate Set.empty targets
-
-    let private continuationEvent settings createdAt transition (rows: OperationRow list) eventPosition =
-        let effects = ValidatedTransition.effects transition
-
-        match
-            List.zip effects rows
-            |> List.tryPick (fun (effect, row) ->
-                match ValidatedEffect.effect effect with
-                | Effect.Continue content -> Some(row, content)
-                | _ -> None)
-        with
-        | None -> Ok None
-        | Some((operation: OperationRow), content) ->
-            let id =
-                EventId.derive [ operation.id; "continuation" ]
-                |> Result.mapError AgentLoopFailure.Identity
-
-            let source = EventSource.tryCreate "agent" "continuation" None
-            let thread = ThreadId.tryParse operation.threadId
-
-            match id, source, thread with
-            | Ok eventId, Ok eventSource, Ok threadId ->
-                AgentEvent.tryAdmit
-                    settings.contentLimits
-                    eventId
-                    threadId
-                    eventSource
-                    EventKind.Continuation
-                    (StateContent.content content)
-                |> Result.mapError (fun failure -> AgentLoopFailure.EventPayload(sprintf "%A" failure))
-                |> Result.bind (fun event ->
-                    match eventPosition with
-                    | None -> Error(AgentLoopFailure.EventPayload "continuation has no durable position")
-                    | Some position ->
-                        Ok(
-                            Some
-                                { id = EventId.toText eventId
-                                  position = position
-                                  historyPosition = None
-                                  threadId = operation.threadId
-                                  kind = EventKind.Continuation
-                                  source = Codec.encode eventSource
-                                  payloadDigest = PayloadDigest.compute (Codec.encode event)
-                                  payload = Codec.encode event
-                                  detailAvailable = true
-                                  state = EventState.Ready
-                                  createdAt = createdAt }
-                        ))
-            | _ -> Error AgentLoopFailure.InvalidAdapter
-
-    let private observation
-        id
-        position
-        operationId
-        attemptNumber
-        outcome
-        payload
-        createsEvent
-        recordedAt
-        : ObservationRow =
-        { id = id
-          position = position
-          operationId = operationId
-          attemptNumber = Some attemptNumber
-          outcome = outcome
-          payload = payload
-          detailAvailable = true
-          createsEvent = createsEvent
-          recordedAt = recordedAt }
-
-    let private observationId operationId (position: int64) =
-        EventId.derive [ operationId; "observation"; position.ToString(CultureInfo.InvariantCulture) ]
-        |> Result.map EventId.toText
-        |> Result.mapError AgentLoopFailure.Identity
-
-    let private finishModel storeHandle eventId modelId attemptNumber now outcome payload =
-        AgentStore.nextPosition storeHandle
-        |> store
-        |> Result.bind (fun position ->
-            observationId modelId position
-            |> Result.bind (fun id ->
-                AgentStore.recordModelObservation
-                    storeHandle
-                    eventId
-                    now
-                    (observation id position modelId attemptNumber outcome payload false now)
-                |> store))
-
-    let private processDecision
-        settings
-        storeHandle
-        state
-        event
-        (request: StoredModelRequest)
-        modelId
-        attemptNumber
-        evidence
-        decision
-        =
-        let context = request.context
-        let capabilities = ModelContext.capabilities context
-
-        let refuse payload =
-            finishModel
-                storeHandle
-                (event |> AgentEvent.id |> EventId.toText)
-                modelId
-                attemptNumber
-                (settings.clock ())
-                ObservationOutcome.Refused
-                payload
-            |> Result.map (fun () -> AgentLoopStep.RetryLater)
-
-        match Transition.validate settings.viewLimits request.views event capabilities decision with
-        | Error failure -> refuse (Codec.encode failure)
-        | Ok transition ->
-            let canceled = cancellationTargets transition
-
-            match validCancellations storeHandle canceled with
-            | Error failure -> Error failure
-            | Ok false -> refuse (Utf8.encode "reminder cancellation target is not active")
-            | Ok true ->
-                let now = settings.clock ()
-
-                let nextViews = ValidatedTransition.nextViews transition
-
-                let nextState =
-                    if nextViews = request.views then
-                        Ok None
-                    elif request.stateRevision.IsNone then
-                        Error(AgentLoopFailure.Context "a thread-local context changed shared agent state")
-                    else
-                        state |> AgentState.withViews nextViews |> Some |> Ok
-
-                let nextThread =
-                    context
-                    |> ModelContext.thread
-                    |> ThreadContext.advance
-                    |> Result.mapError AgentLoopFailure.Thread
-
-                match resolveEffects now transition, nextState, nextThread with
-                | Error failure, _, _ -> refuse (Codec.encode failure)
-                | _, Error failure, _
-                | _, _, Error failure -> Error failure
-                | Ok resolvedEffects, Ok nextState, Ok nextThread ->
-                    let eventId = event |> AgentEvent.id |> EventId.toText
-                    let validatedEffects = resolvedEffects |> List.map fst
-                    let effectCount = int64 validatedEffects.Length
-
-                    let continuationCount =
-                        if
-                            validatedEffects
-                            |> List.exists (
-                                ValidatedEffect.effect
-                                >> function
-                                    | Effect.Continue _ -> true
-                                    | _ -> false
-                            )
-                        then
-                            1L
-                        else
-                            0L
-
-                    let addedActiveOperations =
-                        validatedEffects
-                        |> List.filter (ValidatedEffect.effect >> reservesActiveOperation)
-                        |> List.length
-
-                    let addedReminders =
-                        validatedEffects
-                        |> List.filter (
-                            ValidatedEffect.effect
-                            >> function
-                                | Effect.ScheduleReminder _ -> true
-                                | _ -> false
-                        )
-                        |> List.length
-
-                    match
-                        AgentStore.decisionLimit
-                            settings.workLimits
-                            canceled.Length
-                            addedActiveOperations
-                            addedReminders
-                            storeHandle
-                        |> store
-                    with
-                    | Error failure -> Error failure
-                    | Ok(Some limit) -> refuse (Utf8.encode (workLimitMessage limit))
-                    | Ok None ->
-                        AgentStore.reservePositions (1L + effectCount + continuationCount) storeHandle
-                        |> store
-                        |> Result.bind (fun firstPosition ->
-                            let observationPosition = firstPosition
-                            let firstEffectPosition = firstPosition + 1L
-
-                            effectRows
-                                eventId
-                                (AgentEvent.thread event)
-                                modelId
-                                firstEffectPosition
-                                now
-                                resolvedEffects
-                            |> Result.map (fun effects -> observationPosition, effects))
-                        |> Result.bind (fun (observationPosition, effects) ->
-                            let continuationPosition =
-                                if continuationCount = 0L then
-                                    None
-                                else
-                                    Some(observationPosition + 1L + effectCount)
-
-                            continuationEvent settings now transition effects continuationPosition
-                            |> Result.bind (fun continuation ->
-                                observationId modelId observationPosition
-                                |> Result.bind (fun id ->
-                                    let modelObservation =
-                                        observation
-                                            id
-                                            observationPosition
-                                            modelId
-                                            attemptNumber
-                                            ObservationOutcome.Returned
-                                            evidence
-                                            false
-                                            now
-
-                                    match
-                                        AgentStore.commitDecision
-                                            storeHandle
-                                            settings.workLimits
-                                            (settings.decisionBlocker |> Option.map EventId.toText)
-                                            eventId
-                                            modelId
-                                            request.stateRevision
-                                            (nextState |> Option.map Codec.encode)
-                                            (event |> AgentEvent.thread |> ThreadId.toText)
-                                            request.threadRevision
-                                            (Codec.encode nextThread)
-                                            now
-                                            modelObservation
-                                            effects
-                                            continuation
-                                            canceled
-                                            (transitionContentReferences transition)
-                                            (transition
-                                             |> ValidatedTransition.nextViews
-                                             |> CurrentViews.evidenceReferences)
-                                    with
-                                    | Error failure -> Error(AgentLoopFailure.Store failure)
-                                    | Ok DecisionCommitResult.Committed ->
-                                        nextState
-                                        |> Option.iter (fun value ->
-                                            AgentViews.rebuildState storeHandle value |> ignore)
-
-                                        Ok AgentLoopStep.EventProcessed
-                                    | Ok(DecisionCommitResult.Rejected DecisionCommitRejection.StateChanged) ->
-                                        refuse (Utf8.encode "agent state changed while the model was running")
-                                    | Ok(DecisionCommitResult.Rejected DecisionCommitRejection.ThreadChanged) ->
-                                        refuse (Utf8.encode "thread state changed while the model was running")
-                                    | Ok(DecisionCommitResult.Rejected DecisionCommitRejection.ReminderChanged) ->
-                                        refuse (Utf8.encode "reminder state changed while the model was running")
-                                    | Ok(DecisionCommitResult.Rejected DecisionCommitRejection.DecisionBlocked) ->
-                                        refuse (Utf8.encode "the model decision was stopped before commit")
-                                    | Ok(DecisionCommitResult.Rejected DecisionCommitRejection.InvalidReference) ->
-                                        refuse (Utf8.encode "the model decision contains an unavailable reference")
-                                    | Ok(DecisionCommitResult.Rejected(DecisionCommitRejection.WorkLimit limit)) ->
-                                        let message = workLimitMessage limit
-                                        refuse (Utf8.encode message))))
-
-    let private completeModel
-        settings
-        storeHandle
-        state
-        (eventRow: EventRow)
-        event
-        request
-        modelId
-        attemptNumber
-        outcome
-        =
-        match outcome with
-        | AgentModelResult.Decided(decision, evidence) ->
-            processDecision settings storeHandle state event request modelId attemptNumber evidence decision
-        | AgentModelResult.Refused evidence ->
-            let now = settings.clock ()
-
-            finishModel storeHandle eventRow.id modelId attemptNumber now ObservationOutcome.Refused evidence
-            |> Result.map (fun () -> AgentLoopStep.RetryLater)
-        | AgentModelResult.Failed evidence ->
-            let now = settings.clock ()
-
-            finishModel storeHandle eventRow.id modelId attemptNumber now ObservationOutcome.Failed evidence
-            |> Result.map (fun () -> AgentLoopStep.RetryLater)
-        | AgentModelResult.Unknown evidence ->
-            let now = settings.clock ()
-
-            finishModel storeHandle eventRow.id modelId attemptNumber now ObservationOutcome.Unknown evidence
-            |> Result.map (fun () -> AgentLoopStep.RetryLater)
-
-    let private invokeModel
-        settings
-        storeHandle
-        state
-        eventRow
-        event
-        (request: StoredModelRequest)
-        (operation: OperationRow)
-        attemptNumber
+    let private invoke
+        (limits: ContentLimits)
+        (clock: unit -> int64)
+        (context: AttemptContext)
+        (call: CancellationToken -> Task<CallOutcome<'output>>)
         (cancellation: CancellationToken)
         =
         task {
-            let startedAt = settings.clock ()
+            let (Instant deadlineAt) = context.deadline
+            let remaining = max 0L (deadlineAt - clock ())
+            use linked = CancellationTokenSource.CreateLinkedTokenSource cancellation
 
-            let attempt: AttemptRow =
-                { operationId = operation.id
-                  number = attemptNumber
-                  adapter = settings.model.adapter
-                  policy = AttemptPolicy.Repeatable
-                  state = AttemptState.Running
-                  startedAt = startedAt
-                  completedAt = None }
+            let started =
+                try
+                    Ok(call linked.Token)
+                with
+                | :? OperationCanceledException -> Error(problem limits "attempt was canceled")
+                | failure -> Error(exceptionProblem limits failure)
 
-            match AgentStore.startAttempt storeHandle attempt |> store with
-            | Error failure -> return Error failure
-            | Ok() ->
-                use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
-                deadline.CancelAfter settings.modelAttemptTimeout
+            match started with
+            | Error failure -> return CallOutcome.Indeterminate failure
+            | Ok work ->
+                let delay = Task.Delay(TimeSpan.FromMilliseconds(float remaining), cancellation)
+                let! completed = Task.WhenAny(work, delay)
 
-                let! outcome =
-                    task {
-                        try
-                            let pending = settings.model.decide operation.id request.context deadline.Token
-                            return! pending.WaitAsync(deadline.Token)
-                        with
-                        | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
-                            return AgentModelResult.Unknown(Utf8.encode "model attempt exceeded its time limit")
-                        | failure -> return AgentModelResult.Unknown(Utf8.encode failure.Message)
-                    }
+                if obj.ReferenceEquals(completed, work) then
+                    try
+                        return! work
+                    with
+                    | :? OperationCanceledException ->
+                        return CallOutcome.Indeterminate(problem limits "attempt was canceled")
+                    | failure -> return CallOutcome.Indeterminate(exceptionProblem limits failure)
+                else
+                    linked.Cancel()
+                    observeLate (AttemptId.toText context.attemptId) work
 
-                return
-                    completeModel settings storeHandle state eventRow event request operation.id attemptNumber outcome
+                    return
+                        CallOutcome.Indeterminate(
+                            problem
+                                limits
+                                (if cancellation.IsCancellationRequested then
+                                     "attempt was canceled"
+                                 else
+                                     "attempt deadline elapsed")
+                        )
         }
 
-    let private processEvent settings storeHandle (eventRow: EventRow) cancellation =
-        task {
-            match AgentStore.readState storeHandle |> store with
-            | Error failure -> return Error failure
-            | Ok stateRow ->
-                match Codec.decode<AgentState> stateRow.payload with
-                | Error failure -> return Error(AgentLoopFailure.StatePayload failure)
-                | Ok state ->
-                    match StoredPayload.event eventRow with
-                    | Error failure -> return Error(AgentLoopFailure.EventPayload failure)
-                    | Ok event ->
-                        match settings.buildContext state event with
-                        | Error failure -> return Error(AgentLoopFailure.Context failure)
-                        | Ok snapshot ->
-                            match AgentStore.nextPosition storeHandle |> store with
-                            | Error failure -> return Error failure
-                            | Ok position ->
-                                match operationId eventRow.id position with
-                                | Error failure -> return Error failure
-                                | Ok modelId ->
-                                    let createdAt = settings.clock ()
+    let private recordedOutcome limits now storeHandle =
+        function
+        | CallOutcome.Returned content -> CallOutcome.Returned(AgentContentStore.record limits now storeHandle content)
+        | CallOutcome.Refused value -> CallOutcome.Refused value
+        | CallOutcome.Failed value -> CallOutcome.Failed value
+        | CallOutcome.RetryAt(at, value) -> CallOutcome.RetryAt(at, value)
+        | CallOutcome.Indeterminate value -> CallOutcome.Indeterminate value
 
-                                    let request: StoredModelRequest =
-                                        { context = snapshot.context
-                                          views = snapshot.views
-                                          threadRevision = snapshot.threadRevision
-                                          stateRevision =
-                                            if snapshot.usesAgentViews then
-                                                Some stateRow.revision
+    let private outcomeProblem =
+        function
+        | CallOutcome.Returned _ -> None
+        | CallOutcome.Refused value
+        | CallOutcome.Failed value
+        | CallOutcome.RetryAt(_, value)
+        | CallOutcome.Indeterminate value -> Some value
+
+    let private completion replayPolicy canReconcile now outcome =
+        match outcome with
+        | CallOutcome.Returned _ -> OperationCompletion.Settle
+        | CallOutcome.Refused value
+        | CallOutcome.Failed value -> OperationCompletion.Block(Codec.encode value)
+        | CallOutcome.RetryAt(Instant readyAt, _) -> OperationCompletion.RetryAt readyAt
+        | CallOutcome.Indeterminate value ->
+            match replayPolicy, canReconcile with
+            | ReplayPolicy.Repeatable, _
+            | ReplayPolicy.AtMostOnce, true -> OperationCompletion.RetryAt(after 1000L now)
+            | ReplayPolicy.AtMostOnce, false -> OperationCompletion.Block(Codec.encode value)
+
+    let private contentReferences content =
+        content
+        |> Option.toList
+        |> List.collect AgentContent.references
+        |> List.distinct
+
+    let private changeReferences =
+        function
+        | StateChange.ReplaceProfile content
+        | StateChange.CreateGoal content
+        | StateChange.ReviseGoal(_, content) -> AgentContent.references content
+        | StateChange.CreateMemory(body, _)
+        | StateChange.ReviseMemory(_, body) -> body |> MemoryBody.content |> AgentContent.references
+        | StateChange.ChangeGoalStatus _
+        | StateChange.SetMemoryPin _
+        | StateChange.RetireMemory _ -> []
+
+    let private callReferences =
+        function
+        | CapabilityCall.Reply content -> AgentContent.references content
+        | CapabilityCall.Tool request -> request |> ToolRequest.input |> AgentContent.references
+        | CapabilityCall.ScheduleReminder(_, _, content) -> AgentContent.references content
+        | CapabilityCall.CancelReminder _ -> []
+
+    let private dueAt acceptedAt =
+        function
+        | CapabilityCall.ScheduleReminder(_, due, _) ->
+            ReminderDue.resolve (Instant acceptedAt) due
+            |> Result.map (fun (Instant value) -> value)
+            |> Result.mapError (fun _ -> AgentLoopFailure.CallPayload "reminder due time is invalid")
+        | _ -> Ok acceptedAt
+
+    let private reminderId threadId key =
+        ReminderId.derive [ threadId; ReminderKey.value key ]
+        |> Result.map ReminderId.toText
+        |> Result.mapError AgentLoopFailure.Identity
+
+    let private callOperation settings basis attemptId eventId threadId createdAt (validated: ValidatedCall) =
+        let call = ValidatedCall.call validated
+        let position = ValidatedCall.position validated
+
+        match settings.resolveCapability call with
+        | None -> Error(AgentLoopFailure.MissingAdapter(sprintf "%A" (CapabilityCall.capability call)))
+        | Some adapter when String.IsNullOrWhiteSpace adapter.adapter -> Error AgentLoopFailure.InvalidAdapter
+        | Some adapter ->
+            let capability = CapabilityCall.capability call
+
+            if DecisionBasis.capabilityFingerprint capability basis <> Some adapter.fingerprint then
+                Error(AgentLoopFailure.Context "capability activation changed")
+            else
+                let positionText = position.ToString(CultureInfo.InvariantCulture)
+
+                OperationId.derive [ attemptId; "call"; positionText ]
+                |> Result.mapError AgentLoopFailure.Identity
+                |> Result.bind (fun operationId ->
+                    match adapter.exclusionKey operationId call, dueAt createdAt call with
+                    | Error value, _ -> Error(AgentLoopFailure.Context(sprintf "%A" (Problem.detail value)))
+                    | _, Error failure -> Error failure
+                    | Ok exclusion, Ok readyAt ->
+                        let subject =
+                            match call with
+                            | CapabilityCall.ScheduleReminder(key, _, _) -> reminderId threadId key |> Result.map Some
+                            | _ -> Ok None
+
+                        subject
+                        |> Result.map (fun subject ->
+                            { id = OperationId.toText operationId
+                              position = 0L
+                              threadId = threadId
+                              eventId = eventId
+                              subjectId = subject
+                              parentAttemptId = Some attemptId
+                              parentPosition = Some(int64 position)
+                              kind = OperationKind.ofCall call
+                              payload = Some(Codec.encode call)
+                              state = OperationState.Open
+                              problem = None
+                              readyAt = readyAt
+                              adapter = Some adapter.adapter
+                              fingerprint =
+                                adapter.fingerprint
+                                |> CapabilityFingerprint.digest
+                                |> ContentDigest.toText
+                                |> Some
+                              replayPolicy = adapter.replayPolicy
+                              createsResultEvent = adapter.createsResultEvent
+                              exclusionKey = exclusion |> Option.map ExclusionKey.value
+                              createdAt = createdAt
+                              updatedAt = createdAt }))
+
+    let private callOperations settings basis attemptId eventId threadId createdAt calls =
+        calls
+        |> List.fold
+            (fun result call ->
+                result
+                |> Result.bind (fun rows ->
+                    callOperation settings basis attemptId eventId threadId createdAt call
+                    |> Result.map (fun row -> row :: rows)))
+            (Ok [])
+        |> Result.map List.rev
+
+    let private derivedEvent limits id thread source kind content createdAt =
+        AgentEvent.tryAdmit limits id thread source kind content
+        |> Result.mapError (sprintf "%A" >> AgentLoopFailure.EventPayload)
+        |> Result.map (AgentInbox.encodedEventRow source createdAt >> fst)
+
+    let private continuationEvent settings attemptId thread content createdAt =
+        EventId.derive [ attemptId; "continuation" ]
+        |> Result.mapError AgentLoopFailure.Identity
+        |> Result.bind (fun id ->
+            adapterSource settings.model.adapter "continuation"
+            |> Result.bind (fun source ->
+                derivedEvent
+                    settings.contentLimits
+                    id
+                    thread
+                    source
+                    EventKind.Continuation
+                    (AgentContent.content content)
+                    createdAt))
+
+    let private resultEvent
+        (settings: AgentLoopSettings)
+        (operation: OperationRow)
+        (adapter: string)
+        (content: AgentContent option)
+        createdAt
+        =
+        EventId.derive [ operation.id; "result" ]
+        |> Result.mapError AgentLoopFailure.Identity
+        |> Result.bind (fun id ->
+            ThreadId.tryParse operation.threadId
+            |> Result.mapError AgentLoopFailure.Identity
+            |> Result.bind (fun thread ->
+                adapterSource adapter "result"
+                |> Result.bind (fun source ->
+                    derivedEvent
+                        settings.contentLimits
+                        id
+                        thread
+                        source
+                        EventKind.CapabilityResult
+                        (content |> Option.map AgentContent.content |> Option.defaultValue [])
+                        createdAt)))
+
+    let private cancellationTarget threadId =
+        function
+        | CapabilityCall.CancelReminder key -> reminderId threadId key |> Result.map Some
+        | _ -> Ok None
+
+    let private decodeState (settings: AgentLoopSettings) (row: StateRow) =
+        AgentSession.decode settings.viewLimits row
+        |> Result.mapError (sprintf "%A" >> AgentLoopFailure.StatePayload)
+
+    let private decodeThread (row: ThreadRow) =
+        Codec.decode<ThreadContext> row.payload
+        |> Result.mapError (fun failure -> AgentLoopFailure.Context failure)
+
+    let private prepareDecision
+        (settings: AgentLoopSettings)
+        (event: AgentEvent)
+        (attemptId: string)
+        (response: ModelResponse)
+        (basis: DecisionBasis)
+        completedAt
+        (stateRow: StateRow)
+        (threadRow: ThreadRow)
+        =
+        if settings.decisionBlocker = Some(AgentEvent.id event) then
+            Error DecisionCommitRejection.DecisionBlocked
+        else
+            match decodeState settings stateRow, decodeThread threadRow with
+            | Error _, _
+            | _, Error _ -> Error DecisionCommitRejection.DecisionBlocked
+            | Ok current, Ok thread ->
+                let expectedThread = basis |> DecisionBasis.threadRevision |> Revision.value
+
+                if
+                    not (AgentState.matches basis current)
+                    || threadRow.revision <> expectedThread
+                    || ThreadId.toText (ThreadContext.id thread) <> threadRow.id
+                then
+                    Error DecisionCommitRejection.Stale
+                else
+                    match
+                        Transition.validate settings.viewLimits (AgentState.views current) event basis response.decision
+                    with
+                    | Error _ -> Error DecisionCommitRejection.DecisionBlocked
+                    | Ok transition ->
+                        match ThreadContext.advance thread with
+                        | Error _ -> Error DecisionCommitRejection.DecisionBlocked
+                        | Ok nextThread ->
+                            let nextState =
+                                AgentState.tryWithViews (ValidatedTransition.nextViews transition) current
+                                |> Result.defaultWith (fun error ->
+                                    invalidOp (sprintf "state revision failed: %A" error))
+
+                            match
+                                callOperations
+                                    settings
+                                    basis
+                                    attemptId
+                                    (EventId.toText (AgentEvent.id event))
+                                    (ThreadId.toText (AgentEvent.thread event))
+                                    completedAt
+                                    (ValidatedTransition.calls transition)
+                            with
+                            | Error(AgentLoopFailure.Context _) -> Error DecisionCommitRejection.Stale
+                            | Error _ -> Error DecisionCommitRejection.DecisionBlocked
+                            | Ok calls ->
+                                let continuation =
+                                    match ValidatedTransition.continuation transition with
+                                    | None -> Ok None
+                                    | Some content ->
+                                        continuationEvent
+                                            settings
+                                            attemptId
+                                            (AgentEvent.thread event)
+                                            content
+                                            completedAt
+                                        |> Result.map Some
+
+                                match continuation with
+                                | Error _ -> Error DecisionCommitRejection.DecisionBlocked
+                                | Ok continuation ->
+                                    let references =
+                                        [ yield! response.evidence |> AgentContent.references
+
+                                          for change in Decision.changes response.decision do
+                                              yield! changeReferences change
+
+                                          for call in Decision.calls response.decision do
+                                              yield! callReferences call
+
+                                          match Decision.continuation response.decision with
+                                          | Some content -> yield! AgentContent.references content
+                                          | None -> () ]
+                                        |> List.distinct
+
+                                    Ok
+                                        { statePayload =
+                                            if List.isEmpty (Decision.changes response.decision) then
+                                                None
                                             else
-                                                None }
+                                                Some(Codec.encode nextState)
+                                          threadId = threadRow.id
+                                          threadRevision = threadRow.revision
+                                          threadPayload = Codec.encode nextThread
+                                          calls = calls
+                                          continuation = continuation
+                                          contentReferences = references }
 
-                                    let modelOperation: OperationRow =
-                                        { id = modelId
-                                          position = position
-                                          threadId = eventRow.threadId
-                                          eventId = eventRow.id
-                                          subjectId = None
-                                          parentId = None
-                                          parentPosition = None
-                                          kind = OperationKind.Model
-                                          payload = Codec.encode request
-                                          detailAvailable = true
-                                          state = OperationState.Ready
-                                          dueAt = None
-                                          createdAt = createdAt
-                                          updatedAt = createdAt }
+    let private rejectionProblem settings =
+        function
+        | DecisionCommitRejection.Stale -> problem settings.contentLimits "decision basis became stale"
+        | DecisionCommitRejection.DecisionBlocked -> problem settings.contentLimits "decision was rejected"
+        | DecisionCommitRejection.InvalidReference ->
+            problem settings.contentLimits "decision references unavailable content"
+        | DecisionCommitRejection.WorkLimit limit ->
+            problem settings.contentLimits (sprintf "decision exceeds %A capacity" limit)
 
-                                    match AgentStore.beginModel storeHandle eventRow.id modelOperation |> store with
-                                    | Error failure -> return Error failure
-                                    | Ok() ->
-                                        return!
-                                            invokeModel
-                                                settings
-                                                storeHandle
-                                                state
-                                                eventRow
-                                                event
-                                                request
-                                                modelOperation
-                                                1L
-                                                cancellation
-        }
+    let private completeReturnedModel
+        settings
+        storeHandle
+        event
+        (attempt: AttemptRow)
+        basis
+        (response: ModelResponse)
+        recorded
+        completedAt
+        =
+        let attemptId = attempt.id
+        let returned = CallOutcome.Returned recorded |> Codec.encode
+        let decision = Codec.encode response.decision
+        let applied = Codec.encode DecisionOutcome.Applied
 
-    let private resumeModel settings storeHandle (operation: OperationRow) cancellation =
+        let rejected rejection =
+            let outcome =
+                match rejection with
+                | DecisionCommitRejection.Stale -> DecisionOutcome.Stale
+                | _ -> DecisionOutcome.Rejected(rejectionProblem settings rejection)
+
+            Codec.encode outcome, after 1L completedAt
+
+        AgentStore.commitDecision
+            settings.workLimits
+            storeHandle
+            attemptId
+            completedAt
+            returned
+            decision
+            applied
+            rejected
+            (prepareDecision settings event attemptId response basis completedAt)
+        |> store
+
+    let private finishModelOutcome settings storeHandle (attempt: AttemptRow) completedAt outcome =
+        let recorded: CallOutcome<RecordedOutput> =
+            match outcome with
+            | CallOutcome.Refused value -> CallOutcome.Refused value
+            | CallOutcome.Failed value -> CallOutcome.Failed value
+            | CallOutcome.RetryAt(at, value) -> CallOutcome.RetryAt(at, value)
+            | CallOutcome.Indeterminate value -> CallOutcome.Indeterminate value
+            | CallOutcome.Returned _ -> invalidArg (nameof outcome) "returned model responses require decision commit"
+
+        AgentStore.completeAttempt
+            storeHandle
+            attempt.id
+            completedAt
+            (Codec.encode recorded)
+            None
+            None
+            (completion ReplayPolicy.Repeatable false completedAt recorded)
+        |> store
+
+    let private processModel
+        (settings: AgentLoopSettings)
+        storeHandle
+        (operation: OperationRow)
+        (cancellation: CancellationToken)
+        =
         task {
             match
                 AgentStore.readState storeHandle |> store, AgentStore.readEvent storeHandle operation.eventId |> store
@@ -638,594 +532,418 @@ module AgentLoop =
             | Error failure, _
             | _, Error failure -> return Error failure
             | Ok stateRow, Ok eventRow ->
-                match Codec.decode<AgentState> stateRow.payload, StoredPayload.event eventRow with
-                | Error failure, _ -> return Error(AgentLoopFailure.StatePayload failure)
+                match decodeState settings stateRow, StoredPayload.event eventRow with
+                | Error failure, _ -> return Error failure
                 | _, Error failure -> return Error(AgentLoopFailure.EventPayload failure)
                 | Ok state, Ok event ->
-                    match StoredPayload.modelRequest operation event with
+                    match settings.buildContext state event with
                     | Error failure -> return Error(AgentLoopFailure.Context failure)
-                    | Ok request ->
-                        match AgentSession.readThreadVersion (AgentEvent.thread event) storeHandle with
-                        | Error failure -> return Error(AgentLoopFailure.Context(sprintf "%A" failure))
-                        | Ok None -> return Error(AgentLoopFailure.Context "the model thread is missing")
-                        | Ok(Some(threadRevision, _)) when
-                            threadRevision <> request.threadRevision
-                            || (request.stateRevision |> Option.exists ((<>) stateRow.revision))
-                            ->
-                            match
-                                AgentStore.discardStaleModel
-                                    storeHandle
-                                    operation.eventId
-                                    operation.id
-                                    (settings.clock ())
-                                |> store
-                            with
-                            | Error failure -> return Error failure
-                            | Ok() -> return Ok AgentLoopStep.RetryLater
-                        | Ok(Some _) ->
-                            match AgentStore.attemptsByOperation storeHandle operation.id |> store with
-                            | Error failure -> return Error failure
-                            | Ok attempts ->
-                                return!
-                                    invokeModel
-                                        settings
-                                        storeHandle
-                                        state
-                                        eventRow
-                                        event
-                                        request
-                                        operation
-                                        (int64 attempts.Length + 1L)
-                                        cancellation
-        }
-
-    let private contentFromText (limits: ContentLimits) message =
-        let create value =
-            match ExactText.tryCreate limits.maxInlineUtf8Bytes value with
-            | Error issue -> Error(sprintf "%A" issue)
-            | Ok text ->
-                StateContent.tryCreate limits [ AgentContent.Text text ]
-                |> Result.mapError (sprintf "%A")
-
-        match create message with
-        | Ok content -> content
-        | Error _ -> create "operation outcome is unknown" |> Result.defaultWith invalidOp
-
-    let private contentFromException limits (failure: exn) =
-        contentFromText
-            limits
-            (if String.IsNullOrWhiteSpace failure.Message then
-                 failure.GetType().Name
-             else
-                 failure.Message)
-
-    let private effectEvent contentLimits storeHandle (operation: OperationRow) position source content recordedAt =
-        observationId operation.id position
-        |> Result.bind (fun id ->
-            match EventId.tryParse id, ThreadId.tryParse operation.threadId with
-            | Ok eventId, Ok threadId ->
-                AgentEvent.tryAdmit
-                    contentLimits
-                    eventId
-                    threadId
-                    source
-                    EventKind.OperationChange
-                    (StateContent.content content)
-                |> Result.mapError (fun failure -> AgentLoopFailure.EventPayload(sprintf "%A" failure))
-                |> Result.bind (fun event ->
-                    AgentStore.nextPosition storeHandle
-                    |> store
-                    |> Result.map (fun eventPosition ->
-                        { id = id
-                          position = eventPosition
-                          historyPosition = None
-                          threadId = operation.threadId
-                          kind = EventKind.OperationChange
-                          source = Codec.encode source
-                          payloadDigest = PayloadDigest.compute (Codec.encode event)
-                          payload = Codec.encode event
-                          detailAvailable = true
-                          state = EventState.Ready
-                          createdAt = recordedAt }))
-            | _ -> Error AgentLoopFailure.InvalidAdapter)
-
-    let private persistEffectResult
-        (contentLimits: ContentLimits)
-        (clock: unit -> int64)
-        (storeHandle: AgentStore)
-        (operation: OperationRow)
-        (attempt: AttemptRow)
-        (source: EventSource)
-        (result: EffectResult)
-        =
-        let rec persist allowFallback current =
-            let recordedAt = clock ()
-
-            AgentStore.nextPosition storeHandle
-            |> store
-            |> Result.bind (fun position ->
-                observationId operation.id position
-                |> Result.bind (fun id ->
-                    let outcome, content =
-                        match current with
-                        | EffectResult.Returned content -> ObservationOutcome.Returned, content
-                        | EffectResult.Refused content -> ObservationOutcome.Refused, Some content
-                        | EffectResult.Failed content -> ObservationOutcome.Failed, Some content
-                        | EffectResult.Unknown content -> ObservationOutcome.Unknown, Some content
-
-                    let record row references event =
-                        match AgentStore.recordObservation storeHandle recordedAt row references event with
-                        | Error { reason = AgentStoreFailure.InvalidReference } when allowFallback ->
-                            persist
-                                false
-                                (EffectResult.Unknown(
-                                    contentFromText contentLimits "operation result refers to unavailable content"
-                                ))
-                        | persisted -> persisted |> store |> Result.map (fun () -> outcome)
-
-                    match content with
-                    | None ->
-                        observation
-                            id
-                            position
-                            operation.id
-                            attempt.number
-                            outcome
-                            (Codec.encode content)
-                            false
-                            recordedAt
-                        |> fun row -> record row [] None
-                    | Some eventContent ->
-                        effectEvent contentLimits storeHandle operation position source eventContent recordedAt
-                        |> Result.bind (fun eventRow ->
-                            observation
-                                id
-                                position
-                                operation.id
-                                attempt.number
-                                outcome
-                                (Codec.encode content)
-                                true
-                                recordedAt
-                            |> fun row -> record row (StateContent.references eventContent) (Some eventRow))))
-
-        persist true result
-
-    let private persistReconciliation
-        (contentLimits: ContentLimits)
-        (clock: unit -> int64)
-        (storeHandle: AgentStore)
-        (operation: OperationRow)
-        (attempt: AttemptRow)
-        (source: EventSource)
-        (result: EffectResult)
-        =
-        let recordedAt = clock ()
-
-        let outcome, content =
-            match result with
-            | EffectResult.Returned content -> ObservationOutcome.Returned, content
-            | EffectResult.Refused content -> ObservationOutcome.Refused, Some content
-            | EffectResult.Failed content -> ObservationOutcome.Failed, Some content
-            | EffectResult.Unknown _ -> invalidArg "result" "an unknown result cannot settle reconciliation"
-
-        let eventContent =
-            content
-            |> Option.defaultWith (fun () -> contentFromText contentLimits "the operation completed during recovery")
-
-        AgentStore.nextPosition storeHandle
-        |> store
-        |> Result.bind (fun position ->
-            effectEvent contentLimits storeHandle operation position source eventContent recordedAt
-            |> Result.bind (fun eventRow ->
-                observationId operation.id position
-                |> Result.bind (fun id ->
-                    let row =
-                        observation
-                            id
-                            position
-                            operation.id
-                            attempt.number
-                            outcome
-                            (Codec.encode content)
-                            true
-                            recordedAt
-
-                    match
-                        AgentStore.recordReconciliation
-                            storeHandle
-                            recordedAt
-                            row
-                            (StateContent.references eventContent)
-                            eventRow
-                    with
-                    | Error { reason = AgentStoreFailure.InvalidReference } -> Ok false
-                    | persisted -> persisted |> store |> Result.map (fun () -> true))))
-
-    let private processOperation settings storeHandle (operation: OperationRow) (cancellation: CancellationToken) =
-        task {
-            match StoredPayload.effect operation with
-            | Error failure -> return Error(AgentLoopFailure.EffectPayload failure)
-            | Ok effect ->
-                match
-                    settings.resolveEffect effect
-                    |> Option.map (fun handler -> handler, effectSource handler.adapter)
-                with
-                | None -> return Error(AgentLoopFailure.MissingHandler(sprintf "%A" operation.kind))
-                | Some(_, Error failure) -> return Error failure
-                | Some(handler, Ok handlerSource) ->
-                    let attempts = AgentStore.attemptsByOperation storeHandle operation.id |> store
-
-                    match attempts with
-                    | Error failure -> return Error failure
-                    | Ok previous ->
+                    | Ok snapshot ->
                         let startedAt = settings.clock ()
 
-                        let attempt: AttemptRow =
-                            { operationId = operation.id
-                              number = int64 previous.Length + 1L
-                              adapter = handler.adapter
-                              policy = handler.policy
-                              state = AttemptState.Running
-                              startedAt = startedAt
-                              completedAt = None }
-
-                        match AgentStore.startAttempt storeHandle attempt |> store with
+                        match deadline startedAt settings.modelAttemptTimeout with
                         | Error failure -> return Error failure
-                        | Ok() ->
-                            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
-                            deadline.CancelAfter settings.operationAttemptTimeout
+                        | Ok deadlineAt ->
+                            let request: StoredModelRequest =
+                                { context = snapshot.context
+                                  basis = snapshot.basis }
 
-                            let! result =
-                                task {
-                                    try
-                                        let pending = handler.execute operation.id effect deadline.Token
-                                        return! pending.WaitAsync(deadline.Token)
-                                    with
-                                    | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
-                                        return
-                                            EffectResult.Unknown(
-                                                contentFromText
-                                                    settings.contentLimits
-                                                    "operation attempt exceeded its time limit"
-                                            )
-                                    | failure ->
-                                        return EffectResult.Unknown(contentFromException settings.contentLimits failure)
-                                }
-
-                            return
-                                persistEffectResult
-                                    settings.contentLimits
-                                    settings.clock
+                            match
+                                AgentStore.startAttempt
                                     storeHandle
-                                    operation
-                                    attempt
-                                    handlerSource
-                                    result
-                                |> Result.map (fun outcome ->
-                                    if
-                                        outcome = ObservationOutcome.Unknown
-                                        && handler.policy = AttemptPolicy.Repeatable
-                                    then
-                                        AgentLoopStep.RetryLater
-                                    else
-                                        AgentLoopStep.OperationProcessed)
+                                    operation.id
+                                    AttemptKind.Execute
+                                    settings.model.adapter
+                                    startedAt
+                                    deadlineAt
+                                    (Some(Codec.encode request))
+                                |> store
+                            with
+                            | Error(AgentLoopFailure.Store { reason = AgentStoreFailure.Conflict }) ->
+                                return Ok AgentLoopStep.RetryLater
+                            | Error failure -> return Error failure
+                            | Ok(_, attempt) ->
+                                match attemptContext attempt with
+                                | Error failure -> return Error failure
+                                | Ok context ->
+                                    let! outcome =
+                                        invoke
+                                            settings.contentLimits
+                                            settings.clock
+                                            context
+                                            (settings.model.decide context snapshot.context)
+                                            cancellation
+
+                                    let completedAt = settings.clock ()
+
+                                    match outcome with
+                                    | CallOutcome.Returned response ->
+                                        let recorded =
+                                            AgentContentStore.record
+                                                settings.contentLimits
+                                                completedAt
+                                                storeHandle
+                                                (Some response.evidence)
+
+                                        match
+                                            completeReturnedModel
+                                                settings
+                                                storeHandle
+                                                event
+                                                attempt
+                                                snapshot.basis
+                                                response
+                                                recorded
+                                                completedAt
+                                        with
+                                        | Ok DecisionCommitResult.Applied ->
+                                            match AgentSession.read settings.viewLimits storeHandle with
+                                            | Ok committed ->
+                                                match AgentViews.rebuildState storeHandle committed with
+                                                | Ok _ -> ()
+                                                | Error failure ->
+                                                    Trace.TraceWarning(sprintf "state view rebuild failed: %A" failure)
+                                            | Error failure ->
+                                                Trace.TraceWarning(sprintf "state view refresh failed: %A" failure)
+
+                                            return Ok AgentLoopStep.OperationProcessed
+                                        | Ok(DecisionCommitResult.NotApplied _) ->
+                                            return Ok AgentLoopStep.OperationProcessed
+                                        | Error failure -> return Error failure
+                                    | _ ->
+                                        match finishModelOutcome settings storeHandle attempt completedAt outcome with
+                                        | Ok() -> return Ok AgentLoopStep.OperationProcessed
+                                        | Error failure -> return Error failure
         }
 
-    let private recoverWhere
-        includeOperation
+    let private fingerprintText (adapter: CapabilityAdapter) =
+        adapter.fingerprint |> CapabilityFingerprint.digest |> ContentDigest.toText
+
+    let private validAdapter (operation: OperationRow) call (adapter: CapabilityAdapter) =
+        match OperationId.tryParse operation.id with
+        | Error _ -> false
+        | Ok operationId ->
+            match adapter.exclusionKey operationId call with
+            | Error _ -> false
+            | Ok exclusion ->
+                operation.adapter = Some adapter.adapter
+                && operation.fingerprint = Some(fingerprintText adapter)
+                && operation.replayPolicy = adapter.replayPolicy
+                && operation.createsResultEvent = adapter.createsResultEvent
+                && operation.exclusionKey = (exclusion |> Option.map ExclusionKey.value)
+
+    let private latestIndeterminate (attempts: AttemptRow list) =
+        match List.tryLast attempts with
+        | None -> Ok false
+        | Some attempt ->
+            match attempt.outcome with
+            | None -> Error(AgentLoopFailure.AttemptPayload "completed attempt outcome is missing")
+            | Some encoded ->
+                Codec.decode<CallOutcome<RecordedOutput>> encoded
+                |> Result.mapError AgentLoopFailure.AttemptPayload
+                |> Result.map (function
+                    | CallOutcome.Indeterminate _ -> true
+                    | _ -> false)
+
+    let private block (settings: AgentLoopSettings) storeHandle (operation: OperationRow) message =
+        AgentStore.blockOperation
+            storeHandle
+            operation.id
+            (problem settings.contentLimits message |> Codec.encode)
+            (settings.clock ())
+        |> store
+
+    let private processCapability
+        (settings: AgentLoopSettings)
+        storeHandle
+        (operation: OperationRow)
+        (cancellation: CancellationToken)
+        =
+        task {
+            match StoredPayload.call operation with
+            | Error failure -> return Error(AgentLoopFailure.CallPayload failure)
+            | Ok call ->
+                match settings.resolveCapability call with
+                | None ->
+                    match block settings storeHandle operation "capability adapter is unavailable" with
+                    | Ok() -> return Ok AgentLoopStep.OperationProcessed
+                    | Error failure -> return Error failure
+                | Some adapter when not (validAdapter operation call adapter) ->
+                    match block settings storeHandle operation "capability activation changed" with
+                    | Ok() -> return Ok AgentLoopStep.OperationProcessed
+                    | Error failure -> return Error failure
+                | Some adapter ->
+                    match AgentStore.attemptsByOperation storeHandle operation.id |> store with
+                    | Error failure -> return Error failure
+                    | Ok attempts ->
+                        match latestIndeterminate attempts with
+                        | Error failure -> return Error failure
+                        | Ok indeterminate ->
+                            let attemptKind, invocation =
+                                if indeterminate then
+                                    match adapter.reconcile, adapter.replayPolicy with
+                                    | Some reconcile, _ -> Some AttemptKind.Reconcile, Some reconcile
+                                    | None, ReplayPolicy.Repeatable -> Some AttemptKind.Execute, Some adapter.execute
+                                    | None, ReplayPolicy.AtMostOnce -> None, None
+                                else
+                                    Some AttemptKind.Execute, Some adapter.execute
+
+                            match attemptKind, invocation with
+                            | None, _
+                            | _, None ->
+                                match
+                                    block
+                                        settings
+                                        storeHandle
+                                        operation
+                                        "indeterminate operation requires reconciliation"
+                                with
+                                | Ok() -> return Ok AgentLoopStep.OperationProcessed
+                                | Error failure -> return Error failure
+                            | Some kind, Some invokeAdapter ->
+                                let startedAt = settings.clock ()
+
+                                match deadline startedAt settings.operationAttemptTimeout with
+                                | Error failure -> return Error failure
+                                | Ok deadlineAt ->
+                                    match
+                                        AgentStore.startAttempt
+                                            storeHandle
+                                            operation.id
+                                            kind
+                                            adapter.adapter
+                                            startedAt
+                                            deadlineAt
+                                            None
+                                        |> store
+                                    with
+                                    | Error(AgentLoopFailure.Store { reason = AgentStoreFailure.Conflict }) ->
+                                        return Ok AgentLoopStep.RetryLater
+                                    | Error failure -> return Error failure
+                                    | Ok(_, attempt) ->
+                                        match attemptContext attempt with
+                                        | Error failure -> return Error failure
+                                        | Ok context ->
+                                            let! outcome =
+                                                invoke
+                                                    settings.contentLimits
+                                                    settings.clock
+                                                    context
+                                                    (invokeAdapter context call)
+                                                    cancellation
+
+                                            let completedAt = settings.clock ()
+
+                                            let recorded =
+                                                recordedOutcome settings.contentLimits completedAt storeHandle outcome
+
+                                            let operationCompletion =
+                                                match recorded with
+                                                | CallOutcome.Refused _
+                                                | CallOutcome.Failed _ when adapter.createsResultEvent ->
+                                                    OperationCompletion.Settle
+                                                | _ ->
+                                                    completion
+                                                        adapter.replayPolicy
+                                                        (Option.isSome adapter.reconcile)
+                                                        completedAt
+                                                        recorded
+
+                                            let resultContent =
+                                                match outcome with
+                                                | CallOutcome.Returned content -> Some content
+                                                | CallOutcome.Refused value
+                                                | CallOutcome.Failed value -> Some(Some(Problem.detail value))
+                                                | CallOutcome.RetryAt _
+                                                | CallOutcome.Indeterminate _ -> None
+
+                                            let result =
+                                                match
+                                                    resultContent, operationCompletion, adapter.createsResultEvent
+                                                with
+                                                | Some content, OperationCompletion.Settle, true ->
+                                                    resultEvent settings operation adapter.adapter content completedAt
+                                                    |> Result.map Some
+                                                | _, _, _ -> Ok None
+
+                                            match result with
+                                            | Error failure -> return Error failure
+                                            | Ok event ->
+                                                let references =
+                                                    match outcome with
+                                                    | CallOutcome.Returned content -> contentReferences content
+                                                    | CallOutcome.Refused value
+                                                    | CallOutcome.Failed value ->
+                                                        value |> Problem.detail |> Some |> contentReferences
+                                                    | CallOutcome.RetryAt _
+                                                    | CallOutcome.Indeterminate _ -> []
+
+                                                let canceled =
+                                                    match outcome with
+                                                    | CallOutcome.Returned _ ->
+                                                        cancellationTarget operation.threadId call
+                                                    | _ -> Ok None
+
+                                                match canceled with
+                                                | Error failure -> return Error failure
+                                                | Ok canceled ->
+                                                    match
+                                                        AgentStore.completeCapability
+                                                            storeHandle
+                                                            attempt.id
+                                                            completedAt
+                                                            (Codec.encode recorded)
+                                                            operationCompletion
+                                                            references
+                                                            canceled
+                                                            event
+                                                        |> store
+                                                    with
+                                                    | Ok _ -> return Ok AgentLoopStep.OperationProcessed
+                                                    | Error failure -> return Error failure
+        }
+
+    let private recoverAttempt
         contentLimits
         clock
-        (operationAttemptTimeout: TimeSpan)
-        resolveEffect
+        (resolveCapability: CapabilityCall -> CapabilityAdapter option)
+        storeHandle
+        (attempt: AttemptRow)
+        =
+        task {
+            match AgentStore.readOperation storeHandle attempt.operationId |> store with
+            | Error failure -> return Error failure
+            | Ok operation ->
+                let now = clock ()
+                let value = problem contentLimits "attempt was interrupted before completion"
+                let outcome: CallOutcome<RecordedOutput> = CallOutcome.Indeterminate value
+
+                let operationCompletion =
+                    if operation.kind = OperationKind.Model then
+                        OperationCompletion.RetryAt now
+                    else
+                        match StoredPayload.call operation with
+                        | Error _ -> OperationCompletion.Block(Codec.encode value)
+                        | Ok call ->
+                            match resolveCapability call with
+                            | Some adapter when validAdapter operation call adapter ->
+                                completion adapter.replayPolicy (Option.isSome adapter.reconcile) now outcome
+                            | _ -> OperationCompletion.Block(Codec.encode value)
+
+                match
+                    AgentStore.completeAttempt
+                        storeHandle
+                        attempt.id
+                        now
+                        (Codec.encode outcome)
+                        None
+                        None
+                        operationCompletion
+                    |> store
+                with
+                | Ok() -> return Ok()
+                | Error failure -> return Error failure
+        }
+
+    let recover
+        contentLimits
+        clock
+        _operationAttemptTimeout
+        (resolveCapability: CapabilityCall -> CapabilityAdapter option)
         storeHandle
         (cancellation: CancellationToken)
         =
-        let diagnostic =
-            contentFromText contentLimits "the previous process stopped before recording this outcome"
-
-        let recoverUnknown (operation: OperationRow) (attempt: AttemptRow) =
-            AgentStore.nextPosition storeHandle
-            |> store
-            |> Result.bind (fun position ->
-                observationId operation.id position
-                |> Result.bind (fun id ->
-                    let recoveredAt = clock ()
-
-                    let nextState =
-                        match attempt.policy with
-                        | AttemptPolicy.Repeatable -> OperationState.Ready
-                        | AttemptPolicy.AtMostOnce -> OperationState.Uncertain
-
-                    let event =
-                        if nextState = OperationState.Uncertain && operation.kind <> OperationKind.Model then
-                            effectSource attempt.adapter
-                            |> Result.bind (fun source ->
-                                effectEvent
-                                    contentLimits
-                                    storeHandle
-                                    operation
-                                    position
-                                    source
-                                    diagnostic
-                                    recoveredAt)
-                            |> Result.map Some
-                        else
-                            Ok None
-
-                    event
-                    |> Result.bind (fun eventRow ->
-                        let row =
-                            observation
-                                id
-                                position
-                                operation.id
-                                attempt.number
-                                ObservationOutcome.Unknown
-                                (Codec.encode (Some diagnostic))
-                                eventRow.IsSome
-                                recoveredAt
-
-                        AgentStore.recoverAttempt
-                            storeHandle
-                            recoveredAt
-                            nextState
-                            row
-                            (StateContent.references diagnostic)
-                            eventRow
-                        |> store)))
-
-        let tryRecover (operation: OperationRow) (attempt: AttemptRow) =
-            task {
-                if operation.kind = OperationKind.Model then
-                    return Ok None
-                else
-                    match StoredPayload.effect operation with
-                    | Error failure -> return Error(AgentLoopFailure.EffectPayload failure)
-                    | Ok effect ->
-                        match resolveEffect effect with
-                        | Some handler when handler.adapter = attempt.adapter ->
-                            match handler.recover with
-                            | None -> return Ok None
-                            | Some recover ->
-                                use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
-                                deadline.CancelAfter operationAttemptTimeout
-
-                                try
-                                    let pending = recover operation.id effect deadline.Token
-                                    let! result = pending.WaitAsync(deadline.Token)
-                                    return Ok result
-                                with
-                                | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
-                                    return
-                                        Ok(
-                                            Some(
-                                                EffectResult.Unknown(
-                                                    contentFromText
-                                                        contentLimits
-                                                        "operation reconciliation exceeded its time limit"
-                                                )
-                                            )
-                                        )
-                                | failure ->
-                                    return Ok(Some(EffectResult.Unknown(contentFromException contentLimits failure)))
-                        | _ -> return Ok None
-            }
-
-        let rec recoverAll count (attempts: AttemptRow list) =
-            task {
-                match attempts with
-                | [] -> return Ok count
-                | attempt :: tail ->
-                    match AgentStore.readOperation storeHandle attempt.operationId |> store with
-                    | Error failure -> return Error failure
-                    | Ok operation when not (includeOperation operation) -> return! recoverAll count tail
-                    | Ok operation ->
-                        match! tryRecover operation attempt with
-                        | Error failure -> return Error failure
-                        | Ok(Some result) ->
-                            match effectSource attempt.adapter with
-                            | Error failure -> return Error failure
-                            | Ok source ->
-                                match
-                                    persistEffectResult contentLimits clock storeHandle operation attempt source result
-                                with
-                                | Error failure -> return Error failure
-                                | Ok _ -> return! recoverAll (count + 1) tail
-                        | Ok None ->
-                            match recoverUnknown operation attempt with
-                            | Error failure -> return Error failure
-                            | Ok() -> return! recoverAll (count + 1) tail
-            }
-
-        let rec reconcileAll count (attempts: AttemptRow list) =
-            task {
-                match attempts with
-                | [] -> return Ok count
-                | attempt :: tail ->
-                    match AgentStore.readOperation storeHandle attempt.operationId |> store with
-                    | Error failure -> return Error failure
-                    | Ok operation when not (includeOperation operation) -> return! reconcileAll count tail
-                    | Ok operation ->
-                        match! tryRecover operation attempt with
-                        | Error failure -> return Error failure
-                        | Ok None
-                        | Ok(Some(EffectResult.Unknown _)) -> return! reconcileAll count tail
-                        | Ok(Some result) ->
-                            match effectSource attempt.adapter with
-                            | Error failure -> return Error failure
-                            | Ok source ->
-                                match
-                                    persistReconciliation
-                                        contentLimits
-                                        clock
-                                        storeHandle
-                                        operation
-                                        attempt
-                                        source
-                                        result
-                                with
-                                | Error failure -> return Error failure
-                                | Ok true -> return! reconcileAll (count + 1) tail
-                                | Ok false -> return! reconcileAll count tail
-            }
-
         task {
-            match
-                AgentStore.runningAttempts storeHandle |> store, AgentStore.uncertainAttempts storeHandle |> store
-            with
-            | Error failure, _
-            | _, Error failure -> return Error failure
-            | Ok running, Ok uncertain ->
-                match! recoverAll 0 running with
-                | Error failure -> return Error failure
-                | Ok count -> return! reconcileAll count uncertain
-        }
-
-    let recoverModelAttempts contentLimits clock storeHandle cancellation =
-        recoverWhere
-            (fun operation -> operation.kind = OperationKind.Model)
-            contentLimits
-            clock
-            Timeout.InfiniteTimeSpan
-            (fun _ -> None)
-            storeHandle
-            cancellation
-
-    let recover contentLimits clock operationAttemptTimeout resolveEffect storeHandle cancellation =
-        recoverWhere (fun _ -> true) contentLimits clock operationAttemptTimeout resolveEffect storeHandle cancellation
-
-    let private processReminder settings storeHandle now (operation: OperationRow) =
-        let failure message =
-            Error(AgentLoopFailure.EffectPayload message)
-
-        match StoredPayload.effect operation with
-        | Error error -> failure error
-        | Ok(Effect.ScheduleReminder(request, content)) ->
-            match operation.subjectId |> Option.map ReminderId.tryParse, ThreadId.tryParse operation.threadId with
-            | None, _ -> failure "reminder operation has no reminder identity"
-            | Some(Error error), _
-            | _, Error error -> Error(AgentLoopFailure.Identity error)
-            | Some(Ok _), Ok threadId ->
-                ReminderSchedule.resolve (Instant operation.createdAt) request
-                |> Result.mapError (fun error -> AgentLoopFailure.EffectPayload(sprintf "%A" error))
-                |> Result.bind (fun schedule ->
-                    AgentStore.observationCount storeHandle operation.id
-                    |> store
-                    |> Result.bind (fun delivered ->
-                        if delivered = Int64.MaxValue then
-                            failure "reminder occurrence sequence is exhausted"
-                        else
-                            let sequence = delivered + 1L
-
-                            let following =
-                                if sequence = Int64.MaxValue then
-                                    Ok None
-                                else
-                                    ReminderSchedule.tryOccurrence schedule (sequence + 1L)
-
-                            match ReminderSchedule.tryOccurrence schedule sequence, following with
-                            | Error error, _
-                            | _, Error error -> Error(AgentLoopFailure.EffectPayload(sprintf "%A" error))
-                            | Ok None, _ -> failure "waiting reminder has no due occurrence"
-                            | Ok(Some(Instant due)), Ok _ when operation.dueAt <> Some due || due > now ->
-                                failure "reminder due state does not match its schedule"
-                            | Ok(Some _), Ok next ->
-                                let nextDue = next |> Option.map (fun (Instant value) -> value)
-
-                                let eventId =
-                                    EventId.derive
-                                        [ operation.id; "reminder"; sequence.ToString(CultureInfo.InvariantCulture) ]
-                                    |> Result.mapError AgentLoopFailure.Identity
-
-                                let source = EventSource.tryCreate "clock" "reminder" None
-
-                                match eventId, source with
-                                | Ok id, Ok eventSource ->
-                                    AgentEvent.tryAdmit
-                                        settings.contentLimits
-                                        id
-                                        threadId
-                                        eventSource
-                                        EventKind.Reminder
-                                        (StateContent.content content)
-                                    |> Result.mapError (fun error ->
-                                        AgentLoopFailure.EventPayload(sprintf "%A" error))
-                                    |> Result.bind (fun event ->
-                                        AgentStore.reservePositions 2L storeHandle
-                                        |> store
-                                        |> Result.bind (fun observationPosition ->
-                                            let eventPosition = observationPosition + 1L
-
-                                            observationId operation.id observationPosition
-                                            |> Result.bind (fun id ->
-                                                let eventRow: EventRow =
-                                                    { id = EventId.toText (AgentEvent.id event)
-                                                      position = eventPosition
-                                                      historyPosition = None
-                                                      threadId = operation.threadId
-                                                      kind = EventKind.Reminder
-                                                      source = Codec.encode eventSource
-                                                      payloadDigest = PayloadDigest.compute (Codec.encode event)
-                                                      payload = Codec.encode event
-                                                      detailAvailable = true
-                                                      state = EventState.Ready
-                                                      createdAt = now }
-
-                                                let observationRow: ObservationRow =
-                                                    { id = id
-                                                      position = observationPosition
-                                                      operationId = operation.id
-                                                      attemptNumber = None
-                                                      outcome = ObservationOutcome.Notification
-                                                      payload = Codec.encode (Some content)
-                                                      detailAvailable = true
-                                                      createsEvent = true
-                                                      recordedAt = now }
-
-                                                AgentStore.deliverReminder
-                                                    storeHandle
-                                                    now
-                                                    nextDue
-                                                    observationRow
-                                                    (StateContent.references content)
-                                                    eventRow
-                                                |> store
-                                                |> Result.map (fun () -> AgentLoopStep.OperationProcessed))))
-                                | _ -> Error AgentLoopFailure.InvalidAdapter))
-        | Ok _ -> failure "waiting operation is not a reminder"
-
-    let private advanceClaimed settings storeHandle claimed cancellation =
-        task {
-            match claimed with
+            match AgentStore.runningAttempts storeHandle |> store with
             | Error failure -> return Error failure
-            | Ok(Some(AgentWork.Operation operation)) when operation.state = OperationState.Waiting ->
-                let now = settings.clock ()
-                return processReminder settings storeHandle now operation
-            | Ok(Some(AgentWork.Operation operation)) when operation.kind = OperationKind.Model ->
-                return! resumeModel settings storeHandle operation cancellation
-            | Ok(Some(AgentWork.Operation operation)) ->
-                return! processOperation settings storeHandle operation cancellation
-            | Ok(Some(AgentWork.Event event)) -> return! processEvent settings storeHandle event cancellation
-            | Ok None -> return Ok AgentLoopStep.Idle
+            | Ok attempts ->
+                let mutable failure = None
+                let mutable index = 0
+
+                while index < attempts.Length && Option.isNone failure do
+                    cancellation.ThrowIfCancellationRequested()
+                    let! result = recoverAttempt contentLimits clock resolveCapability storeHandle attempts[index]
+
+                    match result with
+                    | Ok() -> ()
+                    | Error value -> failure <- Some value
+
+                    index <- index + 1
+
+                match failure with
+                | Some value -> return Error value
+                | None -> return Ok attempts.Length
         }
+
+    let recoverModelAttempts contentLimits clock storeHandle (cancellation: CancellationToken) =
+        task {
+            match AgentStore.runningAttempts storeHandle |> store with
+            | Error failure -> return Error failure
+            | Ok attempts ->
+                let models =
+                    attempts |> List.filter (fun attempt -> Option.isSome attempt.modelThreadId)
+
+                let mutable failure = None
+                let mutable index = 0
+
+                while index < models.Length && Option.isNone failure do
+                    cancellation.ThrowIfCancellationRequested()
+                    let attempt = models[index]
+                    let now = clock ()
+
+                    let outcome: CallOutcome<RecordedOutput> =
+                        CallOutcome.Indeterminate(problem contentLimits "model attempt was interrupted")
+
+                    match
+                        AgentStore.completeAttempt
+                            storeHandle
+                            attempt.id
+                            now
+                            (Codec.encode outcome)
+                            None
+                            None
+                            (OperationCompletion.RetryAt now)
+                        |> store
+                    with
+                    | Ok() -> ()
+                    | Error value -> failure <- Some value
+
+                    index <- index + 1
+
+                match failure with
+                | Some value -> return Error value
+                | None -> return Ok models.Length
+        }
+
+    let private advanceOperation settings storeHandle (operation: OperationRow) cancellation =
+        if operation.kind = OperationKind.Model then
+            processModel settings storeHandle operation cancellation
+        else
+            processCapability settings storeHandle operation cancellation
+
+    let private advanceSelected
+        settings
+        storeHandle
+        (selected: Result<OperationRow option, AgentStoreError>)
+        cancellation
+        =
+        match selected with
+        | Error failure -> Task.FromResult(Error(AgentLoopFailure.Store failure))
+        | Ok None -> Task.FromResult(Ok AgentLoopStep.Idle)
+        | Ok(Some operation) -> advanceOperation settings storeHandle operation cancellation
 
     let advance settings storeHandle cancellation =
-        AgentStore.claimNextWork storeHandle (settings.clock ())
-        |> store
-        |> fun claimed -> advanceClaimed settings storeHandle claimed cancellation
+        AgentStore.nextEligible storeHandle (settings.clock ())
+        |> fun selected -> advanceSelected settings storeHandle selected cancellation
 
     let advanceExcludingThreads settings storeHandle excludedThreadIds cancellation =
-        AgentStore.claimNextWorkExcluding storeHandle excludedThreadIds (settings.clock ())
-        |> store
-        |> fun claimed -> advanceClaimed settings storeHandle claimed cancellation
+        AgentStore.nextEligibleExcluding storeHandle excludedThreadIds (settings.clock ())
+        |> fun selected -> advanceSelected settings storeHandle selected cancellation
 
     let advanceThread settings storeHandle thread cancellation =
-        AgentStore.claimNextWorkInThread storeHandle (ThreadId.toText thread) (settings.clock ())
-        |> store
-        |> fun claimed -> advanceClaimed settings storeHandle claimed cancellation
+        AgentStore.nextEligibleInThread storeHandle (ThreadId.toText thread) (settings.clock ())
+        |> fun selected -> advanceSelected settings storeHandle selected cancellation
 
-    let advanceEffectInThread settings storeHandle thread cancellation =
-        AgentStore.claimNextEffectInThread storeHandle (ThreadId.toText thread) (settings.clock ())
-        |> store
-        |> fun claimed -> advanceClaimed settings storeHandle claimed cancellation
+    let advanceCapabilityInThread settings storeHandle thread cancellation =
+        AgentStore.nextCapabilityInThread storeHandle (ThreadId.toText thread) (settings.clock ())
+        |> fun selected -> advanceSelected settings storeHandle selected cancellation

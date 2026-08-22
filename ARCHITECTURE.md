@@ -1,189 +1,205 @@
 # Architecture
 
-This document defines Galatea's intended design. [README.md](README.md) and the
-subsystem notes under `docs/` describe the current checkout.
+Galatea is a persistent agent runtime for long, tool-assisted work. Its design
+starts with one loop: an Event asks the model for a Decision; the Decision
+changes state and creates capability work; completed capability work may create
+another Event.
 
-## Goal
+```text
+Event -> model Operation -> Attempt -> Decision
+                                  |-> StateChange
+                                  |-> capability Operation -> Attempt -> result Event
+                                  `-> continuation Event
+```
 
-Galatea is a persistent agent that uses its environment and tools to solve
-long, complex tasks. The kernel must provide:
+The store preserves this loop across process restarts. Interfaces, providers,
+tools, packages, and transports remain replaceable App adapters around it.
 
-- continuity across calls, failures, and process restarts;
-- bounded model context without loss of authoritative state;
-- recoverable external effects with explicit uncertainty;
-- concurrent external waits and short, ordered commits;
-- new capabilities without feature-specific persistence;
-- explicit authority and source identity.
+## Design Rules
 
-Simplicity is an invariant. A boundary must enforce a rule. A table must own a
-fact with an independent identity, cardinality, or lifecycle. Query needs
-justify indexes, not feature tables.
+- Core owns meaning. Runtime owns durable order. App owns external authority.
+- A model proposes a Decision. Core validates it and Runtime commits it.
+- External work starts only after its Operation and running Attempt are durable.
+- One logical intent is one Operation. Every physical try is an Attempt.
+- Events are immutable facts. Progress is derived from their model Operations.
+- One Decision commits all of its state changes and child work atomically.
+- Bounded resource use protects the host without imposing a lifetime work
+  quota on an agent or goal.
+- A table or facade exists only when it owns an independent identity,
+  cardinality, lifecycle, or authority rule.
+- Errors close the transition they invalidate and remain visible at their
+  owning boundary.
 
-## Ownership
+## Layer Ownership
 
-| responsibility | owns |
+| layer | responsibility |
 |---|---|
-| Core | semantic types, context construction, decision validation, and pure transitions |
-| Runtime | durable order, claims, scheduling, attempts, recovery, capacity, and persistence |
-| Adapters | models, tools, MCP, files, processes, peers, credentials, and user I/O |
+| `Galatea.Core` | validated semantic types, context construction, Decision validation, and pure state transitions |
+| `Galatea.Runtime` | SQLite persistence, ordering, claims, Attempts, scheduling, recovery, capacity, history, retention, and backup |
+| `Galatea.App` | agent activation, providers, tools, packages, credentials, process and network adapters, and user interfaces |
 
-The responsibility split is the invariant. One F# project per responsibility
-makes violations compile-time errors:
+Dependencies point inward:
 
 ```text
 Galatea.App -> Galatea.Runtime -> Galatea.Core
-             Galatea.App -----> Galatea.Core
+Galatea.App ------------------> Galatea.Core
 ```
 
-Core has no database or protocol dependency. Runtime knows one capability
-lifecycle, not individual tools. App translates each external protocol once and
-registers it. Extra facades require another invariant.
+Core has no database, provider, process, or transport dependency. Runtime uses
+one lifecycle for all capabilities. App translates each external protocol once
+at its boundary.
 
 ## Core Contract
 
-```fsharp
-type Decision =
-    { changes: StateChange list
-      calls: CapabilityCall list
-      continuation: AgentContent option }
-```
-
-Profile, goal, and memory updates are typed `StateChange` values. Replies,
-reminders, tools, peers, and subagents are capability calls. A continuation
-requests another turn without pretending that external I/O occurred.
-`AgentContent` is bounded, validated text, media, and referenced content.
-Applying a continuation creates its derived Event and model Operation in the
-same transaction.
-
-`DecisionBasis` is the trusted validation input. It holds the allowed
-state-change kinds, capability contracts and fingerprints, limits, selected
-value revisions, and expected target revisions. `ModelContext` renders its
-model-visible parts with selected content. Core validates a returned Decision
-against the basis. Runtime alone compares its revisions with durable state
-inside the apply transaction.
-
-One Decision commits as a unit. Its changes and call intents either all become
-durable or none do. Calls in one Decision are independent. Their order defines
-stable identities and presentation order. A dependent call waits for a result
-Event and a later Decision.
-
-## Failure Contract
-
-Every handled failure has one owning boundary and remains visible as a returned
-problem, a durable lifecycle or content state, or a bounded operational
-diagnostic. The owning boundary preserves the known invocation outcome. It
-acknowledges only committed work and replays an external effect with an
-indeterminate outcome only when its stored `ReplayPolicy` permits it.
-
-Before external I/O, an unproved precondition, authority, identity, capacity,
-or durable claim closes that path without a partial commit. After external I/O
-may have begun, an inconclusive outcome becomes `Indeterminate`. Failure to
-retain or later read returned content changes its resolution, not the
-invocation outcome.
-
-Operational diagnostics cover rejected late completions and best-effort
-cleanup. They are bounded, carry the relevant stable identity, and do not
-change semantic state.
-
-## Durable Work
-
-Galatea uses three causal records:
-
-| record | meaning |
-|---|---|
-| Event | a sourced reason for a model Decision |
-| Operation | one durable semantic intent |
-| Attempt | one physical execution or reconciliation of an Operation |
-
-External Event identities are scoped by their authenticated or named source.
-Derived identities come from committed parents. Repeating the same identity,
-thread, source, kind, and payload digest finds the existing fact; changing any
-value is a conflict.
-
-External ingress atomically stores the Event, its source and admission
-accounting, and its derived model Operation before acknowledging success. A
-failure before that commit stays retryable under the same identity.
-
-Each Event identifies one model Operation derived from the Event identity. The
-Event is an immutable input fact; the Operation owns the lifecycle of deciding
-it. A model Attempt stores the exact `ModelContext` and `DecisionBasis`
-associated with one provider call. A stale response adds another Attempt to the
-same Operation.
-
-Operations accepted from a Decision derive from its model Attempt and their
-position in that Decision. A capability Operation stores its exact request and,
-when it uses a shared stateful resource, one adapter-derived `ExclusionKey`.
-Each Operation declares whether completion creates one result Event. Independent
-later Events use child Operations, so capacity and recovery need no
-feature-specific protocol.
-
-The loop is:
-
-```text
-Ready model Operation
-  -> load its Event and build ModelContext from DecisionBasis
-  -> atomic claim: verify DecisionBasis, claim Operation, store running Attempt
-  -> external call
-  -> atomic completion: store terminal Attempt and apply the Decision
-     or transition the Operation
-  -> child Operations and result Events
-```
-
-One process holds the store's `SchedulerLock` for its whole scheduling and
-recovery run. A restricted inbox may admit external Events, but it cannot claim
-work or recover Attempts. Startup recovery begins only after acquiring the
-`SchedulerLock`.
-
-An Operation's stored logical state is open, completed, or blocked with a
-problem; it also stores `ready_at`. Its ready, waiting, and running scheduling
-views derive from that state, the current time, and its Attempts. Claiming
-conditionally inserts a running Attempt in one SQLite transaction. A failed
-compare-and-set means another worker owns the work.
-Constraints allow one running Attempt per Operation, one running model Attempt
-per thread, and one running Attempt per `ExclusionKey`. Runtime commits before
-external I/O and holds no transaction while waiting. Independent threads and
-calls may wait concurrently under worker bounds.
-
-A returned model Decision has one `DecisionOutcome` stored beside its Attempt
-outcome:
-
-- `Applied` completes the Attempt and model Operation, applies state, and
-  inserts ordered child Operations in one transaction;
-- `Rejected` completes the Attempt with a bounded problem and retries the same
-  model Operation at `ready_at`;
-- `Stale` completes the Attempt and retries that Operation with a fresh
-  `ModelContext` and `DecisionBasis`.
-
-Status derives an Event's pending, blocked, or handled view from its model
-Operation. Retry context includes the last relevant problem. Exhausting the
-Attempt bound moves the Operation to `Blocked`, visible to status and explicit
-operator action. A model `RetryAt` or `Indeterminate` requeues the Operation
-while attempts remain because only an applied Decision can change agent state;
-`Refused` or `Failed` blocks it.
-
-Runtime races every handler against the Attempt deadline. A deadline completes
-the Attempt with the boundary's known outcome or `Indeterminate` and releases
-the worker; it does not claim that physical work stopped. A later handler return
-commits only while that exact Attempt is still Running. Otherwise its
-compare-and-set fails, the return cannot change state or trigger replay, and
-Runtime emits a bounded diagnostic tied to that Attempt.
-
-A deadline releases the worker, not an `ExclusionKey`, while physical work may
-continue. An Operation whose latest Attempt is `Indeterminate` keeps that key
-across recovery until the adapter or a reconciliation Attempt proves
-termination, or until the adapter's guaranteed maximum lifetime expires.
-
-## Outcomes and Content
-
-Models and capabilities use the same outcome algebra:
+Content keeps text and referenced bytes explicit:
 
 ```fsharp
 [<RequireQualifiedAccess>]
-type DecisionOutcome =
-    | Applied
-    | Rejected of Problem
-    | Stale
+type ContentPart =
+    | Text of ExactText
+    | Media of ExactContentRef
+    | Reference of ExactContentRef
 
+type AgentContent = private AgentContent of ContentPart list
+```
+
+`ExactText`, `ExactContentRef`, and `AgentContent` are created through bounded
+validation. A reference carries its digest, media type, byte length, and an
+optional bounded preview.
+
+A model returns one Decision:
+
+```fsharp
+type Decision =
+    private
+        { changes: StateChange list
+          calls: CapabilityCall list
+          continuation: AgentContent option }
+```
+
+State changes update the profile, goals, or memories. Capability calls cover
+replies, published tools, and reminders. A continuation requests another model
+turn without representing external I/O. Calls in one Decision are independent;
+a dependent step waits for a result Event and a later Decision.
+
+The `DecisionBasis` freezes every fact needed to judge a response: permissions,
+limits, selected state revisions, expected mutation revisions, capability
+contracts and fingerprints, and model-visible instruction and resource
+digests. Core validates a Decision against that basis. Runtime rechecks the
+durable revisions and referenced content inside the commit transaction.
+
+One Decision either commits all valid state changes, ordered capability
+Operations, and an optional continuation, or commits none of them. Only an
+applied Decision changes semantic state.
+
+## Event, Operation, and Attempt
+
+The durable causal model has three records:
+
+| record | owns |
+|---|---|
+| Event | one sourced reason for a model Decision |
+| Operation | one logical model or capability intent and its lifecycle |
+| Attempt | one physical execution or reconciliation of an Operation |
+
+An external source supplies a stable Event identity, thread, source identity,
+kind, and payload. Admission stores the Event and its model Operation in one
+transaction before acknowledging it. An exact retry finds the same Event. A
+reused identity with different meaning is a conflict.
+
+Each Event has one model Operation derived from its identity. The model
+Operation owns pending, blocked, and handled progress for that Event. A model
+Attempt stores the exact `ModelContext` and `DecisionBasis` sent to the
+provider. Its terminal record stores provider evidence and, for a returned
+response, the canonical Decision and `DecisionOutcome`.
+
+Capability Operations derive from the parent model Attempt and their position
+in its Decision. The stored payload is the exact `CapabilityCall`; its variant
+defines reply, tool, schedule, or cancellation behavior. An Operation also
+stores its adapter fingerprint, replay policy, optional shared-resource
+`ExclusionKey`, and whether a successful result creates an Event.
+
+Every execution receives a stable context:
+
+```fsharp
+[<RequireQualifiedAccess>]
+type AttemptKind =
+    | Execute
+    | Reconcile
+
+type AttemptContext =
+    { operationId: OperationId
+      attemptId: AttemptId
+      kind: AttemptKind
+      deadline: Instant }
+```
+
+The Attempt is durable before external I/O begins. Runtime holds no SQLite
+transaction while waiting for a model, process, peer, or network call.
+
+## Persistence
+
+Runtime uses six SQLite tables:
+
+| table | fact |
+|---|---|
+| `state` | current shared state, revision, and global position allocator |
+| `threads` | one current thread context and revision per thread |
+| `events` | immutable sourced inputs and their retained payloads |
+| `operations` | logical model and capability work |
+| `attempts` | running and terminal physical tries |
+| `content_objects` | digest-addressed retained bytes |
+
+The F# row records in `TypedSchema.fs` are the schema source. Runtime reflects
+their fields into strict SQLite columns, derives finite-union checks, adds the
+declared keys and indexes, and validates the complete SQLite catalog when the
+store opens. A catalog mismatch stops activation.
+
+Separate records are required because their cardinalities and lifecycles
+differ: one Event has one model Operation; a Decision may create many
+capability Operations; one Operation may have many Attempts; the current state
+may be revised without changing those immutable causal records. The six tables
+are the normalized form of those facts, not feature-specific storage.
+
+Payload columns are optional retained detail. Identity, ordering, lifecycle,
+outcome, source, and digest metadata remain durable when eligible old detail is
+retired.
+
+## Ordered Execution
+
+One process holds `agent.lock` for the complete scheduler and recovery run.
+SQLite still accepts a restricted external-inbox transaction for peer ingress.
+That transaction can admit one bounded Event; it cannot claim work or change
+state.
+
+An Operation is `Open`, `Settled`, or `Blocked` and carries `ready_at`. Ready,
+waiting, and running are derived scheduling views. Claiming an Operation and
+inserting its running Attempt are one conditional transaction. Constraints
+allow one running Attempt per Operation, one running model Attempt per thread,
+and one running Attempt per exclusion key.
+
+The scheduler claims the oldest eligible work. Independent threads and
+capability calls can wait concurrently under `max_concurrent_calls`. Backoff
+changes `ready_at`, so a delayed retry does not block unrelated work.
+
+For a returned model response, the Attempt records one `DecisionOutcome`:
+
+- `Applied` commits the Decision and settles the model Operation;
+- `Rejected` records the bounded validation problem and makes the same
+  Operation eligible at its next `ready_at`;
+- `Stale` rebuilds context for the same Operation from current revisions.
+
+A conclusive provider refusal or failure blocks the Operation for explicit
+inspection or operator action. Retryable outcomes retain the same logical
+Operation and create a new Attempt. The scheduler does not impose a lifetime
+Attempt count; each Attempt still has a deadline and consumes bounded active
+capacity.
+
+## Outcomes and Recovery
+
+Models and capabilities share one invocation-outcome algebra:
+
+```fsharp
 [<RequireQualifiedAccess>]
 type CallOutcome<'output> =
     | Returned of 'output
@@ -193,190 +209,221 @@ type CallOutcome<'output> =
     | Indeterminate of Problem
 
 [<RequireQualifiedAccess>]
-type StoredOutput =
+type RecordedOutput =
     | NoContent
     | Content of ContentDigest
-    | NotStored of Problem
+    | NotStored of ContentDigest * Problem
 ```
 
-A model returns `CallOutcome<Decision>` and a capability handler returns
-`CallOutcome<AgentContent option>`. A returned model call therefore always has
-a Decision. Runtime maps returned content to `StoredOutput` and stores one
-immutable `CallOutcome<StoredOutput>` on the Attempt. Reading
-`StoredOutput.Content digest` resolves to `Result<AgentContent, Problem>`.
+`Returned` records accepted completion. `Refused` means execution did not
+start. `Failed` is a conclusive failed execution. `RetryAt` names the earliest
+safe retry. `Indeterminate` means external work may have started but the
+adapter cannot prove its outcome. The adapter classifies the result at the
+boundary that owns the protocol.
 
-Outcome records what happened to the invocation. Content resolution records
-whether its bytes can be read now. Compaction, corruption, or external deletion
-may change resolution; they do not change the stored outcome or content digest.
-Replay uses the outcome and replay policy.
+For a capability that creates a result Event, `Refused` and `Failed` settle the
+Operation and put the bounded problem in that Event. The model can then repair
+its request without replaying the failed call. A capability without a result
+Event and a model Operation block on these conclusive outcomes because no
+causal feedback turn exists.
 
-`Refused` means the request was not accepted. `Failed` is conclusive.
-`RetryAt` supplies the earliest retry instant. `Indeterminate` is reserved for
-an external effect whose outcome the boundary cannot establish. Adapters
-classify these outcomes at the boundary that knows their meaning. `Problem` is
-one bounded structured diagnostic value; its surrounding outcome or lookup
-supplies the meaning.
+Invocation outcome and output availability are separate facts. Runtime records
+returned content by digest. A result too large for available storage becomes
+`NotStored`; a later missing or corrupt content object resolves as unavailable.
+Neither condition rewrites the stored invocation outcome or licenses a replay.
 
-## Scheduling, Recovery, and Capacity
+Runtime races each adapter call against the Attempt deadline. A deadline
+releases the worker but does not claim that physical work stopped. A late
+adapter return commits only while that exact Attempt is still running; another
+state produces a bounded diagnostic and no semantic change.
 
-Ready Operations have a monotonic position and `ready_at`. Each worker kind
-claims its oldest eligible work. Backoff updates `ready_at`; durable positions
-provide fairness across restarts without sweep cursors.
+`ReplayPolicy.Repeatable` permits another execution after an interrupted
+Attempt. `ReplayPolicy.AtMostOnce` requires reconciliation or explicit operator
+resolution after an indeterminate outcome. An exclusion key remains held while
+physical work may still own the shared resource.
 
-```fsharp
-[<RequireQualifiedAccess>]
-type AttemptKind =
-    | Execute
-    | Reconcile
+Operator resolution adds a terminal `Reconcile` Attempt. It can reopen the same
+Operation for retry, settle it as failed, or confirm a capability result. A
+confirmed result Event and its model Operation commit with the resolution. A
+model Operation can be retried or settled as failed; a returned model response
+still requires a Decision.
 
-[<RequireQualifiedAccess>]
-type ReplayPolicy =
-    | Repeatable
-    | AtMostOnce
+Startup recovery has two phases. After activation preflight opens the store,
+Runtime settles abandoned model Attempts without calling a provider. App then
+activates the provider and capabilities and freezes their registry. Runtime
+recovers pending capability Attempts by the exact stored fingerprint. A
+registry mismatch blocks that Operation instead of running it under changed
+meaning.
+
+## Capacity and Retention
+
+Admission reserves enough durable capacity to finish accepted work. An open
+Operation carries a terminal allowance for its final Attempt fields. An
+Operation that creates a result Event also reserves that Event, its model
+Operation, and the model Operation's terminal allowance. Completion converts
+the reservation into those records atomically.
+
+Limits bound a single value, active work, one scheduler wave, and retained
+history. They do not bound the number of turns in a goal or total elapsed work.
+`serve` may continue scheduling as long as work remains and the host keeps it
+running.
+
+History payload retention is opt-in through `max_history_bytes`. A bounded pass
+clears the oldest eligible Event and settled capability-Operation payloads
+while preserving causal metadata. Current evidence, unsettled ancestry, active
+subagents, and required model context remain protected. Unreferenced content
+objects and recognized staging files are collected in bounded passes.
+
+## Context and Recall
+
+Profile, each goal, each memory, and each thread have explicit revisions. A
+regular thread may use shared state. A scratch thread receives its configured
+instruction, material, history, and selected capabilities; its shared-state
+change permissions are empty.
+
+Every `ModelContext` contains the runtime instruction, Decision format, thread,
+profile, triggering Event, and exact allowed capabilities. Goals, recent
+history, and memories fill the remaining byte budget deterministically. Each
+omitted section carries a count and stable recall range or identities.
+
+History is projected from Events, capability Operations, and terminal Attempts
+instead of copied into another table. The always-published `recall` capability
+pages history, current memories, and content metadata against a fixed snapshot.
+Retired detail is represented as unavailable while its causal identity remains
+searchable.
+
+This supports long research: current goals carry the task, memories retain
+selected findings and evidence, content objects hold large artifacts, recall
+recovers older facts, continuations request another turn, and subagents can
+explore independent branches. Per-call bounds protect resources without
+declaring the task finished.
+
+## Capability Registry
+
+`CapabilityAdapter` is the Runtime boundary for agent-requested external work.
+Each registration supplies:
+
+- a public name, description, and JSON input schema;
+- an adapter identity and behavior fingerprint;
+- a replay policy and result-Event rule;
+- request validation and an optional exclusion key;
+- execution and optional reconciliation.
+
+The fingerprint combines the public contract with non-secret values that fix
+external meaning: for example a filesystem root, a peer identity, an MCP
+transport identity, a Skill digest, or a Docker Sandbox binding. Credential
+rotation that preserves meaning stays outside it.
+
+`AgentActivation` validates one agent directory, resolves limits, validates
+selected package manifests, and verifies the sandbox binding before the store
+opens. After registry-independent model recovery, App activates Skills, MCP,
+the provider, and built-in adapters. It freezes that registry for capability
+recovery and execution.
+
+The App layer has four extension directions:
+
+| direction | contract | examples |
+|---|---|---|
+| environment to agent | sourced, bounded, deduplicated Event admission | console input, ASR, webhooks, file watchers, external schedules |
+| agent to environment | `CapabilityAdapter` | tools, replies, TTS, notifications, devices, peers |
+| client to and from agent | Event admission, bounded projections, and typed host actions | CLI, TUI, web, desktop, voice sessions |
+| agent to model | `ModelAdapter` | hosted APIs and local model services |
+
+These are responsibility directions, not mandatory process types. An adapter
+may run in process or use MCP, HTTP, WebSocket, a subprocess, or a message
+broker. SQLite remains the semantic authority. A broker can carry ingress,
+commands, or projections, but delivery acknowledgements do not replace the
+Event and Operation commit rules.
+
+A UI submits input through Event admission and renders projections. Voice
+input is an ingress adapter; speech and avatar actions are capabilities. A 2D
+or 3D client can consume typed action results while the durable agent loop stays
+independent of its rendering engine.
+
+## Packages and Skills
+
+`plugins` selects directories under `<agent>/plugins/`. Activation validates
+each Agent Plugins 1.0 `plugin.json`, records its manifest digest, discovers the
+fixed `skills/` component, and reports package or component problems. Galatea's
+portable package surface is the specification's Skills client conformance. MCP
+servers are configured through `tools.mcp`, where their authority and transport
+are explicit.
+
+`tools.skills` also activates direct packages under `<agent>/skills/`. Each
+valid package follows the Agent Skills `SKILL.md` contract. Activation binds
+its name, description, directory, and instruction digest. An instruction load
+rechecks that digest. A resource load reads a confined path and returns the
+digest observed by that call.
+
+Skill instructions can shape reasoning and response style. They do not grant a
+tool, credential, filesystem root, network destination, or process right.
+Installing or selecting an extension is a typed host action governed by host
+policy. A model may request that action; it cannot authorize itself. The next
+activation validates and freezes the approved artifact before pending work can
+use it.
+
+## Docker Sandbox Boundary
+
+The durable shell uses one pre-created Docker Sandbox with the `shell` agent.
+Configuration names an absolute standalone `sbx` executable, sandbox name, and
+workspace.
+`tools.local.root` and the sandbox workspace are the same absolute path. The
+agent directory and workspace do not overlap.
+
+On WSL, the executable may be the Windows `sbx.exe`. The Windows CLI reports a
+WSL workspace as `\\wsl.localhost\<distribution>\...`; activation maps that
+form for the current WSL distribution to the configured Linux path before the
+exact workspace comparison.
+
+Before opening the store, activation runs `sbx version`, reads `sbx ls --json`,
+and verifies the exact sandbox name, agent kind, and mounted workspace. It reads
+`sbx policy ls <name> --json`, canonicalizes that policy, and includes its
+digest with the CLI version and binding in the shell capability fingerprint.
+Before planning each new shell command, it reads the policy again. A read
+failure or changed digest refuses that command.
+
+Each model-selected command runs as:
+
+```text
+sbx exec -i --workdir <cwd> <name> /bin/sh -c <command>
 ```
 
-Each Operation has a bounded Attempt count, and each execution or reconciliation
-gets a new Attempt. A capability Operation stores its `ReplayPolicy`.
-Interrupted repeatable work may retry after backoff. At-most-once work with an
-indeterminate outcome waits for reconciliation or an operator decision.
+The configured local root and exclusions constrain the starting directory.
+Docker Sandbox policy and its VM boundary own the command's filesystem,
+process, and network authority. The host-side shell worker owns durable input,
+output, session identity, and reconciliation. Terminating the local `sbx exec`
+client is recorded as indeterminate until the sandboxed command's outcome can
+be established. Docker remains the enforcement authority if host policy changes
+after Galatea's pre-launch check.
 
-For capability work, `Returned`, `Refused`, and `Failed` settle the Operation.
-`RetryAt` requeues it at the supplied instant, and `Indeterminate` follows
-replay policy. Completion, any required result Event, and that Event's model
-Operation commit together.
+Host providers, local file adapters, configured MCP transports, peers, and
+package activation keep their own explicit App authority. New process-backed
+capabilities must declare and fingerprint their execution boundary rather than
+inherit shell authority implicitly.
 
-The running Attempt is durable before the effect. If completion cannot be
-stored, recovery still finds that running Attempt and records `Indeterminate`
-after storage is available. Logical quotas cannot promise that a filesystem
-will accept a future write.
+## Subagents and Peers
 
-Capacity accounting derives a fixed terminal allowance from every unfinished
-Operation. The allowance covers its bounded terminal Attempt fields. When the
-Operation declares a result Event, it also covers that Event, its derived model
-Operation, and the model Operation's terminal allowance. Completion atomically
-turns the obligation into those records. External ingress admits an Event and
-its model Operation under the same limits, after stable-identity deduplication.
+A scratch subagent is a child thread in the same store. Its start Operation
+derives a stable handle, child thread, initial Event, and one terminal parent
+Event. It uses the same model and Attempt lifecycle with an explicitly selected
+tool subset. Its context cannot mutate shared profile, goals, or memories.
+Steering and cancellation derive stable Events, so retry is idempotent.
 
-Returned content uses the available content-byte budget. If it does not fit,
-completion stores `NotStored` with a capacity problem while preserving the
-invocation outcome and replay decision. Reminders and scratch subagents express
-future notifications as ordinary child Operations with a result-Event
-obligation.
+A persistent peer is another agent store selected by an App configuration
+alias. The sender fingerprint binds the receiver agent and default thread plus
+the effective limits that govern delivery. Each sending Operation derives one
+receiver Event. Exact retry finds that Event; the stores share no semantic
+state.
 
-Decision admission checks revisions and capacity for all resulting records and
-content in one transaction. An over-capacity Decision commits no partial state
-or calls.
+## Failure Visibility
 
-## Context and Capabilities
+Validation failure returns a bounded problem before the invalid transition.
+Storage failure preserves the last committed state. External ambiguity becomes
+`Indeterminate`. Missing retained content becomes unavailable at resolution.
+Invalid schema, configuration, package, sandbox, fingerprint, or durable data
+stops the owning activation or Operation.
 
-The profile, each goal, each memory item, and each thread context have their own
-revision. The apply transaction rechecks the revisions named by the
-`DecisionBasis`, then applies the validated changes to current stored values.
-Changes committed after the basis was built remain intact when they are outside
-that set.
-
-A regular thread may use shared semantic state. A scratch thread uses its
-configured instruction, explicit material, child history, and selected
-capabilities. Its allowed shared-change set is empty, so Core rejects direct
-parent-state mutation. The parent receives one terminal Event; status and
-steering are explicit calls.
-
-`ModelContext` always includes the triggering Event, thread, instruction, and
-the allowed changes and capabilities rendered from `DecisionBasis`. Optional
-goals, recent history, and memory fill the remaining byte budget in
-deterministic order. Each truncated section has one omission descriptor with
-its count and stable recall selector: identities or a range.
-
-The bounded recall capability is part of the minimum context and uses the same
-thread and state authority, so retained facts remain reachable without entering
-every `ModelContext`.
-
-Configuration activation, Event admission, and Decision admission each verify
-that their required material fits a valid minimum `ModelContext`. Large Event
-content uses a bounded preview and exact content reference. Work that cannot
-form a minimum `ModelContext` is refused before it becomes pending.
-
-`CapabilityFingerprint` is a digest of the public contract, `ReplayPolicy`,
-whether completion must create a result Event, and adapter-defined non-secret
-data that fixes external meaning, such as a filesystem root, peer identity, or
-MCP server identity. App freezes one registry while it holds the `SchedulerLock`.
-Recovery executes a pending Operation only when the new registry resolves its
-exact stored fingerprint; otherwise the Operation becomes `Blocked`. Compatible
-credential rotation does not change the fingerprint.
-
-Before Operation commit, the adapter validates the request and derives any
-`ExclusionKey`. A capability that supplies no key promises that its different
-Operations may overlap safely or serializes its resource internally. The
-registry gives adapters a common namespace for known shared protocol resources.
-Arbitrary process side effects remain governed by Decision independence and
-adapter preconditions rather than kernel-wide transaction isolation.
-
-Every handler receives the stable Operation identity, `AttemptKind`, and
-deadline. Local, process, MCP, peer, and agent implementations share this
-contract. MCP is a transport. Skills provide instructions and bounded resources,
-not authority or persistence.
-
-Adding an adapter for an existing contract changes App registration and tests,
-not Core, Runtime, or schema. A genuinely new semantic transition changes Core
-deliberately.
-
-A persistent peer is another store. Delivery derives one receiver Event from
-the sending Operation. Exact retries find that Event; the stores otherwise
-share no state.
-
-## State and Persistence
-
-Current state contains shared semantic state and per-thread context. Causal
-history is projected from Events, Operations, and terminal Attempts. Updating a
-current value never rewrites its cause. Source, authenticated principal,
-assurance, payload digest, and model interpretation remain distinct facts.
-
-The storage model has six application tables:
-
-| table | durable fact |
-|---|---|
-| `state` | shared semantic state, value revisions, and global allocators |
-| `threads` | per-thread context and revision |
-| `events` | immutable sourced reasons for model Decisions |
-| `operations` | semantic intent and lifecycle |
-| `attempts` | physical calls, reconciliation, and immutable completion |
-| `content_objects` | content digest, metadata, and availability |
-
-The singleton shared state, thread collection, causal chain, and deduplicated
-content have different cardinalities and lifecycles. Memory, reminders, skills,
-tools, peers, and subagents reuse these facts.
-
-F# storage types are the schema authority. One description defines columns,
-nullability, keys, checks, indexes, encoders, and decoders. It generates SQLite
-DDL and commands and validates the opened catalog. Transactions assign one
-global position to causal facts.
-
-Large content lives under `store/content/` by digest. Publication synchronizes
-and verifies bytes before a durable record may reference its `ContentDigest`.
-Current semantic state and every unfinished Operation protect all content
-reachable through their Events, Attempts, references, and exact dependencies.
-Explicit byte-budget compaction applies only to unprotected content. It keeps
-digest, source, order, and outcome while changing only later content resolution.
-Automatic housekeeping removes verified staging and unreferenced content. A
-verification or deletion failure leaves any surviving candidate eligible for a
-later pass, marks the pass incomplete, and emits a bounded diagnostic. At a
-storage limit, admission reports capacity.
-
-Backup captures a consistent database, content objects, and manifest. Restore
-validates identity, catalog, database integrity, and content digests before
-publication.
-
-## Authority
-
-Tool declarations, inputs, outputs, files, process text, peer messages, and
-model responses are untrusted. Adapters validate and bound them before Runtime.
-Configuration grants filesystem, process, network, credential, and peer
-authority, and selects the tools available to child agents. Model-invoked
-adapters keep the raw agent store outside their effective authority. An adapter
-must close or otherwise bound physical work that survives cancellation.
-Runtime's conditional Attempt completion protects store state, not
-operating-system resources. Deployment isolation is defined in
-[Process and Network Boundary](docs/sandbox.md).
-
-An agent begins from recorded seed material. Later seed-file edits do not
-mutate existing state; semantic changes use ordinary Decisions.
+Best-effort cleanup and rejected late returns use bounded operational
+diagnostics tied to stable identities. They never substitute for a semantic
+outcome. This keeps recovery fail-closed while avoiding feature-specific error
+paths.

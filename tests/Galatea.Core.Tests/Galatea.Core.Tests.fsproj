@@ -15,6 +15,7 @@
     <Compile Include="ReminderTests.fs" />
     <Compile Include="StateTests.fs" />
     <Compile Include="DecisionTests.fs" />
+    <Compile Include="OutcomeTests.fs" />
     <Compile Include="TransitionTests.fs" />
     <Compile Include="ContextTests.fs" />
     <Compile Include="Program.fs" />

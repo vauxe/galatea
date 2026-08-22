@@ -48,12 +48,12 @@ module internal LimitWiring =
                   maximumContextUtf8Bytes = settings.maximumContextUtf8Bytes
                   maximumHistoryFacts = settings.maximumHistoryFacts
                   retention =
-                    { retainedPositions = settings.retainedHistoryPositions
+                    { maximumHistoryBytes = settings.maximumHistoryBytes
                       maximumRowsPerPass = 256
                       maximumScannedRows = 100_000
                       maximumContentObjectsPerPass = 128
                       maximumOrphanFilesPerPass = 128 }
-                  decision = { maxEffects = settings.maximumEffects }
+                  decision = { maxActions = settings.maximumActions }
                   providerResponseBytes = settings.maximumProviderResponseBytes
                   modelEnvelopeBytes = settings.maximumModelEnvelopeBytes
                   modelAttemptMilliseconds = settings.modelAttemptMilliseconds

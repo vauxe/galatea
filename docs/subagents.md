@@ -1,152 +1,122 @@
 # Subagents and Peers
 
-Galatea supports two forms of delegated work:
+Galatea supports two kinds of collaboration:
 
-- a scratch subagent is a bounded child context inside one agent store;
-- a persistent peer is another agent store reached through configured message
-  admission.
+- a scratch subagent is an isolated child thread in the same store;
+- a persistent peer is another configured agent store.
 
-Both use ordinary tool calls, operations, attempts, observations, and events.
+Both reuse Events, Operations, Attempts, capability outcomes, and stable
+identities. They do not introduce another scheduler or persistence model.
 
-## Scratch Context
+## Scratch Subagent
 
-`tools.subagents` configures one child environment, working directory, and
-maximum tool surface. The `subagent` tool accepts:
+`tools.subagents` activates one child environment, working directory, and
+maximum published-tool surface. The `subagent` tool accepts:
 
-- `start` with a prompt, optional material, selected tools, and smaller
-  execution bounds;
-- `steer` with a stable handle and one message;
+- `start` with a prompt, optional material, and a selected tool subset;
+- `steer` with a stable handle and message;
 - `cancel` with a stable handle.
 
-The start operation identity is the handle. It derives one child thread, one
-initial event, and one terminal event identity. Repeating start therefore
-reopens the same logical scratch context.
+The start Operation identity is the handle. It derives the child thread, initial
+Event, and one terminal parent Event. Repeating a start call therefore finds or
+resumes the same logical scratch context.
 
-## Context Isolation
+## Isolation
 
-The child model context contains:
+The child context contains:
 
-- the configured child environment as its profile and instruction;
-- the configured child working directory;
+- the configured environment as profile and instruction;
+- the configured working directory;
 - the explicit prompt and material;
-- the child thread's own events and history;
-- reply and continuation capabilities;
-- the subset of configured child tools selected by the start request.
+- only the child thread's Events and history;
+- reply and continuation permission;
+- the selected subset of configured child tools.
 
-The context uses empty goal and memory views. Main-thread profile, goals,
-memories, history, and unselected tools stay outside the child projection. A
-selected tool still runs under that tool adapter's configured host authority.
+The child receives empty goal and memory views and no shared-state change
+permission. Core therefore rejects profile, goal, or memory mutation in a child
+Decision. A selected tool still runs under that adapter's configured authority.
 
-The child uses the activated model adapter. Every child model call and tool
-call is an ordinary operation on the child thread. It receives the same hard
-attempt deadlines, work capacity, durable observations, and restart recovery as
-other operations.
+The subagent capability fingerprint includes the environment, working
+directory, and each allowed tool's public contract and adapter fingerprint. A
+pending child start cannot recover under a changed child environment or tool
+meaning.
 
 ## Execution and Completion
 
-One scratch runner advances only its child thread. Runners and the main loop may
-overlap model and adapter waits. SQLite serializes their durable mutations. A
-child decision checks and advances only its thread revision. Parent shared
-state changes remain main-thread decisions, which also check the shared-state
-revision used by their context. A stale decision is refused and rebuilt from
-current state.
-The terminal event is checked again in the decision transaction. A model
-response cannot commit new effects after completion, failure, or cancellation.
+Each child model call and capability call is an ordinary Operation on the child
+thread. Child runners and the main scheduler can overlap external waits;
+SQLite orders their short commits. `max_subagents` bounds simultaneously
+running child runners, while the common work and content limits govern their
+durable records.
 
-A child decision may continue, call a selected tool, or return one text reply.
-A reply is the complete decision for its turn. Completion admits one stable
-`OperationChange` event on the parent thread containing:
+A child Decision may continue, call selected tools, or return one text reply.
+Its first terminal outcome admits one stable `CapabilityResult` Event on the
+parent thread:
 
 ```json
 {"status":"completed","handle":"<operation-id>","report":"text"}
 ```
 
-Exhausted bounds, an idle context without a reply, or a runner failure admit one
-stable `failed` terminal event with a report. Cancellation admits one stable
-`cancelled` terminal event and signals the current wait to stop. The runner
-then closes child model work and processes tool effects committed by earlier
-turns. An interrupted at-most-once effect remains `Uncertain`; it is not
-reported as returned or replayed.
+Runner failure reports `failed`; explicit cancellation reports `cancelled`.
+The terminal Event identity fences later model commits for that child. Already
+committed child capability Operations still complete or reconcile under the
+common lifecycle before terminal cleanup finishes.
 
-The start operation records the terminal event identity as its subject. This
-single relation lets startup find every scratch context whose terminal event
-has not yet been admitted, including a start operation that already returned
-its handle.
-
-## Bounds
-
-The host enforces:
-
-- `max_subagents` concurrently running scratch runners;
-- `max_threads` across main and child threads;
-- up to 16 child model turns;
-- up to 4 effects in one child turn;
-- a total child duration no greater than `model_attempt_ms`;
-- common context, history, content, pending-work, and active-operation limits.
-
-A start request may choose smaller turn, action, and duration bounds. Child
-tools come from the configured allowlist, and each start selects a subset.
+Steering derives one child Event from the steering Operation. Cancellation uses
+the same terminal Event identity as completion. These identities turn retry
+into lookup or exact admission.
 
 ## Scratch Recovery
 
-The `subagent` handler is `Repeatable` because all control operations derive
-stable child events or terminal events from their operation identities.
+The start Operation stores its terminal Event as `subject_id`. Startup scans
+subagent Operations whose terminal Event is still absent, reconstructs the
+stable child thread and initial Event when needed, and queues the same handle
+under `max_subagents`.
 
-On startup, Runtime first recovers stored model and effect attempts. After the
-model and tool registry are active, the subagent host scans start operations
-whose subject terminal event is still absent. It recreates a missing child
-thread or initial event idempotently and schedules one runner for the same
-handle. It also resumes terminal children that still have committed effects to
-finish. Recovery queues these sessions behind the same `max_subagents` running
-limit. Retention keeps each required start operation until this cleanup no
-longer needs its selected tools and bounds. An admitted terminal event prevents
-another report and fences new model decisions.
+The subagent adapter is `Repeatable` because start, steer, cancel, and terminal
+reporting all use deterministic identities. Recovery cannot create a second
+child or terminal report for the same logical call. Retention protects the
+required start Operation and ancestry while a child remains active or needs
+terminal cleanup.
 
-Steer messages also derive one child event per steer operation. Cancel derives
-the same terminal event used by completion. These identities make replay a
-lookup or exact admission rather than duplicate work.
-
-## Persistent Peers
+## Persistent Peer
 
 `peers` maps a short alias to one created agent directory. Sender activation
-binds each alias to:
+resolves and fingerprints:
 
-- receiver agent identity;
-- receiver default thread;
-- receiver configuration digest;
-- receiver content and pending-work limits.
+- the receiver store path and agent identity;
+- the receiver default thread;
+- the effective content limits;
+- pending-Event, active-Operation, and reminder limits.
 
-Duplicate receivers and a sender aliasing itself are rejected. Before each
-delivery, the sender verifies the bound identity, default thread, and
-configuration digest again.
+One receiver identity may have one alias, and an agent cannot configure itself
+as a peer. Before every delivery, Galatea rereads and verifies the same
+behavior-relevant values. JSON formatting and unrelated configuration fields do
+not change peer identity.
 
-The `message` tool accepts one configured alias and bounded nonblank text. Its
-sending operation identity derives the receiver event identity. The receiver
-event source authenticates the sender agent identity and assurance label.
+The `message` tool accepts one configured alias and bounded nonblank text. The
+sending Operation identity derives the receiver Event identity. Its source
+contains the authenticated sender agent identity and the
+`configured-local-agent-store` assurance label.
 
-## External Inbox Transaction
+## External Inbox
 
-`agent.lock` selects one process as the receiver's owner loop. Peer delivery
-uses a separate restricted inbox transaction that can only validate and admit
-one ready input event while advancing the global position. SQLite serializes
-that transaction with owner-loop commits.
+The receiver's restricted inbox transaction can:
 
-The inbox transaction performs stable-identity deduplication before checking the
-receiver's pending-event capacity. An exact retry returns the existing event.
-Different content under the same event identity is refused. A new event at
-capacity is refused without changing the receiver.
+1. open and validate the existing store;
+2. verify the receiver Event identity and content;
+3. deduplicate before capacity accounting;
+4. admit one input Event and its model Operation;
+5. advance the global position and commit.
 
-This narrow ingress allows delivery while the receiver owner is running. State,
-goals, memories, operations, attempts, observations, tools, credentials, and
-thread configuration remain under the receiver's own runtime and configuration.
+It cannot change shared state, claim work, run tools, or access credentials.
+SQLite serializes this transaction with the receiver owner loop.
 
-## Peer Recovery
+An exact retry returns the existing receiver Event. Different content under the
+same identity is refused. A capacity or identity failure commits nothing. A
+storage failure whose commit cannot be observed becomes `Indeterminate`; retry
+uses the same identity and either finds the committed Event or performs the one
+missing admission.
 
-Peer delivery is `Repeatable` because the receiver event identity is stable.
-A definite validation, identity, configuration, content, or capacity failure is
-`Refused`. A storage failure whose commit outcome cannot be observed is
-`Unknown`. Runtime recovery submits the same event identity, so it either finds
-the committed receiver event or performs the single missing admission.
-
-[Tool Interface](tool-interface.md) defines the common lifecycle.
-[Process and Network Boundary](sandbox.md) defines directory and host authority.
+[Tool Interface](tool-interface.md) defines the common capability contract.
+[Process and Network Boundary](sandbox.md) defines authority.

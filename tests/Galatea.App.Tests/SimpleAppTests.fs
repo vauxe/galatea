@@ -65,7 +65,7 @@ let private chatReply identity text =
         (JsonSerializer.Serialize identity)
         delta
 
-let ``minimal app create and open use the seven-table loop`` () =
+let ``minimal app create and open use the six-fact store`` () =
     let directory =
         Path.Combine(Path.GetTempPath(), "galatea-simple-app-test-" + Guid.NewGuid().ToString("N"))
 
@@ -96,14 +96,39 @@ let ``minimal app create and open use the seven-table loop`` () =
 
         Expect.sequenceEqual
             tables
-            [ "attempts"
-              "content_objects"
-              "events"
-              "observations"
-              "operations"
-              "state"
-              "threads" ]
-            "the runnable app has only the seven application tables"
+            [ "attempts"; "content_objects"; "events"; "operations"; "state"; "threads" ]
+            "the runnable app stores the six durable facts"
+    finally
+        if Directory.Exists directory then
+            Directory.Delete(directory, true)
+
+let ``serve keeps the scheduler alive after its console disconnects`` () =
+    let directory =
+        Path.Combine(Path.GetTempPath(), "galatea-serve-test-" + Guid.NewGuid().ToString("N"))
+
+    Directory.CreateDirectory directory |> ignore
+
+    try
+        File.WriteAllText(Path.Combine(directory, "config.json"), "{\"model\":{\"kind\":\"stub\"}}")
+        File.WriteAllText(Path.Combine(directory, "seed.md"), "Be exact.")
+        run directory "create" "" |> ignore
+
+        let options = Cli.parse [| "serve"; "--agent"; directory |] |> requireOk "serve CLI"
+        use source = new MemoryStream()
+        use output = new StringWriter(CultureInfo.InvariantCulture)
+        use errors = new StringWriter(CultureInfo.InvariantCulture)
+        use cancellation = new CancellationTokenSource()
+
+        let running =
+            SimpleApp.run (SimpleApp.services ()) directory options source output errors cancellation.Token
+
+        Task.Delay(100).GetAwaiter().GetResult()
+        Expect.isFalse running.IsCompleted "console EOF is a client disconnect, not host shutdown"
+        cancellation.Cancel()
+
+        running.WaitAsync(TimeSpan.FromSeconds 2.0).GetAwaiter().GetResult()
+        |> requireOk "serve shutdown"
+        |> ignore
     finally
         if Directory.Exists directory then
             Directory.Delete(directory, true)
@@ -137,6 +162,12 @@ let ``startup recovery precedes adapter activation`` () =
     Directory.CreateDirectory directory |> ignore
     let limits = LimitWiring.resolveLimits HostConfig.defaults |> requireOk "limits"
     let storeDirectory = Path.Combine(directory, "store")
+    let recoveryEventId = EventId.derive [ "recovery-event" ] |> requireOk "event id"
+
+    let recoveryOperationId =
+        OperationId.derive [ EventId.toText recoveryEventId; "model" ]
+        |> requireOk "model operation"
+        |> OperationId.toText
 
     let missingCredential =
         "GALATEA_TEST_MISSING_" + Guid.NewGuid().ToString("N").ToUpperInvariant()
@@ -158,74 +189,48 @@ let ``startup recovery precedes adapter activation`` () =
                 |> requireOk "working directory"
 
             use store =
-                AgentSession.create
-                    HostConfig.defaults.maximumThreads
-                    storeDirectory
-                    seed
-                    workingDirectory
-                    (Instant 1L)
-                    limits.content
+                AgentSession.create storeDirectory seed workingDirectory (Instant 1L) limits.content
                 |> requireOk "create agent"
 
-            let state =
-                AgentSession.read HostConfig.defaults.maximumThreads limits.currentViews store
-                |> requireOk "state"
+            let state = AgentSession.read limits.currentViews store |> requireOk "state"
+            let source = EventSource.tryCreate "test" "recovery" None |> requireOk "source"
 
-            let event: EventRow =
-                { id = "recovery-event"
-                  position = 1L
-                  threadId = state |> AgentState.defaultThread |> ThreadId.toText
-                  kind = EventKind.Input
-                  source = [| 1uy |]
-                  payloadDigest = String.replicate 64 "0"
-                  payload = [||]
-                  detailAvailable = true
-                  state = EventState.Running
-                  historyPosition = None
-                  createdAt = 1L }
-
-            AgentStore.appendEvent store event |> requireOk "event"
-
-            AgentStore.appendOperation
+            AgentInbox.admit
+                limits.content
+                limits.work
                 store
-                { id = "recovery-model"
-                  position = 2L
-                  threadId = event.threadId
-                  eventId = event.id
-                  subjectId = None
-                  parentId = None
-                  parentPosition = None
-                  kind = OperationKind.Model
-                  payload = [||]
-                  detailAvailable = true
-                  state = OperationState.Ready
-                  dueAt = None
-                  createdAt = 2L
-                  updatedAt = 2L }
-            |> requireOk "operation"
+                recoveryEventId
+                (AgentState.defaultThread state)
+                source
+                EventKind.Input
+                [ ContentPart.Text seed ]
+                2L
+            |> requireOk "event"
+            |> ignore
 
             AgentStore.startAttempt
                 store
-                { operationId = "recovery-model"
-                  number = 1L
-                  adapter = "old-model"
-                  policy = AttemptPolicy.Repeatable
-                  state = AttemptState.Running
-                  startedAt = 3L
-                  completedAt = None }
+                recoveryOperationId
+                AttemptKind.Execute
+                "old-model"
+                3L
+                30_000L
+                (Some [| 1uy |])
             |> requireOk "attempt"
+            |> ignore
 
         let result, _ = invoke directory "open" ""
         Expect.isError result "provider activation still reports the missing credential"
 
         use reopened = AgentStore.openExisting storeDirectory |> requireOk "reopen store"
 
-        Expect.equal
-            (AgentStore.attemptsByOperation reopened "recovery-model"
-             |> requireOk "attempts"
-             |> List.map _.state)
-            [ AttemptState.Unknown ]
-            "recovery records the interrupted attempt before provider activation"
+        let attempt =
+            AgentStore.attemptsByOperation reopened recoveryOperationId
+            |> requireOk "attempts"
+            |> List.exactlyOne
+
+        Expect.isSome attempt.completedAt "recovery terminates the interrupted attempt before provider activation"
+        Expect.isSome attempt.outcome "recovery records the terminal outcome"
     finally
         if Directory.Exists directory then
             Directory.Delete(directory, true)
@@ -251,9 +256,7 @@ let ``startup does not consume external event capacity`` () =
                 AgentStore.openExisting (Path.Combine(directory, "store"))
                 |> requireOk "open store"
 
-            let state =
-                AgentSession.read HostConfig.defaults.maximumThreads limits.currentViews store
-                |> requireOk "state"
+            let state = AgentSession.read limits.currentViews store |> requireOk "state"
 
             let text =
                 ExactText.tryCreate limits.content.maxInlineUtf8Bytes "queued"
@@ -271,7 +274,7 @@ let ``startup does not consume external event capacity`` () =
                 (AgentState.defaultThread state)
                 source
                 EventKind.Input
-                [ AgentContent.Text text ]
+                [ ContentPart.Text text ]
                 2L
             |> requireOk "queued event"
             |> ignore
@@ -358,8 +361,11 @@ let tests =
         [ testList
               "e2e"
               [ testCase
-                    "minimal app create and open use the seven-table loop"
-                    ``minimal app create and open use the seven-table loop``
+                    "minimal app create and open use the six-fact store"
+                    ``minimal app create and open use the six-fact store``
+                testCase
+                    "serve keeps the scheduler alive after its console disconnects"
+                    ``serve keeps the scheduler alive after its console disconnects``
                 testCase "cadence limit yields with durable work ready" ``cadence limit yields with durable work ready``
                 testCase "startup recovery precedes adapter activation" ``startup recovery precedes adapter activation``
                 testCase

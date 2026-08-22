@@ -35,7 +35,7 @@ module Server =
 
     // This exception bypasses an ordinary MCP isError result when cleanup cannot prove that external work stopped.
     // The parent records the call outcome as unknown.
-    type UncertainExecution(message: string, inner: exn) =
+    type IndeterminateExecution(message: string, inner: exn) =
         inherit Exception(message, inner)
 
     [<Literal>]
@@ -341,7 +341,7 @@ module Server =
                                                         {| content = parts |> List.map partObj |> List.toArray
                                                            isError = false |}
                                             with
-                                            | :? UncertainExecution as error -> return raise error
+                                            | :? IndeterminateExecution as error -> return raise error
                                             | :? OperationCanceledException when ct.IsCancellationRequested ->
                                                 return raise (OperationCanceledException ct)
                                             | ex -> return isErrorText ex.Message

@@ -1,5 +1,6 @@
 namespace Galatea.Runtime
 
+open System
 open Galatea.Core
 
 [<RequireQualifiedAccess>]
@@ -27,12 +28,13 @@ module AgentHistory =
         |> Result.mapError (fun error -> AgentHistoryFailure.Corrupt(sprintf "%A" error))
 
     let private candidate id positionValue recordedAt source kind detail =
-        match position positionValue with
-        | Ok validPosition -> Ok(HistoryCandidate.create id validPosition (Instant recordedAt) source kind detail)
-        | Error error -> Error error
+        position positionValue
+        |> Result.map (fun validPosition ->
+            HistoryCandidate.create id validPosition (Instant recordedAt) source kind detail)
 
     let private eventCandidate limits (row: EventRow) =
-        if not row.detailAvailable then
+        match StoredPayload.event row with
+        | Error _ when row.payload.IsNone ->
             match EventId.tryParse row.id, StoredPayload.eventSource row with
             | Ok id, Ok source ->
                 candidate
@@ -44,66 +46,44 @@ module AgentHistory =
                     HistoryDetail.Unavailable
             | Error error, _ -> corrupt (sprintf "%A" error)
             | _, Error error -> corrupt error
-        else
-            match StoredPayload.event row with
-            | Error error -> corrupt error
-            | Ok event ->
-                let detail =
-                    match AgentEvent.content event with
-                    | [] -> Ok HistoryDetail.Empty
-                    | content ->
-                        StateContent.tryCreate limits content
-                        |> Result.map HistoryDetail.Available
-                        |> Result.mapError (sprintf "%A" >> AgentHistoryFailure.Corrupt)
+        | Error error -> corrupt error
+        | Ok event ->
+            let detail =
+                match AgentEvent.content event with
+                | [] -> Ok HistoryDetail.Empty
+                | content ->
+                    AgentContent.tryCreate limits content
+                    |> Result.map HistoryDetail.Available
+                    |> Result.mapError (sprintf "%A" >> AgentHistoryFailure.Corrupt)
 
-                detail
-                |> Result.bind (fun value ->
-                    candidate
-                        (event |> AgentEvent.id |> HistoryId.ofEvent)
-                        row.position
-                        row.createdAt
-                        (HistorySource.Event(AgentEvent.source event))
-                        (HistoryCandidateKind.Event row.kind)
-                        value)
+            detail
+            |> Result.bind (fun value ->
+                candidate
+                    (event |> AgentEvent.id |> HistoryId.ofEvent)
+                    row.position
+                    row.createdAt
+                    (HistorySource.Event(AgentEvent.source event))
+                    (HistoryCandidateKind.Event row.kind)
+                    value)
 
     let private operationMeaning =
         function
-        | Effect.ReplaceProfile content
-        | Effect.CreateGoal content
-        | Effect.ReviseGoal(_, content) -> HistoryCandidateKind.StateChange, HistoryDetail.Available content
-        | Effect.CreateMemory(body, _)
-        | Effect.ReviseMemory(_, body) ->
-            HistoryCandidateKind.StateChange, HistoryDetail.Available(MemoryBody.content body)
-        | Effect.ChangeGoalStatus _
-        | Effect.SetMemoryPin _
-        | Effect.RetireMemory _ -> HistoryCandidateKind.StateChange, HistoryDetail.Empty
-        | Effect.Reply content -> HistoryCandidateKind.Reply, HistoryDetail.Available content
-        | Effect.CallTool request -> HistoryCandidateKind.Operation, HistoryDetail.Available(ToolRequest.input request)
-        | Effect.ScheduleReminder(_, content)
-        | Effect.Continue content -> HistoryCandidateKind.Operation, HistoryDetail.Available content
-        | Effect.CancelReminder _ -> HistoryCandidateKind.Operation, HistoryDetail.Empty
+        | CapabilityCall.Reply content -> HistoryCandidateKind.Reply, HistoryDetail.Available content
+        | CapabilityCall.Tool request ->
+            HistoryCandidateKind.Operation, HistoryDetail.Available(ToolRequest.input request)
+        | CapabilityCall.ScheduleReminder(_, _, content) ->
+            HistoryCandidateKind.Operation, HistoryDetail.Available content
+        | CapabilityCall.CancelReminder _ -> HistoryCandidateKind.Operation, HistoryDetail.Empty
 
     let private operationCandidate agent (row: OperationRow) =
         OperationId.tryParse row.id
         |> Result.mapError (sprintf "%A" >> AgentHistoryFailure.Corrupt)
         |> Result.bind (fun operationId ->
-            if not row.detailAvailable then
+            if row.payload.IsNone then
                 let kind =
                     match row.kind with
-                    | OperationKind.ReplaceProfile
-                    | OperationKind.CreateGoal
-                    | OperationKind.ReviseGoal
-                    | OperationKind.ChangeGoalStatus
-                    | OperationKind.CreateMemory
-                    | OperationKind.ReviseMemory
-                    | OperationKind.SetMemoryPin
-                    | OperationKind.RetireMemory -> HistoryCandidateKind.StateChange
-                    | OperationKind.Reply -> HistoryCandidateKind.Reply
-                    | OperationKind.CallTool
-                    | OperationKind.ScheduleReminder
-                    | OperationKind.CancelReminder
-                    | OperationKind.Continue -> HistoryCandidateKind.Operation
-                    | OperationKind.Model -> invalidOp "model operations are not history facts"
+                    | OperationKind.Capability -> HistoryCandidateKind.Operation
+                    | OperationKind.Model -> invalidOp "model operations are not selected as operation history"
 
                 candidate
                     (HistoryId.ofOperation operationId)
@@ -113,10 +93,10 @@ module AgentHistory =
                     kind
                     HistoryDetail.Unavailable
             else
-                StoredPayload.effect row
+                StoredPayload.call row
                 |> Result.mapError AgentHistoryFailure.Corrupt
-                |> Result.bind (fun effect ->
-                    let kind, detail = operationMeaning effect
+                |> Result.bind (fun call ->
+                    let kind, detail = operationMeaning call
 
                     candidate
                         (HistoryId.ofOperation operationId)
@@ -126,45 +106,73 @@ module AgentHistory =
                         kind
                         detail))
 
-    let private observationCandidate (row: ObservationRow) (operation: OperationRow) =
-        match OperationId.tryParse operation.id, EventId.tryParse row.id with
-        | Ok operationId, Ok observationId ->
-            let kind =
-                match row.outcome with
-                | ObservationOutcome.Returned
-                | ObservationOutcome.Notification -> HistoryCandidateKind.Observation
-                | ObservationOutcome.Refused
-                | ObservationOutcome.Failed
-                | ObservationOutcome.Unknown -> HistoryCandidateKind.Failure
+    let private maximumContentBytes (limits: ContentLimits) =
+        let inlineBytes = int64 limits.maxParts * limits.maxInlineUtf8Bytes
+        min (int64 Array.MaxLength) (max 4096L (inlineBytes + 1_048_576L))
 
-            let detail =
-                if not row.detailAvailable then
-                    Ok HistoryDetail.Unavailable
-                else
-                    Codec.decode<StateContent option> row.payload
-                    |> Result.mapError AgentHistoryFailure.Corrupt
-                    |> Result.map (fun content ->
-                        content
-                        |> Option.map HistoryDetail.Available
-                        |> Option.defaultValue HistoryDetail.Empty)
+    let private resolveContent limits store digest =
+        AgentStore.readContentObject store (ContentDigest.toText digest)
+        |> Result.mapError AgentHistoryFailure.Store
+        |> Result.bind (function
+            | None -> Ok HistoryDetail.Unavailable
+            | Some row ->
+                match ExactContentRef.tryCreate digest row.mediaType row.byteLength None with
+                | Error error -> corrupt (sprintf "%A" error)
+                | Ok reference ->
+                    match AgentContentStore.read (maximumContentBytes limits) store reference with
+                    | Error _ -> Ok HistoryDetail.Unavailable
+                    | Ok bytes ->
+                        Codec.decode<AgentContent> bytes
+                        |> Result.map HistoryDetail.Available
+                        |> Result.mapError AgentHistoryFailure.Corrupt)
 
-            detail
-            |> Result.bind (fun value ->
+    let private attemptDetail limits store outcome =
+        match outcome with
+        | CallOutcome.Returned RecordedOutput.NoContent -> Ok(HistoryCandidateKind.Result, HistoryDetail.Empty)
+        | CallOutcome.Returned(RecordedOutput.Content digest) ->
+            resolveContent limits store digest
+            |> Result.map (fun detail -> HistoryCandidateKind.Result, detail)
+        | CallOutcome.Returned(RecordedOutput.NotStored(_, problem)) ->
+            Ok(HistoryCandidateKind.Result, HistoryDetail.Available(Problem.detail problem))
+        | CallOutcome.Refused problem
+        | CallOutcome.Failed problem
+        | CallOutcome.Indeterminate problem
+        | CallOutcome.RetryAt(_, problem) ->
+            Ok(HistoryCandidateKind.Failure, HistoryDetail.Available(Problem.detail problem))
+
+    let private attemptCandidate limits store (row: AttemptRow) (operation: OperationRow) =
+        match AttemptId.tryParse row.id, OperationId.tryParse operation.id, row.completedAt, row.outcome with
+        | Ok attemptId, Ok operationId, Some completedAt, Some encoded ->
+            Codec.decode<CallOutcome<RecordedOutput>> encoded
+            |> Result.mapError AgentHistoryFailure.Corrupt
+            |> Result.bind (attemptDetail limits store)
+            |> Result.bind (fun (kind, detail) ->
                 candidate
-                    (HistoryId.ofObservation observationId)
+                    (HistoryId.ofAttempt attemptId)
                     row.position
-                    row.recordedAt
+                    completedAt
                     (HistorySource.Operation operationId)
                     kind
-                    value)
-        | Error error, _
-        | _, Error error -> corrupt (sprintf "%A" error)
+                    detail)
+        | Error error, _, _, _
+        | _, Error error, _, _ -> corrupt (sprintf "%A" error)
+        | _ -> corrupt "terminal history contains an incomplete attempt"
 
-    let private convert limits agent =
+    let private convert limits store agent =
         function
         | HistoryFact.Event row -> eventCandidate limits row
         | HistoryFact.Operation row -> operationCandidate agent row
-        | HistoryFact.Observation(row, operation) -> observationCandidate row operation
+        | HistoryFact.Attempt(row, operation) -> attemptCandidate limits store row operation
+
+    let private collect limits store agent facts omitted nextPosition hasMore =
+        facts
+        |> List.fold
+            (fun result fact ->
+                result
+                |> Result.bind (fun converted ->
+                    convert limits store agent fact |> Result.map (fun item -> item :: converted)))
+            (Ok [])
+        |> Result.map (fun reversed -> List.rev reversed, omitted, nextPosition, hasMore)
 
     let read limits maximumFacts agent threadId store =
         if maximumFacts < 0 then
@@ -173,17 +181,8 @@ module AgentHistory =
             AgentStore.historyWindow maximumFacts (ThreadId.toText threadId) store
             |> Result.mapError AgentHistoryFailure.Store
             |> Result.bind (fun window ->
-                let rec collect converted =
-                    function
-                    | [] ->
-                        Ok
-                            { items = List.rev converted
-                              omitted = window.omittedCount }
-                    | fact :: tail ->
-                        convert limits agent fact
-                        |> Result.bind (fun item -> collect (item :: converted) tail)
-
-                collect [] window.facts)
+                collect limits store agent window.facts window.omittedCount 0L false
+                |> Result.map (fun (items, omitted, _, _) -> { items = items; omitted = omitted }))
 
     let internal readRange limits maximumFacts agent threadId afterPosition through store =
         if maximumFacts < 1 || afterPosition < 0L then
@@ -192,15 +191,8 @@ module AgentHistory =
             AgentStore.historyRange maximumFacts (ThreadId.toText threadId) afterPosition through store
             |> Result.mapError AgentHistoryFailure.Store
             |> Result.bind (fun window ->
-                let rec collect converted =
-                    function
-                    | [] ->
-                        Ok
-                            { items = List.rev converted
-                              nextPosition = window.nextPosition
-                              hasMore = window.hasMore }
-                    | fact :: tail ->
-                        convert limits agent fact
-                        |> Result.bind (fun item -> collect (item :: converted) tail)
-
-                collect [] window.facts)
+                collect limits store agent window.facts 0L window.nextPosition window.hasMore
+                |> Result.map (fun (items, _, nextPosition, hasMore) ->
+                    { items = items
+                      nextPosition = nextPosition
+                      hasMore = hasMore }))

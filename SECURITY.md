@@ -6,14 +6,15 @@ peer, and MCP server.
 
 ## Trust Boundaries
 
-- `config.json` stores provider credential locations, local roots, shell and MCP
-  commands, remote URLs, peers, child tool allowlists, and limits. Keep real
+- `config.json` stores provider credential locations, local roots, Docker
+  Sandbox bindings, MCP commands and URLs, peers, child tool allowlists, and
+  limits. Keep real
   agent directories and authentication files out of source control.
 - Selecting a model provider authorizes disclosure of the bounded model context
   and use of that provider account.
 - Enabling local files authorizes reads and preconditioned patches under the
-  configured path boundary. Enabling shell authorizes commands with the host
-  process's operating-system reach.
+  configured host path boundary. Enabling shell authorizes commands inside the
+  verified Docker Sandbox workspace and policy.
 - Selecting an MCP mount authorizes its executable or endpoint to receive
   arguments for committed calls and to act with its configured reach.
 - Provider responses, user and peer input, skill material, local files, process
@@ -53,18 +54,18 @@ delivery uses a restricted external inbox transaction. SQLite serialization,
 foreign keys, checks, and exact catalog validation protect structural
 consistency. Digest verification protects referenced-content identity.
 
-An observation proves what one adapter returned. It does not prove that the
-returned statement is true or that a higher-level goal succeeded.
+A terminal Attempt records what one adapter returned. It does not prove that
+the returned statement is true or that a higher-level goal succeeded.
 
-## External Effects
+## External Work
 
-Runtime writes each external operation and running attempt before I/O. Console
-reply, `apply_patch`, durable shell, and MCP handlers use `AtMostOnce`. A
-missing or interrupted result becomes `Unknown`; the operation becomes
-`Uncertain` unless a recovery-capable handler can reconcile the stable external
-identity.
+Runtime writes each external Operation and running Attempt before I/O. Console
+reply, `apply_patch`, durable shell, and MCP adapters use `AtMostOnce`. A result
+whose external outcome cannot be proved becomes `Indeterminate`. A
+recovery-capable adapter reconciles the stable identity; other at-most-once work
+blocks for explicit resolution.
 
-Model calls use `Repeatable` because their responses do not commit agent effects
+Model calls use `Repeatable` because their responses do not commit agent state
 until a later validated transaction. Restart recovery applies the stored policy
 to every attempt left running. Local and skill reads may repeat. Peer and
 subagent control operations use stable identities so repetition deduplicates
@@ -80,24 +81,26 @@ Local file tools resolve paths from the operation's recorded working directory,
 then enforce the configured root, exclusions, and link policy. The agent store
 is excluded from that authority. `apply_patch` validates expected digests and
 stages its targets before writing; a partial filesystem outcome is retained as
-uncertain instead of being repeated.
+indeterminate instead of being repeated.
 
-The durable shell is an unconfined pipe adapter. The configured root restricts
-its starting directory, while the command inherits the host environment,
-filesystem, process, and network rights. Its supervisor and session files make
-control requests and observed output durable; host isolation and resource
-limits remain the security boundary.
+The durable shell enters one verified Docker Sandbox with an exact workspace
+and policy fingerprint. The configured root and exclusions restrict its
+starting directory. Docker Sandbox supplies the command filesystem, process,
+and network boundary. Host-side worker and session files make pipe control and
+captured output durable. Killing the local exec client does not prove that the
+sandboxed command stopped, so that outcome remains indeterminate.
 
 ## Skills, Subagents, and Peers
 
-Skill packages can supply model instructions and bounded resources. Package
-paths and activated instruction digests are checked, but the text remains
-untrusted input.
+Selected Agent Plugins and direct Skill packages can supply model instructions
+and bounded resources. Manifest, package path, resource path, and activated
+instruction digests are checked, but the text remains untrusted input.
 
 Scratch subagents share the agent's model adapter and store. Their context omits
 main-thread goals, memories, and history and includes only explicitly selected
-tools. Persistent peers are bound to an agent identity, default thread, and
-configuration digest; their messages enter through bounded event admission.
+tools. Persistent peers are bound to a store path, agent identity, default
+thread, and effective delivery limits; their messages enter through bounded
+Event admission.
 
 ## MCP
 
@@ -107,7 +110,7 @@ the host's DNS, certificate, proxy, and egress policy.
 
 Galatea validates the negotiated MCP revision, tool declarations, names, input
 schemas, pagination, message framing, response shapes, media types, and byte
-limits. Tool handlers still control the meaning and external effect of each
+limits. Tool handlers still control the meaning and external behavior of each
 accepted call.
 
 Run unattended deployments under a service account, container, virtual

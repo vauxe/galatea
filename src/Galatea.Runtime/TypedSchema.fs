@@ -9,91 +9,23 @@ open Microsoft.Data.Sqlite
 open Microsoft.FSharp.Reflection
 
 [<RequireQualifiedAccess>]
-type EventState =
-    | Ready
-    | Running
-    | Settled
-
-[<RequireQualifiedAccess>]
 type OperationKind =
     | Model
-    | ReplaceProfile
-    | CreateGoal
-    | ReviseGoal
-    | ChangeGoalStatus
-    | CreateMemory
-    | ReviseMemory
-    | SetMemoryPin
-    | RetireMemory
-    | Reply
-    | CallTool
-    | ScheduleReminder
-    | CancelReminder
-    | Continue
+    | Capability
 
 module OperationKind =
-    let ofEffect =
-        function
-        | Effect.ReplaceProfile _ -> OperationKind.ReplaceProfile
-        | Effect.CreateGoal _ -> OperationKind.CreateGoal
-        | Effect.ReviseGoal _ -> OperationKind.ReviseGoal
-        | Effect.ChangeGoalStatus _ -> OperationKind.ChangeGoalStatus
-        | Effect.CreateMemory _ -> OperationKind.CreateMemory
-        | Effect.ReviseMemory _ -> OperationKind.ReviseMemory
-        | Effect.SetMemoryPin _ -> OperationKind.SetMemoryPin
-        | Effect.RetireMemory _ -> OperationKind.RetireMemory
-        | Effect.Reply _ -> OperationKind.Reply
-        | Effect.CallTool _ -> OperationKind.CallTool
-        | Effect.ScheduleReminder _ -> OperationKind.ScheduleReminder
-        | Effect.CancelReminder _ -> OperationKind.CancelReminder
-        | Effect.Continue _ -> OperationKind.Continue
+    let ofCall (_: CapabilityCall) = OperationKind.Capability
 
 [<RequireQualifiedAccess>]
 type OperationState =
-    | Ready
-    | Running
-    | Waiting
+    | Open
     | Settled
-    | Uncertain
-
-[<RequireQualifiedAccess>]
-type AttemptPolicy =
-    | Repeatable
-    | AtMostOnce
-
-[<RequireQualifiedAccess>]
-type AttemptState =
-    | Running
-    | Returned
-    | Failed
-    | Unknown
-
-[<RequireQualifiedAccess>]
-type ObservationOutcome =
-    | Returned
-    | Refused
-    | Failed
-    | Unknown
-    | Notification
-
-[<RequireQualifiedAccess>]
-type ScheduledWorkKind =
-    | Event
-    | Operation
-    | Reminder
+    | Blocked
 
 type StateRow =
     { id: string
       revision: int64
       nextPosition: int64
-      nextPublicationPosition: int64
-      lastScheduledKind: ScheduledWorkKind option
-      eventSchedulePosition: int64
-      eventScheduleCeiling: int64
-      operationSchedulePosition: int64
-      operationScheduleCeiling: int64
-      reminderSchedulePosition: int64
-      reminderScheduleCeiling: int64
       payload: byte[]
       updatedAt: int64 }
 
@@ -105,14 +37,11 @@ type ThreadRow =
 type EventRow =
     { id: string
       position: int64
-      historyPosition: int64 option
       threadId: string
       kind: EventKind
       source: byte[]
       payloadDigest: string
-      payload: byte[]
-      detailAvailable: bool
-      state: EventState
+      payload: byte[] option
       createdAt: int64 }
 
 module internal PayloadDigest =
@@ -129,35 +58,37 @@ type OperationRow =
       threadId: string
       eventId: string
       subjectId: string option
-      parentId: string option
+      parentAttemptId: string option
       parentPosition: int64 option
       kind: OperationKind
-      payload: byte[]
-      detailAvailable: bool
+      payload: byte[] option
       state: OperationState
-      dueAt: int64 option
+      problem: byte[] option
+      readyAt: int64
+      adapter: string option
+      fingerprint: string option
+      replayPolicy: ReplayPolicy
+      createsResultEvent: bool
+      exclusionKey: string option
       createdAt: int64
       updatedAt: int64 }
 
 type AttemptRow =
-    { operationId: string
-      number: int64
-      adapter: string
-      policy: AttemptPolicy
-      state: AttemptState
-      startedAt: int64
-      completedAt: int64 option }
-
-type ObservationRow =
     { id: string
       position: int64
       operationId: string
-      attemptNumber: int64 option
-      outcome: ObservationOutcome
-      payload: byte[]
-      detailAvailable: bool
-      createsEvent: bool
-      recordedAt: int64 }
+      number: int64
+      kind: AttemptKind
+      adapter: string
+      modelThreadId: string option
+      exclusionKey: string option
+      startedAt: int64
+      deadline: int64
+      completedAt: int64 option
+      outcome: byte[] option
+      modelRequest: byte[] option
+      decision: byte[] option
+      decisionOutcome: byte[] option }
 
 type ContentObjectRow =
     { position: int64
@@ -426,86 +357,68 @@ module TypedSchema =
           indexes = indexes }
 
     let private tables =
-        [ table
-              "state"
-              typeof<StateRow>
-              [ "id" ]
-              []
-              []
-              [ "id = 'current'"
-                "revision >= 0"
-                "next_position > 0"
-                "next_publication_position > 0"
-                "event_schedule_position >= 0"
-                "event_schedule_ceiling >= event_schedule_position"
-                "operation_schedule_position >= 0"
-                "operation_schedule_ceiling >= operation_schedule_position"
-                "reminder_schedule_position >= 0"
-                "reminder_schedule_ceiling >= reminder_schedule_position" ]
-              []
+        [ table "state" typeof<StateRow> [ "id" ] [] [] [ "id = 'current'"; "revision >= 0"; "next_position > 0" ] []
           table "threads" typeof<ThreadRow> [ "id" ] [] [] [ "revision >= 0"; "length(payload) > 0" ] []
           table
               "events"
               typeof<EventRow>
               [ "id" ]
               [ [ "position" ]; [ "id"; "thread_id" ] ]
-              []
+              [ foreignKey [ "thread_id" ] "threads" [ "id" ] None ]
               [ "position > 0"
-                "history_position IS NULL OR history_position > 0"
-                "(state = 'settled') = (history_position IS NOT NULL)"
                 "length(source) > 0"
                 "length(payload_digest) = 64"
                 "payload_digest NOT GLOB '*[^0-9a-f]*'"
-                "detail_available = 1 OR length(payload) = 0" ]
-              [ index "events_ready_position" [ "state"; "position" ] false (Some "state = 'ready'") ]
+                "payload IS NULL OR length(payload) > 0" ]
+              []
           table
               "operations"
               typeof<OperationRow>
               [ "id" ]
               [ [ "position" ]; [ "id"; "event_id"; "thread_id" ] ]
               [ foreignKey [ "event_id"; "thread_id" ] "events" [ "id"; "thread_id" ] (Some "CASCADE")
-                foreignKey
-                    [ "parent_id"; "event_id"; "thread_id" ]
-                    "operations"
-                    [ "id"; "event_id"; "thread_id" ]
-                    (Some "CASCADE") ]
+                foreignKey [ "parent_attempt_id" ] "attempts" [ "id" ] None ]
               [ "position > 0"
                 "parent_position IS NULL OR parent_position >= 0"
-                "detail_available = 1 OR length(payload) = 0"
-                "(kind = 'model') = (parent_id IS NULL)"
-                "(parent_id IS NULL) = (parent_position IS NULL)"
-                "(state = 'waiting') = (due_at IS NOT NULL)" ]
-              [ index
-                    "operations_ready_position"
-                    [ "state"; "due_at"; "position" ]
-                    false
-                    (Some "state IN ('ready', 'waiting')")
+                "payload IS NULL OR length(payload) > 0"
+                "(kind = 'model') = (parent_attempt_id IS NULL)"
+                "(parent_attempt_id IS NULL) = (parent_position IS NULL)"
+                "(kind = 'model') = (adapter IS NULL)"
+                "(kind = 'model') = (fingerprint IS NULL)"
+                "fingerprint IS NULL OR (length(fingerprint) = 64 AND fingerprint NOT GLOB '*[^0-9a-f]*')"
+                "(state = 'blocked') = (problem IS NOT NULL)" ]
+              [ index "operations_ready_position" [ "kind"; "ready_at"; "position" ] false (Some "state = 'open'")
                 index
                     "operations_parent_position"
-                    [ "parent_id"; "parent_position" ]
+                    [ "parent_attempt_id"; "parent_position" ]
                     true
-                    (Some "parent_id IS NOT NULL")
-                index "operations_subject" [ "subject_id" ] true (Some "subject_id IS NOT NULL") ]
+                    (Some "parent_attempt_id IS NOT NULL")
+                index "operations_subject" [ "subject_id" ] true (Some "subject_id IS NOT NULL AND state <> 'settled'") ]
           table
               "attempts"
               typeof<AttemptRow>
-              [ "operation_id"; "number" ]
-              []
-              [ foreignKey [ "operation_id" ] "operations" [ "id" ] (Some "CASCADE") ]
-              [ "number > 0"; "(state = 'running') = (completed_at IS NULL)" ]
-              [ index "attempts_state" [ "state"; "started_at" ] false (Some "state = 'running'") ]
-          table
-              "observations"
-              typeof<ObservationRow>
               [ "id" ]
-              [ [ "position" ] ]
-              [ foreignKey [ "operation_id" ] "operations" [ "id" ] (Some "CASCADE")
-                foreignKey [ "operation_id"; "attempt_number" ] "attempts" [ "operation_id"; "number" ] None ]
+              [ [ "position" ]; [ "operation_id"; "number" ] ]
+              [ foreignKey [ "operation_id" ] "operations" [ "id" ] (Some "CASCADE") ]
               [ "position > 0"
-                "attempt_number IS NULL OR attempt_number > 0"
-                "detail_available = 1 OR length(payload) = 0"
-                "(outcome = 'notification') = (attempt_number IS NULL)" ]
-              [ index "observations_operation_position" [ "operation_id"; "position" ] false None ]
+                "number > 0"
+                "length(adapter) > 0"
+                "deadline >= started_at"
+                "(completed_at IS NULL) = (outcome IS NULL)"
+                "completed_at IS NULL OR completed_at >= started_at"
+                "(model_thread_id IS NULL) = (model_request IS NULL)"
+                "(decision IS NULL) = (decision_outcome IS NULL)" ]
+              [ index "attempts_running_operation" [ "operation_id" ] true (Some "completed_at IS NULL")
+                index
+                    "attempts_running_model_thread"
+                    [ "model_thread_id" ]
+                    true
+                    (Some "completed_at IS NULL AND model_thread_id IS NOT NULL")
+                index
+                    "attempts_running_exclusion"
+                    [ "exclusion_key" ]
+                    true
+                    (Some "completed_at IS NULL AND exclusion_key IS NOT NULL") ]
           table
               "content_objects"
               typeof<ContentObjectRow>

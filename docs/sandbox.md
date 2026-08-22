@@ -1,96 +1,119 @@
 # Process and Network Boundary
 
-## Runtime Boundary
+Galatea separates semantic authority from execution authority. Core decides
+which typed transition is valid. Runtime durably orders the intent and outcome.
+The App adapter and its execution environment determine what external resources
+the call can reach.
 
-Galatea runs with the operating-system identity, filesystem access, process
-rights, and network access of its host process. Its application boundary
-provides typed validation, byte limits, durable ordering, and explicit
-configuration. Operating-system isolation defines the authority available to
-configured adapters.
+## Agent Activation
 
-The agent directory should be writable only by the account that runs Galatea.
-It contains configuration, seed and skill material, current state, retained
-history, provider evidence, tool arguments and results, content objects,
-generated views, and durable shell-session state. Filesystem permissions
-protect that material at rest.
+The process account owns the selected agent directory. That directory contains
+configuration, seed and package material, current state, causal history,
+provider evidence, capability arguments and results, content objects, generated
+views, and shell-session records. Filesystem permissions protect this material
+at rest.
 
-`agent.lock` elects one process to run the store's owner loop. A configured
-peer may use the restricted external inbox to admit one event while that owner
-is active. SQLite serializes the inbox transaction with owner-loop commits and
-enforces store constraints.
+`agent.lock` elects one scheduler and recovery owner. A configured peer may use
+the restricted SQLite inbox to admit one bounded Event while the owner runs.
+The inbox cannot claim Operations, execute capabilities, or change state.
 
-## External Connections
+Startup preserves this order:
 
-Configured model providers make outbound HTTPS requests to their selected base
-URLs. API keys come from named environment variables. ChatGPT providers use the
-selected Codex authentication file and session source.
+1. `AgentActivation` selects the agent directory, parses strict configuration,
+   resolves limits, validates selected Agent Plugin manifests, and verifies the
+   configured Docker Sandbox;
+2. Runtime opens the store and validates the exact SQLite catalog;
+3. Runtime settles abandoned model Attempts without calling a provider;
+4. App activates Skills, built-in adapters, MCP mounts, and the provider, then
+   freezes the capability registry;
+5. Runtime recovers pending capability Attempts by their stored fingerprints.
 
-A stdio MCP mount starts the configured executable directly with the configured
-argument list. The child inherits the host environment, working process
-identity, and available filesystem and network access.
+## Docker Sandbox Shell
 
-An HTTP MCP mount sends requests to the configured absolute URL. DNS, proxy,
-certificate trust, routing, and egress policy come from the host environment.
+The production shell is bound to one pre-created Docker Sandbox using the
+`shell` agent. Configuration grants one workspace path. The local tool root and
+the sandbox workspace are identical, and the agent directory is outside that
+tree.
 
-Selecting an MCP command or URL authorizes that server to provide model-visible
-tools and to receive arguments for committed calls. Tool declarations and
-results still pass through strict protocol and content validation.
+Activation verifies the CLI version, exact sandbox row, workspace mount, and
+current policy. Those values contribute to the shell capability fingerprint.
+Galatea reads the policy again before planning each new command and refuses the
+command when the policy cannot be read or its digest changed. Commands enter
+the sandbox through `sbx exec` with an explicit working directory and
+`/bin/sh -c`.
 
-Local `open`, `search`, and `apply_patch` calls use the configured root,
-exclusions, and link checks. This is an application path boundary. A successful
-patch changes files using the host account's authority.
+Docker Sandbox supplies the command VM, filesystem isolation, process boundary,
+and network policy. Galatea supplies durable request identity, pipe capture,
+result retention, Attempt deadlines, and reconciliation. A Runtime deadline
+does not assert that a sandboxed process stopped. Killing the local exec client
+does not prove remote termination, so that path remains indeterminate. Docker
+enforces the effective policy if it changes after Galatea's pre-launch check.
 
-The durable shell starts the configured executable and command with the host
-environment, filesystem, process, and network authority. Its configured root
-limits the starting working directory. The command can exercise any authority
-the operating system grants it. The supervisor records bounded control and
-output state under `store/shell-sessions/`.
+## Host-Side Adapters
 
-Skill files are model instructions and resources loaded from the selected agent
-directory. Scratch subagents use the same model and store, with an explicitly
-selected tool surface. That selection controls which handlers a child can call;
-each selected handler keeps its configured host authority. Persistent peer
-messages enter the receiver as authenticated, bounded events.
+Other adapters retain their own explicit authority:
 
-## Durable Side Effects
+| adapter | authority |
+|---|---|
+| local `open`, `search`, `apply_patch` | configured host root, exclusions, link policy, and process account |
+| model provider | configured URL, named credential source, host TLS and egress policy |
+| stdio MCP | configured executable and arguments under the host process account |
+| Streamable HTTP MCP | configured URL under host TLS and egress policy |
+| Skills and plugins | selected files below the agent directory; instructions only |
+| scratch subagent | selected existing capability subset and shared host registry |
+| persistent peer | one configured receiver store and its restricted Event inbox |
 
-Runtime records an operation and running attempt before external I/O. Console
-reply, `apply_patch`, durable shell, and MCP handlers use `AtMostOnce`. If a
-call ends without a conclusive result, Runtime records uncertainty rather than
-issuing the effect again. Recovery-capable shell operations reconcile the same
-stable session and request identities.
+A local file patch can change only paths admitted by its application authority,
+but the host operating system still owns the actual filesystem permission. A
+stdio MCP server receives the environment and operating-system authority of its
+child process. Selecting its command authorizes that server to publish tools
+and receive committed call arguments.
 
-Local reads, skill reads, state inspection, peer delivery, and subagent control
-use `Repeatable`. Reads may run again. Peer and subagent handlers derive stable
-event and handle identities so a repeat resolves to exact admission instead of
-duplicating the logical request. Model calls are repeatable because their
-output does not change agent state until the later validated decision commit.
+Package and Skill activation reads instructions and resources. It does not
+execute package content or grant credentials. Installation and package
+selection are host-policy actions applied before the next activation.
 
-Runtime deadlines bound how long a runner waits for model and tool adapters.
-They preserve control of that runner; operating-system limits still own
-CPU, memory, disk, process count, and the lifetime of external resources.
+## External Outcomes
 
-This persistence rule protects the evidence trail. The operating-system
-boundary controls what the attempted external process or request can change.
+Runtime records a capability Operation and running Attempt before external I/O.
+Replay policy reflects the adapter's real boundary:
 
-## Deployment Guidance
+- repeatable reads may execute again after interruption;
+- stable peer and subagent identities turn retry into exact admission lookup;
+- file patches, shell control, console replies, and general MCP calls use
+  at-most-once behavior;
+- a recovery-capable shell reconciles the same durable session and request;
+- an external result that cannot be proved becomes `Indeterminate`.
 
-For unattended operation, run Galatea under an account or container whose
-permissions match every configured adapter:
+These rules preserve semantic evidence. Operating-system, Docker, provider, and
+remote-server controls still own CPU, memory, disk, process count, network
+reachability, and physical resource lifetime.
 
-- grant the agent directory only the required filesystem permissions;
-- pass only the credential environment variables needed by the selected
-  provider;
-- grant local roots and exclusions that match the intended file access;
-- select only reviewed skill packages and child tool allowlists;
-- configure shell interpreters, MCP executables, peers, and URLs that belong to
-  the deployment;
-- restrict network egress to the selected provider, MCP, shell, and local-tool
-  needs;
-- apply host resource limits to Galatea and every process it starts;
-- protect copies of the agent directory with the same controls as the live
-  store.
+## Extension Guidance
 
-MCP byte limits protect decoding and retained-content bounds. Host controls set
-CPU, memory, process-count, disk, and wall-clock budgets for the complete
-process tree.
+A new adapter declares its authority in configuration and incorporates every
+behavior-affecting non-secret value into its capability fingerprint. It validates
+untrusted input before committing work, applies byte and concurrency bounds,
+and returns the common outcome that matches what its boundary can prove.
+
+An in-process UI reads bounded Runtime projections and submits sourced Events.
+An out-of-process UI may use HTTP, WebSocket, or a broker, but its authenticated
+source and stable Event identity are checked at admission. Voice input follows
+the same ingress rule; speech output, avatar actions, notifications, and device
+control are capability adapters with their own authority.
+
+## Deployment
+
+Run the host under an account whose rights match the configured adapters:
+
+- protect the agent directory and backups;
+- pass only credentials needed by the selected provider;
+- choose local roots and exclusions deliberately;
+- review selected packages, MCP servers, peer directories, and child tool
+  allowlists;
+- set Docker Sandbox policy for command filesystem and network access;
+- set host resource limits for Galatea and host-side child processes;
+- restrict host egress to configured provider and MCP destinations.
+
+Protocol byte limits protect decoding and retained state. Host and Docker
+controls provide physical resource isolation.

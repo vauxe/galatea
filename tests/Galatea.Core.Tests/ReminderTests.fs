@@ -1,6 +1,5 @@
 module Galatea.Core.ReminderTests
 
-open System
 open Expecto
 open Galatea.Core
 
@@ -11,87 +10,35 @@ let private requireOk label =
 
 let private instant milliseconds = Instant milliseconds
 
-let private occurrence schedule sequence =
-    ReminderSchedule.tryOccurrence schedule sequence
-    |> requireOk "occurrence resolution"
-    |> Option.defaultWith (fun () -> failtestf "occurrence %d does not exist" sequence)
-
-let private unixMilliseconds year month day hour minute =
-    DateTimeOffset(year, month, day, hour, minute, 0, TimeSpan.Zero).ToUnixTimeMilliseconds()
-
-let ``absolute relative and elapsed schedules keep exact sequence time`` () =
+let ``absolute and relative due times resolve once at admission`` () =
     let acceptedAt = instant 1_000L
 
-    let absolute =
-        ReminderSchedule.resolve acceptedAt (ReminderScheduleRequest.Absolute(instant 500L))
-        |> requireOk "absolute schedule"
-
-    let relative =
-        ReminderSchedule.resolve acceptedAt (ReminderScheduleRequest.Relative 250L)
-        |> requireOk "relative schedule"
-
-    let elapsed =
-        ReminderSchedule.resolve acceptedAt (ReminderScheduleRequest.Elapsed 100L)
-        |> requireOk "elapsed schedule"
-
-    Expect.equal (occurrence absolute 1L) (instant 500L) "an absolute schedule preserves its instant"
-
-    Expect.isNone
-        (ReminderSchedule.tryOccurrence absolute 2L
-         |> requireOk "completed one-time schedule")
-        "a one-time schedule has one occurrence"
-
-    Expect.equal (occurrence relative 1L) (instant 1_250L) "a relative delay resolves at acceptance"
-    Expect.equal (occurrence elapsed 3L) (instant 1_300L) "elapsed time derives from one fixed anchor"
-
-    Expect.isError
-        (ReminderSchedule.resolve acceptedAt (ReminderScheduleRequest.Elapsed 0L))
-        "a recurring elapsed interval must advance"
-
-let ``calendar schedules resolve skipped and repeated local times explicitly`` () =
-    let step = ReminderCalendarStep.tryCreate 0 1 |> requireOk "daily calendar step"
-    let skippedAnchor = DateTime(2026, 3, 7, 2, 30, 0, DateTimeKind.Unspecified)
-
-    let calendar skipped repeated anchor =
-        ReminderCalendarRule.tryCreate anchor "America/New_York" step skipped repeated
-        |> requireOk "calendar rule"
-        |> ReminderScheduleRequest.Calendar
-        |> ReminderSchedule.resolve (instant 0L)
-        |> requireOk "calendar schedule"
-
-    let offsetBefore =
-        calendar ReminderSkippedTimeResolution.OffsetBefore ReminderRepeatedTimeResolution.Earlier skippedAnchor
-
-    let offsetAfter =
-        calendar ReminderSkippedTimeResolution.OffsetAfter ReminderRepeatedTimeResolution.Earlier skippedAnchor
+    Expect.equal
+        (ReminderDue.resolve acceptedAt (ReminderDue.Absolute(instant 500L))
+         |> requireOk "absolute due time")
+        (instant 500L)
+        "an absolute due time preserves its instant"
 
     Expect.equal
-        (occurrence offsetBefore 2L)
-        (instant (unixMilliseconds 2026 3 8 7 30))
-        "the offset before the spring gap maps the skipped clock time forward"
+        (ReminderDue.resolve acceptedAt (ReminderDue.Relative 250L)
+         |> requireOk "relative due time")
+        (instant 1_250L)
+        "a relative delay resolves from admission time"
+
+    Expect.isError (ReminderDue.resolve acceptedAt (ReminderDue.Relative -1L)) "a delay cannot be negative"
+
+let ``reminder keys are bounded stable caller identities`` () =
+    let key = ReminderKey.tryCreate "morning-briefing" |> requireOk "reminder key"
+
+    Expect.equal (ReminderKey.value key) "morning-briefing" "the exact key is retained"
 
     Expect.equal
-        (occurrence offsetAfter 2L)
-        (instant (unixMilliseconds 2026 3 8 6 30))
-        "the offset after the spring gap maps the skipped clock time backward"
+        (ReminderKey.tryCreate "morning-briefing" |> requireOk "same reminder key")
+        key
+        "the caller can reproduce a reminder identity"
 
-    let repeatedAnchor = DateTime(2026, 10, 31, 1, 30, 0, DateTimeKind.Unspecified)
-
-    let earlier =
-        calendar ReminderSkippedTimeResolution.OffsetBefore ReminderRepeatedTimeResolution.Earlier repeatedAnchor
-
-    let later =
-        calendar ReminderSkippedTimeResolution.OffsetBefore ReminderRepeatedTimeResolution.Later repeatedAnchor
-
-    Expect.equal
-        (occurrence earlier 2L)
-        (instant (unixMilliseconds 2026 11 1 5 30))
-        "the earlier repeated local time selects the earlier UTC instant"
-
-    Expect.equal
-        (occurrence later 2L)
-        (instant (unixMilliseconds 2026 11 1 6 30))
-        "the later repeated local time selects the later UTC instant"
+    [ ""; " white space "; "UPPER"; String.replicate 65 "a" ]
+    |> List.iter (fun value -> Expect.isError (ReminderKey.tryCreate value) (sprintf "'%s' is not a key" value))
 
 let tests =
     testList
@@ -99,8 +46,8 @@ let tests =
         [ testList
               "unit"
               [ testCase
-                    "absolute relative and elapsed schedules keep exact sequence time"
-                    ``absolute relative and elapsed schedules keep exact sequence time``
+                    "absolute and relative due times resolve once at admission"
+                    ``absolute and relative due times resolve once at admission``
                 testCase
-                    "calendar schedules resolve skipped and repeated local times explicitly"
-                    ``calendar schedules resolve skipped and repeated local times explicitly`` ] ]
+                    "reminder keys are bounded stable caller identities"
+                    ``reminder keys are bounded stable caller identities`` ] ]

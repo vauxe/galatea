@@ -29,12 +29,12 @@ module Context =
 
     let private contentPart =
         function
-        | AgentContent.Text value -> exact value
-        | AgentContent.Media value
-        | AgentContent.Reference value -> reference value
+        | ContentPart.Text value -> exact value
+        | ContentPart.Media value
+        | ContentPart.Reference value -> reference value
 
     let private stateContent value =
-        value |> StateContent.content |> List.map contentPart |> List.fold add 16L
+        value |> AgentContent.content |> List.map contentPart |> List.fold add 16L
 
     let private nonBlank value = value |> NonBlankText.text |> exact
 
@@ -108,13 +108,13 @@ module Context =
           | HistoryDetail.Available content -> stateContent content ]
         |> List.fold add 0L
 
-    let private capability =
+    let private permission =
         function
-        | EffectCapability.State
-        | EffectCapability.Reply
-        | EffectCapability.Reminder
-        | EffectCapability.Continue -> 16L
-        | EffectCapability.Tool contract ->
+        | DecisionPermission.Change _
+        | DecisionPermission.Call Capability.Reply
+        | DecisionPermission.Call Capability.Reminder
+        | DecisionPermission.Continue -> 16L
+        | DecisionPermission.Call(Capability.Tool contract) ->
             add
                 (contract |> ToolContractKey.name |> NonBlankText.text |> exact)
                 (contract |> ToolContractKey.digest |> ContentDigest.toText |> text)
@@ -144,7 +144,7 @@ module Context =
         thread
         views
         eventValue
-        capabilities
+        permissions
         historyValues
         omittedHistory
         =
@@ -158,9 +158,9 @@ module Context =
                   stateContent decisionFormat
                   profile (CurrentViews.profile views)
                   event eventValue
-                  capabilities
-                  |> EffectCapabilities.values
-                  |> List.map capability
+                  permissions
+                  |> DecisionPermissions.values
+                  |> List.map permission
                   |> List.fold add 16L
                   256L ]
                 |> List.fold add 0L
@@ -192,4 +192,4 @@ module Context =
                           history = omittedHistory + omittedSelectedHistory
                           memories = omittedMemories }
                       eventValue = eventValue
-                      capabilitiesValue = capabilities }
+                      permissionsValue = permissions }
