@@ -104,11 +104,13 @@ The current checkout materializes attempt results and reminder notifications in
 durable frozen sweeps, uses separate model and effect result unions, and runs
 bounded retention passes after recovery and clean close.
 
-The target contract records each terminal result on its attempt, represents
+The target contract records each terminal result on its attempt, keeps events
+immutable and derives their progress from model operations, represents
 asynchronous notifications as events, schedules retries by `ready_at`, uses one
-call-result algebra, and makes semantic compaction explicit. Those changes are
-design work until their Runtime, target-schema, and conformance tests are
-implemented. Subsystem notes continue to describe the current behavior.
+call-outcome algebra, derives completion capacity from unfinished operations,
+and makes semantic compaction explicit. Those changes are design
+work until their Runtime, target-schema, and conformance tests are implemented.
+Subsystem notes continue to describe the current behavior.
 
 ## Repository Map
 
