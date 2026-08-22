@@ -9,7 +9,6 @@ type AgentSessionFailure =
     | InvalidState of CurrentViewsError
     | InvalidIdentity of IdentityError
     | InvalidThread of string
-    | ThreadLimitExceeded
     | ThreadMissing of ThreadId
     | ThreadConflict of ThreadId
     | Store of AgentStoreError
@@ -60,84 +59,68 @@ module AgentSession =
     let readThread id store =
         readThreadVersion id store |> Result.map (Option.map snd)
 
-    let threads maximumThreads store =
-        if maximumThreads < 1 then
-            Error AgentSessionFailure.ThreadLimitExceeded
-        else
-            AgentStore.readThreads store
-            |> Result.mapError AgentSessionFailure.Store
-            |> Result.bind (fun rows ->
-                if rows.Length > maximumThreads then
-                    Error AgentSessionFailure.ThreadLimitExceeded
-                else
-                    rows
-                    |> List.fold
-                        (fun decoded row ->
-                            decoded
-                            |> Result.bind (fun values ->
-                                decodeThread row |> Result.map (fun thread -> thread :: values)))
-                        (Ok [])
-                    |> Result.map List.rev)
+    let threads maximumItems store =
+        AgentStore.readThreads maximumItems store
+        |> Result.mapError AgentSessionFailure.Store
+        |> Result.bind (fun (total, rows) ->
+            rows
+            |> List.fold
+                (fun decoded row ->
+                    decoded
+                    |> Result.bind (fun values -> decodeThread row |> Result.map (fun thread -> thread :: values)))
+                (Ok [])
+            |> Result.map (fun values -> total, List.rev values))
 
-    let read maximumThreads viewLimits store =
+    let read viewLimits store =
         AgentStore.readState store
         |> Result.mapError AgentSessionFailure.Store
         |> Result.bind (decode viewLimits)
         |> Result.bind (fun state ->
-            threads maximumThreads store
-            |> Result.bind (fun values ->
-                if values |> List.exists (ThreadContext.id >> (=) (AgentState.defaultThread state)) then
-                    Ok state
-                else
-                    Error(AgentSessionFailure.ThreadMissing(AgentState.defaultThread state))))
+            readThread (AgentState.defaultThread state) store
+            |> Result.bind (function
+                | Some _ -> Ok state
+                | None -> Error(AgentSessionFailure.ThreadMissing(AgentState.defaultThread state))))
 
-    let create maximumThreads directory seed workingDirectory createdAt contentLimits =
-        if maximumThreads < 1 then
-            Error AgentSessionFailure.ThreadLimitExceeded
-        else
-            match StateContent.tryCreate contentLimits [ AgentContent.Text seed ] with
-            | Error error -> Error(AgentSessionFailure.InvalidSeed error)
-            | Ok seedContent ->
-                let nonce = Guid.NewGuid().ToString("N")
+    let create directory seed workingDirectory createdAt contentLimits =
+        match AgentContent.tryCreate contentLimits [ ContentPart.Text seed ] with
+        | Error error -> Error(AgentSessionFailure.InvalidSeed error)
+        | Ok seedContent ->
+            let nonce = Guid.NewGuid().ToString("N")
 
-                match AgentId.derive [ "created"; nonce ] with
+            match AgentId.derive [ "created"; nonce ] with
+            | Error error -> Error(AgentSessionFailure.InvalidIdentity error)
+            | Ok agent ->
+                match ThreadId.derive [ AgentId.toText agent; "default" ] with
                 | Error error -> Error(AgentSessionFailure.InvalidIdentity error)
-                | Ok agent ->
-                    match ThreadId.derive [ AgentId.toText agent; "default" ] with
-                    | Error error -> Error(AgentSessionFailure.InvalidIdentity error)
-                    | Ok thread ->
-                        let context =
-                            ThreadContext.tryCreate thread 0L workingDirectory
-                            |> Result.defaultWith (fun error -> invalidOp (sprintf "%A" error))
+                | Ok thread ->
+                    let context =
+                        ThreadContext.tryCreate thread 0L workingDirectory
+                        |> Result.defaultWith (fun error -> invalidOp (sprintf "%A" error))
 
-                        let views =
-                            CurrentViews.tryCreate
-                                { maxGoals = 0; maxMemoryItems = 0 }
-                                (Profile.create seedContent)
-                                []
-                                []
-                            |> Result.defaultWith (fun error -> invalidOp (sprintf "%A" error))
+                    let views =
+                        CurrentViews.tryCreate { maxGoals = 0; maxMemoryItems = 0 } (Profile.create seedContent) [] []
+                        |> Result.defaultWith (fun error -> invalidOp (sprintf "%A" error))
 
-                        let state = AgentState.create agent thread views
-                        let (Instant timestamp) = createdAt
+                    let state = AgentState.create agent thread views
+                    let (Instant timestamp) = createdAt
 
-                        AgentStore.createWithThreads directory (Codec.encode state) [ threadRow 0L context ] timestamp
-                        |> Result.mapError AgentSessionFailure.Store
-                        |> Result.map (fun store ->
-                            AgentViews.rebuildState store state |> ignore
-                            store)
+                    AgentStore.createWithThreads directory (Codec.encode state) [ threadRow 0L context ] timestamp
+                    |> Result.mapError AgentSessionFailure.Store
+                    |> Result.map (fun store ->
+                        AgentViews.rebuildState store state |> ignore
+                        store)
 
-    let openExisting maximumThreads viewLimits directory =
+    let openExisting viewLimits directory =
         AgentStore.openExisting directory
         |> Result.mapError AgentSessionFailure.Store
         |> Result.bind (fun store ->
-            match read maximumThreads viewLimits store with
+            match read viewLimits store with
             | Ok _ -> Ok store
             | Error error ->
                 (store :> IDisposable).Dispose()
                 Error error)
 
-    let createThread maximumThreads workingDirectory store =
+    let createThread workingDirectory store =
         readState store
         |> Result.bind (fun state ->
             ThreadId.derive
@@ -150,23 +133,21 @@ module AgentSession =
                     ThreadContext.tryCreate id 0L workingDirectory
                     |> Result.defaultWith (fun error -> invalidOp (sprintf "%A" error))
 
-                AgentStore.admitThread store maximumThreads (threadRow 0L thread)
+                AgentStore.admitThread store (threadRow 0L thread)
                 |> Result.mapError AgentSessionFailure.Store
                 |> Result.bind (function
                     | ThreadAdmission.Created _ -> Ok thread
-                    | ThreadAdmission.LimitExceeded -> Error AgentSessionFailure.ThreadLimitExceeded
                     | ThreadAdmission.Existing _ -> Error(AgentSessionFailure.ThreadConflict id))))
 
-    let ensureThread maximumThreads id workingDirectory store =
+    let ensureThread id workingDirectory store =
         let requested =
             ThreadContext.tryCreate id 0L workingDirectory
             |> Result.defaultWith (fun error -> invalidOp (sprintf "%A" error))
 
-        AgentStore.admitThread store maximumThreads (threadRow 0L requested)
+        AgentStore.admitThread store (threadRow 0L requested)
         |> Result.mapError AgentSessionFailure.Store
         |> Result.bind (function
             | ThreadAdmission.Created _ -> Ok(requested, true)
-            | ThreadAdmission.LimitExceeded -> Error AgentSessionFailure.ThreadLimitExceeded
             | ThreadAdmission.Existing row ->
                 decodeThread row
                 |> Result.bind (fun existing ->

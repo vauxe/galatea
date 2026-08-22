@@ -57,8 +57,8 @@ module MachineJson =
 module ToolJson =
 
     let singleText inputName input =
-        match StateContent.content input with
-        | [ AgentContent.Text text ] -> Ok(ExactText.value text)
+        match AgentContent.content input with
+        | [ ContentPart.Text text ] -> Ok(ExactText.value text)
         | _ -> Error(sprintf "%s input must be one JSON text value" inputName)
 
 module Json =

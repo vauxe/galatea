@@ -16,9 +16,9 @@ let private requireOk label =
 
 let private resultText =
     function
-    | EffectResult.Returned(Some content) ->
-        match StateContent.content content with
-        | [ AgentContent.Text text ] -> ExactText.value text
+    | CallOutcome.Returned(Some content) ->
+        match AgentContent.content content with
+        | [ ContentPart.Text text ] -> ExactText.value text
         | value -> failtestf "unexpected state-tool content: %A" value
     | result -> failtestf "unexpected state-tool result: %A" result
 
@@ -39,7 +39,6 @@ let ``status exposes bounded current state and durable work`` () =
 
         use store =
             AgentSession.create
-                HostConfig.defaults.maximumThreads
                 (Path.Combine(root, "store"))
                 (exact resolved.content.maxInlineUtf8Bytes "agent profile")
                 working
@@ -48,14 +47,7 @@ let ``status exposes bounded current state and durable work`` () =
             |> requireOk "store"
 
         let registration =
-            StateTools.createStatus
-                resolved.content
-                HostConfig.defaults.maximumThreads
-                resolved.currentViews
-                resolved.work
-                16
-                [ "status"; "open" ]
-                store
+            StateTools.createStatus resolved.content resolved.currentViews resolved.work 16 [ "status"; "open" ] store
             |> requireOk "status registration"
 
         let registry =
@@ -68,15 +60,16 @@ let ``status exposes bounded current state and durable work`` () =
             |> ToolPublication.contract
 
         let input =
-            StateContent.tryCreate
-                resolved.content
-                [ AgentContent.Text(exact resolved.content.maxInlineUtf8Bytes "{}") ]
+            AgentContent.tryCreate resolved.content [ ContentPart.Text(exact resolved.content.maxInlineUtf8Bytes "{}") ]
             |> requireOk "input"
 
         let request = ToolRequest.create contract input
 
         let result =
-            registration.handler.execute "status-operation" (Effect.CallTool request) CancellationToken.None
+            registration.handler.execute
+                (Galatea.TestSupport.attemptContext "status-operation")
+                (CapabilityCall.Tool request)
+                CancellationToken.None
             |> _.GetAwaiter().GetResult()
             |> resultText
 
@@ -87,7 +80,7 @@ let ``status exposes bounded current state and durable work`` () =
         Expect.equal (root.GetProperty("threads").GetProperty("total").GetInt32()) 1 "threads are counted"
 
         Expect.equal
-            (root.GetProperty("store").GetProperty("events").GetProperty("ready").GetInt64())
+            (root.GetProperty("store").GetProperty("events").GetProperty("pending").GetInt64())
             0L
             "empty durable queues remain visible"
 
@@ -114,7 +107,7 @@ let ``recall searches settled history through the committed caller thread`` () =
         ExactText.tryCreate maximum value |> requireOk "exact text"
 
     let content value =
-        StateContent.tryCreate resolved.content [ AgentContent.Text(exact resolved.content.maxInlineUtf8Bytes value) ]
+        AgentContent.tryCreate resolved.content [ ContentPart.Text(exact resolved.content.maxInlineUtf8Bytes value) ]
         |> requireOk "content"
 
     try
@@ -122,7 +115,6 @@ let ``recall searches settled history through the committed caller thread`` () =
 
         use store =
             AgentSession.create
-                HostConfig.defaults.maximumThreads
                 (Path.Combine(root, "store"))
                 (exact resolved.content.maxInlineUtf8Bytes "profile")
                 (exact 16_384L root |> NonBlankText.tryCreate |> requireOk "working directory")
@@ -133,7 +125,6 @@ let ``recall searches settled history through the committed caller thread`` () =
         let registration =
             RecallTool.create
                 resolved.content
-                HostConfig.defaults.maximumThreads
                 resolved.currentViews
                 { maximumPageSize = 32
                   maximumScannedItems = 4096 }
@@ -149,9 +140,7 @@ let ``recall searches settled history through the committed caller thread`` () =
             |> List.exactlyOne
             |> ToolPublication.contract
 
-        let state =
-            AgentSession.read HostConfig.defaults.maximumThreads resolved.currentViews store
-            |> requireOk "state"
+        let state = AgentSession.read resolved.currentViews store |> requireOk "state"
 
         let thread = AgentState.defaultThread state
 
@@ -174,40 +163,36 @@ let ``recall searches settled history through the committed caller thread`` () =
             thread
             source
             EventKind.Input
-            (content "first retained fact" |> StateContent.content)
+            (content "first retained fact" |> AgentContent.content)
             (clock ())
         |> requireOk "input"
         |> ignore
 
         let capabilities =
-            EffectCapabilities.tryCreate
-                5
-                [ EffectCapability.State
-                  EffectCapability.Reply
-                  EffectCapability.Reminder
-                  EffectCapability.Continue
-                  EffectCapability.Tool contract ]
+            DecisionPermissions.tryCreate 1 [ DecisionPermission.Call(Capability.Tool contract) ]
             |> requireOk "capabilities"
 
         let contextSettings: AgentContextSettings =
             { contentLimits = resolved.content
               maximumUtf8Bytes = resolved.maximumContextUtf8Bytes
               maximumHistoryFacts = resolved.maximumHistoryFacts
+              decisionLimits = resolved.decision
               instruction = content "decide"
-              decisionFormat = content "effects"
-              capabilities = capabilities }
+              decisionFormat = content "decision"
+              permissions = capabilities
+              capabilityFingerprints = ToolRegistry.capabilityFingerprints registry }
 
         let mutable modelCalls = 0
 
-        let model: AgentModel =
+        let model: ModelAdapter =
             { adapter = "test-model"
               decide =
                 fun _ _ _ ->
                     modelCalls <- modelCalls + 1
 
-                    let effects =
+                    let calls =
                         if modelCalls = 1 then
-                            [ Effect.CallTool(
+                            [ CapabilityCall.Tool(
                                   ToolRequest.create
                                       contract
                                       (content
@@ -216,9 +201,12 @@ let ``recall searches settled history through the committed caller thread`` () =
                         else
                             []
 
-                    Decision.tryCreate resolved.decision effects
+                    Decision.tryCreate resolved.decision [] calls None
                     |> requireOk "decision"
-                    |> fun decision -> AgentModelResult.Decided(decision, [||])
+                    |> fun decision ->
+                        CallOutcome.Returned
+                            { decision = decision
+                              evidence = content "test evidence" }
                     |> System.Threading.Tasks.Task.FromResult }
 
         let settings: AgentLoopSettings =
@@ -232,12 +220,12 @@ let ``recall searches settled history through the committed caller thread`` () =
               buildContext =
                 fun current event -> AgentContext.build contextSettings store current event |> Result.mapError string
               model = model
-              resolveEffect =
+              resolveCapability =
                 function
-                | Effect.CallTool request -> ToolRegistry.resolve (ToolRequest.contract request) registry
+                | CapabilityCall.Tool request -> ToolRegistry.resolve (ToolRequest.contract request) registry
                 | _ -> None }
 
-        for label in [ "model"; "recall"; "observation" ] do
+        for label in [ "model"; "recall"; "result" ] do
             AgentLoop.advance settings store CancellationToken.None
             |> _.GetAwaiter().GetResult()
             |> requireOk label
@@ -250,15 +238,25 @@ let ``recall searches settled history through the committed caller thread`` () =
         let recallResult =
             history.items
             |> List.choose (fun candidate ->
-                match HistoryCandidate.kind candidate, HistoryCandidate.detail candidate with
-                | HistoryCandidateKind.Observation, HistoryDetail.Available value -> Some value
+                match
+                    HistoryCandidate.kind candidate,
+                    HistoryCandidate.detail candidate,
+                    HistoryCandidate.source candidate
+                with
+                | HistoryCandidateKind.Result, HistoryDetail.Available value, HistorySource.Operation operationId when
+                    AgentStore.readOperation store (OperationId.toText operationId)
+                    |> requireOk "result operation"
+                    |> _.kind
+                    <> OperationKind.Model
+                    ->
+                    Some value
                 | _ -> None)
             |> List.last
-            |> StateContent.content
+            |> AgentContent.content
             |> List.exactlyOne
 
         match recallResult with
-        | AgentContent.Text text ->
+        | ContentPart.Text text ->
             use document = JsonDocument.Parse(ExactText.value text)
             let items = document.RootElement.GetProperty("items")
             Expect.isGreaterThan (items.GetArrayLength()) 0 "recall returns a matching item"

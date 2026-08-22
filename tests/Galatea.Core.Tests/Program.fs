@@ -19,5 +19,6 @@ let main argv =
                   ReminderTests.tests
                   StateTests.tests
                   DecisionTests.tests
+                  OutcomeTests.tests
                   TransitionTests.tests
                   ContextTests.tests ])

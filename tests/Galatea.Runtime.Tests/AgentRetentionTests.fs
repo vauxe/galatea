@@ -5,7 +5,6 @@ open System.IO
 open Expecto
 open Galatea.Core
 open Galatea.Runtime
-open Microsoft.Data.Sqlite
 
 let private requireOk label =
     function
@@ -21,17 +20,14 @@ let private contentLimits: ContentLimits =
 let private viewLimits: CurrentViewLimits = { maxGoals = 8; maxMemoryItems = 8 }
 
 let private workLimits =
-    AgentWorkLimits.tryCreate 16 32 8 |> requireOk "work limits"
+    AgentWorkLimits.tryCreate 16 16 4 |> requireOk "work limits"
 
-let private retentionLimits =
-    { retainedPositions = 1L
+let private limits budget =
+    { maximumHistoryBytes = budget
       maximumRowsPerPass = 64
       maximumScannedRows = 1024
       maximumContentObjectsPerPass = 64
       maximumOrphanFilesPerPass = 64 }
-
-let private directory () =
-    Path.Combine(Path.GetTempPath(), "galatea-retention-test-" + Guid.NewGuid().ToString("N"))
 
 let private exact value =
     ExactText.tryCreate contentLimits.maxInlineUtf8Bytes value
@@ -40,403 +36,211 @@ let private exact value =
 let private nonBlank value =
     exact value |> NonBlankText.tryCreate |> requireOk "non-blank text"
 
-let private content value =
-    StateContent.tryCreate contentLimits [ AgentContent.Text(exact value) ]
-    |> requireOk "state content"
+let private agentContent parts =
+    AgentContent.tryCreate contentLimits parts |> requireOk "agent content"
+
+let private directory () =
+    Path.Combine(Path.GetTempPath(), "galatea-retention-test-" + Guid.NewGuid().ToString("N"))
 
 let private createStore () =
     let store =
-        AgentSession.create 8 (directory ()) (exact "seed") (nonBlank "/workspace") (Instant 1L) contentLimits
-        |> requireOk "create agent"
+        AgentSession.create (directory ()) (exact "seed") (nonBlank "/workspace") (Instant 1L) contentLimits
+        |> requireOk "create session"
 
-    let state = AgentSession.read 8 viewLimits store |> requireOk "read agent"
+    let state = AgentSession.read viewLimits store |> requireOk "read state"
     store, state, AgentState.defaultThread state
 
 let private source =
-    EventSource.tryCreate "test" "retention" None |> requireOk "event source"
+    EventSource.tryCreate "test" "retention" None |> requireOk "source"
 
-let private admittedEvent identity thread value =
-    let id = EventId.derive [ identity ] |> requireOk "event identity"
+let private admit store thread identity text =
+    let id = EventId.derive [ identity ] |> requireOk "event id"
 
-    AgentEvent.tryAdmit contentLimits id thread source EventKind.Input (content value |> StateContent.content)
-    |> requireOk "agent event"
-
-let private appendEvent position state store event =
-    let payload = Codec.encode event
-
-    AgentStore.appendEvent
+    AgentInbox.admit
+        contentLimits
+        workLimits
         store
-        { id = event |> AgentEvent.id |> EventId.toText
-          position = position
-          historyPosition = None
-          threadId = event |> AgentEvent.thread |> ThreadId.toText
-          kind = AgentEvent.kind event
-          source = event |> AgentEvent.source |> Codec.encode
-          payloadDigest = PayloadDigest.compute payload
-          payload = payload
-          detailAvailable = true
-          state = state
-          createdAt = position }
-    |> requireOk "append event"
+        id
+        thread
+        source
+        EventKind.Input
+        [ ContentPart.Text(exact text) ]
+        10L
+    |> requireOk "admit event"
+    |> ignore
 
-let private operation identity position event parent parentPosition kind state payload : OperationRow =
-    { id =
-        OperationId.derive [ identity ]
-        |> requireOk "operation identity"
-        |> OperationId.toText
-      position = position
-      threadId = event |> AgentEvent.thread |> ThreadId.toText
-      eventId = event |> AgentEvent.id |> EventId.toText
-      subjectId = None
-      parentId = parent
-      parentPosition = parentPosition
-      kind = kind
-      payload = payload
-      detailAvailable = true
-      state = state
-      dueAt = None
-      createdAt = position
-      updatedAt = position }
+    id
 
-let private execute store sql parameters =
-    use connection =
-        new SqliteConnection("Data Source=" + AgentStore.databasePath store)
+let private modelOperation id =
+    OperationId.derive [ EventId.toText id; "model" ] |> requireOk "model id"
 
-    connection.Open()
-    use command = connection.CreateCommand()
-    command.CommandText <- "PRAGMA foreign_keys = ON; " + sql
+let private settleModel store event =
+    let operation = modelOperation event |> OperationId.toText
 
-    for name, value in parameters do
-        command.Parameters.AddWithValue(name, value) |> ignore
+    let _, attempt =
+        AgentStore.startAttempt store operation AttemptKind.Execute "model" 11L 20L (Some [| 1uy |])
+        |> requireOk "start model"
 
-    command.ExecuteNonQuery() |> ignore
+    let outcome = CallOutcome.Returned RecordedOutput.NoContent |> Codec.encode
 
-let private appendObservation store (row: ObservationRow) =
-    use connection =
-        new SqliteConnection("Data Source=" + AgentStore.databasePath store)
+    AgentStore.completeAttempt store attempt.id 12L outcome None None OperationCompletion.Settle
+    |> requireOk "settle model"
 
-    connection.Open()
-    use command = connection.CreateCommand()
-    command.CommandText <- "PRAGMA foreign_keys = ON; " + RowCodec.insertSql<ObservationRow> "observations"
-    RowCodec.bind command row
-    command.ExecuteNonQuery() |> ignore
+let ``history detail remains available without an explicit budget`` () =
+    let store, _, thread = createStore ()
+    use store = store
+    let event = admit store thread "unbounded" "keep exact input"
+    settleModel store event
 
-let private readObservation store id =
-    use connection =
-        new SqliteConnection("Data Source=" + AgentStore.databasePath store)
+    let report = AgentRetention.compact (limits None) [] store |> requireOk "compact"
+    Expect.equal report.eventsRetired 0 "retirement is opt-in"
 
-    connection.Open()
-    use command = connection.CreateCommand()
-    command.CommandText <- RowCodec.selectSql<ObservationRow> "observations" + " WHERE id = @id;"
-    command.Parameters.AddWithValue("@id", id) |> ignore
-    use reader = command.ExecuteReader()
+    Expect.isTrue
+        (AgentStore.readEvent store (EventId.toText event)
+         |> requireOk "event"
+         |> _.payload.IsSome)
+        "exact event detail remains readable"
 
-    if not (reader.Read()) then
-        failtest "observation is missing"
-
-    RowCodec.read<ObservationRow> reader
-
-let ``settled event detail retires without weakening admission identity`` () =
+let ``settled detail retires without weakening admission identity`` () =
     let store, state, thread = createStore ()
     use store = store
-    let event = admittedEvent "idempotent-event" thread "same content"
-    appendEvent 1L EventState.Settled store event
-    AgentStore.reservePositions 16L store |> requireOk "advance history" |> ignore
+    let event = admit store thread "settled" "same input"
+    settleModel store event
 
-    let report = AgentRetention.compact retentionLimits [] store |> requireOk "compact"
-    Expect.equal report.eventsRetired 1 "the old settled event is retired"
+    let report =
+        AgentRetention.compact (limits (Some 0L)) [] store |> requireOk "compact"
+
+    Expect.equal report.eventsRetired 1 "the settled event can release payload bytes"
 
     let compacted =
-        AgentStore.readEvent store (event |> AgentEvent.id |> EventId.toText)
-        |> requireOk "read compact event"
+        AgentStore.readEvent store (EventId.toText event) |> requireOk "compacted event"
 
-    Expect.isFalse compacted.detailAvailable "detail availability is explicit"
-    Expect.isEmpty compacted.payload "retired bytes are removed"
-    Expect.equal (StoredPayload.eventSource compacted |> requireOk "retained source") source "source metadata remains"
+    Expect.isNone compacted.payload "retired bytes are absent"
 
     let _, created =
         AgentInbox.admitWithDisposition
             contentLimits
             workLimits
             store
-            (AgentEvent.id event)
+            event
             thread
             source
             EventKind.Input
-            (content "same content" |> StateContent.content)
-            99L
-        |> requireOk "repeat admission"
+            [ ContentPart.Text(exact "same input") ]
+            30L
+        |> requireOk "repeat event"
 
-    Expect.isFalse created "the exact retry reopens the compact admission"
-
-    Expect.isError
-        (AgentInbox.admitWithDisposition
-            contentLimits
-            workLimits
-            store
-            (AgentEvent.id event)
-            thread
-            source
-            EventKind.Input
-            (content "changed content" |> StateContent.content)
-            100L)
-        "reusing the identity with different content remains a conflict"
+    Expect.isFalse created "the retained digest still proves an exact retry"
 
     let history =
         AgentHistory.read contentLimits 8 (AgentState.agent state) thread store
         |> requireOk "history"
 
-    match history.items |> List.exactlyOne |> HistoryCandidate.detail with
-    | HistoryDetail.Unavailable -> ()
-    | detail -> failtestf "expected unavailable detail, got %A" detail
+    let eventDetail =
+        history.items
+        |> List.find (fun item ->
+            match HistoryCandidate.kind item with
+            | HistoryCandidateKind.Event _ -> true
+            | _ -> false)
+        |> HistoryCandidate.detail
 
-let ``recovery evidence and explicit handles block retirement`` () =
-    let store, state, thread = createStore ()
+    Expect.equal eventDetail HistoryDetail.Unavailable "history reports missing detail without inventing content"
+
+let ``unfinished work protects its event and operation ancestry`` () =
+    let store, _, thread = createStore ()
     use store = store
-    let evidenceEvent = admittedEvent "evidence-event" thread "evidence"
-    let workEvent = admittedEvent "work-event" thread "work"
-    appendEvent 1L EventState.Settled store evidenceEvent
-    appendEvent 2L EventState.Settled store workEvent
+    let event = admit store thread "active" "active input"
 
-    let evidence =
-        Evidence.tryCreate 1 [ EvidenceRef.Event(AgentEvent.id evidenceEvent) ]
-        |> requireOk "evidence"
+    let report =
+        AgentRetention.compact (limits (Some 0L)) [] store |> requireOk "compact active"
 
-    let goal =
-        Goal.create
-            (GoalId.derive [ "retained-goal" ] |> requireOk "goal identity")
-            (content "goal")
-            (GoalStatus.Completed(nonBlank "done", evidence))
-
-    let views =
-        CurrentViews.tryCreate viewLimits (state |> AgentState.views |> CurrentViews.profile) [ goal ] []
-        |> requireOk "views"
-
-    let stateRow = AgentStore.readState store |> requireOk "state row"
-
-    AgentStore.updateState store stateRow.revision (Codec.encode (AgentState.withViews views state)) 3L
-    |> requireOk "retain evidence"
-
-    let model =
-        operation "protected-model" 3L workEvent None None OperationKind.Model OperationState.Settled [| 1uy |]
-
-    AgentStore.appendOperation store model |> requireOk "model"
-
-    let child =
-        operation
-            "open-child"
-            4L
-            workEvent
-            (Some model.id)
-            (Some 0L)
-            OperationKind.CallTool
-            OperationState.Ready
-            (Codec.encode (Effect.Reply(content "child")))
-
-    AgentStore.appendOperation store child |> requireOk "child"
-
-    let handle =
-        operation
-            "long-lived-handle"
-            5L
-            workEvent
-            (Some model.id)
-            (Some 1L)
-            OperationKind.CallTool
-            OperationState.Settled
-            (Codec.encode (Effect.Reply(content "handle")))
-
-    AgentStore.appendOperation store handle |> requireOk "handle"
-    AgentStore.reservePositions 16L store |> requireOk "advance history" |> ignore
-
-    AgentRetention.compact retentionLimits [ handle.id ] store
-    |> requireOk "compact protected work"
-    |> ignore
+    Expect.equal report.eventsRetired 0 "the input for open model work is protected"
+    Expect.isFalse report.historyBudgetSatisfied "a protected payload can keep the requested budget unsatisfied"
 
     Expect.isTrue
-        (AgentStore.readEvent store (evidenceEvent |> AgentEvent.id |> EventId.toText)
-         |> requireOk "evidence event"
-         |> _.detailAvailable)
-        "current evidence keeps its event detail"
+        (AgentStore.readEvent store (EventId.toText event)
+         |> requireOk "active event"
+         |> _.payload.IsSome)
+        "recovery can still reconstruct the pending input"
 
-    Expect.isTrue
-        (AgentStore.readOperation store model.id
-         |> requireOk "model"
-         |> _.detailAvailable)
-        "a model context remains while one child can still run"
-
-    Expect.isTrue
-        (AgentStore.readOperation store handle.id
-         |> requireOk "handle"
-         |> _.detailAvailable)
-        "a caller-declared long-lived handle remains reconstructable"
-
-    execute store "UPDATE operations SET state = 'settled' WHERE id = @id;" [ "@id", box child.id ]
-
-    AgentRetention.compact retentionLimits [ handle.id ] store
-    |> requireOk "compact protected ancestry"
-    |> ignore
-
-    Expect.isTrue
-        (AgentStore.readOperation store model.id
-         |> requireOk "protected parent model"
-         |> _.detailAvailable)
-        "protecting a settled child also preserves its model context"
-
-    AgentRetention.compact retentionLimits [] store
-    |> requireOk "compact completed work"
-    |> ignore
-
-    Expect.isFalse
-        (AgentStore.readOperation store model.id
-         |> requireOk "retired model"
-         |> _.detailAvailable)
-        "the model context retires after all children settle"
-
-    Expect.isFalse
-        (AgentStore.readOperation store handle.id
-         |> requireOk "retired handle"
-         |> _.detailAvailable)
-        "the handle retires after its external dependency is released"
-
-let ``observation waits for its event and unreferenced content is collected`` () =
-    let store, state, thread = createStore ()
+let ``one pass stops retiring detail when the byte budget is met`` () =
+    let store, _, thread = createStore ()
     use store = store
-    let cause = admittedEvent "observation-cause" thread "cause"
-    appendEvent 1L EventState.Settled store cause
+    let first = admit store thread "budget-first" "same-size"
+    let second = admit store thread "budget-second" "same-size"
+    settleModel store first
+    settleModel store second
 
-    let model =
-        operation "observation-model" 2L cause None None OperationKind.Model OperationState.Settled [| 1uy |]
+    let retainedBytes =
+        AgentStore.readEvent store (EventId.toText first)
+        |> requireOk "first event"
+        |> _.payload
+        |> Option.defaultWith (fun () -> failtest "first event payload is unavailable")
+        |> _.LongLength
 
-    AgentStore.appendOperation store model |> requireOk "model"
+    let report =
+        AgentRetention.compact (limits (Some retainedBytes)) [] store
+        |> requireOk "compact to budget"
 
-    let effect =
-        operation
-            "observation-effect"
-            3L
-            cause
-            (Some model.id)
-            (Some 0L)
-            OperationKind.CallTool
-            OperationState.Settled
-            (Codec.encode (Effect.Reply(content "effect")))
+    Expect.equal report.eventsRetired 1 "retention removes only the bytes required by this pass"
+    Expect.isTrue report.historyBudgetSatisfied "the exact byte budget is met"
 
-    AgentStore.appendOperation store effect |> requireOk "effect"
+    Expect.isTrue
+        (AgentStore.readEvent store (EventId.toText second)
+         |> requireOk "second event"
+         |> _.payload.IsSome)
+        "newer detail remains available once no more bytes are required"
 
-    let outcomeEvent = admittedEvent "outcome-event" thread "outcome"
-    appendEvent 5L EventState.Ready store outcomeEvent
-    let outcomeId = outcomeEvent |> AgentEvent.id |> EventId.toText
-
-    appendObservation
-        store
-        { id = outcomeId
-          position = 4L
-          operationId = effect.id
-          attemptNumber = None
-          outcome = ObservationOutcome.Notification
-          payload = Codec.encode (Some(content "outcome"))
-          detailAvailable = true
-          createsEvent = true
-          recordedAt = 4L }
-
+let ``content collection follows durable references across the six facts`` () =
+    let store, state, _ = createStore ()
+    use store = store
     let retainedBytes = [| 1uy; 2uy; 3uy |]
-    let collectedBytes = [| 4uy; 5uy; 6uy |]
-
-    let missingBytes = [| 10uy; 11uy; 12uy |]
-
-    let missingReference =
-        ContentDigest.compute missingBytes.LongLength missingBytes
-        |> requireOk "missing digest"
-        |> fun digest -> ExactContentRef.tryCreate digest "application/octet-stream" missingBytes.LongLength None
-        |> requireOk "missing reference"
-
-    Expect.isError
-        (AgentInbox.admit
-            contentLimits
-            workLimits
-            store
-            (EventId.derive [ "missing-content-event" ] |> requireOk "missing content event")
-            thread
-            source
-            EventKind.Input
-            [ AgentContent.Reference missingReference ]
-            6L)
-        "an event cannot create a dangling exact-content reference"
+    let orphanedBytes = [| 4uy; 5uy; 6uy |]
 
     let retained =
-        AgentContentStore.publish 1024L 6L store "application/octet-stream" retainedBytes
-        |> requireOk "retained content"
+        AgentContentStore.publish 1024L 10L store "application/octet-stream" retainedBytes
+        |> requireOk "retained object"
 
-    let collected =
-        AgentContentStore.publish 1024L 7L store "application/octet-stream" collectedBytes
-        |> requireOk "unreferenced content"
-
-    let profile =
-        StateContent.tryCreate contentLimits [ AgentContent.Reference retained ]
-        |> requireOk "reference profile"
-        |> Profile.create
+    let orphaned =
+        AgentContentStore.publish 1024L 11L store "application/octet-stream" orphanedBytes
+        |> requireOk "orphaned object"
 
     let views =
-        CurrentViews.tryCreate viewLimits profile [] [] |> requireOk "reference views"
+        CurrentViews.tryCreate viewLimits (Profile.create (agentContent [ ContentPart.Reference retained ])) [] []
+        |> requireOk "views"
 
-    let stateRow = AgentStore.readState store |> requireOk "state row"
+    let row = AgentStore.readState store |> requireOk "state row"
 
-    AgentStore.updateState store stateRow.revision (Codec.encode (AgentState.withViews views state)) 8L
-    |> requireOk "reference state"
+    AgentStore.updateState store row.revision (Codec.encode (AgentState.withViews views state)) 12L
+    |> requireOk "update state"
 
-    let orphanBytes = [| 7uy; 8uy; 9uy |]
-
-    let orphanDigest =
-        ContentDigest.compute orphanBytes.LongLength orphanBytes
-        |> requireOk "orphan digest"
-        |> ContentDigest.toText
-
-    let contentDirectory = AgentContentStore.contentDirectory store
-    Directory.CreateDirectory contentDirectory |> ignore
-    let orphanPath = Path.Combine(contentDirectory, orphanDigest)
-    File.WriteAllBytes(orphanPath, orphanBytes)
-
-    AgentStore.reservePositions 16L store |> requireOk "advance history" |> ignore
-
-    let first =
-        AgentRetention.compact retentionLimits [] store |> requireOk "first compact"
-
-    Expect.isTrue (readObservation store outcomeId).detailAvailable "a pending derived event keeps the observation"
-    Expect.equal first.contentObjectsCollected 1 "one unreferenced catalog object is collected"
-    Expect.equal first.orphanFilesCollected 1 "one crash orphan is collected"
+    let report = AgentRetention.compact (limits None) [] store |> requireOk "collect"
+    Expect.equal report.contentObjectsCollected 1 "one unreachable catalog object is removed"
 
     Expect.equal
         (AgentContentStore.read 1024L store retained |> requireOk "retained bytes")
         retainedBytes
-        "state refs remain"
+        "current semantic state protects referenced bytes"
 
-    Expect.isError (AgentContentStore.read 1024L store collected) "unreferenced bytes are no longer addressable"
-    Expect.isFalse (File.Exists orphanPath) "the orphan file is removed"
-
-    let historyPosition = AgentStore.nextPosition store |> requireOk "history position"
-
-    execute
-        store
-        "UPDATE events SET state = 'settled', history_position = @history_position WHERE id = @id;"
-        [ "@history_position", box historyPosition; "@id", box outcomeId ]
-
-    AgentRetention.compact retentionLimits [] store
-    |> requireOk "second compact"
-    |> ignore
-
-    Expect.isFalse (readObservation store outcomeId).detailAvailable "the observation retires after its event settles"
+    Expect.isError (AgentContentStore.read 1024L store orphaned) "unreachable bytes are no longer addressable"
 
 let tests =
     testList
         "Galatea.Runtime.AgentRetentionTests"
         [ testList
-              "integration"
+              "unit"
               [ testCase
-                    "settled event detail retires without weakening admission identity"
-                    ``settled event detail retires without weakening admission identity``
+                    "history detail remains available without an explicit budget"
+                    ``history detail remains available without an explicit budget``
                 testCase
-                    "recovery evidence and explicit handles block retirement"
-                    ``recovery evidence and explicit handles block retirement``
+                    "settled detail retires without weakening admission identity"
+                    ``settled detail retires without weakening admission identity``
                 testCase
-                    "observation waits for its event and unreferenced content is collected"
-                    ``observation waits for its event and unreferenced content is collected`` ] ]
+                    "unfinished work protects its event and operation ancestry"
+                    ``unfinished work protects its event and operation ancestry``
+                testCase
+                    "one pass stops retiring detail when the byte budget is met"
+                    ``one pass stops retiring detail when the byte budget is met``
+                testCase
+                    "content collection follows durable references across the six facts"
+                    ``content collection follows durable references across the six facts`` ] ]

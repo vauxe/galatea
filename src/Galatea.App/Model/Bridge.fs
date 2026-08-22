@@ -43,13 +43,13 @@ module ProviderBridge =
 
     let private renderAgentContent =
         function
-        | AgentContent.Text text -> ExactText.value text
-        | AgentContent.Media reference -> referenceText "media" reference
-        | AgentContent.Reference reference -> referenceText "reference" reference
+        | Galatea.Core.ContentPart.Text text -> ExactText.value text
+        | Galatea.Core.ContentPart.Media reference -> referenceText "media" reference
+        | Galatea.Core.ContentPart.Reference reference -> referenceText "reference" reference
 
     let private renderStateContent content =
         content
-        |> StateContent.content
+        |> AgentContent.content
         |> List.map renderAgentContent
         |> String.concat "\n"
 
@@ -80,7 +80,7 @@ module ProviderBridge =
         | EventKind.Input -> "input"
         | EventKind.Startup -> "startup"
         | EventKind.Reminder -> "reminder"
-        | EventKind.OperationChange -> "operation_change"
+        | EventKind.CapabilityResult -> "capability_result"
         | EventKind.Continuation -> "continuation"
 
     let private historyKindText =
@@ -89,7 +89,7 @@ module ProviderBridge =
         | HistoryCandidateKind.Reply -> "reply"
         | HistoryCandidateKind.StateChange -> "state_change"
         | HistoryCandidateKind.Operation -> "operation"
-        | HistoryCandidateKind.Observation -> "observation"
+        | HistoryCandidateKind.Result -> "result"
         | HistoryCandidateKind.Failure -> "failure"
 
     let private evidenceRefText =
@@ -133,13 +133,15 @@ module ProviderBridge =
         | MemoryPin.Unpinned -> "unpinned"
         | MemoryPin.Pinned -> "pinned"
 
-    let private capabilityText =
+    let private permissionText =
         function
-        | EffectCapability.State -> "state"
-        | EffectCapability.Reply -> "reply"
-        | EffectCapability.Reminder -> "reminder"
-        | EffectCapability.Continue -> "continuation"
-        | EffectCapability.Tool contract ->
+        | DecisionPermission.Change StateChangeKind.Profile -> "change:profile"
+        | DecisionPermission.Change StateChangeKind.Goal -> "change:goal"
+        | DecisionPermission.Change StateChangeKind.Memory -> "change:memory"
+        | DecisionPermission.Call Capability.Reply -> "call:reply"
+        | DecisionPermission.Call Capability.Reminder -> "call:reminder"
+        | DecisionPermission.Continue -> "continue"
+        | DecisionPermission.Call(Capability.Tool contract) ->
             "tool:"
             + (contract |> ToolContractKey.name |> NonBlankText.text |> ExactText.value)
 
@@ -147,11 +149,11 @@ module ProviderBridge =
         let thread = ModelContext.thread context
         let profile = ModelContext.profile context
 
-        let capabilities =
+        let permissions =
             context
-            |> ModelContext.capabilities
-            |> EffectCapabilities.values
-            |> List.map capabilityText
+            |> ModelContext.permissions
+            |> DecisionPermissions.values
+            |> List.map permissionText
             |> String.concat "\n"
 
         let omissions = ModelContext.omissions context
@@ -171,7 +173,7 @@ module ProviderBridge =
                    |> ExactText.value
                    |> quoted)
               "[profile]\n" + (profile |> Profile.content |> renderStateContent)
-              "[capabilities]\n" + capabilities
+              "[decision_permissions]\n" + permissions
               sprintf "[omitted]\ngoals=%d history=%d memories=%d" omissions.goals omissions.history omissions.memories ]
 
     let private blobRef reference =
@@ -179,20 +181,28 @@ module ProviderBridge =
           mediaType = ExactContentRef.mediaType reference
           byteLength = ExactContentRef.byteLength reference }
 
+    let private contentPart =
+        function
+        | Galatea.Core.ContentPart.Text text -> ProviderProtocol.ContentPart.Text(ExactText.value text)
+        | Galatea.Core.ContentPart.Media reference when
+            reference |> ExactContentRef.mediaType |> Format.isImageMediaType
+            ->
+            ProviderProtocol.ContentPart.Image(blobRef reference)
+        | Galatea.Core.ContentPart.Media reference ->
+            ProviderProtocol.ContentPart.Referenced
+                { blob = blobRef reference
+                  preview = "" }
+        | Galatea.Core.ContentPart.Reference reference ->
+            ProviderProtocol.ContentPart.Referenced
+                { blob = blobRef reference
+                  preview =
+                    reference
+                    |> ExactContentRef.preview
+                    |> Option.map ExactText.value
+                    |> Option.defaultValue "" }
+
     let private contentParts content =
-        content
-        |> StateContent.content
-        |> List.map (function
-            | AgentContent.Text text -> ContentPart.Text(ExactText.value text)
-            | AgentContent.Media reference -> ContentPart.Image(blobRef reference)
-            | AgentContent.Reference reference ->
-                ContentPart.Referenced
-                    { blob = blobRef reference
-                      preview =
-                        reference
-                        |> ExactContentRef.preview
-                        |> Option.map ExactText.value
-                        |> Option.defaultValue "" })
+        content |> AgentContent.content |> List.map contentPart
 
     let private message role content = { role = role; content = content }
 
@@ -251,54 +261,44 @@ module ProviderBridge =
                 (event |> AgentEvent.kind |> eventKindText)
                 (event |> AgentEvent.source |> sourceText)
 
-        message
-            (User(Principal "galatea-event"))
-            (Text label
-             :: (event
-                 |> AgentEvent.content
-                 |> List.map (function
-                     | AgentContent.Text text -> Text(ExactText.value text)
-                     | AgentContent.Media reference -> Image(blobRef reference)
-                     | AgentContent.Reference reference ->
-                         Referenced
-                             { blob = blobRef reference
-                               preview =
-                                 reference
-                                 |> ExactContentRef.preview
-                                 |> Option.map ExactText.value
-                                 |> Option.defaultValue "" })))
+        message (User(Principal "galatea-event")) (Text label :: (event |> AgentEvent.content |> List.map contentPart))
 
     let private offeredTools publications context =
         let capabilities =
-            context |> ModelContext.capabilities |> EffectCapabilities.values |> Set.ofList
+            context |> ModelContext.permissions |> DecisionPermissions.values |> Set.ofList
 
         publications
         |> List.filter (fun publication ->
             publication
             |> ToolPublication.contract
-            |> EffectCapability.Tool
+            |> Capability.Tool
+            |> DecisionPermission.Call
             |> fun tool -> Set.contains tool capabilities)
 
     let private frameFor identity publications context =
         let offered = offeredTools publications context
 
-        let allowState =
+        let allowedChanges =
             context
-            |> ModelContext.capabilities
-            |> EffectCapabilities.contains EffectCapability.State
+            |> ModelContext.permissions
+            |> DecisionPermissions.values
+            |> List.choose (function
+                | DecisionPermission.Change kind -> Some kind
+                | _ -> None)
+            |> Set.ofList
 
         let allowReminders =
             context
-            |> ModelContext.capabilities
-            |> EffectCapabilities.contains EffectCapability.Reminder
+            |> ModelContext.permissions
+            |> DecisionPermissions.contains (DecisionPermission.Call Capability.Reminder)
 
         let allowContinuation =
             context
-            |> ModelContext.capabilities
-            |> EffectCapabilities.contains EffectCapability.Continue
+            |> ModelContext.permissions
+            |> DecisionPermissions.contains DecisionPermission.Continue
 
         let tools =
-            DecisionProjection.targetDefinitions allowState allowReminders allowContinuation offered
+            DecisionProjection.targetDefinitions allowedChanges allowReminders allowContinuation offered
 
         { system = [ Text(systemText context) ]
           recent =
@@ -309,11 +309,30 @@ module ProviderBridge =
           tools = tools
           turn = identity |> ModelTurnId.fromIdentity |> Some },
         offered,
-        allowState,
+        allowedChanges,
         allowReminders,
         allowContinuation
 
     let tryCreate contentLimits decisionLimits maximumEnvelopeBytes publications (client: ModelClient) =
+        let content value =
+            match ExactText.tryCreate contentLimits.maxInlineUtf8Bytes value with
+            | Error error -> Error(sprintf "%A" error)
+            | Ok text ->
+                AgentContent.tryCreate contentLimits [ Galatea.Core.ContentPart.Text text ]
+                |> Result.mapError (sprintf "%A")
+
+        let problem value =
+            content value
+            |> Result.defaultWith (fun _ ->
+                content "model adapter failed to retain its diagnostic"
+                |> Result.defaultWith (fun error -> invalidOp (sprintf "%A" error)))
+
+        let evidenceContent (bytes: byte[]) =
+            try
+                bytes |> Utf8.decode |> content |> Result.mapError (sprintf "%A")
+            with failure ->
+                Error failure.Message
+
         if maximumEnvelopeBytes <= 0L || maximumEnvelopeBytes > int64 Array.MaxLength then
             Error ProviderBridgeFailure.InvalidEnvelopeLimit
         elif
@@ -328,29 +347,38 @@ module ProviderBridge =
         then
             Error ProviderBridgeFailure.ReservedToolName
         else
-            let decide identity context cancellation =
+            let decide attempt context cancellation =
                 task {
-                    let modelFrame, offered, allowState, allowReminders, allowContinuation =
+                    let identity = AttemptId.toText attempt.attemptId
+
+                    let modelFrame, offered, allowedChanges, allowReminders, allowContinuation =
                         frameFor identity publications context
 
                     let! response = client.respond modelFrame cancellation
-                    let evidence = JsonSerializer.SerializeToUtf8Bytes(response, serializerOptions)
+                    let evidenceBytes = JsonSerializer.SerializeToUtf8Bytes(response, serializerOptions)
 
-                    if evidence.LongLength > maximumEnvelopeBytes then
-                        return AgentModelResult.Failed(Utf8.encode "provider response exceeded its limit")
+                    if evidenceBytes.LongLength > maximumEnvelopeBytes then
+                        return CallOutcome.Failed(problem "provider response exceeded its limit")
                     else
-                        match
-                            DecisionProjection.decodeTarget
-                                contentLimits
-                                decisionLimits
-                                allowState
-                                allowReminders
-                                allowContinuation
-                                offered
-                                response
-                        with
-                        | Ok decision -> return AgentModelResult.Decided(decision, evidence)
-                        | Error reason -> return AgentModelResult.Refused(Utf8.encode reason)
+                        match evidenceContent evidenceBytes with
+                        | Error reason -> return CallOutcome.Failed(problem reason)
+                        | Ok recordedEvidence ->
+                            match
+                                DecisionProjection.decodeTarget
+                                    contentLimits
+                                    decisionLimits
+                                    allowedChanges
+                                    allowReminders
+                                    allowContinuation
+                                    offered
+                                    response
+                            with
+                            | Ok decision ->
+                                return
+                                    CallOutcome.Returned
+                                        { decision = decision
+                                          evidence = recordedEvidence }
+                            | Error reason -> return CallOutcome.Refused(problem reason)
                 }
 
             Ok

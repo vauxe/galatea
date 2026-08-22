@@ -63,7 +63,7 @@ let ``event admission preserves runtime identity thread source and kind`` () =
     let claimedSource =
         ExactText.tryCreate 64L "adapter=admin; channel=root"
         |> requireOk
-        |> AgentContent.Text
+        |> ContentPart.Text
 
     let attributionLimits = { limits with maxInlineUtf8Bytes = 64L }
 
@@ -77,9 +77,9 @@ let ``event admission preserves runtime identity thread source and kind`` () =
     Expect.equal (AgentEvent.kind admitted) EventKind.Input "the admitted occurrence kind is explicit"
 
 let ``event admission bounds part count and inline UTF-8 bytes`` () =
-    let one = ExactText.tryCreate 6L "a" |> requireOk |> AgentContent.Text
-    let threeBytes = ExactText.tryCreate 6L "界" |> requireOk |> AgentContent.Text
-    let sixBytes = ExactText.tryCreate 6L "界界" |> requireOk |> AgentContent.Text
+    let one = ExactText.tryCreate 6L "a" |> requireOk |> ContentPart.Text
+    let threeBytes = ExactText.tryCreate 6L "界" |> requireOk |> ContentPart.Text
+    let sixBytes = ExactText.tryCreate 6L "界界" |> requireOk |> ContentPart.Text
 
     Expect.isError
         (AgentEvent.tryAdmit limits eventId threadId source EventKind.Input [ one; one; one ])
@@ -94,9 +94,9 @@ let ``event admission bounds part count and inline UTF-8 bytes`` () =
         "inline text is measured in aggregate UTF-8 bytes"
 
 let ``event admission bounds referenced bytes and previews`` () =
-    let tenBytes = contentRef 10L (Some "界") |> AgentContent.Reference
-    let elevenBytes = contentRef 11L None |> AgentContent.Reference
-    let longPreview = contentRef 1L (Some "test") |> AgentContent.Reference
+    let tenBytes = contentRef 10L (Some "界") |> ContentPart.Reference
+    let elevenBytes = contentRef 11L None |> ContentPart.Reference
+    let longPreview = contentRef 1L (Some "test") |> ContentPart.Reference
 
     Expect.isOk
         (AgentEvent.tryAdmit limits eventId threadId source EventKind.Input [ tenBytes ])

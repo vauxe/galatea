@@ -2,35 +2,50 @@ namespace Galatea.Core
 
 open System.Globalization
 
-type ValidatedEffect =
+type ValidatedChange =
     private
         { positionValue: int
-          effectValue: Effect }
+          changeValue: StateChange }
 
-module ValidatedEffect =
-    let position effect = effect.positionValue
-    let effect effect = effect.effectValue
+module ValidatedChange =
+    let position change = change.positionValue
+    let change change = change.changeValue
+
+type ValidatedCall =
+    private
+        { positionValue: int
+          callValue: CapabilityCall }
+
+module ValidatedCall =
+    let position call = call.positionValue
+    let call call = call.callValue
 
 type ValidatedTransition =
     private
         { eventValue: EventId
           nextViewsValue: CurrentViews
-          effectsValue: ValidatedEffect list }
+          changesValue: ValidatedChange list
+          callsValue: ValidatedCall list
+          continuationValue: AgentContent option }
 
 module ValidatedTransition =
     let event transition = transition.eventValue
     let nextViews transition = transition.nextViewsValue
-    let effects transition = transition.effectsValue
+    let changes transition = transition.changesValue
+    let calls transition = transition.callsValue
+    let continuation transition = transition.continuationValue
 
 [<RequireQualifiedAccess>]
 type TransitionError =
     | InvalidCurrentViewLimit of CurrentViewCollection
     | CurrentViewLimitExceeded of CurrentViewCollection
-    | UnavailableEffect of EffectCapability
+    | UnavailablePermission of DecisionPermission
+    | UnselectedMutation of StateMutationTarget
     | MissingGoal of GoalId
     | MissingMemory of MemoryItemId
     | IdentityCollision of StateMutationTarget
     | IdentityFailure of IdentityError
+    | DuplicateReminderKey of ReminderKey
 
 module Transition =
 
@@ -46,42 +61,99 @@ module Transition =
         else
             Ok()
 
-    let private validateCapabilities capabilities decision =
-        decision
-        |> Decision.effects
-        |> List.tryPick (fun effect ->
-            let required = Effect.capability effect
+    let private validatePermissions basis decision =
+        let permissions = DecisionBasis.permissions basis
 
-            if EffectCapabilities.contains required capabilities then
+        let required =
+            [ for change in Decision.changes decision do
+                  yield change |> StateChange.kind |> DecisionPermission.Change
+
+              for call in Decision.calls decision do
+                  yield call |> CapabilityCall.capability |> DecisionPermission.Call
+
+              if decision |> Decision.continuation |> Option.isSome then
+                  yield DecisionPermission.Continue ]
+
+        required
+        |> List.tryPick (fun permission ->
+            if DecisionPermissions.contains permission permissions then
                 None
             else
-                Some(TransitionError.UnavailableEffect required))
+                Some(TransitionError.UnavailablePermission permission))
         |> Option.map Error
         |> Option.defaultValue (Ok())
 
+    let private mutationTarget =
+        function
+        | StateChange.ReplaceProfile _ -> Some StateMutationTarget.Profile
+        | StateChange.ReviseGoal(id, _)
+        | StateChange.ChangeGoalStatus(id, _) -> Some(StateMutationTarget.Goal id)
+        | StateChange.ReviseMemory(id, _)
+        | StateChange.SetMemoryPin(id, _)
+        | StateChange.RetireMemory id -> Some(StateMutationTarget.Memory id)
+        | StateChange.CreateGoal _
+        | StateChange.CreateMemory _ -> None
+
+    let private validateMutationSelection basis decision =
+        decision
+        |> Decision.changes
+        |> List.tryPick (fun change ->
+            change
+            |> mutationTarget
+            |> Option.bind (fun target ->
+                if basis |> DecisionBasis.stateRevision target |> Option.isSome then
+                    None
+                else
+                    Some(TransitionError.UnselectedMutation target)))
+        |> Option.map Error
+        |> Option.defaultValue (Ok())
+
+    let private validateCallIndependence decision =
+        decision
+        |> Decision.calls
+        |> List.fold
+            (fun (keys, duplicate) call ->
+                match duplicate, call with
+                | Some _, _ -> keys, duplicate
+                | None, CapabilityCall.ScheduleReminder(key, _, _)
+                | None, CapabilityCall.CancelReminder key when Set.contains key keys -> keys, Some key
+                | None, CapabilityCall.ScheduleReminder(key, _, _)
+                | None, CapabilityCall.CancelReminder key -> Set.add key keys, None
+                | None, _ -> keys, None)
+            (Set.empty, None)
+        |> snd
+        |> Option.map (TransitionError.DuplicateReminderKey >> Error)
+        |> Option.defaultValue (Ok())
+
     let private deriveGoal eventId (position: int) =
-        GoalId.derive [ EventId.toText eventId; position.ToString(CultureInfo.InvariantCulture) ]
+        GoalId.derive
+            [ EventId.toText eventId
+              "goal"
+              position.ToString(CultureInfo.InvariantCulture) ]
         |> Result.mapError TransitionError.IdentityFailure
 
     let private deriveMemory eventId (position: int) =
-        MemoryItemId.derive [ EventId.toText eventId; position.ToString(CultureInfo.InvariantCulture) ]
+        MemoryItemId.derive
+            [ EventId.toText eventId
+              "memory"
+              position.ToString(CultureInfo.InvariantCulture) ]
         |> Result.mapError TransitionError.IdentityFailure
 
-    let private accepted position effect state =
+    let private accepted position change state =
         state,
         { positionValue = position
-          effectValue = effect }
+          changeValue = change }
 
-    let private apply event initialState (state, acceptedEffects) (position, effect) =
+    let private apply event initialState (state, acceptedChanges) (position, change) =
         let accept nextState =
-            let next, accepted = accepted position effect nextState
-            Ok(next, accepted :: acceptedEffects)
+            let next, acceptedChange = accepted position change nextState
+            Ok(next, acceptedChange :: acceptedChanges)
 
-        match effect with
-        | Effect.ReplaceProfile content ->
+        match change with
+        | StateChange.ReplaceProfile content ->
             let profile = Profile.create content
             accept { state with profileValue = profile }
-        | Effect.CreateGoal content ->
+        | StateChange.CreateGoal content ->
             deriveGoal (AgentEvent.id event) position
             |> Result.bind (fun id ->
                 if
@@ -95,7 +167,7 @@ module Transition =
                     accept
                         { state with
                             goalValues = Map.add id goal state.goalValues })
-        | Effect.ReviseGoal(id, content) ->
+        | StateChange.ReviseGoal(id, content) ->
             match Map.tryFind id state.goalValues with
             | None -> Error(TransitionError.MissingGoal id)
             | Some current ->
@@ -104,16 +176,19 @@ module Transition =
                 accept
                     { state with
                         goalValues = Map.add id goal state.goalValues }
-        | Effect.ChangeGoalStatus(id, status) ->
+        | StateChange.ChangeGoalStatus(id, status) ->
             match Map.tryFind id state.goalValues with
             | None -> Error(TransitionError.MissingGoal id)
             | Some current ->
-                let goal = Goal.create id (Goal.content current) status
-
                 accept
                     { state with
-                        goalValues = Map.add id goal state.goalValues }
-        | Effect.CreateMemory(body, pin) ->
+                        goalValues =
+                            if GoalStatus.isCurrent status then
+                                Goal.create id (Goal.content current) status
+                                |> fun goal -> Map.add id goal state.goalValues
+                            else
+                                Map.remove id state.goalValues }
+        | StateChange.CreateMemory(body, pin) ->
             deriveMemory (AgentEvent.id event) position
             |> Result.bind (fun id ->
                 if
@@ -127,7 +202,7 @@ module Transition =
                     accept
                         { state with
                             memoryValues = Map.add id memory state.memoryValues })
-        | Effect.ReviseMemory(id, body) ->
+        | StateChange.ReviseMemory(id, body) ->
             match Map.tryFind id state.memoryValues with
             | None -> Error(TransitionError.MissingMemory id)
             | Some current ->
@@ -136,7 +211,7 @@ module Transition =
                 accept
                     { state with
                         memoryValues = Map.add id memory state.memoryValues }
-        | Effect.SetMemoryPin(id, pin) ->
+        | StateChange.SetMemoryPin(id, pin) ->
             match Map.tryFind id state.memoryValues with
             | None -> Error(TransitionError.MissingMemory id)
             | Some current ->
@@ -145,35 +220,41 @@ module Transition =
                 accept
                     { state with
                         memoryValues = Map.add id memory state.memoryValues }
-        | Effect.RetireMemory id ->
+        | StateChange.RetireMemory id ->
             if Map.containsKey id state.memoryValues then
                 accept
                     { state with
                         memoryValues = Map.remove id state.memoryValues }
             else
                 Error(TransitionError.MissingMemory id)
-        | Effect.Reply _
-        | Effect.CallTool _
-        | Effect.ScheduleReminder _
-        | Effect.CancelReminder _
-        | Effect.Continue _ -> accept state
 
-    let private applyAll event state decision =
+    let private applyChanges event state decision =
         decision
-        |> Decision.effects
+        |> Decision.changes
         |> List.indexed
         |> List.fold
-            (fun result effect -> result |> Result.bind (fun current -> apply event state current effect))
+            (fun result change -> result |> Result.bind (fun current -> apply event state current change))
             (Ok(state, []))
         |> Result.map (fun (next, reversed) -> next, List.rev reversed)
 
-    let validate limits state event capabilities decision =
+    let private validatedCalls decision =
+        decision
+        |> Decision.calls
+        |> List.mapi (fun position call ->
+            { positionValue = position
+              callValue = call })
+
+    let validate limits state event basis decision =
         validateLimits limits state
-        |> Result.bind (fun () -> validateCapabilities capabilities decision)
-        |> Result.bind (fun () -> applyAll event state decision)
-        |> Result.bind (fun (next, effects) ->
+        |> Result.bind (fun () -> validatePermissions basis decision)
+        |> Result.bind (fun () -> validateMutationSelection basis decision)
+        |> Result.bind (fun () -> validateCallIndependence decision)
+        |> Result.bind (fun () -> applyChanges event state decision)
+        |> Result.bind (fun (next, changes) ->
             validateLimits limits next
             |> Result.map (fun () ->
                 { eventValue = AgentEvent.id event
                   nextViewsValue = next
-                  effectsValue = effects }))
+                  changesValue = changes
+                  callsValue = validatedCalls decision
+                  continuationValue = Decision.continuation decision }))

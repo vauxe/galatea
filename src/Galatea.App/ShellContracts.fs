@@ -1,5 +1,11 @@
 namespace Galatea.App
 
+type internal ShellCommandPlan =
+    { program: string
+      arguments: string list
+      hostWorkingDirectory: string
+      terminationIsConclusive: bool }
+
 open System
 open System.Diagnostics
 open System.Globalization
@@ -17,11 +23,9 @@ open Galatea.Runtime
 type ShellWorkerLimit =
     | CommandBytes
     | InputBytes
-    | RetainedOutputBytes
+    | BufferedOutputBytes
     | ObservationBytes
     | WaitMilliseconds
-    | SessionMilliseconds
-    | Requests
     | Sessions
 
 [<RequireQualifiedAccess>]
@@ -31,11 +35,9 @@ type ShellWorkerLimits =
     private
         { maximumCommandUtf8BytesValue: int64
           maximumInputUtf8BytesValue: int64
-          maximumRetainedOutputBytesValue: int64
+          maximumBufferedOutputBytesValue: int64
           maximumObservationBytesValue: int
           maximumWaitMillisecondsValue: int
-          maximumSessionMillisecondsValue: int64
-          maximumRequestsValue: int64
           maximumSessionsValue: int }
 
 module ShellWorkerLimits =
@@ -43,11 +45,9 @@ module ShellWorkerLimits =
     let tryCreate
         maximumCommandUtf8Bytes
         maximumInputUtf8Bytes
-        maximumRetainedOutputBytes
+        maximumBufferedOutputBytes
         maximumObservationBytes
         maximumWaitMilliseconds
-        maximumSessionMilliseconds
-        maximumRequests
         maximumSessions
         =
         if maximumCommandUtf8Bytes < 1L || maximumCommandUtf8Bytes > 65_536L then
@@ -55,41 +55,33 @@ module ShellWorkerLimits =
         elif maximumInputUtf8Bytes < 1L || maximumInputUtf8Bytes > 65_536L then
             Error(ShellWorkerLimitsError.Invalid ShellWorkerLimit.InputBytes)
         elif
-            maximumRetainedOutputBytes < 1L
-            || maximumRetainedOutputBytes > int64 Array.MaxLength
+            maximumBufferedOutputBytes < 1L
+            || maximumBufferedOutputBytes > int64 Array.MaxLength
         then
-            Error(ShellWorkerLimitsError.Invalid ShellWorkerLimit.RetainedOutputBytes)
+            Error(ShellWorkerLimitsError.Invalid ShellWorkerLimit.BufferedOutputBytes)
         elif
             maximumObservationBytes < 1
-            || int64 maximumObservationBytes > maximumRetainedOutputBytes
+            || int64 maximumObservationBytes > maximumBufferedOutputBytes
         then
             Error(ShellWorkerLimitsError.Invalid ShellWorkerLimit.ObservationBytes)
         elif maximumWaitMilliseconds < 0 then
             Error(ShellWorkerLimitsError.Invalid ShellWorkerLimit.WaitMilliseconds)
-        elif maximumSessionMilliseconds < 1L then
-            Error(ShellWorkerLimitsError.Invalid ShellWorkerLimit.SessionMilliseconds)
-        elif maximumRequests < 1L || maximumRequests >= int64 Int32.MaxValue then
-            Error(ShellWorkerLimitsError.Invalid ShellWorkerLimit.Requests)
         elif maximumSessions < 1 then
             Error(ShellWorkerLimitsError.Invalid ShellWorkerLimit.Sessions)
         else
             Ok
                 { maximumCommandUtf8BytesValue = maximumCommandUtf8Bytes
                   maximumInputUtf8BytesValue = maximumInputUtf8Bytes
-                  maximumRetainedOutputBytesValue = maximumRetainedOutputBytes
+                  maximumBufferedOutputBytesValue = maximumBufferedOutputBytes
                   maximumObservationBytesValue = maximumObservationBytes
                   maximumWaitMillisecondsValue = maximumWaitMilliseconds
-                  maximumSessionMillisecondsValue = maximumSessionMilliseconds
-                  maximumRequestsValue = maximumRequests
                   maximumSessionsValue = maximumSessions }
 
     let maximumCommandUtf8Bytes limits = limits.maximumCommandUtf8BytesValue
     let maximumInputUtf8Bytes limits = limits.maximumInputUtf8BytesValue
-    let maximumRetainedOutputBytes limits = limits.maximumRetainedOutputBytesValue
+    let maximumBufferedOutputBytes limits = limits.maximumBufferedOutputBytesValue
     let maximumObservationBytes limits = limits.maximumObservationBytesValue
     let maximumWaitMilliseconds limits = limits.maximumWaitMillisecondsValue
-    let maximumSessionMilliseconds limits = limits.maximumSessionMillisecondsValue
-    let maximumRequests limits = limits.maximumRequestsValue
     let maximumSessions limits = limits.maximumSessionsValue
 
 [<RequireQualifiedAccess>]
@@ -130,7 +122,7 @@ module ShellSnapshot =
 [<RequireQualifiedAccess>]
 type ShellBackendFailure =
     | Refused of reason: string
-    | Uncertain of reason: string
+    | Indeterminate of reason: string
 
 [<RequireQualifiedAccess>]
 type ShellOperationState =
@@ -139,4 +131,4 @@ type ShellOperationState =
     | Queued
     | Applied
     | Refused of reason: string
-    | Uncertain of reason: string
+    | Indeterminate of reason: string

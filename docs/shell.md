@@ -1,112 +1,132 @@
-# Shell
+# Durable Shell
 
-`shell` runs a command and controls it through a stable durable session handle.
-The current adapter is a Linux pipe adapter and is explicitly `unconfined`.
+The `shell` capability runs a command through one verified Docker Sandbox and
+keeps a durable pipe session that can survive ordinary host-loop restarts.
 
-## Activation Boundary
+## Activation
 
-The adapter requires Linux or Android and `/usr/bin/setsid`. Configuration
-selects one existing absolute interpreter program and a fixed argument prefix.
-Each `run` appends the command as the final argument.
+Production activation requires:
 
-The configured local root and exclusions govern the starting working
-directory. The command itself runs with the host process's filesystem, process,
-environment, and network authority. The adapter provides pipes rather than a
-terminal.
+- Linux or Android with `/usr/bin/setsid` for the host-side worker;
+- a configured local root and exclusions;
+- a verified Docker Sandbox binding whose workspace equals that root.
 
-Every command has a supervisor process. The supervisor starts a fresh process
-group through `setsid`, enables Linux child-subreaper behavior, and tracks its
-process identity with PID plus `/proc` start ticks. It controls the root process
-and adopted descendants as one owned process set.
+Before the store opens, `AgentActivation` verifies the absolute standalone `sbx`
+executable, sandbox name, `shell` agent kind, exact workspace mount, and current
+policy JSON. The binding fingerprint includes CLI path and version, sandbox
+identity, workspace, and canonical policy digest. Each new command rechecks that
+policy digest before its launch plan is created.
 
-## Operations
+For a selected working directory and command, the worker starts:
 
-The tool accepts three operations:
+```text
+sbx exec -i --workdir <cwd> <sandbox> /bin/sh -c <command>
+```
 
-- `run` starts one command with optional `cwd` and `wait_ms`;
-- `interact` sends exact UTF-8 input, closes stdin with `eof`, polls, or waits
-  for output or a terminal state;
-- `terminate` requests termination of the owned process set and optionally
-  waits for the observed state.
+The host-side worker starts in the configured workspace. Docker Sandbox owns
+the command's VM, filesystem, process, and network boundary. The selected `cwd`
+must remain inside the local root and outside every exclusion.
 
-`wait_ms` bounds one tool call. A zero value polls immediately. A session can
-continue after a call returns. Each `run` starts a fresh interpreter process;
-interpreter variables and `cd` state remain within that session. A long-lived
-REPL, debugger, or server stays addressable through its handle.
+## Tool Operations
 
-The pipe adapter accepts `terminal: false`. Commands that require terminal
-semantics use another configured adapter.
+The JSON tool supports:
 
-## Durable Identity and Ordering
+- `run`: start one command with optional `cwd`, `wait_ms`, and `terminal`;
+- `interact`: send exact UTF-8 `input`, close stdin with `eof`, poll, or wait;
+- `terminate`: request termination and optionally wait for a new state.
 
-The `run` operation identity deterministically derives the session handle. Each
-`interact` and `terminate` operation keeps its own stable identity. Session
-files under `store/shell-sessions/` contain the exact launch, worker identity,
-state, ordered requests, acknowledgments, output observations, and consumed
-output position.
+`wait_ms: 0` polls immediately. One call can return while the session continues.
+The adapter provides pipes, so `terminal: true` is refused. A REPL, debugger,
+server, or other long-running pipe process remains addressable through the
+returned session handle.
 
-One client lock serializes control calls for a session. The supervisor processes
-request files in sequence and records one acknowledgment per operation
-identity. Repeating an already queued or acknowledged control operation cannot
-send its input or termination request a second time.
+## Identity and Ordering
 
-## State and Evidence
+The launch Operation deterministically derives its session handle. Each
+interact or terminate Operation has its own stable identity. Durable state below
+`store/shell-sessions/` records:
+
+- the exact launch plan and worker identity;
+- current command and capture state;
+- ordered control requests and acknowledgements;
+- captured output segments and the consumed byte position;
+- one bounded output-slice selection per Operation.
+
+A client lock serializes control calls for one session. The worker processes
+request files in sequence and writes one acknowledgement for each Operation.
+Reconciliation finds an existing request or acknowledgement before sending
+input or termination, so retry does not duplicate the logical control action.
+
+The shell adapter also derives `shell:<session>` as its exclusion key. Runtime
+therefore allows different sessions to overlap while serializing work for the
+same session.
+
+## Returned State
 
 Every result reports one command state:
 
 | state | meaning |
 |---|---|
-| `running` | the owned process set may still run |
-| `exited` | the root process exited and ownership completed |
-| `terminated` | termination was requested and ownership completed |
-| `lost` | the adapter cannot prove the current process outcome or complete ownership |
+| `running` | the attached command may still run |
+| `exited` | the attached process exited normally and its owned host process set closed |
+| `terminated` | termination was conclusive at the configured execution boundary |
+| `lost` | the worker cannot prove the command outcome or ownership completion |
 
-`exit_code` is reported when observed. `ownership_complete` records whether the
-supervisor proved that the owned process set and output pipes closed.
+`exit_code` is included when observed. `ownership_complete` records whether the
+worker proved closure of its owned host process set and pipes.
 
-Output capture has a separate state:
+Output capture separately reports:
 
-- `complete` retains every byte observed so far;
-- `incomplete` records the first missing byte and a bounded reason.
+- `complete`, for a contiguous captured byte stream;
+- `incomplete`, with the first missing byte and bounded reason.
 
-Stdout and stderr are drained concurrently into one retained byte stream. The
-stream preserves the order in which the supervisor captured bytes. Each tool
-observation returns a bounded slice with `output_start`, `output_end`, and
-`more_output`.
+The attached process merges stderr into stdout. The worker writes ordered
+durable segments. A result selects one bounded slice with `output_start`,
+`output_end`, and `more_output`. Strict UTF-8 may be returned inline; binary or
+larger data becomes an exact content reference.
 
-Strict UTF-8 output may be returned inline. Binary or larger output becomes an
-exact content reference. The consumed position advances only after Runtime has
-a `Returned` observation for the operation that received the slice. Recovery
-therefore cannot silently skip accepted output.
+The consumed position advances only after Runtime has a terminal `Returned`
+Attempt for the Operation that received the slice. Restart recovery can
+therefore redeliver an uncommitted slice without skipping accepted output.
+Fully consumed segments are then eligible for removal and buffer reuse.
 
-## Bounds and Stop Policy
+## Bounds and Backpressure
 
-The activated worker applies finite bounds to command bytes, input bytes,
-retained output, one returned slice, wait time, session lifetime, control
-requests, and session count. Current host defaults include a 60-second maximum
-wait per call, a 24-hour session lifetime, 4,096 control requests per session,
-and 64 retained sessions.
+The worker bounds command bytes, input bytes, unread captured output, one result
+slice, one call's wait, and active sessions. Current host values are:
 
-Reaching the retained-output bound changes capture state to `incomplete` while
-the supervisor continues to control the process. Reaching session lifetime
-starts termination. The supervisor sends a graceful signal first, escalates to
-a kill signal, and records `lost` if complete termination cannot be proved.
+| resource | bound |
+|---|---:|
+| command | 65,536 UTF-8 bytes |
+| one input | 65,536 UTF-8 bytes |
+| unread output | up to 64 MiB and at most the referenced-content limit |
+| one returned slice | up to 64 KiB and at most the referenced-content limit |
+| one requested wait | 60 seconds |
+| active sessions | 64 |
 
-## Recovery
+When the unread buffer is full, the worker stops draining the pipe. Normal pipe
+backpressure then pauses further command output until committed slices release
+space.
 
-The shell handler uses `AtMostOnce` and implements reconciliation:
+## Termination and Recovery
 
-- a repeated launch derives the same session and reads its durable snapshot;
-- an acknowledged input or termination returns the resulting snapshot;
-- a queued control request remains tied to the same operation identity;
-- an absent control request can be enqueued once;
-- missing or mismatched ownership evidence returns an uncertain result.
+The adapter uses `ReplayPolicy.AtMostOnce` with reconciliation. On recovery:
 
-Runtime records an attempt before invoking the handler. On restart it gives the
-same operation and identity to reconciliation. A conclusive snapshot settles
-the operation. A bounded Runtime deadline can end the current wait while the
-durable supervisor continues enforcing its own session bounds; the operation
-remains available for later reconciliation.
+- launch derives the same session and returns its durable snapshot;
+- an acknowledged control request returns the resulting snapshot;
+- a queued request remains tied to the same Operation identity;
+- an absent request is enqueued once;
+- missing or conflicting ownership evidence returns `Indeterminate`.
 
-[Tool Interface](tool-interface.md) defines the common lifecycle.
-[Process and Network Boundary](sandbox.md) defines host authority.
+The worker can conclusively own and terminate the local `sbx exec`
+process tree. Docker Sandbox may continue the remote command after that client
+is killed, so a requested termination of the production binding is reported as
+lost and becomes an indeterminate capability outcome. Natural attached-process
+completion remains observable through its exit status.
+
+A Runtime Attempt deadline ends the current wait without claiming that the
+worker or sandboxed command stopped. Reconciliation later observes the same
+session and control identity.
+
+[Tool Interface](tool-interface.md) defines the common capability lifecycle.
+[Process and Network Boundary](sandbox.md) defines authority.

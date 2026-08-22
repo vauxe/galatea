@@ -50,6 +50,8 @@ let ``committed example uses the complete default host`` () =
 let ``configuration rejects unknown fields and invalid limits`` () =
     Expect.isError (parse """{"model":{"kind":"stub"},"extra":true}""") "the root is strict"
 
+    Expect.isError (parse """{"model":{"kind":"stub"},"limits":{"unexpected":64}}""") "the limits object is strict"
+
     Expect.isError
         (parse """{"model":{"kind":"stub"},"limits":{"max_input_bytes":65537,"max_inline_bytes":65536}}""")
         "input cannot exceed retained inline content"
@@ -63,6 +65,21 @@ let ``configuration rejects unknown fields and invalid limits`` () =
         |> requireOk "tiny limits"
 
     Expect.isError (LimitWiring.resolveLimits tiny.limits) "runtime prompts fit the retained inline-content bound"
+
+    let concurrent =
+        parse """{"model":{"kind":"stub"},"limits":{"max_concurrent_calls":3}}"""
+        |> requireOk "concurrent calls"
+
+    Expect.equal concurrent.limits.maximumConcurrentCalls 3 "physical waits have one configurable worker bound"
+
+    let retention =
+        parse """{"model":{"kind":"stub"},"limits":{"max_history_bytes":1048576}}"""
+        |> requireOk "history budget"
+
+    Expect.equal
+        retention.limits.maximumHistoryBytes
+        (Some 1_048_576L)
+        "history eviction requires an explicit byte budget"
 
 let ``MCP prefixes are unique`` () =
     let mount =
@@ -122,27 +139,53 @@ let ``local tools require one explicit absolute authority root`` () =
     Expect.equal local.root root "the authority root is normalized"
     Expect.isEmpty local.excluded "the exclusion list is exact"
     Expect.isTrue local.files "file tools are enabled explicitly"
-    Expect.isNone local.shell "the shell is absent until configured"
+    Expect.isFalse local.shell "the shell is absent until configured"
 
     let shellHost =
         parse (
-            "{\"model\":{\"kind\":\"stub\"},\"tools\":{\"local\":{\"root\":"
+            "{\"model\":{\"kind\":\"stub\"},\"sandbox\":{\"cli\":\"/usr/bin/sbx\",\"name\":\"galatea-test\",\"workspace\":"
             + quotedRoot
-            + ",\"files\":false,\"shell\":{\"program\":\"/bin/sh\",\"arguments\":[\"-c\"]}}}}"
+            + "},\"tools\":{\"local\":{\"root\":"
+            + quotedRoot
+            + ",\"files\":false,\"shell\":{\"kind\":\"docker-sandbox\"}}}}"
         )
         |> requireOk "shell configuration"
 
     let shell =
         shellHost.tools.local
-        |> Option.bind _.shell
+        |> Option.map _.shell
         |> Option.defaultWith (fun () -> failtest "shell was not configured")
 
-    Expect.equal shell.program "/bin/sh" "the interpreter path is exact"
-    Expect.equal shell.arguments [ "-c" ] "interpreter arguments retain order"
+    Expect.isTrue shell "model-selected commands use the configured sandbox"
+
+    let sandbox =
+        shellHost.sandbox
+        |> Option.defaultWith (fun () -> failtest "the sandbox binding is absent")
+
+    Expect.equal sandbox.workspace root "the sandbox workspace equals local authority"
+
+    Expect.isError
+        (parse (
+            "{\"model\":{\"kind\":\"stub\"},\"tools\":{\"local\":{\"root\":"
+            + quotedRoot
+            + ",\"shell\":{\"kind\":\"docker-sandbox\"}}}}"
+        ))
+        "sandbox shell activation requires one explicit binding"
 
     Expect.isError
         (parse """{"model":{"kind":"stub"},"tools":{"local":{"root":"relative","exclude":[],"files":true}}}""")
         "relative authority is ambiguous"
+
+let ``plugins select bounded names from the agent plugin directory`` () =
+    let host =
+        parse """{"model":{"kind":"stub"},"plugins":["research","voice.ui"]}"""
+        |> requireOk "plugin selection"
+
+    Expect.equal host.plugins [ "research"; "voice.ui" ] "selection order is stable"
+
+    Expect.isError
+        (parse """{"model":{"kind":"stub"},"plugins":["research","research"]}""")
+        "one package cannot be selected twice"
 
 let ``peer aliases bind exact agent directories`` () =
     let directory = Path.GetTempPath() |> Path.GetFullPath
@@ -186,4 +229,7 @@ let tests =
                 testCase
                     "local tools require one explicit absolute authority root"
                     ``local tools require one explicit absolute authority root``
+                testCase
+                    "plugins select bounded names from the agent plugin directory"
+                    ``plugins select bounded names from the agent plugin directory``
                 testCase "peer aliases bind exact agent directories" ``peer aliases bind exact agent directories`` ] ]

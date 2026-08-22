@@ -178,7 +178,7 @@ module ExactContentRef =
     let preview reference = reference.previewValue
 
 [<RequireQualifiedAccess>]
-type AgentContent =
+type ContentPart =
     | Text of ExactText
     | Media of ExactContentRef
     | Reference of ExactContentRef
@@ -188,7 +188,7 @@ type EventKind =
     | Input
     | Startup
     | Reminder
-    | OperationChange
+    | CapabilityResult
     | Continuation
 
 type ContentLimits =
@@ -209,7 +209,7 @@ type ContentValidationError =
     | InvalidLimit of ContentLimit
     | LimitExceeded of ContentLimit
 
-module AgentContent =
+module ContentPart =
     let private addWithin limitKind maximum current amount =
         if amount > maximum || current > maximum - amount then
             Error(ContentValidationError.LimitExceeded limitKind)
@@ -218,11 +218,11 @@ module AgentContent =
 
     let private measureContent limits (inlineBytes, referencedBytes, previewBytes) content =
         match content with
-        | AgentContent.Text text ->
+        | ContentPart.Text text ->
             addWithin ContentLimit.InlineUtf8Bytes limits.maxInlineUtf8Bytes inlineBytes (ExactText.utf8ByteLength text)
             |> Result.map (fun nextInline -> nextInline, referencedBytes, previewBytes)
-        | AgentContent.Media reference
-        | AgentContent.Reference reference ->
+        | ContentPart.Media reference
+        | ContentPart.Reference reference ->
             match
                 addWithin
                     ContentLimit.ReferencedBytes
@@ -274,11 +274,11 @@ type AgentEvent =
           threadValue: ThreadId
           sourceValue: EventSource
           kindValue: EventKind
-          contentValue: AgentContent list }
+          contentValue: ContentPart list }
 
 module AgentEvent =
     let tryAdmit limits eventId threadId source kind content =
-        match AgentContent.validate limits content with
+        match ContentPart.validate limits content with
         | Error error -> Error error
         | Ok() ->
             Ok

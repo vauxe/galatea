@@ -24,6 +24,7 @@ type CurrentViewsError =
     | LimitExceeded of CurrentViewCollection
     | DuplicateGoal of GoalId
     | DuplicateMemory of MemoryItemId
+    | GoalStatusNotCurrent of GoalId
     | GoalIdentityMismatch
     | MemoryIdentityMismatch
 
@@ -40,32 +41,35 @@ module CurrentViews =
         elif limits.maxMemoryItems < 0 then
             Error(CurrentViewsError.InvalidLimit CurrentViewCollection.MemoryItems)
         else
-            match
-                BoundedMap.collect
-                    limits.maxGoals
-                    Goal.id
-                    id
-                    (CurrentViewsError.LimitExceeded CurrentViewCollection.Goals)
-                    CurrentViewsError.DuplicateGoal
-                    goals
-            with
-            | Error error -> Error error
-            | Ok goalValues ->
+            match goals |> List.tryFind (Goal.status >> GoalStatus.isCurrent >> not) with
+            | Some goal -> Error(CurrentViewsError.GoalStatusNotCurrent(Goal.id goal))
+            | None ->
                 match
                     BoundedMap.collect
-                        limits.maxMemoryItems
-                        Memory.id
+                        limits.maxGoals
+                        Goal.id
                         id
-                        (CurrentViewsError.LimitExceeded CurrentViewCollection.MemoryItems)
-                        CurrentViewsError.DuplicateMemory
-                        memories
+                        (CurrentViewsError.LimitExceeded CurrentViewCollection.Goals)
+                        CurrentViewsError.DuplicateGoal
+                        goals
                 with
                 | Error error -> Error error
-                | Ok memoryValues ->
-                    Ok
-                        { profileValue = profile
-                          goalValues = goalValues
-                          memoryValues = memoryValues }
+                | Ok goalValues ->
+                    match
+                        BoundedMap.collect
+                            limits.maxMemoryItems
+                            Memory.id
+                            id
+                            (CurrentViewsError.LimitExceeded CurrentViewCollection.MemoryItems)
+                            CurrentViewsError.DuplicateMemory
+                            memories
+                    with
+                    | Error error -> Error error
+                    | Ok memoryValues ->
+                        Ok
+                            { profileValue = profile
+                              goalValues = goalValues
+                              memoryValues = memoryValues }
 
     let profile state = state.profileValue
 
@@ -76,22 +80,17 @@ module CurrentViews =
         state.memoryValues |> Map.toList |> List.map snd
 
     let contentReferences state =
-        [ yield! state |> profile |> Profile.content |> StateContent.references
+        [ yield! state |> profile |> Profile.content |> AgentContent.references
 
           for goal in goals state do
-              yield! goal |> Goal.content |> StateContent.references
+              yield! goal |> Goal.content |> AgentContent.references
 
           for memory in memories state do
-              yield! memory |> Memory.body |> MemoryBody.content |> StateContent.references ]
+              yield! memory |> Memory.body |> MemoryBody.content |> AgentContent.references ]
         |> List.distinct
 
     let evidenceReferences state =
-        [ for goal in goals state do
-              match goal |> Goal.status |> GoalStatus.evidence with
-              | Some evidence -> yield! Evidence.references evidence
-              | None -> ()
-
-          for memory in memories state do
+        [ for memory in memories state do
               yield! memory |> Memory.body |> MemoryBody.evidence |> Evidence.references ]
         |> List.distinct
 

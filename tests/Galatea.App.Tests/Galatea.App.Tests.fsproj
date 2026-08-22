@@ -13,6 +13,9 @@
       <Link>TestSupport.fs</Link>
     </Compile>
     <Compile Include="ConfigTests.fs" />
+    <Compile Include="DockerSandboxTests.fs" />
+    <Compile Include="AgentPluginsTests.fs" />
+    <Compile Include="AgentActivationTests.fs" />
     <Compile Include="ToolRegistryTests.fs" />
     <Compile Include="SkillsTests.fs" />
     <Compile Include="StateToolsTests.fs" />

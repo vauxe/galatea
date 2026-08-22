@@ -14,14 +14,13 @@ type private PeerEndpoint =
       storeDirectory: string
       receiver: AgentId
       defaultThread: ThreadId
-      configurationDigest: ContentDigest
       contentLimits: ContentLimits
       workLimits: AgentWorkLimits }
 
 [<RequireQualifiedAccess>]
 type private PeerDeliveryFailure =
     | Refused of string
-    | Uncertain of string
+    | Indeterminate of string
 
 [<RequireQualifiedAccess>]
 type PeerMessagingFailure =
@@ -36,7 +35,7 @@ module PeerMessaging =
         ExactText.tryCreate limits.maxInlineUtf8Bytes value
         |> Result.mapError (sprintf "%A")
         |> Result.bind (fun text ->
-            StateContent.tryCreate limits [ AgentContent.Text text ]
+            AgentContent.tryCreate limits [ ContentPart.Text text ]
             |> Result.mapError (sprintf "%A"))
 
     let private diagnostic (limits: ContentLimits) (status: string) (reason: string) =
@@ -55,16 +54,9 @@ module PeerMessaging =
         |> Result.mapError (sprintf "%A")
         |> Result.bind (AgentDirectory.loadConfig >> Result.mapError (sprintf "%A"))
         |> Result.bind (fun config ->
-            let bytes = config |> AgentConfig.text |> ExactText.value |> Utf8.encode
-
-            ContentDigest.compute bytes.LongLength bytes
-            |> Result.mapError (sprintf "%A")
-            |> Result.bind (fun digest ->
-                HostConfig.parse config
-                |> Result.mapError id
-                |> Result.bind (fun host ->
-                    LimitWiring.resolveLimits host.limits
-                    |> Result.map (fun limits -> digest, limits))))
+            HostConfig.parse config
+            |> Result.mapError id
+            |> Result.bind (fun host -> LimitWiring.resolveLimits host.limits))
 
     let private resolve sender (configured: ConfiguredPeer) =
         let storeDirectory = Path.Combine(configured.agentDirectory, "store")
@@ -72,15 +64,14 @@ module PeerMessaging =
         match AgentInbox.inspectExternalState storeDirectory, configuration configured.agentDirectory with
         | Error failure, _ -> Error(sprintf "%A" failure)
         | _, Error failure -> Error failure
-        | Ok state, Ok(digest, _) when AgentState.agent state = sender -> Error "a peer cannot address the sender"
-        | Ok state, Ok(digest, limits) ->
+        | Ok state, Ok _ when AgentState.agent state = sender -> Error "a peer cannot address the sender"
+        | Ok state, Ok limits ->
             Ok
                 { name = configured.name
                   agentDirectory = configured.agentDirectory
                   storeDirectory = storeDirectory
                   receiver = AgentState.agent state
                   defaultThread = AgentState.defaultThread state
-                  configurationDigest = digest
                   contentLimits = limits.content
                   workLimits = limits.work }
 
@@ -122,7 +113,7 @@ module PeerMessaging =
                         ExactText.tryCreate limits.maxInlineUtf8Bytes (message.GetString())
                         |> Result.mapError (sprintf "%A")
                         |> Result.bind (fun text ->
-                            StateContent.tryCreate limits [ AgentContent.Text text ]
+                            AgentContent.tryCreate limits [ ContentPart.Text text ]
                             |> Result.mapError (sprintf "%A"))
                         |> Result.map (fun content -> endpoint, content)
                 | _ -> Error "message requires string fields 'peer' and 'message'")
@@ -139,10 +130,16 @@ module PeerMessaging =
         match AgentInbox.inspectExternalState endpoint.storeDirectory, configuration endpoint.agentDirectory with
         | Error failure, _ -> Error(sprintf "%A" failure)
         | _, Error failure -> Error failure
-        | Ok state, Ok(digest, _) when
+        | Ok state, Ok limits when
             AgentState.agent state <> endpoint.receiver
             || AgentState.defaultThread state <> endpoint.defaultThread
-            || digest <> endpoint.configurationDigest
+            || limits.content <> endpoint.contentLimits
+            || AgentWorkLimits.maximumPendingEvents limits.work
+               <> AgentWorkLimits.maximumPendingEvents endpoint.workLimits
+            || AgentWorkLimits.maximumActiveOperations limits.work
+               <> AgentWorkLimits.maximumActiveOperations endpoint.workLimits
+            || AgentWorkLimits.maximumReminders limits.work
+               <> AgentWorkLimits.maximumReminders endpoint.workLimits
             ->
             Error "the configured peer identity changed"
         | Ok _, Ok _ -> Ok()
@@ -162,12 +159,12 @@ module PeerMessaging =
                 endpoint.defaultThread
                 (source sender)
                 EventKind.Input
-                (StateContent.content message)
+                (AgentContent.content message)
                 (clock ())
             |> Result.mapError (fun failure ->
                 match failure with
                 | AgentInboxFailure.Store { reason = AgentStoreFailure.Storage _ } ->
-                    PeerDeliveryFailure.Uncertain(sprintf "%A" failure)
+                    PeerDeliveryFailure.Indeterminate(sprintf "%A" failure)
                 | _ -> PeerDeliveryFailure.Refused(sprintf "%A" failure))
             |> Result.map (fun (event, created) ->
                 let root = JsonObject()
@@ -176,7 +173,7 @@ module PeerMessaging =
                 root["receiver"] <- JsonValue.Create(AgentId.toText endpoint.receiver)
                 root["event"] <- JsonValue.Create(event |> AgentEvent.id |> EventId.toText)
                 root.ToJsonString()))
-        |> Result.bind (textContent limits >> Result.mapError PeerDeliveryFailure.Uncertain)
+        |> Result.bind (textContent limits >> Result.mapError PeerDeliveryFailure.Indeterminate)
 
     let create limits clock sender configured =
         if limits.maxInlineUtf8Bytes < 512L || limits.maxParts < 1 then
@@ -187,31 +184,53 @@ module PeerMessaging =
                 let byName =
                     endpoints |> List.map (fun endpoint -> endpoint.name, endpoint) |> Map.ofList
 
-                let run operationId effect =
-                    match effect with
-                    | Effect.CallTool request ->
+                let run operationId call =
+                    match call with
+                    | CapabilityCall.Tool request ->
                         match parse limits byName (ToolRequest.input request) with
-                        | Error failure -> EffectResult.Refused(diagnostic limits "refused" failure)
+                        | Error failure -> CallOutcome.Refused(diagnostic limits "refused" failure)
                         | Ok(endpoint, message) ->
                             match deliver limits clock sender operationId endpoint message with
-                            | Ok content -> EffectResult.Returned(Some content)
+                            | Ok content -> CallOutcome.Returned(Some content)
                             | Error(PeerDeliveryFailure.Refused failure) ->
-                                EffectResult.Refused(diagnostic limits "refused" failure)
-                            | Error(PeerDeliveryFailure.Uncertain failure) ->
-                                EffectResult.Unknown(diagnostic limits "uncertain" failure)
-                    | _ -> EffectResult.Refused(diagnostic limits "refused" "message handles only tool calls")
+                                CallOutcome.Refused(diagnostic limits "refused" failure)
+                            | Error(PeerDeliveryFailure.Indeterminate failure) ->
+                                CallOutcome.Indeterminate(diagnostic limits "indeterminate" failure)
+                    | _ -> CallOutcome.Refused(diagnostic limits "refused" "message handles only tool calls")
 
                 let handler =
+                    let number (value: int64) =
+                        value.ToString(Globalization.CultureInfo.InvariantCulture)
+
                     { adapter = "peer:message"
-                      policy = AttemptPolicy.Repeatable
-                      recover =
-                        Some(fun operationId effect cancellation ->
+                      fingerprint =
+                        CapabilityFingerprint.derive (
+                            "peer:message"
+                            :: (endpoints
+                                |> List.collect (fun endpoint ->
+                                    [ endpoint.name
+                                      endpoint.storeDirectory
+                                      AgentId.toText endpoint.receiver
+                                      ThreadId.toText endpoint.defaultThread
+                                      number (int64 endpoint.contentLimits.maxParts)
+                                      number endpoint.contentLimits.maxInlineUtf8Bytes
+                                      number endpoint.contentLimits.maxReferencedBytes
+                                      number endpoint.contentLimits.maxPreviewUtf8Bytes
+                                      number (int64 (AgentWorkLimits.maximumPendingEvents endpoint.workLimits))
+                                      number (int64 (AgentWorkLimits.maximumActiveOperations endpoint.workLimits))
+                                      number (int64 (AgentWorkLimits.maximumReminders endpoint.workLimits)) ]))
+                        )
+                      replayPolicy = ReplayPolicy.Repeatable
+                      createsResultEvent = true
+                      exclusionKey = fun _ _ -> Ok None
+                      reconcile =
+                        Some(fun context call cancellation ->
                             cancellation.ThrowIfCancellationRequested()
-                            System.Threading.Tasks.Task.FromResult(Some(run operationId effect)))
+                            System.Threading.Tasks.Task.FromResult(run (OperationId.toText context.operationId) call))
                       execute =
-                        fun operationId effect cancellation ->
+                        fun context call cancellation ->
                             cancellation.ThrowIfCancellationRequested()
-                            System.Threading.Tasks.Task.FromResult(run operationId effect) }
+                            System.Threading.Tasks.Task.FromResult(run (OperationId.toText context.operationId) call) }
 
                 let names = endpoints |> List.map _.name |> List.toArray |> JsonSerializer.Serialize
 

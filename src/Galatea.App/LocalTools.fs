@@ -16,17 +16,16 @@ module LocalTools =
         ExactText.tryCreate limits.maxInlineUtf8Bytes value
         |> Result.mapError (sprintf "%A")
         |> Result.bind (fun text ->
-            StateContent.tryCreate limits [ AgentContent.Text text ]
+            AgentContent.tryCreate limits [ ContentPart.Text text ]
             |> Result.mapError (sprintf "%A"))
 
     let private diagnostic limits reason =
         JsonSerializer.Serialize
             {| status = "refused"
-               reason = reason
-               mode = "unconfined" |}
+               reason = reason |}
         |> textContent limits
         |> Result.defaultWith (fun _ ->
-            textContent limits "{\"status\":\"refused\",\"mode\":\"unconfined\"}"
+            textContent limits "{\"status\":\"refused\"}"
             |> Result.defaultWith (fun failure -> invalidOp ("invalid local-tool diagnostic: " + failure)))
 
     let private unknown accepted (root: JsonElement) =
@@ -78,12 +77,37 @@ module LocalTools =
         ToolJson.singleText kind input
         |> Result.bind (MachineJson.parseObject (kind + " arguments"))
 
-    let private parseOpen input =
+    let private parseOpen limits input =
         arguments "open" input
         |> Result.bind (fun root ->
-            match unknown (set [ "path" ]) root with
+            match unknown (set [ "path"; "offset"; "max_bytes" ]) root with
             | Some field -> Error(sprintf "open does not accept field '%s'" field)
-            | None -> required "path" root |> Result.bind (nonBlank "path"))
+            | None ->
+                match
+                    required "path" root |> Result.bind (nonBlank "path"),
+                    optional "offset" integer64 root,
+                    optional "max_bytes" integer32 root
+                with
+                | Ok path, Ok offset, Ok maximumBytes ->
+                    let offset = Option.defaultValue 0L offset
+
+                    if offset < 0L then
+                        Error "field 'offset' must be non-negative"
+                    elif maximumBytes |> Option.exists (fun value -> value < 1) then
+                        Error "field 'max_bytes' must be positive"
+                    elif
+                        maximumBytes
+                        |> Option.exists (fun value -> value > LocalFileLimits.maximumOpenBytes limits)
+                    then
+                        Error "field 'max_bytes' exceeds the configured bound"
+                    else
+                        Ok
+                            { path = path
+                              offset = offset
+                              maximumBytes = maximumBytes }
+                | Error failure, _, _
+                | _, Error failure, _
+                | _, _, Error failure -> Error failure)
 
     let private parseSearch limits input =
         arguments "search" input
@@ -247,10 +271,12 @@ module LocalTools =
     let private metadata (observation: LocalOpen) (delivery: string) =
         let root = JsonObject()
         root["status"] <- JsonValue.Create "ok"
-        root["mode"] <- JsonValue.Create "unconfined"
         root["path"] <- JsonValue.Create(LocalOpen.path observation)
-        root["digest"] <- JsonValue.Create(observation |> LocalOpen.digest |> ContentDigest.toText)
-        root["byte_length"] <- JsonValue.Create(LocalOpen.byteLength observation)
+        root["range_digest"] <- JsonValue.Create(observation |> LocalOpen.digest |> ContentDigest.toText)
+        root["file_byte_length"] <- JsonValue.Create(LocalOpen.fileByteLength observation)
+        root["range_start"] <- JsonValue.Create(LocalOpen.rangeStart observation)
+        root["range_end"] <- JsonValue.Create(LocalOpen.rangeEnd observation)
+        root["complete"] <- JsonValue.Create(LocalOpen.complete observation)
         root["media_type"] <- JsonValue.Create(LocalOpen.mediaType observation)
         root["delivery"] <- JsonValue.Create delivery
         root.ToJsonString()
@@ -265,7 +291,7 @@ module LocalTools =
                     ExactText.tryCreate limits.maxInlineUtf8Bytes body
                 with
                 | Ok header, Ok text ->
-                    StateContent.tryCreate limits [ AgentContent.Text header; AgentContent.Text text ]
+                    AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Text text ]
                     |> Result.toOption
                 | _ -> None)
 
@@ -282,11 +308,11 @@ module LocalTools =
                 |> Result.bind (fun header ->
                     let content =
                         if (LocalOpen.mediaType observation).StartsWith("image/", StringComparison.Ordinal) then
-                            AgentContent.Media reference
+                            ContentPart.Media reference
                         else
-                            AgentContent.Reference reference
+                            ContentPart.Reference reference
 
-                    StateContent.tryCreate limits [ AgentContent.Text header; content ]
+                    AgentContent.tryCreate limits [ ContentPart.Text header; content ]
                     |> Result.mapError (sprintf "%A")))
 
     let private searchKind =
@@ -298,7 +324,6 @@ module LocalTools =
     let private searchPayload page =
         let root = JsonObject()
         root["status"] <- JsonValue.Create "ok"
-        root["mode"] <- JsonValue.Create "unconfined"
         root["complete"] <- JsonValue.Create(LocalSearchPage.complete page)
         root["skipped_excluded"] <- JsonValue.Create(LocalSearchPage.skippedExcluded page)
         root["skipped_links"] <- JsonValue.Create(LocalSearchPage.skippedLinks page)
@@ -349,7 +374,6 @@ module LocalTools =
     let private patchPayload (status: string) (report: LocalPatchReport) =
         let root = JsonObject()
         root["status"] <- JsonValue.Create status
-        root["mode"] <- JsonValue.Create "unconfined"
         let confirmed = LocalPatchReport.confirmedPaths report |> Set.ofList
         let unresolved = LocalPatchReport.unresolvedPaths report |> Set.ofList
         let changes = JsonArray()
@@ -378,54 +402,75 @@ module LocalTools =
         |> Result.map (NonBlankText.text >> ExactText.value)
         |> Result.mapError (sprintf "%A")
 
-    let private readHandler adapter contentLimits store parse read =
+    let private fingerprint adapter authority =
+        CapabilityFingerprint.derive (
+            [ adapter; "root=" + LocalAuthority.root authority ]
+            @ (authority
+               |> LocalAuthority.excluded
+               |> List.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
+               |> List.map (fun path -> "exclude=" + path))
+        )
+
+    let private readHandler adapter contentLimits authority store parse read =
         { adapter = adapter
-          policy = AttemptPolicy.Repeatable
-          recover = None
+          fingerprint = fingerprint adapter authority
+          replayPolicy = ReplayPolicy.Repeatable
+          createsResultEvent = true
+          exclusionKey = fun _ _ -> Ok None
+          reconcile = None
           execute =
-            fun operationId effect cancellation ->
+            fun context call cancellation ->
                 task {
-                    match effect with
-                    | Effect.CallTool request ->
-                        match parse (ToolRequest.input request), workingDirectory store operationId with
+                    match call with
+                    | CapabilityCall.Tool request ->
+                        match
+                            parse (ToolRequest.input request),
+                            workingDirectory store (OperationId.toText context.operationId)
+                        with
                         | Error failure, _
-                        | _, Error failure -> return EffectResult.Refused(diagnostic contentLimits failure)
+                        | _, Error failure -> return CallOutcome.Refused(diagnostic contentLimits failure)
                         | Ok input, Ok directory ->
                             cancellation.ThrowIfCancellationRequested()
 
                             match read directory input with
-                            | Ok result -> return EffectResult.Returned(Some result)
-                            | Error failure -> return EffectResult.Refused(diagnostic contentLimits failure)
-                    | _ -> return EffectResult.Refused(diagnostic contentLimits "local tools handle only tool calls")
+                            | Ok result -> return CallOutcome.Returned(Some result)
+                            | Error failure -> return CallOutcome.Refused(diagnostic contentLimits failure)
+                    | _ -> return CallOutcome.Refused(diagnostic contentLimits "local tools handle only tool calls")
                 } }
 
     let private patchHandler limits contentLimits authority store =
         { adapter = "local:apply_patch"
-          policy = AttemptPolicy.AtMostOnce
-          recover = None
+          fingerprint = fingerprint "local:apply_patch" authority
+          replayPolicy = ReplayPolicy.AtMostOnce
+          createsResultEvent = true
+          exclusionKey = fun _ _ -> Ok None
+          reconcile = None
           execute =
-            fun operationId effect cancellation ->
+            fun context call cancellation ->
                 task {
-                    match effect with
-                    | Effect.CallTool request ->
-                        match parsePatch limits (ToolRequest.input request), workingDirectory store operationId with
+                    match call with
+                    | CapabilityCall.Tool request ->
+                        match
+                            parsePatch limits (ToolRequest.input request),
+                            workingDirectory store (OperationId.toText context.operationId)
+                        with
                         | Error failure, _
-                        | _, Error failure -> return EffectResult.Refused(diagnostic contentLimits failure)
+                        | _, Error failure -> return CallOutcome.Refused(diagnostic contentLimits failure)
                         | Ok patch, Ok directory ->
                             cancellation.ThrowIfCancellationRequested()
 
                             match LocalFiles.applyPatch limits authority directory patch with
                             | LocalPatchOutcome.Refused failure ->
-                                return EffectResult.Refused(diagnostic contentLimits (sprintf "%A" failure.reason))
+                                return CallOutcome.Refused(diagnostic contentLimits (sprintf "%A" failure.reason))
                             | LocalPatchOutcome.Applied report ->
                                 match patchPayload "applied" report |> textContent contentLimits with
-                                | Ok result -> return EffectResult.Returned(Some result)
-                                | Error failure -> return EffectResult.Unknown(diagnostic contentLimits failure)
-                            | LocalPatchOutcome.Uncertain report ->
-                                match patchPayload "uncertain" report |> textContent contentLimits with
-                                | Ok result -> return EffectResult.Unknown result
-                                | Error failure -> return EffectResult.Unknown(diagnostic contentLimits failure)
-                    | _ -> return EffectResult.Refused(diagnostic contentLimits "apply_patch handles only tool calls")
+                                | Ok result -> return CallOutcome.Returned(Some result)
+                                | Error failure -> return CallOutcome.Indeterminate(diagnostic contentLimits failure)
+                            | LocalPatchOutcome.Indeterminate report ->
+                                match patchPayload "indeterminate" report |> textContent contentLimits with
+                                | Ok result -> return CallOutcome.Indeterminate result
+                                | Error failure -> return CallOutcome.Indeterminate(diagnostic contentLimits failure)
+                    | _ -> return CallOutcome.Refused(diagnostic contentLimits "apply_patch handles only tool calls")
                 } }
 
     let create limits contentLimits authority clock store =
@@ -433,8 +478,8 @@ module LocalTools =
             Error LocalToolsFailure.InvalidContentLimit
         else
             let openHandler =
-                readHandler "local:open" contentLimits store parseOpen (fun directory path ->
-                    LocalFiles.openPath limits authority directory path
+                readHandler "local:open" contentLimits authority store (parseOpen limits) (fun directory request ->
+                    LocalFiles.openPath limits authority directory request
                     |> Result.mapError (fun failure -> sprintf "%A" failure.reason)
                     |> Result.bind (openResult contentLimits clock store))
 
@@ -442,6 +487,7 @@ module LocalTools =
                 readHandler
                     "local:search"
                     contentLimits
+                    authority
                     store
                     (parseSearch limits)
                     (searchResult contentLimits limits authority)
@@ -449,19 +495,19 @@ module LocalTools =
             Ok
                 [ { name = "open"
                     description =
-                      "Open one exact regular file through the configured unconfined local adapter. Path checks enforce its configured authority."
+                      "Open one exact byte range of a regular file below the configured local root. Use range_end as the next offset until complete."
                     inputSchema =
-                      """{"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string","minLength":1}}}"""
+                      """{"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string","minLength":1},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1}}}"""
                     handler = openHandler }
                   { name = "search"
                     description =
-                      "Search bounded paths or strict UTF-8 text through the configured unconfined local adapter. Continuations are bound to one filesystem snapshot."
+                      "Search bounded paths or strict UTF-8 text below the configured local root. Continuations are bound to one filesystem snapshot."
                     inputSchema =
                       """{"type":"object","additionalProperties":false,"required":["query"],"properties":{"path":{"type":"string"},"mode":{"enum":["paths","text"]},"query":{"type":"string","minLength":1},"continuation":{"type":"string"},"page_size":{"type":"integer","minimum":1}}}"""
                     handler = searchHandler }
                   { name = "apply_patch"
                     description =
-                      "Apply exact file creates, byte-offset text updates, and deletes through the configured unconfined local adapter. Existing files require an expected digest."
+                      "Apply exact file creates, byte-offset text updates, and deletes below the configured local root. Existing files require an expected digest."
                     inputSchema =
                       """{"type":"object","additionalProperties":false,"required":["changes"],"properties":{"changes":{"type":"array","minItems":1,"items":{"oneOf":[{"type":"object","additionalProperties":false,"required":["operation","path","content"],"properties":{"operation":{"const":"create"},"path":{"type":"string","minLength":1},"content":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["operation","path","expected_digest","hunks"],"properties":{"operation":{"const":"update"},"path":{"type":"string","minLength":1},"expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"hunks":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["offset","old","new"],"properties":{"offset":{"type":"integer","minimum":0},"old":{"type":"string"},"new":{"type":"string"}}}}}},{"type":"object","additionalProperties":false,"required":["operation","path","expected_digest"],"properties":{"operation":{"const":"delete"},"path":{"type":"string","minLength":1},"expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}]}}}}"""
                     handler = patchHandler limits contentLimits authority store } ]

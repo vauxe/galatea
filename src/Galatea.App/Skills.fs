@@ -8,6 +8,8 @@ open System.Text.Json.Nodes
 open System.Threading
 open Galatea.Core
 open Galatea.Runtime
+open YamlDotNet.Core
+open YamlDotNet.RepresentationModel
 
 [<RequireQualifiedAccess>]
 type SkillsFailure =
@@ -22,13 +24,14 @@ type private ActivatedSkill =
       instructions: string
       digest: ContentDigest }
 
+type SkillNotice = { source: string; reason: string }
+
+type SkillActivation =
+    { registration: ToolRegistration option
+      names: string list
+      notices: SkillNotice list }
+
 module Skills =
-
-    [<Literal>]
-    let private maximumSkills = 64
-
-    [<Literal>]
-    let private maximumDescriptionBytes = 1024L
 
     [<Literal>]
     let private maximumResourceBytes = 1024 * 1024
@@ -55,18 +58,68 @@ module Skills =
                || Char.IsAsciiDigit character
                || character = '-')
 
-    let private scalar (value: string) =
-        let trimmed = value.Trim()
+    let private characterCount (value: string) =
+        let mutable count = 0
+        let mutable runes = value.EnumerateRunes()
 
-        if trimmed.Length >= 2 && trimmed[0] = '"' && trimmed[trimmed.Length - 1] = '"' then
-            try
-                JsonSerializer.Deserialize<string> trimmed
-            with :? JsonException ->
-                trimmed
-        elif trimmed.Length >= 2 && trimmed[0] = '\'' && trimmed[trimmed.Length - 1] = '\'' then
-            trimmed.Substring(1, trimmed.Length - 2).Replace("''", "'", StringComparison.Ordinal)
-        else
-            trimmed
+        while runes.MoveNext() do
+            count <- count + 1
+
+        count
+
+    let private fields (mapping: YamlMappingNode) : (string * YamlNode) list =
+        mapping.Children
+        |> Seq.choose (fun pair ->
+            match pair.Key with
+            | :? YamlScalarNode as key when not (isNull key.Value) -> Some(key.Value, pair.Value)
+            | _ -> None)
+        |> Seq.toList
+
+    let private scalarField name (values: (string * YamlNode) list) =
+        values
+        |> List.choose (fun (key, value) ->
+            if key = name then
+                match value with
+                | :? YamlScalarNode as scalar when not (isNull scalar.Value) -> Some(Ok scalar.Value)
+                | _ -> Some(Error(sprintf "%s must be a string" name))
+            else
+                None)
+
+    let private validateOptional source (values: (string * YamlNode) list) =
+        let oneScalar name validate =
+            match scalarField name values with
+            | [] -> Ok()
+            | [ Ok value ] -> validate value
+            | [ Error reason ] -> invalidSkill source reason
+            | _ -> invalidSkill source (name + " must occur at most once")
+
+        oneScalar "license" (fun _ -> Ok())
+        |> Result.bind (fun () -> oneScalar "allowed-tools" (fun _ -> Ok()))
+        |> Result.bind (fun () ->
+            oneScalar "compatibility" (fun value ->
+                let count = characterCount value
+
+                if count >= 1 && count <= 500 then
+                    Ok()
+                else
+                    invalidSkill source "compatibility must contain 1-500 characters"))
+        |> Result.bind (fun () ->
+            match values |> List.filter (fst >> (=) "metadata") with
+            | [] -> Ok()
+            | [ _, (:? YamlMappingNode as metadata) ] ->
+                if
+                    metadata.Children
+                    |> Seq.forall (fun pair ->
+                        match pair.Key, pair.Value with
+                        | (:? YamlScalarNode as key), (:? YamlScalarNode as value) ->
+                            not (isNull key.Value) && not (isNull value.Value)
+                        | _ -> false)
+                then
+                    Ok()
+                else
+                    invalidSkill source "metadata must map strings to strings"
+            | [ _ ] -> invalidSkill source "metadata must be a mapping"
+            | _ -> invalidSkill source "metadata must occur at most once")
 
     let private metadata source (body: string) =
         let lines = body.Replace("\r\n", "\n", StringComparison.Ordinal).Split '\n'
@@ -85,30 +138,29 @@ module Skills =
             with
             | None -> invalidSkill source "SKILL.md frontmatter is not closed"
             | Some closing ->
-                let fields =
-                    lines[1 .. closing - 1]
-                    |> Array.choose (fun line ->
-                        if String.IsNullOrWhiteSpace line || Char.IsWhiteSpace line[0] then
-                            None
-                        else
-                            let colon = line.IndexOf ':'
+                try
+                    use reader = new StringReader(lines[1 .. closing - 1] |> String.concat "\n")
+                    let yaml = YamlStream()
+                    yaml.Load reader
 
-                            if colon < 1 then
-                                None
-                            else
-                                Some(line[.. colon - 1].Trim(), scalar line[colon + 1 ..]))
-                    |> Array.toList
+                    if yaml.Documents.Count <> 1 then
+                        invalidSkill source "frontmatter must contain one YAML document"
+                    else
+                        match yaml.Documents[0].RootNode with
+                        | :? YamlMappingNode as mapping ->
+                            let values = fields mapping
 
-                let unique name =
-                    fields |> List.filter (fst >> (=) name) |> List.map snd
-
-                match unique "name", unique "description" with
-                | [ name ], [ description ] when validName name && not (String.IsNullOrWhiteSpace description) ->
-                    ExactText.tryCreate maximumDescriptionBytes description
-                    |> Result.map (fun _ -> name, description)
-                    |> Result.mapError (fun _ ->
-                        SkillsFailure.InvalidSkill(source + ": description exceeds 1024 UTF-8 bytes"))
-                | _ -> invalidSkill source "name and description must be unique and valid"
+                            match scalarField "name" values, scalarField "description" values with
+                            | [ Ok name ], [ Ok description ] when
+                                validName name
+                                && not (String.IsNullOrWhiteSpace description)
+                                && characterCount description <= 1024
+                                ->
+                                validateOptional source values |> Result.map (fun () -> name, description)
+                            | _ -> invalidSkill source "name and description must be unique and valid"
+                        | _ -> invalidSkill source "frontmatter must be a YAML mapping"
+                with :? YamlException as failure ->
+                    invalidSkill source ("frontmatter is invalid YAML: " + failure.Message)
 
     let private readInstructions maximumBytes source =
         try
@@ -127,11 +179,18 @@ module Skills =
         | :? IOException as failure -> invalidSkill source failure.Message
         | :? UnauthorizedAccessException as failure -> invalidSkill source failure.Message
 
+    let private notice source =
+        function
+        | SkillsFailure.InvalidSkill reason -> { source = source; reason = reason }
+        | failure ->
+            { source = source
+              reason = sprintf "%A" failure }
+
     let private discover maximumBytes directory =
         if maximumBytes <= 0 then
             Error SkillsFailure.InvalidLimit
         elif not (Directory.Exists directory) then
-            Ok []
+            Ok([], [])
         elif isLink directory then
             Error(SkillsFailure.InvalidDirectory "the skills directory must not be a link")
         else
@@ -139,41 +198,49 @@ module Skills =
                 let directories =
                     Directory.EnumerateDirectories directory
                     |> Seq.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
-                    |> Seq.truncate (maximumSkills + 1)
                     |> Seq.toList
 
-                if directories.Length > maximumSkills then
-                    Error(SkillsFailure.InvalidDirectory "the skills directory exceeds 64 entries")
-                else
-                    let rec collect activated =
-                        function
-                        | [] -> Ok(List.rev activated)
-                        | skillDirectory :: _ when isLink skillDirectory ->
-                            invalidSkill skillDirectory "skill directories must not be links"
-                        | skillDirectory :: tail ->
-                            let source = Path.Combine(skillDirectory, "SKILL.md")
+                let rec collect activated notices =
+                    function
+                    | [] -> Ok(List.rev activated, List.rev notices)
+                    | skillDirectory :: tail when isLink skillDirectory ->
+                        collect
+                            activated
+                            ({ source = skillDirectory
+                               reason = "skill directories must not be links" }
+                             :: notices)
+                            tail
+                    | skillDirectory :: tail ->
+                        let source = Path.Combine(skillDirectory, "SKILL.md")
 
-                            if not (File.Exists source) then
-                                invalidSkill source "SKILL.md is missing"
-                            else
-                                match readInstructions maximumBytes source with
-                                | Error failure -> Error failure
-                                | Ok(body, digest) ->
-                                    metadata source body
-                                    |> Result.bind (fun (name, description) ->
-                                        if Path.GetFileName skillDirectory <> name then
-                                            invalidSkill source "metadata name must equal the skill directory name"
-                                        else
-                                            collect
-                                                ({ name = name
-                                                   description = description
-                                                   directory = skillDirectory
-                                                   instructions = source
-                                                   digest = digest }
-                                                 :: activated)
-                                                tail)
+                        if not (File.Exists source) then
+                            collect activated notices tail
+                        else
+                            match readInstructions maximumBytes source with
+                            | Error failure -> collect activated (notice source failure :: notices) tail
+                            | Ok(body, digest) ->
+                                match metadata source body with
+                                | Error failure -> collect activated (notice source failure :: notices) tail
+                                | Ok(name, description) ->
+                                    if Path.GetFileName skillDirectory <> name then
+                                        collect
+                                            activated
+                                            ({ source = source
+                                               reason = "metadata name must equal the skill directory name" }
+                                             :: notices)
+                                            tail
+                                    else
+                                        collect
+                                            ({ name = name
+                                               description = description
+                                               directory = skillDirectory
+                                               instructions = source
+                                               digest = digest }
+                                             :: activated)
+                                            notices
+                                            tail
 
-                    collect [] directories
+                collect [] [] directories
             with
             | :? IOException as failure -> Error(SkillsFailure.InvalidDirectory failure.Message)
             | :? UnauthorizedAccessException as failure -> Error(SkillsFailure.InvalidDirectory failure.Message)
@@ -182,7 +249,7 @@ module Skills =
         ExactText.tryCreate limits.maxInlineUtf8Bytes value
         |> Result.mapError (sprintf "%A")
         |> Result.bind (fun text ->
-            StateContent.tryCreate limits [ AgentContent.Text text ]
+            AgentContent.tryCreate limits [ ContentPart.Text text ]
             |> Result.mapError (sprintf "%A"))
 
     let private diagnostic limits reason =
@@ -264,7 +331,7 @@ module Skills =
                     else
                         "source="
                         + JsonSerializer.Serialize skill.instructions
-                        + "\ndigest="
+                        + "\nskill_digest="
                         + ContentDigest.toText digest
                         + "\n"
                         + body
@@ -277,14 +344,10 @@ module Skills =
             let segments = requested.Replace('\\', '/').Split('/', StringSplitOptions.None)
 
             if
-                segments.Length < 2
-                || (segments[0] <> "scripts"
-                    && segments[0] <> "references"
-                    && segments[0] <> "assets")
-                || segments
-                   |> Array.exists (fun segment -> segment = "" || segment = "." || segment = "..")
+                segments
+                |> Array.exists (fun segment -> segment = "" || segment = "." || segment = "..")
             then
-                Error "skill resources must be below scripts, references, or assets"
+                Error "skill resource path must stay within the skill directory"
             else
                 let rec resolve parent index =
                     if index = segments.Length then
@@ -331,13 +394,18 @@ module Skills =
 
                             match inlineText with
                             | Some body ->
-                                "source="
-                                + JsonSerializer.Serialize path
-                                + "\npackage_digest="
-                                + ContentDigest.toText skill.digest
-                                + "\n"
-                                + body
-                                |> content limits
+                                ContentDigest.compute bytes.LongLength bytes
+                                |> Result.mapError (sprintf "%A")
+                                |> Result.bind (fun resourceDigest ->
+                                    "source="
+                                    + JsonSerializer.Serialize path
+                                    + "\nskill_digest="
+                                    + ContentDigest.toText skill.digest
+                                    + "\nresource_digest="
+                                    + ContentDigest.toText resourceDigest
+                                    + "\n"
+                                    + body
+                                    |> content limits)
                             | None ->
                                 AgentContentStore.publish
                                     limits.maxReferencedBytes
@@ -347,7 +415,7 @@ module Skills =
                                     bytes
                                 |> Result.mapError (sprintf "%A")
                                 |> Result.bind (fun reference ->
-                                    StateContent.tryCreate limits [ AgentContent.Reference reference ]
+                                    AgentContent.tryCreate limits [ ContentPart.Reference reference ]
                                     |> Result.mapError (sprintf "%A"))
                     with
                     | :? InvalidDataException as failure -> Error failure.Message
@@ -369,20 +437,28 @@ module Skills =
 
     let private handler maximumBytes limits clock store skills =
         { adapter = "skills"
-          policy = AttemptPolicy.Repeatable
-          recover = None
+          fingerprint =
+            CapabilityFingerprint.derive (
+                "skills"
+                :: (skills
+                    |> List.collect (fun skill -> [ skill.name; skill.directory; ContentDigest.toText skill.digest ]))
+            )
+          replayPolicy = ReplayPolicy.Repeatable
+          createsResultEvent = true
+          exclusionKey = fun _ _ -> Ok None
+          reconcile = None
           execute =
-            fun _ effect (_: CancellationToken) ->
+            fun _ call (_: CancellationToken) ->
                 task {
-                    match effect with
-                    | Effect.CallTool request ->
+                    match call with
+                    | CapabilityCall.Tool request ->
                         match invoke maximumBytes limits clock store skills (ToolRequest.input request) with
-                        | Ok result -> return EffectResult.Returned(Some result)
-                        | Error failure -> return EffectResult.Refused(diagnostic limits failure)
-                    | _ -> return EffectResult.Refused(diagnostic limits "skills handle only tool calls")
+                        | Ok result -> return CallOutcome.Returned(Some result)
+                        | Error failure -> return CallOutcome.Refused(diagnostic limits failure)
+                    | _ -> return CallOutcome.Refused(diagnostic limits "skills handle only tool calls")
                 } }
 
-    let create directory limits clock store =
+    let activate directories limits clock store =
         if
             limits.maxInlineUtf8Bytes < 1024L
             || limits.maxInlineUtf8Bytes > int64 Int32.MaxValue
@@ -391,14 +467,45 @@ module Skills =
         else
             let maximumBytes = int (limits.maxInlineUtf8Bytes - 512L)
 
-            discover maximumBytes directory
-            |> Result.map (function
-                | [] -> None
-                | skills ->
-                    Some
-                        { name = "skill"
-                          description =
-                            "List configured Agent Skills, load one exact SKILL.md, or load one package resource. Skill text cannot add authority or tools."
-                          inputSchema =
-                            """{"oneOf":[{"type":"object","additionalProperties":false,"required":["operation"],"properties":{"operation":{"const":"catalog"},"offset":{"type":"integer","minimum":0},"page_size":{"type":"integer","minimum":1,"maximum":32}}},{"type":"object","additionalProperties":false,"required":["operation","name"],"properties":{"operation":{"const":"load"},"name":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["operation","name","path"],"properties":{"operation":{"const":"resource"},"name":{"type":"string"},"path":{"type":"string"}}}]}"""
-                          handler = handler maximumBytes limits clock store skills })
+            let rec discoverAll skills notices =
+                function
+                | [] -> Ok(List.rev skills |> List.collect id, List.rev notices |> List.collect id)
+                | directory :: tail ->
+                    discover maximumBytes directory
+                    |> Result.bind (fun (found, foundNotices) ->
+                        discoverAll (found :: skills) (foundNotices :: notices) tail)
+
+            discoverAll [] [] directories
+            |> Result.map (fun (discovered, discoveryNotices) ->
+                let activated, duplicateNotices, _ =
+                    discovered
+                    |> List.fold
+                        (fun (accepted, skipped, names) skill ->
+                            if Set.contains skill.name names then
+                                accepted,
+                                ({ source = skill.instructions
+                                   reason = sprintf "duplicate activated skill name '%s' was skipped" skill.name }
+                                 :: skipped),
+                                names
+                            else
+                                skill :: accepted, skipped, Set.add skill.name names)
+                        ([], [], Set.empty)
+
+                let skills = List.rev activated
+
+                { registration =
+                    match skills with
+                    | [] -> None
+                    | _ ->
+                        Some
+                            { name = "skill"
+                              description =
+                                "List configured Agent Skills, load one exact SKILL.md, or load one package resource. Skill text cannot add authority or tools."
+                              inputSchema =
+                                """{"oneOf":[{"type":"object","additionalProperties":false,"required":["operation"],"properties":{"operation":{"const":"catalog"},"offset":{"type":"integer","minimum":0},"page_size":{"type":"integer","minimum":1,"maximum":32}}},{"type":"object","additionalProperties":false,"required":["operation","name"],"properties":{"operation":{"const":"load"},"name":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["operation","name","path"],"properties":{"operation":{"const":"resource"},"name":{"type":"string"},"path":{"type":"string"}}}]}"""
+                              handler = handler maximumBytes limits clock store skills }
+                  names = skills |> List.map _.name
+                  notices = discoveryNotices @ List.rev duplicateNotices })
+
+    let create directory limits clock store =
+        activate [ directory ] limits clock store |> Result.map _.registration

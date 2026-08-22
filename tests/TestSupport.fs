@@ -7,6 +7,7 @@ open System
 open Expecto
 open FsCheck
 open FsCheck.FSharp
+open Galatea.Core
 
 // --- cross-platform ---
 // The run / session tests drive Unix shell commands (echo, head, /dev/zero, sleep), so they are Unix-only.
@@ -45,6 +46,23 @@ let validateKnownTestFilter (argv: string[]) : int option =
     | None -> None
 
 let expectoDefaults = [ Sequenced; No_Spinner; Colours 0 ]
+
+let attemptContext identity =
+    let operation =
+        match OperationId.tryParse identity with
+        | Ok value -> value
+        | Error _ ->
+            OperationId.derive [ identity ]
+            |> Result.defaultWith (fun error -> invalidOp (sprintf "invalid test operation identity: %A" error))
+
+    let attempt =
+        AttemptId.derive operation 1L
+        |> Result.defaultWith (fun error -> invalidOp (sprintf "invalid test attempt identity: %A" error))
+
+    { operationId = operation
+      attemptId = attempt
+      kind = AttemptKind.Execute
+      deadline = Instant Int64.MaxValue }
 
 // --- FsCheck ---
 // Domain strings are never the CLR null (they come from JSON or a person), so exclude null from the default string

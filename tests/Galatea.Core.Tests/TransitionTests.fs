@@ -15,11 +15,11 @@ let private contentLimits: ContentLimits =
       maxPreviewUtf8Bytes = 64L }
 
 let private viewLimits: CurrentViewLimits = { maxGoals = 4; maxMemoryItems = 4 }
-let private decisionLimits: DecisionLimits = { maxEffects = 10 }
+let private decisionLimits: DecisionLimits = { maxActions = 10 }
 
 let private content value =
-    [ ExactText.tryCreate 128L value |> requireOk |> AgentContent.Text ]
-    |> StateContent.tryCreate contentLimits
+    [ ExactText.tryCreate 128L value |> requireOk |> ContentPart.Text ]
+    |> AgentContent.tryCreate contentLimits
     |> requireOk
 
 let private nonBlank value =
@@ -42,7 +42,7 @@ let private event =
         threadId
         source
         EventKind.Input
-        [ ExactText.tryCreate 128L "work" |> requireOk |> AgentContent.Text ]
+        [ ExactText.tryCreate 128L "work" |> requireOk |> ContentPart.Text ]
     |> requireOk
 
 let private evidence =
@@ -63,72 +63,137 @@ let private toolContract =
     ToolContractKey.create (nonBlank "search") (ContentDigest.compute 2L [| 1uy; 2uy |] |> requireOk)
 
 let private capabilities values =
-    EffectCapabilities.tryCreate (List.length values) values |> requireOk
+    DecisionPermissions.tryCreate (List.length values) values |> requireOk
+
+let private fingerprint =
+    ContentDigest.compute 1L [| 3uy |] |> requireOk |> CapabilityFingerprint.create
+
+let private basisWith stateTargets permissions =
+    let fingerprints =
+        permissions
+        |> DecisionPermissions.values
+        |> List.choose (function
+            | DecisionPermission.Call capability -> Some(capability, fingerprint)
+            | _ -> None)
+
+    DecisionBasis.tryCreate
+        16
+        permissions
+        decisionLimits
+        (stateTargets |> List.map (fun target -> target, Revision.initial))
+        fingerprints
+        Revision.initial
+        (ContentDigest.compute 1L [| 4uy |] |> requireOk)
+        (ContentDigest.compute 1L [| 5uy |] |> requireOk)
+    |> requireOk
+
+let private basis permissions =
+    basisWith
+        [ StateMutationTarget.Profile
+          StateMutationTarget.Goal goalId
+          StateMutationTarget.Memory memoryId ]
+        permissions
 
 let private allCapabilities =
     capabilities
-        [ EffectCapability.State
-          EffectCapability.Reply
-          EffectCapability.Tool toolContract
-          EffectCapability.Reminder
-          EffectCapability.Continue ]
+        [ DecisionPermission.Change StateChangeKind.Profile
+          DecisionPermission.Change StateChangeKind.Goal
+          DecisionPermission.Change StateChangeKind.Memory
+          DecisionPermission.Call Capability.Reply
+          DecisionPermission.Call(Capability.Tool toolContract)
+          DecisionPermission.Call Capability.Reminder
+          DecisionPermission.Continue ]
 
-let private decision effects =
-    Decision.tryCreate decisionLimits effects |> requireOk
+let private allBasis = basis allCapabilities
+
+let private decision changes calls continuation =
+    Decision.tryCreate decisionLimits changes calls continuation |> requireOk
+
+let ``a basis can select no shared state`` () =
+    let isolated = basisWith [] (capabilities [])
+    let empty = decision [] [] None
+
+    Expect.isOk
+        (Transition.validate viewLimits (initialViews ()) event isolated empty)
+        "an isolated decision need not depend on hidden shared values"
 
 let ``transition accepts only offered capabilities`` () =
-    let reply = decision [ Effect.Reply(content "answer") ]
+    let reply = decision [] [ CapabilityCall.Reply(content "answer") ] None
     let none = capabilities []
 
-    match Transition.validate viewLimits (initialViews ()) event none reply with
-    | Error(TransitionError.UnavailableEffect EffectCapability.Reply) -> ()
+    match Transition.validate viewLimits (initialViews ()) event (basis none) reply with
+    | Error(TransitionError.UnavailablePermission(DecisionPermission.Call Capability.Reply)) -> ()
     | result -> failtestf "expected unavailable reply, got %A" result
 
     let otherContract =
         ToolContractKey.create (nonBlank "search") (ContentDigest.compute 1L [| 9uy |] |> requireOk)
 
     let call =
-        decision [ Effect.CallTool(ToolRequest.create otherContract (content "query")) ]
+        decision [] [ CapabilityCall.Tool(ToolRequest.create otherContract (content "query")) ] None
 
     match
         Transition.validate
             viewLimits
             (initialViews ())
             event
-            (capabilities [ EffectCapability.Tool toolContract ])
+            (basis (capabilities [ DecisionPermission.Call(Capability.Tool toolContract) ]))
             call
     with
-    | Error(TransitionError.UnavailableEffect(EffectCapability.Tool actual)) ->
+    | Error(TransitionError.UnavailablePermission(DecisionPermission.Call(Capability.Tool actual))) ->
         Expect.equal actual otherContract "the contract digest is part of the capability"
     | result -> failtestf "expected unavailable tool contract, got %A" result
 
-let ``valid transition applies state once and preserves effect order`` () =
+let ``one decision cannot race two calls for the same reminder key`` () =
+    let key = ReminderKey.tryCreate "daily" |> requireOk
+
+    let conflicting =
+        decision
+            []
+            [ CapabilityCall.ScheduleReminder(key, ReminderDue.Relative 100L, content "later")
+              CapabilityCall.CancelReminder key ]
+            None
+
+    match Transition.validate viewLimits (initialViews ()) event allBasis conflicting with
+    | Error(TransitionError.DuplicateReminderKey actual) ->
+        Expect.equal actual key "the conflicting reminder key is identified"
+    | result -> failtestf "expected duplicate reminder-key rejection, got %A" result
+
+let ``valid transition applies state once and preserves call order`` () =
     let original = initialViews ()
 
-    let effects =
-        [ Effect.ReplaceProfile(content "new profile")
-          Effect.ReviseGoal(goalId, content "new goal")
-          Effect.CreateGoal(content "created goal")
-          Effect.ReviseMemory(memoryId, memoryBody "new memory")
-          Effect.CreateMemory(memoryBody "created memory", MemoryPin.Pinned)
-          Effect.CallTool(ToolRequest.create toolContract (content "query"))
-          Effect.Reply(content "answer")
-          Effect.Continue(content "continue") ]
+    let changes =
+        [ StateChange.ReplaceProfile(content "new profile")
+          StateChange.ReviseGoal(goalId, content "new goal")
+          StateChange.CreateGoal(content "created goal")
+          StateChange.ReviseMemory(memoryId, memoryBody "new memory")
+          StateChange.CreateMemory(memoryBody "created memory", MemoryPin.Pinned) ]
+
+    let calls =
+        [ CapabilityCall.Tool(ToolRequest.create toolContract (content "query"))
+          CapabilityCall.Reply(content "answer") ]
+
+    let continuation = Some(content "continue")
 
     let accepted =
-        Transition.validate viewLimits original event allCapabilities (decision effects)
+        Transition.validate viewLimits original event allBasis (decision changes calls continuation)
         |> requireOk
 
     let repeated =
-        Transition.validate viewLimits original event allCapabilities (decision effects)
+        Transition.validate viewLimits original event allBasis (decision changes calls continuation)
         |> requireOk
 
-    let validated = ValidatedTransition.effects accepted
+    let validatedChanges = ValidatedTransition.changes accepted
+    let validatedCalls = ValidatedTransition.calls accepted
     let next = ValidatedTransition.nextViews accepted
 
     Expect.equal (ValidatedTransition.event accepted) eventId "the transition names its triggering event"
-    Expect.equal (validated |> List.map ValidatedEffect.effect) effects "effect order is unchanged"
-    Expect.equal (validated |> List.map ValidatedEffect.position) [ 0..7 ] "positions are stable"
+    Expect.equal (validatedChanges |> List.map ValidatedChange.change) changes "state-change order is unchanged"
+
+    Expect.equal (validatedChanges |> List.map ValidatedChange.position) [ 0..4 ] "state-change positions are stable"
+
+    Expect.equal (validatedCalls |> List.map ValidatedCall.call) calls "call order is unchanged"
+    Expect.equal (validatedCalls |> List.map ValidatedCall.position) [ 0..1 ] "call positions are stable"
+    Expect.equal (ValidatedTransition.continuation accepted) continuation "continuation stays separate"
     Expect.equal (ValidatedTransition.nextViews repeated) next "derived state identities are deterministic"
     Expect.equal (CurrentViews.goals next |> List.length) 2 "the new goal joins current state"
     Expect.equal (CurrentViews.memories next |> List.length) 2 "the new memory joins current state"
@@ -146,8 +211,13 @@ let ``missing targets and capacity reject the whole transition`` () =
             viewLimits
             (initialViews ())
             event
-            allCapabilities
-            (decision [ Effect.ReviseGoal(missingGoal, content "no") ])
+            (basisWith
+                [ StateMutationTarget.Profile
+                  StateMutationTarget.Goal goalId
+                  StateMutationTarget.Goal missingGoal
+                  StateMutationTarget.Memory memoryId ]
+                allCapabilities)
+            (decision [ StateChange.ReviseGoal(missingGoal, content "no") ] [] None)
     with
     | Error(TransitionError.MissingGoal actual) -> Expect.equal actual missingGoal "the missing goal is explicit"
     | result -> failtestf "expected missing goal, got %A" result
@@ -156,22 +226,74 @@ let ``missing targets and capacity reject the whole transition`` () =
     let oneGoal = { viewLimits with maxGoals = 1 }
 
     match
-        Transition.validate oneGoal full event allCapabilities (decision [ Effect.CreateGoal(content "overflow") ])
+        Transition.validate
+            oneGoal
+            full
+            event
+            allBasis
+            (decision [ StateChange.CreateGoal(content "overflow") ] [] None)
     with
     | Error(TransitionError.CurrentViewLimitExceeded CurrentViewCollection.Goals) -> ()
     | result -> failtestf "expected goal capacity rejection, got %A" result
 
     Expect.equal (CurrentViews.goals full |> List.length) 1 "rejected transitions leave state unchanged"
 
+let ``terminal goals release current goal capacity`` () =
+    let oneGoal = { viewLimits with maxGoals = 1 }
+
+    for terminal in
+        [ GoalStatus.Completed(nonBlank "done", evidence)
+          GoalStatus.Retired(nonBlank "obsolete") ] do
+        let accepted =
+            Transition.validate
+                oneGoal
+                (initialViews ())
+                event
+                allBasis
+                (decision
+                    [ StateChange.ChangeGoalStatus(goalId, terminal)
+                      StateChange.CreateGoal(content "next goal") ]
+                    []
+                    None)
+            |> requireOk
+
+        let goals = accepted |> ValidatedTransition.nextViews |> CurrentViews.goals
+
+        Expect.equal goals.Length 1 "only the new current goal occupies capacity"
+        Expect.equal (goals |> List.exactlyOne |> Goal.status) GoalStatus.Active "the new goal is active"
+
+let ``transition cannot mutate a value omitted from its basis`` () =
+    let selected = basisWith [ StateMutationTarget.Profile ] allCapabilities
+
+    match
+        Transition.validate
+            viewLimits
+            (initialViews ())
+            event
+            selected
+            (decision [ StateChange.ReviseGoal(goalId, content "hidden change") ] [] None)
+    with
+    | Error(TransitionError.UnselectedMutation(StateMutationTarget.Goal actual)) ->
+        Expect.equal actual goalId "the omitted target is identified"
+    | result -> failtestf "expected an unselected mutation, got %A" result
+
 let tests =
     testList
         "Galatea.Core.TransitionTests"
         [ testList
               "unit"
-              [ testCase "transition accepts only offered capabilities" ``transition accepts only offered capabilities``
+              [ testCase "a basis can select no shared state" ``a basis can select no shared state``
+                testCase "transition accepts only offered capabilities" ``transition accepts only offered capabilities``
                 testCase
-                    "valid transition applies state once and preserves effect order"
-                    ``valid transition applies state once and preserves effect order``
+                    "one decision cannot race two calls for the same reminder key"
+                    ``one decision cannot race two calls for the same reminder key``
+                testCase
+                    "valid transition applies state once and preserves call order"
+                    ``valid transition applies state once and preserves call order``
                 testCase
                     "missing targets and capacity reject the whole transition"
-                    ``missing targets and capacity reject the whole transition`` ] ]
+                    ``missing targets and capacity reject the whole transition``
+                testCase "terminal goals release current goal capacity" ``terminal goals release current goal capacity``
+                testCase
+                    "transition cannot mutate a value omitted from its basis"
+                    ``transition cannot mutate a value omitted from its basis`` ] ]

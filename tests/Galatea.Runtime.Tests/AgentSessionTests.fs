@@ -23,7 +23,7 @@ let private exact value =
     ExactText.tryCreate 4096L value |> requireOk "text"
 
 let private content value =
-    StateContent.tryCreate limits [ AgentContent.Text(exact value) ]
+    AgentContent.tryCreate limits [ ContentPart.Text(exact value) ]
     |> requireOk "content"
 
 let private nonBlank value =
@@ -37,15 +37,15 @@ let ``session persists shared state and independent threads`` () =
 
     let agentId, defaultThread, childThread =
         use session =
-            AgentSession.create 3 path (exact "seed") (nonBlank "/work") (Instant 1L) limits
+            AgentSession.create path (exact "seed") (nonBlank "/work") (Instant 1L) limits
             |> requireOk "create"
 
-        let initial = AgentSession.read 3 viewLimits session |> requireOk "initial state"
+        let initial = AgentSession.read viewLimits session |> requireOk "initial state"
         let agentId = AgentState.agent initial
         let defaultThread = AgentState.defaultThread initial
 
         let child =
-            AgentSession.createThread 3 (nonBlank "/child") session
+            AgentSession.createThread (nonBlank "/child") session
             |> requireOk "create thread"
 
         AgentSession.setWorkingDirectory defaultThread (nonBlank "/changed") session
@@ -54,8 +54,8 @@ let ``session persists shared state and independent threads`` () =
 
         agentId, defaultThread, ThreadContext.id child
 
-    use reopened = AgentSession.openExisting 3 viewLimits path |> requireOk "reopen"
-    let state = AgentSession.read 3 viewLimits reopened |> requireOk "reopened state"
+    use reopened = AgentSession.openExisting viewLimits path |> requireOk "reopen"
+    let state = AgentSession.read viewLimits reopened |> requireOk "reopened state"
 
     Expect.equal (AgentState.agent state) agentId "agent identity is in the typed state"
     Expect.equal (AgentState.defaultThread state) defaultThread "the default thread remains selected"
@@ -92,10 +92,10 @@ let ``session persists shared state and independent threads`` () =
 
 let ``session validates current views against active limits`` () =
     use session =
-        AgentSession.create 3 (directory ()) (exact "seed") (nonBlank "/work") (Instant 1L) limits
+        AgentSession.create (directory ()) (exact "seed") (nonBlank "/work") (Instant 1L) limits
         |> requireOk "create"
 
-    let state = AgentSession.read 3 viewLimits session |> requireOk "state"
+    let state = AgentSession.read viewLimits session |> requireOk "state"
     let stateRow = AgentStore.readState session |> requireOk "state row"
     let goalId = GoalId.derive [ "session-limit-goal" ] |> requireOk "goal id"
 
@@ -110,7 +110,7 @@ let ``session validates current views against active limits`` () =
     AgentStore.updateState session stateRow.revision (Codec.encode (AgentState.withViews views state)) 2L
     |> requireOk "store state"
 
-    match AgentSession.read 3 { viewLimits with maxGoals = 0 } session with
+    match AgentSession.read { viewLimits with maxGoals = 0 } session with
     | Error(AgentSessionFailure.InvalidState _) -> ()
     | result -> failtestf "expected active view-limit validation, got %A" result
 

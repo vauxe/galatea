@@ -11,7 +11,7 @@ type internal ProviderBase =
     | Wire of client: ModelClient * close: (unit -> unit)
 
 type internal ActivatedProvider =
-    { model: AgentModel
+    { model: ModelAdapter
       close: unit -> unit }
 
 module internal ProviderWiring =
@@ -20,7 +20,7 @@ module internal ProviderWiring =
         ExactText.tryCreate limits.maxInlineUtf8Bytes value
         |> Result.mapError (sprintf "%A")
         |> Result.bind (fun text ->
-            StateContent.tryCreate limits [ AgentContent.Text text ]
+            AgentContent.tryCreate limits [ Galatea.Core.ContentPart.Text text ]
             |> Result.mapError (sprintf "%A"))
 
     let private defaultBaseUrl =
@@ -116,16 +116,17 @@ module internal ProviderWiring =
         event
         |> AgentEvent.content
         |> List.choose (function
-            | AgentContent.Text text -> Some(ExactText.value text)
-            | AgentContent.Media reference
-            | AgentContent.Reference reference -> reference |> ExactContentRef.preview |> Option.map ExactText.value)
+            | Galatea.Core.ContentPart.Text text -> Some(ExactText.value text)
+            | Galatea.Core.ContentPart.Media reference
+            | Galatea.Core.ContentPart.Reference reference ->
+                reference |> ExactContentRef.preview |> Option.map ExactText.value)
         |> String.concat "\n"
 
     let private stubResponse context =
         let canReply =
             context
-            |> ModelContext.capabilities
-            |> EffectCapabilities.contains EffectCapability.Reply
+            |> ModelContext.permissions
+            |> DecisionPermissions.contains (DecisionPermission.Call Capability.Reply)
 
         let event = ModelContext.event context
         let text = eventText event
@@ -151,17 +152,30 @@ module internal ProviderWiring =
 
                             let decision =
                                 if String.IsNullOrEmpty response then
-                                    Decision.tryCreate limits.decision [] |> Result.mapError (sprintf "%A")
+                                    Decision.tryCreate limits.decision [] [] None |> Result.mapError (sprintf "%A")
                                 else
                                     exactContent limits.content response
                                     |> Result.bind (fun content ->
-                                        Decision.tryCreate limits.decision [ Effect.Reply content ]
+                                        Decision.tryCreate limits.decision [] [ CapabilityCall.Reply content ] None
                                         |> Result.mapError (sprintf "%A"))
 
                             match decision with
                             | Ok value ->
-                                Threading.Tasks.Task.FromResult(AgentModelResult.Decided(value, Utf8.encode response))
-                            | Error error -> Threading.Tasks.Task.FromResult(AgentModelResult.Failed(Utf8.encode error)) }
+                                let evidence =
+                                    exactContent limits.content response
+                                    |> Result.defaultWith (fun error -> invalidOp error)
+
+                                Threading.Tasks.Task.FromResult(
+                                    CallOutcome.Returned
+                                        { decision = value
+                                          evidence = evidence }
+                                )
+                            | Error error ->
+                                let problem =
+                                    exactContent limits.content error
+                                    |> Result.defaultWith (fun failure -> invalidOp failure)
+
+                                Threading.Tasks.Task.FromResult(CallOutcome.Failed problem) }
                   close = ignore }
         | ProviderBase.Wire(client, close) ->
             match

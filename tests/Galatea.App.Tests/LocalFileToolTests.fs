@@ -24,7 +24,7 @@ let private tempRoot () =
     Directory.CreateDirectory root |> ignore
     root
 
-let ``open captures exact bytes and refuses detected aliases and overflow`` () =
+let ``open reads successive exact ranges of a large file`` () =
     let root = tempRoot ()
     let work = Path.Combine(root, "work")
     let excluded = Path.Combine(root, "excluded")
@@ -38,7 +38,13 @@ let ``open captures exact bytes and refuses detected aliases and overflow`` () =
     File.WriteAllText(textPath, "before")
 
     let observed =
-        LocalFiles.openPath limits authority work "note.txt"
+        LocalFiles.openPath
+            limits
+            authority
+            work
+            { path = "note.txt"
+              offset = 0L
+              maximumBytes = None }
         |> requireOk "text observation"
 
     File.WriteAllText(textPath, "after")
@@ -53,7 +59,13 @@ let ``open captures exact bytes and refuses detected aliases and overflow`` () =
     File.WriteAllBytes(binaryPath, binary)
 
     let binaryObservation =
-        LocalFiles.openPath limits authority work "value.bin"
+        LocalFiles.openPath
+            limits
+            authority
+            work
+            { path = "value.bin"
+              offset = 0L
+              maximumBytes = None }
         |> requireOk "binary observation"
 
     Expect.equal (LocalOpen.bytes binaryObservation) binary "binary bytes remain exact"
@@ -62,15 +74,45 @@ let ``open captures exact bytes and refuses detected aliases and overflow`` () =
     let link = Path.Combine(work, "linked.txt")
     File.CreateSymbolicLink(link, textPath) |> ignore
 
-    match LocalFiles.openPath limits authority work "linked.txt" with
+    match
+        LocalFiles.openPath
+            limits
+            authority
+            work
+            { path = "linked.txt"
+              offset = 0L
+              maximumBytes = None }
+    with
     | Error { reason = LocalFileFailure.LinkNotAllowed } -> ()
     | outcome -> failtestf "detected link was not refused: %A" outcome
 
-    File.WriteAllBytes(Path.Combine(work, "large.bin"), Array.zeroCreate 1025)
+    let large = Array.init 1025 (fun index -> byte (index % 251))
+    File.WriteAllBytes(Path.Combine(work, "large.bin"), large)
 
-    match LocalFiles.openPath limits authority work "large.bin" with
-    | Error { reason = LocalFileFailure.LimitExceeded } -> ()
-    | outcome -> failtestf "oversized open was not refused: %A" outcome
+    let first =
+        LocalFiles.openPath
+            limits
+            authority
+            work
+            { path = "large.bin"
+              offset = 0L
+              maximumBytes = None }
+        |> requireOk "first range"
+
+    let second =
+        LocalFiles.openPath
+            limits
+            authority
+            work
+            { path = "large.bin"
+              offset = LocalOpen.rangeEnd first
+              maximumBytes = None }
+        |> requireOk "second range"
+
+    Expect.equal (LocalOpen.fileByteLength first) 1025L "the whole-file size remains visible"
+    Expect.equal (LocalOpen.bytes first) large[..1023] "one physical read stays bounded"
+    Expect.equal (LocalOpen.bytes second) large[1024..] "the continuation reaches the remaining bytes"
+    Expect.equal (LocalOpen.rangeEnd second) 1025L "the final range reaches EOF"
 
 let ``search is ordered paginated and refuses a changed snapshot`` () =
     let root = tempRoot ()
@@ -137,7 +179,7 @@ let ``search is ordered paginated and refuses a changed snapshot`` () =
 let private contentDigest bytes =
     ContentDigest.compute 65_536L bytes |> requireOk "content digest"
 
-let ``apply_patch validates all work and exposes partial uncertainty`` () =
+let ``apply_patch validates all work and exposes an indeterminate partial write`` () =
     let root = tempRoot ()
     let work = Path.Combine(root, "work")
     Directory.CreateDirectory work |> ignore
@@ -223,10 +265,10 @@ let ``apply_patch validates all work and exposes partial uncertainty`` () =
                     raise (IOException "injected second commit failure") }
 
     match LocalFiles.applyPatchWith partialHooks limits authority work partialRequest with
-    | LocalPatchOutcome.Uncertain report ->
+    | LocalPatchOutcome.Indeterminate report ->
         Expect.equal (LocalPatchReport.confirmedPaths report) [ partialOne ] "the first write is confirmed"
         Expect.equal (LocalPatchReport.unresolvedPaths report) [ partialTwo ] "the second stays unresolved"
-    | outcome -> failtestf "partial writes were not reported as uncertain: %A" outcome
+    | outcome -> failtestf "partial writes were not reported as indeterminate: %A" outcome
 
     Expect.equal (File.ReadAllText partialOne) "ONE" "the confirmed first write remains visible"
     Expect.equal (File.ReadAllText partialTwo) "two" "the unresolved target was not claimed as written"
@@ -259,7 +301,7 @@ let ``local tools use the working directory committed with the call`` () =
         ExactText.tryCreate maximum value |> requireOk "exact text"
 
     let stateContent value =
-        StateContent.tryCreate resolved.content [ AgentContent.Text(exact resolved.content.maxInlineUtf8Bytes value) ]
+        AgentContent.tryCreate resolved.content [ ContentPart.Text(exact resolved.content.maxInlineUtf8Bytes value) ]
         |> requireOk "state content"
 
     let workingDirectory value =
@@ -267,7 +309,6 @@ let ``local tools use the working directory committed with the call`` () =
 
     use store =
         AgentSession.create
-            HostConfig.defaults.maximumThreads
             storeDirectory
             (exact resolved.content.maxInlineUtf8Bytes "seed")
             (workingDirectory first)
@@ -303,9 +344,7 @@ let ``local tools use the working directory committed with the call`` () =
             |> (=) "open")
         |> ToolPublication.contract
 
-    let state =
-        AgentSession.read HostConfig.defaults.maximumThreads resolved.currentViews store
-        |> requireOk "state"
+    let state = AgentSession.read resolved.currentViews store |> requireOk "state"
 
     let thread = AgentState.defaultThread state
 
@@ -323,49 +362,50 @@ let ``local tools use the working directory committed with the call`` () =
         thread
         source
         EventKind.Input
-        (stateContent "open value.txt" |> StateContent.content)
+        (stateContent "open value.txt" |> AgentContent.content)
         (clock ())
     |> requireOk "admit event"
     |> ignore
 
-    let toolCapabilities =
-        registry |> ToolRegistry.capabilities |> EffectCapabilities.values
-
     let capabilities =
-        EffectCapabilities.tryCreate
-            (4 + toolCapabilities.Length)
-            ([ EffectCapability.State
-               EffectCapability.Reply
-               EffectCapability.Reminder
-               EffectCapability.Continue ]
-             @ toolCapabilities)
+        DecisionPermissions.tryCreate 1 [ DecisionPermission.Call(Capability.Tool openContract) ]
         |> requireOk "capabilities"
 
     let contextSettings: AgentContextSettings =
         { contentLimits = resolved.content
           maximumUtf8Bytes = resolved.maximumContextUtf8Bytes
           maximumHistoryFacts = resolved.maximumHistoryFacts
+          decisionLimits = resolved.decision
           instruction = stateContent "decide"
-          decisionFormat = stateContent "return effects"
-          capabilities = capabilities }
+          decisionFormat = stateContent "return a decision"
+          permissions = capabilities
+          capabilityFingerprints =
+            Map.ofList
+                [ Capability.Tool openContract,
+                  (ToolRegistry.resolve openContract registry
+                   |> Option.defaultWith (fun () -> failtest "open adapter is missing"))
+                      .fingerprint ] }
 
     let mutable modelCalls = 0
 
-    let model: AgentModel =
+    let model: ModelAdapter =
         { adapter = "test-model"
           decide =
             fun _ _ _ ->
                 modelCalls <- modelCalls + 1
 
-                let effects =
+                let calls =
                     if modelCalls = 1 then
-                        [ Effect.CallTool(ToolRequest.create openContract (stateContent "{\"path\":\"value.txt\"}")) ]
+                        [ CapabilityCall.Tool(ToolRequest.create openContract (stateContent "{\"path\":\"value.txt\"}")) ]
                     else
                         []
 
-                Decision.tryCreate resolved.decision effects
+                Decision.tryCreate resolved.decision [] calls None
                 |> requireOk "decision"
-                |> fun decision -> AgentModelResult.Decided(decision, [||])
+                |> fun decision ->
+                    CallOutcome.Returned
+                        { decision = decision
+                          evidence = stateContent "test evidence" }
                 |> System.Threading.Tasks.Task.FromResult }
 
     let settings: AgentLoopSettings =
@@ -379,9 +419,9 @@ let ``local tools use the working directory committed with the call`` () =
           buildContext =
             fun current event -> AgentContext.build contextSettings store current event |> Result.mapError string
           model = model
-          resolveEffect =
+          resolveCapability =
             function
-            | Effect.CallTool request -> ToolRegistry.resolve (ToolRequest.contract request) registry
+            | CapabilityCall.Tool request -> ToolRegistry.resolve (ToolRequest.contract request) registry
             | _ -> None }
 
     AgentLoop.advance settings store CancellationToken.None
@@ -400,7 +440,7 @@ let ``local tools use the working directory committed with the call`` () =
 
     AgentLoop.advance settings store CancellationToken.None
     |> _.GetAwaiter().GetResult()
-    |> requireOk "observation step"
+    |> requireOk "result step"
     |> ignore
 
     let history =
@@ -410,13 +450,21 @@ let ``local tools use the working directory committed with the call`` () =
     let observed =
         history.items
         |> List.choose (fun candidate ->
-            match HistoryCandidate.kind candidate, HistoryCandidate.detail candidate with
-            | HistoryCandidateKind.Observation, HistoryDetail.Available content -> Some content
+            match
+                HistoryCandidate.kind candidate, HistoryCandidate.detail candidate, HistoryCandidate.source candidate
+            with
+            | HistoryCandidateKind.Result, HistoryDetail.Available content, HistorySource.Operation operationId when
+                AgentStore.readOperation store (OperationId.toText operationId)
+                |> requireOk "result operation"
+                |> _.kind
+                <> OperationKind.Model
+                ->
+                Some content
             | _ -> None)
         |> List.last
 
-    match StateContent.content observed with
-    | [ AgentContent.Text _; AgentContent.Text body ] ->
+    match AgentContent.content observed with
+    | [ ContentPart.Text _; ContentPart.Text body ] ->
         Expect.equal (ExactText.value body) "from-first" "the call uses its immutable model context"
     | content -> failtestf "unexpected open result: %A" content
 
@@ -426,14 +474,14 @@ let tests =
         [ testList
               "integration"
               [ testCase
-                    "open captures exact bytes and refuses detected aliases and overflow"
-                    ``open captures exact bytes and refuses detected aliases and overflow``
+                    "open reads successive exact ranges of a large file"
+                    ``open reads successive exact ranges of a large file``
                 testCase
                     "search is ordered paginated and refuses a changed snapshot"
                     ``search is ordered paginated and refuses a changed snapshot``
                 testCase
-                    "apply_patch validates all work and exposes partial uncertainty"
-                    ``apply_patch validates all work and exposes partial uncertainty``
+                    "apply_patch validates all work and exposes an indeterminate partial write"
+                    ``apply_patch validates all work and exposes an indeterminate partial write``
                 testCase
                     "local tools use the working directory committed with the call"
                     ``local tools use the working directory committed with the call`` ] ]

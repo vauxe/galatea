@@ -107,11 +107,30 @@ module OperationId =
 
     let toText (OperationId value) = value
 
+[<Struct>]
+type AttemptId = private AttemptId of string
+
+module AttemptId =
+    let derive operationId number =
+        if number < 1L then
+            Error IdentityError.InvalidMaterial
+        else
+            StableIdentity.derive
+                "attempt"
+                [ OperationId.toText operationId
+                  number.ToString(Globalization.CultureInfo.InvariantCulture) ]
+            |> Result.map AttemptId
+
+    let tryParse value =
+        StableIdentity.tryParse "attempt" value |> Result.map AttemptId
+
+    let toText (AttemptId value) = value
+
 [<RequireQualifiedAccess>]
 type HistoryRecord =
     | Event of EventId
     | Operation of OperationId
-    | Observation of EventId
+    | Attempt of AttemptId
 
 [<Struct>]
 type HistoryId = private HistoryId of HistoryRecord
@@ -124,11 +143,11 @@ module HistoryId =
     let private operationPrefix = "history_operation_"
 
     [<Literal>]
-    let private observationPrefix = "history_observation_"
+    let private attemptPrefix = "history_attempt_"
 
     let ofEvent id = HistoryId(HistoryRecord.Event id)
     let ofOperation id = HistoryId(HistoryRecord.Operation id)
-    let ofObservation id = HistoryId(HistoryRecord.Observation id)
+    let ofAttempt id = HistoryId(HistoryRecord.Attempt id)
     let record (HistoryId value) = value
 
     let private digest (value: string) = value.Substring(value.IndexOf('_') + 1)
@@ -137,7 +156,7 @@ module HistoryId =
         match value with
         | HistoryRecord.Event id -> eventPrefix + digest (EventId.toText id)
         | HistoryRecord.Operation id -> operationPrefix + digest (OperationId.toText id)
-        | HistoryRecord.Observation id -> observationPrefix + digest (EventId.toText id)
+        | HistoryRecord.Attempt id -> attemptPrefix + digest (AttemptId.toText id)
 
     let private parse (prefix: string) (identityPrefix: string) parser wrap (value: string) =
         if
@@ -158,7 +177,7 @@ module HistoryId =
         then
             parse operationPrefix "operation_" OperationId.tryParse ofOperation value
         else
-            parse observationPrefix "event_" EventId.tryParse ofObservation value
+            parse attemptPrefix "attempt_" AttemptId.tryParse ofAttempt value
 
 [<Struct>]
 type GoalId = private GoalId of string
@@ -183,6 +202,35 @@ module MemoryItemId =
         StableIdentity.tryParse "memory" value |> Result.map MemoryItemId
 
     let toText (MemoryItemId value) = value
+
+[<RequireQualifiedAccess>]
+type ReminderKeyError = | InvalidFormat
+
+[<Struct>]
+type ReminderKey = private ReminderKey of string
+
+module ReminderKey =
+    let private validCharacter character =
+        character >= 'a' && character <= 'z'
+        || character >= '0' && character <= '9'
+        || character = '-'
+        || character = '_'
+        || character = '.'
+
+    let tryCreate (value: string) =
+        if
+            isNull value
+            || value.Length < 1
+            || value.Length > 64
+            || not (Char.IsAsciiLetterOrDigit value[0])
+            || not (Char.IsAsciiLetterOrDigit value[value.Length - 1])
+            || value |> Seq.exists (validCharacter >> not)
+        then
+            Error ReminderKeyError.InvalidFormat
+        else
+            Ok(ReminderKey value)
+
+    let value (ReminderKey value) = value
 
 [<Struct>]
 type ReminderId = private ReminderId of string

@@ -32,22 +32,24 @@ let ``provider parts decode to one ordered decision`` () =
         response
             [ tool
                   DecisionProjection.scheduleReminderToolName
-                  """{"schedule":{"kind":"relative","after_ms":1000},"content":[{"type":"text","text":"wake"}]}"""
+                  """{"key":"wake-up","due":{"kind":"relative","after_ms":1000},"content":[{"type":"text","text":"wake"}]}"""
               tool "lookup" "{\"query\":\"value\"}"
-              ModelContent(ContentPart.Text "done") ]
-        |> DecisionProjection.decodeTarget limits { maxEffects = 3 } true true true [ publication ]
+              ModelContent(ProviderProtocol.ContentPart.Text "done") ]
+        |> DecisionProjection.decodeTarget limits { maxActions = 3 } Set.empty true true [ publication ]
         |> requireOk "decision"
-        |> Decision.effects
+        |> Decision.calls
 
     match projected with
-    | [ Effect.ScheduleReminder(ReminderScheduleRequest.Relative 1000L, reminder)
-        Effect.CallTool request
-        Effect.Reply reply ] ->
+    | [ CapabilityCall.ScheduleReminder(key, ReminderDue.Relative 1000L, reminder)
+        CapabilityCall.Tool request
+        CapabilityCall.Reply reply ] ->
+        Expect.equal (ReminderKey.value key) "wake-up" "the reminder keeps its caller-selected key"
+
         Expect.equal
             (reminder
-             |> StateContent.content
+             |> AgentContent.content
              |> List.map (function
-                 | AgentContent.Text value -> ExactText.value value
+                 | ContentPart.Text value -> ExactText.value value
                  | _ -> ""))
             [ "wake" ]
             "reminder content is exact"
@@ -57,7 +59,7 @@ let ``provider parts decode to one ordered decision`` () =
             (ToolPublication.contract publication)
             "the exact tool contract is retained"
 
-        Expect.equal (reply |> StateContent.content |> List.length) 1 "assistant content becomes one reply effect"
+        Expect.equal (reply |> AgentContent.content |> List.length) 1 "assistant content becomes one reply call"
     | value -> failtestf "unexpected decision: %A" value
 
 let ``reminder functions follow the offered capability`` () =
@@ -65,25 +67,20 @@ let ``reminder functions follow the offered capability`` () =
         response
             [ tool
                   DecisionProjection.scheduleReminderToolName
-                  """{"schedule":{"kind":"absolute","at":1000},"content":[{"type":"text","text":"wake"}]}""" ]
+                  """{"key":"wake-up","due":{"kind":"absolute","at":1000},"content":[{"type":"text","text":"wake"}]}""" ]
 
     Expect.isError
-        (DecisionProjection.decodeTarget limits { maxEffects = 1 } true false true [] reminder)
+        (DecisionProjection.decodeTarget limits { maxActions = 1 } Set.empty false true [] reminder)
         "an unavailable reminder function is rejected"
 
-    let reminderId =
-        ReminderId.derive [ "projection-reminder" ] |> requireOk "reminder id"
-
     let cancel =
-        response
-            [ tool
-                  DecisionProjection.cancelReminderToolName
-                  ("{\"reminder_id\":\"" + ReminderId.toText reminderId + "\"}") ]
-        |> DecisionProjection.decodeTarget limits { maxEffects = 1 } true true true []
+        response [ tool DecisionProjection.cancelReminderToolName "{\"key\":\"wake-up\"}" ]
+        |> DecisionProjection.decodeTarget limits { maxActions = 1 } Set.empty true true []
         |> requireOk "cancel decision"
-        |> Decision.effects
+        |> Decision.calls
 
-    Expect.equal cancel [ Effect.CancelReminder reminderId ] "cancellation retains the target identity"
+    let key = ReminderKey.tryCreate "wake-up" |> requireOk "reminder key"
+    Expect.equal cancel [ CapabilityCall.CancelReminder key ] "cancellation retains the target identity"
 
 let tests =
     testList

@@ -1,47 +1,49 @@
 # Provider Boundary
 
-## Boundary
+## Runtime Contract
 
-Runtime calls one `AgentModel`:
+Runtime depends on one provider-independent adapter:
 
 ```fsharp
-type AgentModel =
+type ModelAdapter =
     { adapter: string
-      decide: string -> ModelContext -> CancellationToken -> Task<AgentModelResult> }
+      decide:
+        AttemptContext
+          -> ModelContext
+          -> CancellationToken
+          -> Task<CallOutcome<Galatea.Core.ModelResponse>> }
 ```
 
-The operation identity and typed `ModelContext` are the complete input. The
-result is a validated `Decision` plus exact provider evidence, or a refused,
-failed, or unknown outcome.
+`AttemptContext` supplies the stable Operation, Attempt kind, and deadline.
+`ModelContext` is the complete typed semantic input. A returned response
+contains one validated `Decision` and exact bounded provider evidence.
 
-`Galatea.App` separates this contract from provider wire formats with a
-protocol-neutral `ModelFrame` and `ModelResponse`. OpenAI and Anthropic adapters
-translate those values to their native HTTP messages.
+App keeps provider wire types outside this contract. `ProviderBridge` converts
+the Core context to a protocol-neutral `ModelFrame`. Each provider adapter
+converts that frame to its native request and converts the native response back
+to ordered neutral content and tool-call parts.
 
 ## Request Projection
 
-`ProviderBridge` converts a `ModelContext` into one frame containing:
+One frame contains:
 
-- system content with the instruction, decision format, thread, profile,
-  capabilities, and omission counts;
-- recent messages for goals, selected history, memories, and the triggering
-  event;
-- a sorted tool catalog containing the semantic functions and external tools
-  allowed by the exact context capabilities;
-- a stable model-turn identity derived from the model operation.
+- system content with the instruction, Decision format, thread, profile,
+  permissions, capability catalog, and omission counts;
+- goals, selected history, memories, and the triggering Event;
+- a deterministically sorted tool catalog;
+- a stable model-turn identity derived from the model Operation.
 
-Content remains typed until the provider adapter renders it. Text is copied
-exactly. Images use digest-addressed blobs. Referenced content carries its
-digest, media type, byte length, and preview. History messages retain their
-derived identities, timestamps, and typed source labels in global order.
+Content remains typed until the wire adapter renders it. Text is copied
+exactly. Images use retained digest-addressed blobs. References carry their
+digest, media type, byte length, and preview. History keeps its identity,
+position, timestamp, kind, and source.
 
-Provider response bytes are bounded by `max_provider_response_bytes`. The
-serialized neutral response retained as model evidence is bounded by
-`max_model_envelope_bytes`.
+`max_provider_response_bytes` bounds provider bytes. The neutral evidence
+stored for one response is bounded by `max_model_envelope_bytes`.
 
-## Decision Functions
+## Decision Projection
 
-When state capability is present, the catalog includes:
+State permissions publish these semantic functions when allowed:
 
 - `galatea_replace_profile`;
 - `galatea_create_goal`;
@@ -52,78 +54,74 @@ When state capability is present, the catalog includes:
 - `galatea_set_memory_pin`;
 - `galatea_retire_memory`.
 
-Reminder capability adds `galatea_schedule_reminder` and
-`galatea_cancel_reminder`. Continuation capability adds `galatea_continue`.
-Names beginning with `galatea_` are reserved for these semantic functions.
+Reminder permission adds `galatea_schedule_reminder` and
+`galatea_cancel_reminder`. Continuation permission adds `galatea_continue`.
+Names beginning with `galatea_` are reserved for semantic functions.
 
-External tools use their published names, descriptions, and input schemas.
-The catalog is sorted deterministically. Each external publication has a Core
-contract key derived from the same exact fields.
+External tools use their exact publication name, description, and JSON object
+schema. Their `ToolContractKey` is derived from those fields. A response can
+therefore call only the exact contract placed in that `ModelContext`.
 
-Assistant text becomes one `Reply` effect. Native tool calls for semantic
-functions become their corresponding effect cases. Native calls for published
-tools become `CallTool` with the publication's contract key and exact JSON
-arguments.
+The decoder processes response parts in order:
 
-The decoder processes response parts in order. Multiple assistant text parts
-form one reply at the position of the first text part. Reply parts are text.
-Tool arguments use strict JSON objects and each semantic function rejects
-unknown fields. Decision construction then enforces the configured effect
-count, one reply, one continuation, and one mutation per existing state target.
+- assistant text parts form one `CapabilityCall.Reply` at the first text
+  position;
+- semantic function calls become typed `StateChange`, reminder, or
+  continuation values;
+- published tool calls become `CapabilityCall.Tool` with exact JSON input.
 
-A response terminated at its output limit is refused as an incomplete
-decision. Projection refusals retain a bounded diagnostic. For an accepted
-decision, the serialized protocol-neutral response is retained as the model
-observation evidence when it fits `max_model_envelope_bytes`.
+Semantic functions reject unknown fields. Tool arguments must be strict JSON
+objects. Decision construction enforces `max_actions`, one reply, one
+continuation, unique reminder keys, and one mutation for each existing state
+target. A provider response stopped at its output limit is refused as an
+incomplete Decision.
 
-## Durable Model Attempts
+## Durable Model Lifecycle
 
-Before calling a provider, Runtime creates a model operation containing the
-exact typed context and writes a `Repeatable` attempt for that operation. The
-configured model deadline supplies cancellation and bounds Runtime's wait with
-`Task.WaitAsync`. An adapter that ignores cancellation therefore cannot hold
-its runner indefinitely. A returned decision changes agent state only
-in the later atomic decision transaction.
+Runtime creates the running model Attempt before invoking the provider. The
+Attempt stores the exact `ModelContext` and `DecisionBasis`. The provider call
+runs outside SQLite and receives the Attempt deadline and cancellation token.
 
-Outcome handling is:
+Outcome handling follows the common lifecycle:
 
-| provider result | durable effect |
+| outcome | Operation transition |
 |---|---|
-| valid complete decision | settle event and model operation; commit state and child operations |
-| response rejected by projection, Core, or Runtime precommit checks | record `Refused`; return event to `Ready` |
-| bounded response failure | record `Failed`; return event to `Ready` |
-| transport exception, expired Runtime deadline, or interrupted call | record `Unknown`; keep the same model operation ready to repeat |
+| returned Decision, applied | settle the model Operation and atomically commit state and child work |
+| returned Decision, stale or rejected | record `DecisionOutcome`; retry the same model Operation with a fresh Attempt |
+| `RetryAt` | reopen at the supplied `ready_at` |
+| `Indeterminate` | record the terminal Attempt and retry the repeatable model Operation |
+| `Refused` or `Failed` | block the Operation with the bounded problem |
 
-The host stops the current drain cycle after these retryable outcomes. A later
-wake resumes from the recorded event or operation.
+The provider response cannot mutate state directly. Only the later conditional
+Decision transaction can apply it. A late provider return changes state only
+while its exact Attempt is still running.
 
-Startup recovery handles model attempts before provider activation. A running
-attempt left by the previous process becomes `Unknown`, and its stored model
-operation becomes ready. Recovery repeats that exact operation context rather
-than rebuilding it from newer state.
+Startup recovery marks an abandoned running model Attempt indeterminate and
+makes the same model Operation ready. A retry builds a fresh context unless the
+stored Attempt is being inspected as historical evidence.
 
-## Provider Adapters
+## Supported Providers
 
-| configured kind | adapter |
+| `model.kind` | protocol |
 |---|---|
-| `stub` | deterministic local response |
+| `stub` | deterministic local adapter |
 | `openai-chat` | OpenAI Chat Completions |
 | `openai-responses` | OpenAI Responses |
 | `anthropic` | Anthropic Messages |
-| `openai-chatgpt` | ChatGPT/Codex Responses transport |
-| `openai-chatgpt-lite` | Lite ChatGPT/Codex Responses transport |
+| `openai-chatgpt` | authenticated ChatGPT/Codex Responses transport |
+| `openai-chatgpt-lite` | Lite authenticated ChatGPT/Codex Responses transport |
 
 API-key adapters read the environment variable selected by `key_env`.
-ChatGPT adapters read the configured Codex authentication file or its default
-path and use the authenticated session source.
+ChatGPT adapters use the configured Codex authentication file or its default
+path and refresh access through that authentication source.
 
-Each adapter has one explicit protocol. It maps neutral message roles, content
-parts, and tools to requests, then maps response content, tool calls,
-termination reasons, and usage fields into `ModelResponse`. HTTP response
-bodies and streamed events use bounded, strict decoding.
+Each adapter owns one wire protocol and bounded decoder. It maps roles, content
+parts, tools, termination reasons, and usage data without changing Core
+semantics. HTTP bodies and streamed events stay within the configured response
+bound.
 
 ## Stub
 
-The stub makes an empty decision for startup events. For another event with
-nonempty text and reply capability, it returns that text as one `Reply`. It is
-used by the committed example and deterministic end-to-end tests.
+The stub returns an empty Decision for startup. For another Event with text and
+reply permission, it returns that text as one reply. It supports the committed
+example and deterministic end-to-end tests without credentials.

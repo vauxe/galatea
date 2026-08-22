@@ -153,3 +153,28 @@ module internal BoundedIO =
     let readFile maxBytes label path = readFileWith false maxBytes label path
 
     let readDirectFile maxBytes label path = readFileWith true maxBytes label path
+
+    let readDirectFileRange maxBytes label path offset requestedBytes =
+        validateLimit maxBytes
+
+        if String.IsNullOrWhiteSpace label then
+            invalidArg (nameof label) "a bounded input label must not be blank"
+
+        if offset < 0L || requestedBytes < 1 || requestedBytes > maxBytes then
+            invalidArg (nameof offset) "the file range is outside its bounded request"
+
+        use input = openBoundedFile true path
+        let fileLength = input.Length
+
+        if offset > fileLength then
+            invalidArg (nameof offset) "the file range starts after EOF"
+
+        let count = int (min (int64 requestedBytes) (fileLength - offset))
+        let bytes = Array.zeroCreate<byte> count
+        input.Position <- offset
+        input.ReadExactly bytes
+
+        if input.Length <> fileLength then
+            raise (IOException "the file length changed while it was read")
+
+        fileLength, bytes

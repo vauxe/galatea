@@ -1,6 +1,8 @@
 namespace Galatea.App
 
 open System
+open System.Globalization
+open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -15,7 +17,7 @@ module McpTools =
 
     type private ResultPart =
         | Text of string
-        | Image of mediaType: string * bytes: byte[]
+        | Media of mediaType: string * bytes: byte[]
 
     let private diagnostic (limits: ContentLimits) value =
         let text =
@@ -27,10 +29,10 @@ module McpTools =
         match ExactText.tryCreate limits.maxInlineUtf8Bytes text with
         | Error failure -> invalidOp (sprintf "invalid MCP diagnostic text: %A" failure)
         | Ok exact ->
-            StateContent.tryCreate limits [ AgentContent.Text exact ]
+            AgentContent.tryCreate limits [ ContentPart.Text exact ]
             |> Result.defaultWith (fun failure -> invalidOp (sprintf "invalid MCP diagnostic: %A" failure))
 
-    let private resultParts (response: JsonElement) =
+    let private resultParts maximumMediaBytes (response: JsonElement) =
         if response.ValueKind <> JsonValueKind.Object then
             Error "MCP tools/call result must be an object"
         else
@@ -82,81 +84,124 @@ module McpTools =
                                         data.ValueKind = JsonValueKind.String
                                         && mediaType.ValueKind = JsonValueKind.String
                                         ->
-                                        McpDiscovery.decodeImage "MCP image" (mediaType.GetString()) (data.GetString())
+                                        McpDiscovery.decodeImage
+                                            maximumMediaBytes
+                                            "MCP image"
+                                            (mediaType.GetString())
+                                            (data.GetString())
                                         |> Result.bind (fun bytes ->
-                                            convert (Image(mediaType.GetString(), bytes) :: converted) tail)
+                                            convert (Media(mediaType.GetString(), bytes) :: converted) tail)
                                     | _ -> Error "MCP image content requires string fields 'data' and 'mimeType'"
+                                | "audio" ->
+                                    match item.TryGetProperty "data", item.TryGetProperty "mimeType" with
+                                    | (true, data), (true, mediaType) when
+                                        data.ValueKind = JsonValueKind.String
+                                        && mediaType.ValueKind = JsonValueKind.String
+                                        ->
+                                        McpDiscovery.decodeAudio
+                                            maximumMediaBytes
+                                            "MCP audio"
+                                            (mediaType.GetString())
+                                            (data.GetString())
+                                        |> Result.bind (fun bytes ->
+                                            convert (Media(mediaType.GetString(), bytes) :: converted) tail)
+                                    | _ -> Error "MCP audio content requires string fields 'data' and 'mimeType'"
                                 | value -> Error(sprintf "unsupported MCP content type '%s'" value)
                             | _ -> Error "MCP content items require string field 'type'"
 
                 convert [] items
 
     let private stateContent (limits: ContentLimits) (clock: unit -> int64) (store: AgentStore) parts =
-        let text =
-            parts
-            |> List.choose (function
-                | Text value -> Some value
-                | Image _ -> None)
-            |> String.concat "\n"
-
-        let values = ResizeArray<AgentContent>()
+        let values = ResizeArray<ContentPart>()
 
         let publish mediaType bytes kind =
             AgentContentStore.publish limits.maxReferencedBytes (clock ()) store mediaType bytes
             |> Result.mapError (sprintf "MCP content publication failed: %A")
             |> Result.map kind
 
-        let textResult =
-            if String.IsNullOrEmpty text then
-                Ok()
-            else
-                match ExactText.tryCreate limits.maxInlineUtf8Bytes text with
-                | Ok exact ->
-                    values.Add(AgentContent.Text exact)
-                    Ok()
-                | Error(ContentError.LimitExceeded ContentValueLimit.TextUtf8Bytes) ->
-                    publish "text/plain; charset=utf-8" (Utf8.encode text) AgentContent.Reference
-                    |> Result.map values.Add
-                | Error failure -> Error(sprintf "MCP text result is invalid: %A" failure)
+        let rec textFitsInline remaining =
+            function
+            | [] -> Ok true
+            | Media _ :: tail -> textFitsInline remaining tail
+            | Text value :: tail ->
+                try
+                    let length = int64 (Utf8.byteCount value)
 
-        textResult
-        |> Result.bind (fun () ->
-            let rec addImages =
+                    if length > remaining then
+                        Ok false
+                    else
+                        textFitsInline (remaining - length) tail
+                with :? EncoderFallbackException ->
+                    Error "MCP text result is not valid UTF-8"
+
+        textFitsInline limits.maxInlineUtf8Bytes parts
+        |> Result.bind (fun keepTextInline ->
+            let rec addParts =
                 function
                 | [] -> Ok()
-                | Text _ :: tail -> addImages tail
-                | Image(mediaType, bytes) :: tail ->
-                    publish mediaType bytes AgentContent.Media
+                | Text value :: tail when keepTextInline ->
+                    ExactText.tryCreate limits.maxInlineUtf8Bytes value
+                    |> Result.mapError (sprintf "MCP text result is invalid: %A")
+                    |> Result.bind (fun content ->
+                        values.Add(ContentPart.Text content)
+                        addParts tail)
+                | Text value :: tail ->
+                    try
+                        publish "text/plain; charset=utf-8" (Utf8.encode value) ContentPart.Reference
+                        |> Result.bind (fun content ->
+                            values.Add content
+                            addParts tail)
+                    with :? EncoderFallbackException ->
+                        Error "MCP text result is not valid UTF-8"
+                | Media(mediaType, bytes) :: tail ->
+                    publish mediaType bytes ContentPart.Media
                     |> Result.bind (fun content ->
                         values.Add content
-                        addImages tail)
+                        addParts tail)
 
-            addImages parts)
+            addParts parts)
         |> Result.bind (fun () ->
-            if values.Count = 0 then
-                ExactText.tryCreate limits.maxInlineUtf8Bytes "{}"
-                |> Result.mapError (sprintf "%A")
-                |> Result.map (fun value -> values.Add(AgentContent.Text value))
-            else
-                Ok())
-        |> Result.bind (fun () ->
-            StateContent.tryCreate limits (List.ofSeq values)
+            AgentContent.tryCreate limits (List.ofSeq values)
             |> Result.mapError (sprintf "MCP result is invalid: %A"))
 
-    let private handler (limits: ContentLimits) clock store (client: McpClient) serverName =
+    let private mountIdentity (options: McpMountOptions) =
+        [ yield "prefix=" + options.prefix
+          yield
+              "discovery-ms="
+              + options.discoveryTimeout.TotalMilliseconds.ToString("R", CultureInfo.InvariantCulture)
+          yield
+              "call-ms="
+              + options.callTimeout.TotalMilliseconds.ToString("R", CultureInfo.InvariantCulture)
+          match options.transport with
+          | McpMountTransport.Stdio(maximum, command, arguments) ->
+              yield "transport=stdio"
+              yield "maximum=" + maximum.ToString(CultureInfo.InvariantCulture)
+              yield "command=" + command
+
+              for argument in arguments do
+                  yield "argument=" + argument
+          | McpMountTransport.Http(maximum, url) ->
+              yield "transport=http"
+              yield "maximum=" + maximum.ToString(CultureInfo.InvariantCulture)
+              yield "url=" + url ]
+
+    let private handler (limits: ContentLimits) clock store (client: McpClient) mountIdentity serverName =
         { adapter = "mcp:" + serverName
-          policy = AttemptPolicy.AtMostOnce
-          recover = None
+          fingerprint = CapabilityFingerprint.derive ("mcp" :: serverName :: mountIdentity)
+          replayPolicy = ReplayPolicy.AtMostOnce
+          createsResultEvent = true
+          exclusionKey = fun _ _ -> Ok None
+          reconcile = None
           execute =
-            fun _ effect cancellation ->
+            fun _ call cancellation ->
                 task {
-                    match effect with
-                    | Effect.CallTool request ->
+                    match call with
+                    | CapabilityCall.Tool request ->
                         match ToolJson.singleText "MCP tool" (ToolRequest.input request) with
-                        | Error failure -> return EffectResult.Refused(diagnostic limits failure)
+                        | Error failure -> return CallOutcome.Refused(diagnostic limits failure)
                         | Ok raw ->
                             match MachineJson.parseObject "MCP tool arguments" raw with
-                            | Error failure -> return EffectResult.Refused(diagnostic limits failure)
+                            | Error failure -> return CallOutcome.Refused(diagnostic limits failure)
                             | Ok arguments ->
                                 cancellation.ThrowIfCancellationRequested()
 
@@ -167,16 +212,16 @@ module McpTools =
                                             {| name = serverName
                                                arguments = arguments |}
 
-                                    match resultParts response with
-                                    | Error failure -> return EffectResult.Unknown(diagnostic limits failure)
+                                    match resultParts limits.maxReferencedBytes response with
+                                    | Error failure -> return CallOutcome.Indeterminate(diagnostic limits failure)
                                     | Ok(failed, parts) ->
                                         match stateContent limits clock store parts with
-                                        | Error failure -> return EffectResult.Unknown(diagnostic limits failure)
-                                        | Ok content when failed -> return EffectResult.Failed content
-                                        | Ok content -> return EffectResult.Returned(Some content)
+                                        | Error failure -> return CallOutcome.Indeterminate(diagnostic limits failure)
+                                        | Ok content when failed -> return CallOutcome.Failed content
+                                        | Ok content -> return CallOutcome.Returned(Some content)
                                 with :? McpSessionExpiredException as failure ->
-                                    return EffectResult.Refused(diagnostic limits failure.Message)
-                    | _ -> return EffectResult.Refused(diagnostic limits "MCP handles tool calls")
+                                    return CallOutcome.Refused(diagnostic limits failure.Message)
+                    | _ -> return CallOutcome.Refused(diagnostic limits "MCP handles tool calls")
                 } }
 
     let internal mountClient limits clock store (options: McpMountOptions) (connected: McpClient) =
@@ -189,7 +234,7 @@ module McpTools =
                     { name = declaration.publicName
                       description = declaration.description
                       inputSchema = declaration.schema
-                      handler = handler limits clock store mounted declaration.serverName })
+                      handler = handler limits clock store mounted (mountIdentity options) declaration.serverName })
 
             let mutable closed = 0
 

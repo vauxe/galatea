@@ -39,7 +39,7 @@ let ``backup restores one validated snapshot with unfinished work and exact cont
         ExactText.tryCreate contentLimits.maxInlineUtf8Bytes value |> requireOk "text"
 
     let stateContent value =
-        StateContent.tryCreate contentLimits [ AgentContent.Text(exact value) ]
+        AgentContent.tryCreate contentLimits [ ContentPart.Text(exact value) ]
         |> requireOk "content"
 
     let working =
@@ -50,10 +50,10 @@ let ``backup restores one validated snapshot with unfinished work and exact cont
 
     try
         use store =
-            AgentSession.create 8 storeDirectory (exact "profile") working (Instant 1L) contentLimits
+            AgentSession.create storeDirectory (exact "profile") working (Instant 1L) contentLimits
             |> requireOk "create store"
 
-        let state = AgentSession.read 8 viewLimits store |> requireOk "state"
+        let state = AgentSession.read viewLimits store |> requireOk "state"
         let agent = AgentState.agent state
         let thread = AgentState.defaultThread state
         let bytes = Utf8.encode "retained backup bytes"
@@ -74,45 +74,18 @@ let ``backup restores one validated snapshot with unfinished work and exact cont
                 thread
                 source
                 EventKind.Input
-                [ AgentContent.Reference reference ]
+                [ ContentPart.Reference reference ]
                 3L
             |> requireOk "event admission"
 
         let operationId =
-            OperationId.derive [ "backup-unfinished" ]
+            OperationId.derive [ EventId.toText eventId; "model" ]
             |> requireOk "operation id"
             |> OperationId.toText
 
-        let position = AgentStore.nextPosition store |> requireOk "operation position"
-
-        AgentStore.appendOperation
-            store
-            { id = operationId
-              position = position
-              threadId = ThreadId.toText thread
-              eventId = event |> AgentEvent.id |> EventId.toText
-              subjectId = None
-              parentId = None
-              parentPosition = None
-              kind = OperationKind.Model
-              payload = [||]
-              detailAvailable = true
-              state = OperationState.Ready
-              dueAt = None
-              createdAt = 4L
-              updatedAt = 4L }
-        |> requireOk "unfinished operation"
-
-        AgentStore.startAttempt
-            store
-            { operationId = operationId
-              number = 1L
-              adapter = "interrupted-model"
-              policy = AttemptPolicy.Repeatable
-              state = AttemptState.Running
-              startedAt = 5L
-              completedAt = None }
+        AgentStore.startAttempt store operationId AttemptKind.Execute "interrupted-model" 5L 10L (Some [| 1uy |])
         |> requireOk "unfinished attempt"
+        |> ignore
 
         Backup.create limits store backupDirectory |> requireOk "backup"
 
@@ -134,7 +107,7 @@ let ``backup restores one validated snapshot with unfinished work and exact cont
             thread
             source
             EventKind.Input
-            (stateContent "later" |> StateContent.content)
+            (stateContent "later" |> AgentContent.content)
             6L
         |> requireOk "later admission"
         |> ignore
@@ -143,18 +116,18 @@ let ``backup restores one validated snapshot with unfinished work and exact cont
             Backup.restore limits backupDirectory restoredDirectory |> requireOk "restore"
 
         let restoredState =
-            AgentSession.read 8 viewLimits restored |> requireOk "restored state"
+            AgentSession.read viewLimits restored |> requireOk "restored state"
 
         Expect.equal (AgentState.agent restoredState) agent "the agent identity is preserved"
 
         let status = AgentInspection.read 16 restored |> requireOk "restored status"
-        Expect.equal status.eventCounts[EventState.Ready] 1L "the snapshot excludes later input"
+        Expect.equal status.eventCounts[EventProgress.Pending] 1L "the snapshot excludes later input"
 
         Expect.equal
             (AgentStore.attemptsByOperation restored operationId
              |> requireOk "restored attempts"
-             |> List.map _.state)
-            [ AttemptState.Running ]
+             |> List.map _.completedAt)
+            [ None ]
             "unfinished work remains available to startup recovery"
 
         Expect.sequenceEqual

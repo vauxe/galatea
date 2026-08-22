@@ -7,7 +7,7 @@ open Galatea.Core
 open Microsoft.Data.Sqlite
 
 type RetentionLimits =
-    { retainedPositions: int64
+    { maximumHistoryBytes: int64 option
       maximumRowsPerPass: int
       maximumScannedRows: int
       maximumContentObjectsPerPass: int
@@ -16,10 +16,9 @@ type RetentionLimits =
 type RetentionReport =
     { eventsRetired: int
       operationsRetired: int
-      observationsRetired: int
       contentObjectsCollected: int
       orphanFilesCollected: int
-      detailScanComplete: bool
+      historyBudgetSatisfied: bool
       contentScanComplete: bool
       fileCleanupComplete: bool }
 
@@ -30,21 +29,25 @@ type AgentRetentionFailure =
 
 module AgentRetention =
 
+    [<RequireQualifiedAccess>]
+    type private DetailKind =
+        | Event
+        | Operation
+
     type private DetailReference =
-        { category: string
+        { kind: DetailKind
           id: string
-          position: int64 }
+          byteLength: int64 }
 
     type private DatabaseReport =
         { eventsRetired: int
           operationsRetired: int
-          observationsRetired: int
           collectedDigests: string list
-          detailScanComplete: bool
+          historyBudgetSatisfied: bool
           contentScanComplete: bool }
 
     let private validLimits limits =
-        limits.retainedPositions > 0L
+        limits.maximumHistoryBytes |> Option.forall (fun value -> value >= 0L)
         && limits.maximumRowsPerPass > 0
         && limits.maximumScannedRows >= limits.maximumRowsPerPass
         && limits.maximumContentObjectsPerPass > 0
@@ -63,78 +66,6 @@ module AgentRetention =
 
         command.ExecuteNonQuery()
 
-    let private evidenceDependencies state =
-        let references =
-            [ yield!
-                  state
-                  |> AgentState.views
-                  |> CurrentViews.goals
-                  |> List.choose (fun goal ->
-                      match Goal.status goal with
-                      | GoalStatus.Completed(_, evidence) -> Some evidence
-                      | GoalStatus.Active
-                      | GoalStatus.Deferred _
-                      | GoalStatus.Retired _ -> None)
-                  |> List.collect Evidence.references
-
-              yield!
-                  state
-                  |> AgentState.views
-                  |> CurrentViews.memories
-                  |> List.collect (fun memory -> memory |> Memory.body |> MemoryBody.evidence |> Evidence.references) ]
-
-        references
-        |> List.fold
-            (fun (events, history) reference ->
-                match reference with
-                | EvidenceRef.Event id -> Set.add (EventId.toText id) events, history
-                | EvidenceRef.History id -> events, Set.add (HistoryId.toText id) history
-                | EvidenceRef.Content _ -> events, history)
-            (Set.empty, Set.empty)
-
-    let private historyId category identity =
-        (match category with
-         | "event" -> EventId.tryParse identity |> Result.map HistoryId.ofEvent
-         | "operation" -> OperationId.tryParse identity |> Result.map HistoryId.ofOperation
-         | "observation" -> EventId.tryParse identity |> Result.map HistoryId.ofObservation
-         | _ -> Error IdentityError.InvalidFormat)
-        |> Result.map HistoryId.toText
-        |> Result.defaultWith (fun failure -> invalidOp (sprintf "invalid retained history identity: %A" failure))
-
-    let private expandProtectedOperations
-        maximum
-        (connection: SqliteConnection)
-        (transaction: SqliteTransaction)
-        protectedOperations
-        =
-        let rec expand scanned pending retained =
-            match pending with
-            | [] -> retained
-            | _ when scanned >= maximum -> invalidOp "protected operation ancestry exceeds the retention scan limit"
-            | id :: tail when Set.contains id retained -> expand scanned tail retained
-            | id :: tail ->
-                use command = connection.CreateCommand()
-                command.Transaction <- transaction
-                command.CommandText <- "SELECT parent_id FROM operations WHERE id = @id;"
-                parameter command "@id" id
-
-                use reader = command.ExecuteReader()
-
-                let parent =
-                    if not (reader.Read()) then None
-                    elif reader.IsDBNull 0 then None
-                    else Some(reader.GetString 0)
-
-                if reader.Read() then
-                    invalidOp "protected operation identity is duplicated"
-
-                expand
-                    (scanned + 1)
-                    (parent |> Option.map (fun value -> value :: tail) |> Option.defaultValue tail)
-                    (Set.add id retained)
-
-        expand 0 (Set.toList protectedOperations) Set.empty
-
     let private readState (connection: SqliteConnection) (transaction: SqliteTransaction) =
         use command = connection.CreateCommand()
         command.Transaction <- transaction
@@ -151,95 +82,194 @@ module AgentRetention =
 
         row
 
-    let private detailReferences maximum cutoff (connection: SqliteConnection) (transaction: SqliteTransaction) =
+    let private evidenceDependencies state =
+        state
+        |> AgentState.views
+        |> CurrentViews.memories
+        |> List.collect (fun memory -> memory |> Memory.body |> MemoryBody.evidence |> Evidence.references)
+        |> List.fold
+            (fun (events, history) reference ->
+                match reference with
+                | EvidenceRef.Event id -> Set.add (EventId.toText id) events, history
+                | EvidenceRef.History id -> events, Set.add (HistoryId.toText id) history
+                | EvidenceRef.Content _ -> events, history)
+            (Set.empty, Set.empty)
+
+    let private readOperationProtection (connection: SqliteConnection) (transaction: SqliteTransaction) id =
         use command = connection.CreateCommand()
         command.Transaction <- transaction
 
         command.CommandText <-
-            "SELECT category, id, position FROM ("
-            + "SELECT 'event' AS category, e.id, e.position FROM events e WHERE e.detail_available = 1 AND e.state = 'settled' AND e.position < @cutoff AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.event_id = e.id AND o.state <> 'settled') "
-            + "UNION ALL "
-            + "SELECT 'operation' AS category, o.id, o.position FROM operations o WHERE o.detail_available = 1 AND o.state = 'settled' AND o.position < @cutoff AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.operation_id = o.id AND a.state = 'running') AND (o.kind <> 'model' OR NOT EXISTS (SELECT 1 FROM operations child WHERE child.parent_id = o.id AND child.state <> 'settled')) "
-            + "UNION ALL "
-            + "SELECT 'observation' AS category, x.id, x.position FROM observations x JOIN operations o ON o.id = x.operation_id WHERE x.detail_available = 1 AND x.position < @cutoff AND o.state = 'settled' AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.operation_id = o.id AND a.state = 'running') AND (x.creates_event = 0 OR EXISTS (SELECT 1 FROM events e WHERE e.id = x.id AND e.state = 'settled'))"
-            + ") ORDER BY position, category, id LIMIT @limit;"
+            "SELECT o.event_id, parent.operation_id FROM operations o "
+            + "LEFT JOIN attempts parent ON parent.id = o.parent_attempt_id WHERE o.id = @id;"
 
-        parameter command "@cutoff" cutoff
+        parameter command "@id" id
+        use reader = command.ExecuteReader()
+
+        if not (reader.Read()) then
+            invalidOp ("protected operation is missing: " + id)
+
+        let eventId = reader.GetString 0
+        let parent = if reader.IsDBNull 1 then None else Some(reader.GetString 1)
+
+        if reader.Read() then
+            invalidOp "protected operation identity is duplicated"
+
+        eventId, parent
+
+    let private activeOperations maximum (connection: SqliteConnection) (transaction: SqliteTransaction) =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "SELECT id FROM operations WHERE state <> 'settled' ORDER BY position LIMIT @limit;"
         parameter command "@limit" (int64 maximum + 1L)
         use reader = command.ExecuteReader()
-        let references = ResizeArray<DetailReference>()
+        let ids = ResizeArray<string>()
 
         while reader.Read() do
-            references.Add
-                { category = reader.GetString 0
-                  id = reader.GetString 1
-                  position = reader.GetInt64 2 }
+            ids.Add(reader.GetString 0)
 
-        List.ofSeq references
+        if ids.Count > maximum then
+            invalidOp "active operation protection exceeds the retention scan limit"
+
+        List.ofSeq ids
+
+    let private expandProtection
+        maximum
+        explicitOperations
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        =
+        let seeds = activeOperations maximum connection transaction @ explicitOperations
+
+        let rec expand pending operations events =
+            match pending with
+            | [] -> operations, events
+            | id :: rest when Set.contains id operations -> expand rest operations events
+            | _ when operations.Count >= maximum ->
+                invalidOp "operation protection ancestry exceeds the retention scan limit"
+            | id :: rest ->
+                let eventId, parent = readOperationProtection connection transaction id
+
+                expand
+                    (parent |> Option.map (fun value -> value :: rest) |> Option.defaultValue rest)
+                    (Set.add id operations)
+                    (Set.add eventId events)
+
+        expand seeds Set.empty Set.empty
+
+    let private historyIdentity reference =
+        match reference.kind with
+        | DetailKind.Event -> EventId.tryParse reference.id |> Result.map HistoryId.ofEvent
+        | DetailKind.Operation -> OperationId.tryParse reference.id |> Result.map HistoryId.ofOperation
+        |> Result.map HistoryId.toText
+        |> Result.defaultWith (fun failure -> invalidOp (sprintf "invalid retained history identity: %A" failure))
+
+    let private candidates maximum (connection: SqliteConnection) (transaction: SqliteTransaction) =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+
+        command.CommandText <-
+            "SELECT category, id, byte_length FROM ("
+            + "SELECT 'event' AS category, e.id, e.position, length(e.payload) AS byte_length "
+            + "FROM events e WHERE e.payload IS NOT NULL "
+            + "UNION ALL "
+            + "SELECT 'operation', o.id, o.position, length(o.payload) "
+            + "FROM operations o WHERE o.payload IS NOT NULL AND o.state = 'settled'"
+            + ") ORDER BY position, category, id LIMIT @limit;"
+
+        parameter command "@limit" maximum
+        use reader = command.ExecuteReader()
+        let values = ResizeArray<DetailReference>()
+
+        while reader.Read() do
+            let kind =
+                match reader.GetString 0 with
+                | "event" -> DetailKind.Event
+                | "operation" -> DetailKind.Operation
+                | value -> invalidOp ("invalid detail category " + value)
+
+            values.Add
+                { kind = kind
+                  id = reader.GetString 1
+                  byteLength = reader.GetInt64 2 }
+
+        List.ofSeq values
+
+    let private retainedHistoryBytes (connection: SqliteConnection) (transaction: SqliteTransaction) =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+
+        command.CommandText <-
+            "SELECT COALESCE((SELECT SUM(length(payload)) FROM events WHERE payload IS NOT NULL), 0) "
+            + "+ COALESCE((SELECT SUM(length(payload)) FROM operations WHERE payload IS NOT NULL), 0);"
+
+        Convert.ToInt64(command.ExecuteScalar())
 
     let private retireDetails
         limits
         protectedOperations
-        eventsWithEvidence
-        historyWithEvidence
-        cutoff
-        connection
-        transaction
+        protectedEvents
+        evidenceEvents
+        evidenceHistory
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
         =
-        let selected =
-            detailReferences limits.maximumScannedRows cutoff connection transaction
+        let totalBytes = retainedHistoryBytes connection transaction
 
-        let scanComplete = selected.Length <= limits.maximumScannedRows
+        let required =
+            limits.maximumHistoryBytes
+            |> Option.map (fun maximum -> max 0L (totalBytes - maximum))
+            |> Option.defaultValue 0L
 
-        let eligible =
-            selected
-            |> List.truncate limits.maximumScannedRows
-            |> List.filter (fun reference ->
-                let retainedByHistory =
-                    Set.contains (historyId reference.category reference.id) historyWithEvidence
+        if required = 0L then
+            0, 0, true
+        else
+            let mutable reclaimed = 0L
+            let mutable events = 0
+            let mutable operations = 0
 
-                if retainedByHistory then
-                    false
-                else
-                    match reference.category with
-                    | "event" -> not (Set.contains reference.id eventsWithEvidence)
-                    | "operation" -> not (Set.contains reference.id protectedOperations)
-                    | "observation" -> not (Set.contains reference.id eventsWithEvidence)
-                    | _ -> invalidOp ("invalid detail category " + reference.category))
+            let eligible reference =
+                not (Set.contains (historyIdentity reference) evidenceHistory)
+                && match reference.kind with
+                   | DetailKind.Event ->
+                       not (Set.contains reference.id protectedEvents)
+                       && not (Set.contains reference.id evidenceEvents)
+                   | DetailKind.Operation -> not (Set.contains reference.id protectedOperations)
 
-        let retired = eligible |> List.truncate limits.maximumRowsPerPass
+            let rec select count planned selected =
+                function
+                | [] -> List.rev selected
+                | _ when count = limits.maximumRowsPerPass || planned >= required -> List.rev selected
+                | reference :: rest when eligible reference ->
+                    select (count + 1) (planned + reference.byteLength) (reference :: selected) rest
+                | _ :: rest -> select count planned selected rest
 
-        let mutable events = 0
-        let mutable operations = 0
-        let mutable observations = 0
+            let selected =
+                candidates limits.maximumScannedRows connection transaction |> select 0 0L []
 
-        for reference in retired do
-            let table =
-                match reference.category with
-                | "event" ->
-                    events <- events + 1
-                    "events"
-                | "operation" ->
-                    operations <- operations + 1
-                    "operations"
-                | "observation" ->
-                    observations <- observations + 1
-                    "observations"
-                | _ -> invalidOp ("invalid detail category " + reference.category)
+            for reference in selected do
+                let table =
+                    match reference.kind with
+                    | DetailKind.Event ->
+                        events <- events + 1
+                        "events"
+                    | DetailKind.Operation ->
+                        operations <- operations + 1
+                        "operations"
 
-            let changed =
-                execute
-                    connection
-                    transaction
-                    (sprintf
-                        "UPDATE %s SET payload = X'', detail_available = 0 WHERE id = @id AND detail_available = 1;"
-                        table)
-                    [ "@id", box reference.id ]
+                let changed =
+                    execute
+                        connection
+                        transaction
+                        (sprintf "UPDATE %s SET payload = NULL WHERE id = @id AND payload IS NOT NULL;" table)
+                        [ "@id", box reference.id ]
 
-            if changed <> 1 then
-                invalidOp "selected retention detail changed before retirement"
+                if changed <> 1 then
+                    invalidOp "selected retention detail changed before retirement"
 
-        events, operations, observations, scanComplete && eligible.Length <= limits.maximumRowsPerPass
+                reclaimed <- reclaimed + reference.byteLength
+
+            events, operations, reclaimed >= required
 
     let private isLowerHex value =
         value >= byte '0' && value <= byte '9' || value >= byte 'a' && value <= byte 'f'
@@ -262,11 +292,17 @@ module AgentRetention =
 
     [<Literal>]
     let private retainedPayloads =
-        "SELECT payload, category, position FROM ("
-        + "SELECT payload, 0 AS category, 0 AS position FROM state "
-        + "UNION ALL SELECT payload, 1 AS category, position FROM events WHERE detail_available = 1 "
-        + "UNION ALL SELECT payload, 2 AS category, position FROM operations WHERE detail_available = 1 "
-        + "UNION ALL SELECT payload, 3 AS category, position FROM observations WHERE detail_available = 1"
+        "SELECT bytes FROM ("
+        + "SELECT payload AS bytes FROM state "
+        + "UNION ALL SELECT payload FROM threads "
+        + "UNION ALL SELECT source FROM events "
+        + "UNION ALL SELECT payload FROM events WHERE payload IS NOT NULL "
+        + "UNION ALL SELECT payload FROM operations WHERE payload IS NOT NULL "
+        + "UNION ALL SELECT problem FROM operations WHERE problem IS NOT NULL "
+        + "UNION ALL SELECT outcome FROM attempts WHERE outcome IS NOT NULL "
+        + "UNION ALL SELECT model_request FROM attempts WHERE model_request IS NOT NULL "
+        + "UNION ALL SELECT decision FROM attempts WHERE decision IS NOT NULL "
+        + "UNION ALL SELECT decision_outcome FROM attempts WHERE decision_outcome IS NOT NULL"
         + ")"
 
     let private scanRetainedDigests maximum (connection: SqliteConnection) (transaction: SqliteTransaction) =
@@ -280,7 +316,7 @@ module AgentRetention =
         else
             use command = connection.CreateCommand()
             command.Transaction <- transaction
-            command.CommandText <- retainedPayloads + " ORDER BY category, position;"
+            command.CommandText <- retainedPayloads + ";"
             use reader = command.ExecuteReader()
             let referenced = Collections.Generic.HashSet<string>(StringComparer.Ordinal)
 
@@ -296,29 +332,19 @@ module AgentRetention =
             use command = connection.CreateCommand()
             command.Transaction <- transaction
 
-            command.CommandText <- "SELECT digest FROM content_objects ORDER BY created_at, digest LIMIT @limit;"
-
+            command.CommandText <- "SELECT digest FROM content_objects ORDER BY position LIMIT @limit;"
             parameter command "@limit" (int64 limits.maximumScannedRows + 1L)
             use reader = command.ExecuteReader()
-            let mutable scanned = 0
-            let mutable catalogComplete = true
-            let candidates = ResizeArray<string>()
+            let scanned = ResizeArray<string>()
 
             while reader.Read() do
-                scanned <- scanned + 1
-
-                if scanned > limits.maximumScannedRows then
-                    catalogComplete <- false
-                elif candidates.Count <= limits.maximumContentObjectsPerPass then
-                    let digest = reader.GetString 0
-
-                    if not (referenced.Contains digest) then
-                        candidates.Add digest
+                scanned.Add(reader.GetString 0)
 
             reader.Close()
 
-            let selected =
-                candidates |> Seq.truncate limits.maximumContentObjectsPerPass |> List.ofSeq
+            let candidates = scanned |> Seq.filter (referenced.Contains >> not) |> List.ofSeq
+
+            let selected = candidates |> List.truncate limits.maximumContentObjectsPerPass
 
             for digest in selected do
                 let changed =
@@ -331,9 +357,11 @@ module AgentRetention =
                 if changed <> 1 then
                     invalidOp "selected content object changed before collection"
 
-            selected, catalogComplete && candidates.Count <= limits.maximumContentObjectsPerPass
+            selected,
+            scanned.Count <= limits.maximumScannedRows
+            && candidates.Length <= limits.maximumContentObjectsPerPass
 
-    let private databasePass limits protectedOperations store =
+    let private databasePass limits explicitOperations store =
         AgentStore.writeTransaction store (fun connection transaction ->
             let stateRow = readState connection transaction
 
@@ -341,20 +369,18 @@ module AgentRetention =
                 Codec.decode<AgentState> stateRow.payload
                 |> Result.defaultWith (fun failure -> invalidOp ("invalid current state: " + failure))
 
-            let eventsWithEvidence, historyWithEvidence = evidenceDependencies state
+            let evidenceEvents, evidenceHistory = evidenceDependencies state
 
-            let protectedOperations =
-                expandProtectedOperations limits.maximumScannedRows connection transaction protectedOperations
+            let protectedOperations, protectedEvents =
+                expandProtection limits.maximumScannedRows explicitOperations connection transaction
 
-            let cutoff = max 1L (stateRow.nextPosition - limits.retainedPositions)
-
-            let events, operations, observations, detailComplete =
+            let events, operations, historyComplete =
                 retireDetails
                     limits
                     protectedOperations
-                    eventsWithEvidence
-                    historyWithEvidence
-                    cutoff
+                    protectedEvents
+                    evidenceEvents
+                    evidenceHistory
                     connection
                     transaction
 
@@ -363,9 +389,8 @@ module AgentRetention =
             Ok
                 { eventsRetired = events
                   operationsRetired = operations
-                  observationsRetired = observations
                   collectedDigests = collected
-                  detailScanComplete = detailComplete
+                  historyBudgetSatisfied = historyComplete
                   contentScanComplete = contentComplete })
 
     let private tryDelete path =
@@ -386,7 +411,7 @@ module AgentRetention =
             let nonce = name.Substring(66, 32)
 
             ContentDigest.tryParse digest |> Result.isOk
-            && (nonce |> Seq.forall (fun value -> Char.IsAsciiHexDigit value))
+            && (nonce |> Seq.forall Char.IsAsciiHexDigit)
 
     let private collectFiles limits collectedDigests store =
         let directory = AgentContentStore.contentDirectory store
@@ -450,16 +475,15 @@ module AgentRetention =
                 Error AgentRetentionFailure.InvalidLimits
             else
                 AgentStore.withContentLock store (fun () ->
-                    databasePass limits protectedOperations store
+                    databasePass limits (Set.toList protectedOperations) store
                     |> Result.mapError AgentRetentionFailure.Store
                     |> Result.map (fun database ->
                         let orphans, filesComplete = collectFiles limits database.collectedDigests store
 
                         { eventsRetired = database.eventsRetired
                           operationsRetired = database.operationsRetired
-                          observationsRetired = database.observationsRetired
                           contentObjectsCollected = database.collectedDigests.Length
                           orphanFilesCollected = orphans
-                          detailScanComplete = database.detailScanComplete
+                          historyBudgetSatisfied = database.historyBudgetSatisfied
                           contentScanComplete = database.contentScanComplete
                           fileCleanupComplete = filesComplete }))
