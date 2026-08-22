@@ -29,23 +29,23 @@ module AgentViews =
 
     let private appendContent (builder: StringBuilder) content =
         content
-        |> StateContent.content
+        |> AgentContent.content
         |> List.iteri (fun index part ->
             match part with
-            | AgentContent.Text text ->
+            | ContentPart.Text text ->
                 builder
                     .Append("- part ")
                     .Append(index.ToString(CultureInfo.InvariantCulture))
                     .Append(" text: ")
                     .AppendLine(json (ExactText.value text))
                 |> ignore
-            | AgentContent.Reference reference
-            | AgentContent.Media reference ->
+            | ContentPart.Reference reference
+            | ContentPart.Media reference ->
                 let kind =
                     match part with
-                    | AgentContent.Reference _ -> "reference"
-                    | AgentContent.Media _ -> "media"
-                    | AgentContent.Text _ -> invalidOp "content kind changed"
+                    | ContentPart.Reference _ -> "reference"
+                    | ContentPart.Media _ -> "media"
+                    | ContentPart.Text _ -> invalidOp "content kind changed"
 
                 builder
                     .Append("- part ")

@@ -213,7 +213,7 @@ let private runClaude
                 | Some cleanup ->
                     return
                         raise (
-                            Server.UncertainExecution(
+                            Server.IndeterminateExecution(
                                 "claude subprocess stop could not be proven",
                                 AggregateException(error, cleanup)
                             )

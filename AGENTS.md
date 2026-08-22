@@ -42,6 +42,7 @@ dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-lis
 dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
 dotnet run --project src/Galatea.App -- create --agent <agent-directory>
 dotnet run --project src/Galatea.App -- open --agent <agent-directory>
+dotnet run --project src/Galatea.App -- serve --agent <agent-directory>
 dotnet run --project src/Galatea.App -- open --agent <agent-directory> --new-thread
 ```
 

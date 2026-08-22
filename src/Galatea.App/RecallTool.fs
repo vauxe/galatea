@@ -13,7 +13,7 @@ module RecallTool =
         ExactText.tryCreate limits.maxInlineUtf8Bytes value
         |> Result.mapError (sprintf "%A")
         |> Result.bind (fun text ->
-            StateContent.tryCreate limits [ AgentContent.Text text ]
+            AgentContent.tryCreate limits [ ContentPart.Text text ]
             |> Result.mapError (sprintf "%A"))
 
     let private diagnostic limits reason =
@@ -139,19 +139,19 @@ module RecallTool =
     let private contentNode content =
         let values = JsonArray()
 
-        for part in StateContent.content content do
+        for part in AgentContent.content content do
             let item = JsonObject()
 
             match part with
-            | AgentContent.Text text ->
+            | ContentPart.Text text ->
                 item["type"] <- JsonValue.Create "text"
                 item["text"] <- JsonValue.Create(ExactText.value text)
-            | AgentContent.Media reference
-            | AgentContent.Reference reference ->
+            | ContentPart.Media reference
+            | ContentPart.Reference reference ->
                 item["type"] <-
                     JsonValue.Create(
                         match part with
-                        | AgentContent.Media _ -> "media"
+                        | ContentPart.Media _ -> "media"
                         | _ -> "reference"
                     )
 
@@ -266,7 +266,7 @@ module RecallTool =
                 |> Result.mapError (fun _ -> "one recall item's metadata exceeds the retained-result limit")
             | Error _ -> Error "one recall item's metadata exceeds the retained-result limit")
 
-    let create contentLimits maximumThreads viewLimits (limits: AgentRecallLimits) store =
+    let create contentLimits viewLimits (limits: AgentRecallLimits) store =
         if
             limits.maximumPageSize < 1
             || limits.maximumScannedItems < limits.maximumPageSize
@@ -275,23 +275,26 @@ module RecallTool =
         else
             let handler =
                 { adapter = "state:recall"
-                  policy = AttemptPolicy.Repeatable
-                  recover = None
+                  fingerprint = CapabilityFingerprint.derive [ "state:recall" ]
+                  replayPolicy = ReplayPolicy.Repeatable
+                  createsResultEvent = true
+                  exclusionKey = fun _ _ -> Ok None
+                  reconcile = None
                   execute =
-                    fun operationId effect (_: CancellationToken) ->
+                    fun context call (_: CancellationToken) ->
                         task {
-                            match effect with
-                            | Effect.CallTool request ->
+                            match call with
+                            | CapabilityCall.Tool request ->
                                 match
                                     parse limits.maximumPageSize (ToolRequest.input request),
-                                    AgentOperation.thread store operationId,
-                                    AgentSession.read maximumThreads viewLimits store
+                                    AgentOperation.thread store (OperationId.toText context.operationId),
+                                    AgentSession.read viewLimits store
                                 with
-                                | Error failure, _, _ -> return EffectResult.Refused(diagnostic contentLimits failure)
+                                | Error failure, _, _ -> return CallOutcome.Refused(diagnostic contentLimits failure)
                                 | _, Error failure, _ ->
-                                    return EffectResult.Refused(diagnostic contentLimits (sprintf "%A" failure))
+                                    return CallOutcome.Refused(diagnostic contentLimits (sprintf "%A" failure))
                                 | _, _, Error failure ->
-                                    return EffectResult.Refused(diagnostic contentLimits (sprintf "%A" failure))
+                                    return CallOutcome.Refused(diagnostic contentLimits (sprintf "%A" failure))
                                 | Ok recall, Ok caller, Ok state ->
                                     match
                                         read
@@ -304,10 +307,9 @@ module RecallTool =
                                             recall
                                             true
                                     with
-                                    | Ok content -> return EffectResult.Returned(Some content)
-                                    | Error failure -> return EffectResult.Refused(diagnostic contentLimits failure)
-                            | _ ->
-                                return EffectResult.Refused(diagnostic contentLimits "recall handles only tool calls")
+                                    | Ok content -> return CallOutcome.Returned(Some content)
+                                    | Error failure -> return CallOutcome.Refused(diagnostic contentLimits failure)
+                            | _ -> return CallOutcome.Refused(diagnostic contentLimits "recall handles only tool calls")
                         } }
 
             Ok

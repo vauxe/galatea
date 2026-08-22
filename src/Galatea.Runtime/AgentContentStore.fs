@@ -135,6 +135,34 @@ module AgentContentStore =
                         | :? UnauthorizedAccessException as failure ->
                             Error(AgentContentStoreFailure.Storage failure.Message))
 
+    let private outputProblem (limits: ContentLimits) message =
+        ExactText.tryCreate limits.maxInlineUtf8Bytes message
+        |> Result.mapError (sprintf "%A")
+        |> Result.bind (fun text ->
+            AgentContent.tryCreate limits [ ContentPart.Text text ]
+            |> Result.mapError (sprintf "%A"))
+        |> Result.map Problem.create
+        |> Result.defaultWith (fun error -> invalidOp ("invalid output diagnostic: " + error))
+
+    let private maximumObjectBytes (limits: ContentLimits) =
+        let inlineBytes = int64 limits.maxParts * limits.maxInlineUtf8Bytes
+        min (int64 Array.MaxLength) (max limits.maxReferencedBytes (inlineBytes + 1_048_576L))
+
+    let internal record limits now store =
+        function
+        | None -> RecordedOutput.NoContent
+        | Some content ->
+            let bytes = Codec.encode content
+
+            let digest =
+                ContentDigest.compute bytes.LongLength bytes
+                |> Result.defaultWith (fun error -> invalidOp (sprintf "bounded output digest failed: %A" error))
+
+            match publish (maximumObjectBytes limits) now store "application/vnd.galatea.agent-content+json" bytes with
+            | Ok reference -> RecordedOutput.Content(ExactContentRef.digest reference)
+            | Error failure ->
+                RecordedOutput.NotStored(digest, outputProblem limits (sprintf "output storage failed: %A" failure))
+
     let read maximumBytes store reference =
         AgentStore.withContentLock store (fun () ->
             let digest = ExactContentRef.digest reference

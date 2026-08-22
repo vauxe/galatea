@@ -9,7 +9,7 @@ type ToolRegistration =
     { name: string
       description: string
       inputSchema: string
-      handler: EffectHandler }
+      handler: CapabilityAdapter }
 
 [<RequireQualifiedAccess>]
 type ToolRegistryFailure =
@@ -24,9 +24,30 @@ type ToolRegistryFailure =
 type ToolRegistry =
     private
         { publicationsValue: ToolPublication list
-          handlersValue: Map<ToolContractKey, EffectHandler> }
+          handlersValue: Map<ToolContractKey, CapabilityAdapter> }
 
 module ToolRegistry =
+
+    let private bindContract publication (handler: CapabilityAdapter) =
+        let contract = ToolPublication.contract publication
+
+        let replayPolicy =
+            match handler.replayPolicy with
+            | ReplayPolicy.Repeatable -> "repeatable"
+            | ReplayPolicy.AtMostOnce -> "at-most-once"
+
+        let fingerprint =
+            CapabilityFingerprint.derive
+                [ contract |> ToolContractKey.digest |> ContentDigest.toText
+                  handler.fingerprint |> CapabilityFingerprint.digest |> ContentDigest.toText
+                  replayPolicy
+                  if handler.createsResultEvent then
+                      "result-event"
+                  else
+                      "no-result-event" ]
+
+        { handler with
+            fingerprint = fingerprint }
 
     let private name publication =
         publication
@@ -90,7 +111,7 @@ module ToolRegistry =
                                 (Set.add publicationName names)
                                 (Set.add contract contracts)
                                 (publication :: publications)
-                                (Map.add contract registration.handler handlers)
+                                (Map.add contract (bindContract publication registration.handler) handlers)
                                 tail
 
             collect Set.empty Set.empty [] Map.empty registrations
@@ -100,8 +121,14 @@ module ToolRegistry =
     let resolve contract registry =
         Map.tryFind contract registry.handlersValue
 
-    let capabilities registry =
+    let permissions registry =
         registry.publicationsValue
-        |> List.map (ToolPublication.contract >> EffectCapability.Tool)
-        |> fun capabilities -> EffectCapabilities.tryCreate capabilities.Length capabilities
+        |> List.map (ToolPublication.contract >> Capability.Tool >> DecisionPermission.Call)
+        |> fun permissions -> DecisionPermissions.tryCreate permissions.Length permissions
         |> Result.defaultWith (fun error -> invalidOp (sprintf "validated tool registry became invalid: %A" error))
+
+    let capabilityFingerprints registry =
+        registry.handlersValue
+        |> Map.toList
+        |> List.map (fun (contract, handler) -> Capability.Tool contract, handler.fingerprint)
+        |> Map.ofList

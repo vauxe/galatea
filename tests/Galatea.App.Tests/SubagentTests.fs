@@ -16,9 +16,9 @@ let private requireOk label =
     | Ok value -> value
     | Error error -> failtestf "%s failed: %A" label error
 
-let private oneText (content: StateContent) =
-    match StateContent.content content with
-    | [ AgentContent.Text text ] -> ExactText.value text
+let private oneText (content: AgentContent) =
+    match AgentContent.content content with
+    | [ ContentPart.Text text ] -> ExactText.value text
     | parts -> failtestf "expected one text part, got %A" parts
 
 let ``scratch context is isolated and reports through its stable start operation`` () =
@@ -34,7 +34,7 @@ let ``scratch context is isolated and reports through its stable start operation
         ExactText.tryCreate maximum value |> requireOk "exact text"
 
     let content value =
-        StateContent.tryCreate resolved.content [ AgentContent.Text(exact resolved.content.maxInlineUtf8Bytes value) ]
+        AgentContent.tryCreate resolved.content [ ContentPart.Text(exact resolved.content.maxInlineUtf8Bytes value) ]
         |> requireOk "content"
 
     let working directory =
@@ -52,7 +52,6 @@ let ``scratch context is isolated and reports through its stable start operation
     try
         use store =
             AgentSession.create
-                HostConfig.defaults.maximumThreads
                 storeDirectory
                 (exact resolved.content.maxInlineUtf8Bytes "PARENT PROFILE")
                 (working root)
@@ -69,11 +68,12 @@ let ``scratch context is isolated and reports through its stable start operation
                 resolved.content
                 resolved.currentViews
                 resolved.work
-                HostConfig.defaults.maximumThreads
+                resolved.decision
                 resolved.maximumContextUtf8Bytes
                 resolved.maximumHistoryFacts
                 HostConfig.defaults.maximumSubagents
-                (int64 resolved.modelAttemptMilliseconds)
+                resolved.modelAttemptMilliseconds
+                resolved.operationAttemptMilliseconds
                 "ISOLATED ENVIRONMENT"
                 childDirectory
                 []
@@ -94,62 +94,73 @@ let ``scratch context is isolated and reports through its stable start operation
             |> List.exactlyOne
             |> ToolPublication.contract
 
-        let state =
-            AgentSession.read HostConfig.defaults.maximumThreads resolved.currentViews store
-            |> requireOk "state"
+        let state = AgentSession.read resolved.currentViews store |> requireOk "state"
 
         let parent = AgentState.defaultThread state
         let mutable childContext: ModelContext option = None
         let mutable terminalContext: ModelContext option = None
+        let mutable childModelCalls = 0
 
-        let model: AgentModel =
+        let model: ModelAdapter =
             { adapter = "test-model"
               decide =
                 fun _ context _ ->
                     let event = ModelContext.event context
 
-                    let effects =
+                    let calls, continuation =
                         if AgentEvent.thread event = parent && AgentEvent.kind event = EventKind.Input then
-                            [ Effect.CallTool(
+                            [ CapabilityCall.Tool(
                                   ToolRequest.create
                                       contract
                                       (content
-                                          "{\"operation\":\"start\",\"prompt\":\"review this boundary\",\"material\":[\"explicit evidence\"],\"tools\":[],\"maximum_turns\":2,\"maximum_actions_per_turn\":1,\"maximum_duration_ms\":30000}")
-                              ) ]
+                                          "{\"operation\":\"start\",\"prompt\":\"review this boundary\",\"material\":[\"explicit evidence\"],\"tools\":[]}")
+                              ) ],
+                            None
                         elif
                             AgentEvent.thread event = parent
                             && (event |> AgentEvent.source |> EventSource.channel) = "terminal"
                         then
                             terminalContext <- Some context
-                            []
+                            [], None
                         elif AgentEvent.thread event = parent then
-                            []
+                            [], None
                         else
-                            childContext <- Some context
-                            [ Effect.Reply(content "isolated report") ]
+                            if childContext.IsNone then
+                                childContext <- Some context
 
-                    Decision.tryCreate resolved.decision effects
+                            let childCall = Interlocked.Increment(&childModelCalls)
+
+                            if childCall = 1 then
+                                now <- now + int64 resolved.modelAttemptMilliseconds + 1L
+
+                            if childCall <= 16 then
+                                [], Some(content "continue the review")
+                            else
+                                [ CapabilityCall.Reply(content "isolated report") ], None
+
+                    Decision.tryCreate resolved.decision [] calls continuation
                     |> requireOk "decision"
-                    |> fun decision -> AgentModelResult.Decided(decision, [||])
+                    |> fun decision ->
+                        CallOutcome.Returned
+                            { decision = decision
+                              evidence = content "test evidence" }
                     |> System.Threading.Tasks.Task.FromResult }
 
         Subagents.activate childHost model |> requireOk "activation"
 
         let capabilities =
-            EffectCapabilities.tryCreate
-                3
-                [ EffectCapability.Reply
-                  EffectCapability.Continue
-                  EffectCapability.Tool contract ]
+            DecisionPermissions.tryCreate 1 [ DecisionPermission.Call(Capability.Tool contract) ]
             |> requireOk "capabilities"
 
         let contextSettings: AgentContextSettings =
             { contentLimits = resolved.content
               maximumUtf8Bytes = resolved.maximumContextUtf8Bytes
               maximumHistoryFacts = resolved.maximumHistoryFacts
+              decisionLimits = resolved.decision
               instruction = content "parent instruction"
               decisionFormat = content "parent format"
-              capabilities = capabilities }
+              permissions = capabilities
+              capabilityFingerprints = Map.ofList [ Capability.Tool contract, registration.handler.fingerprint ] }
 
         let settings: AgentLoopSettings =
             { contentLimits = resolved.content
@@ -164,9 +175,9 @@ let ``scratch context is isolated and reports through its stable start operation
                     AgentContext.build contextSettings store current event
                     |> Result.mapError (sprintf "%A")
               model = model
-              resolveEffect =
+              resolveCapability =
                 function
-                | Effect.CallTool request when ToolRequest.contract request = contract -> Some registration.handler
+                | CapabilityCall.Tool request when ToolRequest.contract request = contract -> Some registration.handler
                 | _ -> None }
 
         let advance label =
@@ -185,12 +196,12 @@ let ``scratch context is isolated and reports through its stable start operation
             parent
             source
             EventKind.Input
-            (content "delegate the review" |> StateContent.content)
+            (content "delegate the review" |> AgentContent.content)
             (clock ())
         |> requireOk "admission"
         |> ignore
 
-        Expect.equal (advance "parent model") AgentLoopStep.EventProcessed "the start is committed"
+        Expect.equal (advance "parent model") AgentLoopStep.OperationProcessed "the start is committed"
         Expect.equal (advance "subagent start") AgentLoopStep.OperationProcessed "the start is observed"
 
         let handle =
@@ -238,7 +249,7 @@ let ``scratch context is isolated and reports through its stable start operation
             |> Option.defaultWith (fun () -> failtest "the parent did not receive the terminal context")
             |> ModelContext.event
             |> AgentEvent.content
-            |> StateContent.tryCreate resolved.content
+            |> AgentContent.tryCreate resolved.content
             |> requireOk "terminal content"
 
         use terminalJson = JsonDocument.Parse(oneText terminalContent)
@@ -276,17 +287,17 @@ let ``scratch context is isolated and reports through its stable start operation
              |> ModelContext.event
              |> AgentEvent.content
              |> List.map (function
-                 | AgentContent.Text text -> ExactText.value text
+                 | ContentPart.Text text -> ExactText.value text
                  | part -> failtestf "unexpected child material: %A" part))
             [ "review this boundary"; "explicit evidence" ]
             "only explicit start material enters the child event"
 
         Expect.equal
-            (AgentSession.threads HostConfig.defaults.maximumThreads store
-             |> requireOk "final threads"
-             |> List.length)
+            (AgentSession.threads 8 store |> requireOk "final threads" |> snd |> List.length)
             2
             "the scratch context reuses the ordinary thread representation"
+
+        Expect.equal childModelCalls 17 "the scratch context continues until its terminal decision"
     finally
         host |> Option.iter Subagents.close
 
@@ -306,7 +317,7 @@ let ``cancellation closes model work and drains previously committed tools`` () 
         ExactText.tryCreate maximum value |> requireOk "exact text"
 
     let content value =
-        StateContent.tryCreate resolved.content [ AgentContent.Text(exact resolved.content.maxInlineUtf8Bytes value) ]
+        AgentContent.tryCreate resolved.content [ ContentPart.Text(exact resolved.content.maxInlineUtf8Bytes value) ]
         |> requireOk "content"
 
     let working directory =
@@ -323,7 +334,7 @@ let ``cancellation closes model work and drains previously committed tools`` () 
         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
     let unfinished =
-        TaskCompletionSource<EffectResult>(TaskCreationOptions.RunContinuationsAsynchronously)
+        TaskCompletionSource<CallOutcome<AgentContent option>>(TaskCreationOptions.RunContinuationsAsynchronously)
 
     let clock () =
         now <- now + 1L
@@ -340,7 +351,6 @@ let ``cancellation closes model work and drains previously committed tools`` () 
     try
         use store =
             AgentSession.create
-                HostConfig.defaults.maximumThreads
                 storeDirectory
                 (exact resolved.content.maxInlineUtf8Bytes "PARENT PROFILE")
                 (working root)
@@ -348,17 +358,20 @@ let ``cancellation closes model work and drains previously committed tools`` () 
                 resolved.content
             |> requireOk "store"
 
-        let probeHandler: EffectHandler =
+        let probeHandler: CapabilityAdapter =
             { adapter = "probe"
-              policy = AttemptPolicy.AtMostOnce
-              recover = None
+              fingerprint = CapabilityFingerprint.derive [ "probe" ]
+              replayPolicy = ReplayPolicy.AtMostOnce
+              createsResultEvent = true
+              exclusionKey = fun _ _ -> Ok None
+              reconcile = None
               execute =
                 fun _ _ _ ->
                     if Interlocked.Increment(&toolCalls) = 1 then
                         firstToolEntered.TrySetResult() |> ignore
                         unfinished.Task
                     else
-                        Task.FromResult(EffectResult.Returned(Some(content "second tool completed"))) }
+                        Task.FromResult(CallOutcome.Returned(Some(content "second tool completed"))) }
 
         let probeRegistration: ToolRegistration =
             { name = "probe"
@@ -381,11 +394,12 @@ let ``cancellation closes model work and drains previously committed tools`` () 
                 resolved.content
                 resolved.currentViews
                 resolved.work
-                HostConfig.defaults.maximumThreads
+                resolved.decision
                 resolved.maximumContextUtf8Bytes
                 resolved.maximumHistoryFacts
                 HostConfig.defaults.maximumSubagents
-                (int64 resolved.modelAttemptMilliseconds)
+                resolved.modelAttemptMilliseconds
+                resolved.operationAttemptMilliseconds
                 "ISOLATED ENVIRONMENT"
                 childDirectory
                 [ "probe" ]
@@ -403,31 +417,28 @@ let ``cancellation closes model work and drains previously committed tools`` () 
             |> List.exactlyOne
             |> ToolPublication.contract
 
-        let state =
-            AgentSession.read HostConfig.defaults.maximumThreads resolved.currentViews store
-            |> requireOk "state"
+        let state = AgentSession.read resolved.currentViews store |> requireOk "state"
 
         let parent = AgentState.defaultThread state
 
-        let startEffect =
-            Effect.CallTool(
+        let startCall =
+            CapabilityCall.Tool(
                 ToolRequest.create
                     subagentContract
-                    (content
-                        "{\"operation\":\"start\",\"prompt\":\"run both probes\",\"tools\":[\"probe\"],\"maximum_turns\":4,\"maximum_actions_per_turn\":2,\"maximum_duration_ms\":30000}")
+                    (content "{\"operation\":\"start\",\"prompt\":\"run probes\",\"tools\":[\"probe\"]}")
             )
 
         let mutable terminalContext: ModelContext option = None
 
-        let model: AgentModel =
+        let model: ModelAdapter =
             { adapter = "test-model"
               decide =
                 fun _ context _ ->
                     let event = ModelContext.event context
 
-                    let effects =
+                    let calls =
                         if AgentEvent.thread event = parent && AgentEvent.kind event = EventKind.Input then
-                            [ startEffect ]
+                            [ startCall ]
                         elif
                             AgentEvent.thread event = parent
                             && (event |> AgentEvent.source |> EventSource.channel) = "terminal"
@@ -439,27 +450,33 @@ let ``cancellation closes model work and drains previously committed tools`` () 
                         else
                             Interlocked.Increment(&modelCalls) |> ignore
 
-                            [ Effect.CallTool(ToolRequest.create probeContract (content "first"))
-                              Effect.CallTool(ToolRequest.create probeContract (content "second")) ]
+                            [ 1..5 ]
+                            |> List.map (fun number ->
+                                CapabilityCall.Tool(ToolRequest.create probeContract (content (string number))))
 
-                    Decision.tryCreate resolved.decision effects
+                    Decision.tryCreate resolved.decision [] calls None
                     |> requireOk "child decision"
-                    |> fun decision -> AgentModelResult.Decided(decision, [||])
+                    |> fun decision ->
+                        CallOutcome.Returned
+                            { decision = decision
+                              evidence = content "test evidence" }
                     |> Task.FromResult }
 
         Subagents.activate childHost model |> requireOk "activation"
 
         let capabilities =
-            EffectCapabilities.tryCreate 1 [ EffectCapability.Tool subagentContract ]
+            DecisionPermissions.tryCreate 1 [ DecisionPermission.Call(Capability.Tool subagentContract) ]
             |> requireOk "capabilities"
 
         let contextSettings: AgentContextSettings =
             { contentLimits = resolved.content
               maximumUtf8Bytes = resolved.maximumContextUtf8Bytes
               maximumHistoryFacts = resolved.maximumHistoryFacts
+              decisionLimits = resolved.decision
               instruction = content "parent instruction"
               decisionFormat = content "parent format"
-              capabilities = capabilities }
+              permissions = capabilities
+              capabilityFingerprints = Map.ofList [ Capability.Tool subagentContract, registration.handler.fingerprint ] }
 
         let settings: AgentLoopSettings =
             { contentLimits = resolved.content
@@ -474,9 +491,9 @@ let ``cancellation closes model work and drains previously committed tools`` () 
                     AgentContext.build contextSettings store current event
                     |> Result.mapError (sprintf "%A")
               model = model
-              resolveEffect =
+              resolveCapability =
                 function
-                | Effect.CallTool request when ToolRequest.contract request = subagentContract ->
+                | CapabilityCall.Tool request when ToolRequest.contract request = subagentContract ->
                     Some registration.handler
                 | _ -> None }
 
@@ -499,12 +516,12 @@ let ``cancellation closes model work and drains previously committed tools`` () 
             parent
             parentSource
             EventKind.Input
-            (content "start scratch" |> StateContent.content)
+            (content "start scratch" |> AgentContent.content)
             (clock ())
         |> requireOk "parent admission"
         |> ignore
 
-        Expect.equal (advance "parent model") AgentLoopStep.EventProcessed "the start is committed"
+        Expect.equal (advance "parent model") AgentLoopStep.OperationProcessed "the start is committed"
         Expect.equal (advance "subagent start") AgentLoopStep.OperationProcessed "the child starts"
 
         let handle =
@@ -514,8 +531,8 @@ let ``cancellation closes model work and drains previously committed tools`` () 
 
         firstToolEntered.Task.WaitAsync(TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
 
-        let cancelEffect =
-            Effect.CallTool(
+        let cancelCall =
+            CapabilityCall.Tool(
                 ToolRequest.create
                     subagentContract
                     (content (sprintf "{\"operation\":\"cancel\",\"handle\":\"%s\"}" handle))
@@ -526,7 +543,10 @@ let ``cancellation closes model work and drains previously committed tools`` () 
             |> requireOk "cancel operation"
             |> OperationId.toText
 
-        registration.handler.execute cancelOperation cancelEffect CancellationToken.None
+        registration.handler.execute
+            (Galatea.TestSupport.attemptContext cancelOperation)
+            cancelCall
+            CancellationToken.None
         |> _.GetAwaiter().GetResult()
         |> ignore
 
@@ -535,14 +555,17 @@ let ``cancellation closes model work and drains previously committed tools`` () 
             |> requireOk "child thread"
             |> ThreadId.toText
 
-        waitUntil "terminal cleanup executes the sibling tool" (fun () -> Volatile.Read(&toolCalls) = 2)
+        waitUntil "terminal cleanup executes the sibling tools" (fun () -> Volatile.Read(&toolCalls) = 5)
 
         waitUntil "terminal cleanup settles every child event" (fun () ->
             AgentInspection.read 128 store
             |> requireOk "inspection"
             |> _.pendingEvents
-            |> List.exists (fun event -> event.threadId = child)
+            |> List.exists (fun status -> status.event.threadId = child)
             |> not)
+
+        waitUntil "terminal cleanup releases scheduler ownership" (fun () ->
+            Subagents.childThreadIds childHost |> List.contains child |> not)
 
         let openChildOperations =
             AgentInspection.read 128 store
@@ -552,8 +575,8 @@ let ``cancellation closes model work and drains previously committed tools`` () 
 
         Expect.equal
             (openChildOperations |> List.map _.state)
-            [ OperationState.Uncertain ]
-            "the interrupted at-most-once call remains uncertain instead of being replayed"
+            [ OperationState.Blocked ]
+            "the interrupted at-most-once call is blocked instead of being replayed"
 
         Expect.equal modelCalls 1 "cancellation prevents another child model turn"
 
@@ -568,7 +591,7 @@ let ``cancellation closes model work and drains previously committed tools`` () 
             |> Option.defaultWith (fun () -> failtest "the parent did not receive the terminal context")
             |> ModelContext.event
             |> AgentEvent.content
-            |> StateContent.tryCreate resolved.content
+            |> AgentContent.tryCreate resolved.content
             |> requireOk "terminal content"
 
         use terminalJson = JsonDocument.Parse(oneText terminalContent)

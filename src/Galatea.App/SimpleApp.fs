@@ -48,34 +48,38 @@ module SimpleApp =
     let private stateContent (limits: ContentLimits) value =
         ExactText.tryCreate limits.maxInlineUtf8Bytes value
         |> require "text content"
-        |> AgentContent.Text
+        |> ContentPart.Text
         |> List.singleton
-        |> StateContent.tryCreate limits
+        |> AgentContent.tryCreate limits
         |> require "state content"
 
     let private renderReply content =
         content
-        |> StateContent.content
+        |> AgentContent.content
         |> List.map (function
-            | AgentContent.Text text -> ExactText.value text
-            | AgentContent.Media _
-            | AgentContent.Reference _ -> abort "console replies must contain text")
+            | ContentPart.Text text -> ExactText.value text
+            | ContentPart.Media _
+            | ContentPart.Reference _ -> abort "console replies must contain text")
         |> String.concat "\n"
 
     let private diagnostic limits message = stateContent limits message
 
-    let private outputHandler (limits: ContentLimits) (store: AgentStore) (writer: TextWriter) : EffectHandler =
+    let private outputHandler (limits: ContentLimits) (store: AgentStore) (writer: TextWriter) : CapabilityAdapter =
         { adapter = "console"
-          policy = AttemptPolicy.AtMostOnce
-          recover = None
+          fingerprint = CapabilityFingerprint.derive [ "console"; "reply" ]
+          replayPolicy = ReplayPolicy.AtMostOnce
+          createsResultEvent = false
+          exclusionKey = fun _ _ -> Ok None
+          reconcile = None
           execute =
-            fun operationId effect cancellation ->
+            fun context call cancellation ->
                 task {
-                    match effect with
-                    | Effect.Reply content ->
+                    match call with
+                    | CapabilityCall.Reply content ->
                         try
                             let operation =
-                                AgentStore.readOperation store operationId |> require "reply operation"
+                                AgentStore.readOperation store (OperationId.toText context.operationId)
+                                |> require "reply operation"
 
                             let text = renderReply content
 
@@ -86,32 +90,72 @@ module SimpleApp =
 
                             do! writer.WriteLineAsync(line.AsMemory(), cancellation)
                             do! writer.FlushAsync cancellation
-                            return EffectResult.Returned None
+                            return CallOutcome.Returned None
                         with Abort message ->
-                            return EffectResult.Refused(diagnostic limits message)
-                    | _ -> return EffectResult.Refused(diagnostic limits "console handles only replies")
+                            return CallOutcome.Refused(diagnostic limits message)
+                    | _ -> return CallOutcome.Refused(diagnostic limits "console handles only replies")
                 } }
 
-    let private contextSettings (limits: ResolvedLimits) registry =
-        let toolCapabilities =
-            registry |> ToolRegistry.capabilities |> EffectCapabilities.values
+    let private reminderAdapters limits =
+        let fingerprint =
+            CapabilityFingerprint.derive [ "reminder"; "thread-scoped-key"; "one-shot-due" ]
 
-        let capabilities =
-            EffectCapabilities.tryCreate
-                (4 + toolCapabilities.Length)
-                ([ EffectCapability.State
-                   EffectCapability.Reply
-                   EffectCapability.Reminder
-                   EffectCapability.Continue ]
-                 @ toolCapabilities)
-            |> require "capabilities"
+        let schedule: CapabilityAdapter =
+            { adapter = "reminder"
+              fingerprint = fingerprint
+              replayPolicy = ReplayPolicy.Repeatable
+              createsResultEvent = true
+              exclusionKey = fun _ _ -> Ok None
+              reconcile = None
+              execute =
+                fun _ call cancellation ->
+                    cancellation.ThrowIfCancellationRequested()
+
+                    match call with
+                    | CapabilityCall.ScheduleReminder(_, _, content) ->
+                        Task.FromResult(CallOutcome.Returned(Some content))
+                    | _ -> Task.FromResult(CallOutcome.Refused(diagnostic limits "invalid reminder call")) }
+
+        let cancel =
+            { schedule with
+                createsResultEvent = false
+                execute =
+                    fun _ call cancellation ->
+                        cancellation.ThrowIfCancellationRequested()
+
+                        match call with
+                        | CapabilityCall.CancelReminder _ -> Task.FromResult(CallOutcome.Returned None)
+                        | _ -> Task.FromResult(CallOutcome.Refused(diagnostic limits "invalid reminder call")) }
+
+        schedule, cancel
+
+    let private contextSettings (limits: ResolvedLimits) registry replyFingerprint reminderFingerprint =
+        let toolPermissions =
+            registry |> ToolRegistry.permissions |> DecisionPermissions.values
+
+        let permissions =
+            DecisionPermissions.tryCreate
+                (6 + toolPermissions.Length)
+                ([ DecisionPermission.Change StateChangeKind.Profile
+                   DecisionPermission.Change StateChangeKind.Goal
+                   DecisionPermission.Change StateChangeKind.Memory
+                   DecisionPermission.Call Capability.Reply
+                   DecisionPermission.Call Capability.Reminder
+                   DecisionPermission.Continue ]
+                 @ toolPermissions)
+            |> require "decision permissions"
 
         { contentLimits = limits.content
           maximumUtf8Bytes = limits.maximumContextUtf8Bytes
           maximumHistoryFacts = limits.maximumHistoryFacts
+          decisionLimits = limits.decision
           instruction = stateContent limits.content LimitWiring.instruction
           decisionFormat = stateContent limits.content DecisionProjection.format
-          capabilities = capabilities }
+          permissions = permissions
+          capabilityFingerprints =
+            ToolRegistry.capabilityFingerprints registry
+            |> Map.add Capability.Reply replyFingerprint
+            |> Map.add Capability.Reminder reminderFingerprint }
 
     let private mountOptions (configured: ConfiguredMcp) : McpMountOptions =
         { prefix = configured.prefix
@@ -144,8 +188,6 @@ module SimpleApp =
             (min (64L * 1024L * 1024L) content.maxReferencedBytes)
             (int (min 65_536L content.maxReferencedBytes))
             60_000
-            (24L * 60L * 60L * 1000L)
-            4096L
             64
         |> require "shell worker limits"
 
@@ -199,26 +241,19 @@ module SimpleApp =
         |> ignore
 
     let private drain
+        (maximumConcurrent: int)
         (maximumSteps: int)
         (settings: AgentLoopSettings)
         (store: AgentStore)
         excludedThreadIds
         cancellation
         =
-        let rec advance steps =
-            task {
-                if steps >= maximumSteps then
-                    return ()
-                else
-                    match! AgentLoop.advanceExcludingThreads settings store (excludedThreadIds ()) cancellation with
-                    | Error error -> return abort (sprintf "agent loop: %A" error)
-                    | Ok AgentLoopStep.Idle -> return ()
-                    | Ok AgentLoopStep.RetryLater -> return ()
-                    | Ok AgentLoopStep.EventProcessed
-                    | Ok AgentLoopStep.OperationProcessed -> return! advance (steps + 1)
-            }
+        task {
+            let! result =
+                AgentScheduler.drain maximumConcurrent maximumSteps settings store excludedThreadIds cancellation
 
-        advance 0
+            result |> require "agent loop" |> ignore
+        }
 
     let private compactRetention limits subagentHost store =
         let protectedOperations =
@@ -250,6 +285,7 @@ module SimpleApp =
 
             let wake = Task.Delay(delay, cancellation)
             let! completed = Task.WhenAny(read :> Task, wake)
+            cancellation.ThrowIfCancellationRequested()
 
             if Object.ReferenceEquals(completed, read :> Task) then
                 let! line = read
@@ -269,13 +305,15 @@ module SimpleApp =
         : Task<Result<AppResult, string>> =
         task {
             try
-                let directory =
-                    AgentDirectory.select options.agentDirectory |> require "agent directory"
+                let activation =
+                    AgentActivation.activate options.agentDirectory |> require "agent activation"
 
-                let config = AgentDirectory.loadConfig directory |> require "configuration"
-                let host = HostConfig.parse config |> require "configuration"
-                let limits = LimitWiring.resolveLimits host.limits |> require "limits"
-                let maximumThreads = host.limits.maximumThreads
+                let directory = AgentActivation.directory activation
+                let host = AgentActivation.configuration activation
+                let limits = AgentActivation.limits activation
+                let plugins = AgentActivation.plugins activation
+                let sandbox = AgentActivation.sandbox activation
+
                 let fallbackWorkingDirectory = normalizedDirectory hostWorkingDirectory
 
                 let requestedWorkingDirectory =
@@ -289,7 +327,6 @@ module SimpleApp =
                             |> require "seed"
 
                         AgentSession.create
-                            maximumThreads
                             (AgentDirectory.storeDirectory directory)
                             seed
                             (nonBlank
@@ -299,10 +336,10 @@ module SimpleApp =
                             limits.content
                         |> require "create agent"
                     | CliMode.Open ->
-                        AgentSession.openExisting
-                            maximumThreads
-                            limits.currentViews
-                            (AgentDirectory.storeDirectory directory)
+                        AgentSession.openExisting limits.currentViews (AgentDirectory.storeDirectory directory)
+                        |> require "open agent"
+                    | CliMode.Serve ->
+                        AgentSession.openExisting limits.currentViews (AgentDirectory.storeDirectory directory)
                         |> require "open agent"
 
                 use store = store
@@ -312,8 +349,7 @@ module SimpleApp =
                 recoveredModels |> require "model recovery" |> ignore
 
                 let mutable state =
-                    AgentSession.read maximumThreads limits.currentViews store
-                    |> require "agent state"
+                    AgentSession.read limits.currentViews store |> require "agent state"
 
                 let selectedThread =
                     match options.thread with
@@ -324,7 +360,6 @@ module SimpleApp =
                         | None -> abort "selected thread does not exist"
                     | ThreadSelection.New ->
                         AgentSession.createThread
-                            maximumThreads
                             (nonBlank
                                 16_384L
                                 (requestedWorkingDirectory |> Option.defaultValue fallbackWorkingDirectory))
@@ -340,11 +375,29 @@ module SimpleApp =
                     |> ignore
                 | None, _ -> ()
 
-                state <-
-                    AgentSession.read maximumThreads limits.currentViews store
-                    |> require "updated agent state"
+                state <- AgentSession.read limits.currentViews store |> require "updated agent state"
 
                 do! stderr.WriteLineAsync("galatea: thread " + ThreadId.toText selectedThread)
+
+                if not (List.isEmpty plugins.plugins) || not (List.isEmpty plugins.notices) then
+                    let report =
+                        JsonSerializer.Serialize
+                            {| event = "plugin_activation"
+                               plugins =
+                                plugins.plugins
+                                |> List.map (fun plugin ->
+                                    {| selection = plugin.selection
+                                       name = plugin.name
+                                       manifest_digest = ContentDigest.toText plugin.manifestDigest |})
+                               notices =
+                                plugins.notices
+                                |> List.map (fun notice ->
+                                    {| selection = notice.selection
+                                       subject = notice.subject
+                                       reason = notice.reason |}) |}
+
+                    do! stderr.WriteLineAsync report
+
                 do! stderr.FlushAsync cancellation
 
                 let mounts = ResizeArray<MountedTools>()
@@ -354,10 +407,33 @@ module SimpleApp =
                 let mutable subagentHostClosed = false
 
                 try
-                    if host.tools.skills then
-                        Skills.create (AgentDirectory.skillsDirectory directory) limits.content services.clock store
-                        |> require "skills"
-                        |> Option.iter registrations.Add
+                    let skillDirectories =
+                        (if host.tools.skills then
+                             [ AgentDirectory.skillsDirectory directory ]
+                         else
+                             [])
+                        @ plugins.skillDirectories
+
+                    if not (List.isEmpty skillDirectories) then
+                        let activation =
+                            Skills.activate skillDirectories limits.content services.clock store
+                            |> require "skills"
+
+                        activation.registration |> Option.iter registrations.Add
+
+                        if not (List.isEmpty activation.names) || not (List.isEmpty activation.notices) then
+                            let report =
+                                JsonSerializer.Serialize
+                                    {| event = "skill_activation"
+                                       skills = activation.names
+                                       notices =
+                                        activation.notices
+                                        |> List.map (fun notice ->
+                                            {| source = notice.source
+                                               reason = notice.reason |}) |}
+
+                            do! stderr.WriteLineAsync report
+                            do! stderr.FlushAsync cancellation
 
                     match host.tools.local with
                     | Some local ->
@@ -377,11 +453,13 @@ module SimpleApp =
                             |> require "local tools"
                             |> registrations.AddRange
 
-                        match local.shell with
-                        | Some configured ->
+                        if local.shell then
+                            let binding =
+                                sandbox
+                                |> Option.defaultWith (fun () -> abort "Docker Sandbox is not activated")
+
                             let shellAuthority =
-                                ShellAuthority.tryCreate configured.program configured.arguments authority
-                                |> require "shell authority"
+                                ShellAuthority.tryCreateDocker binding authority |> require "shell authority"
 
                             Shell.create
                                 (shellWorkerLimits limits.content)
@@ -392,7 +470,6 @@ module SimpleApp =
                                 store
                             |> require "shell"
                             |> registrations.Add
-                        | None -> ()
                     | _ -> ()
 
                     for configured in host.tools.mcp do
@@ -409,7 +486,6 @@ module SimpleApp =
 
                     RecallTool.create
                         limits.content
-                        maximumThreads
                         limits.currentViews
                         { maximumPageSize = 32
                           maximumScannedItems = 4096 }
@@ -424,14 +500,7 @@ module SimpleApp =
                         | Some _ -> "status" :: "subagent" :: names
                         | None -> "status" :: names
 
-                    StateTools.createStatus
-                        limits.content
-                        maximumThreads
-                        limits.currentViews
-                        limits.work
-                        32
-                        offeredTools
-                        store
+                    StateTools.createStatus limits.content limits.currentViews limits.work 32 offeredTools store
                     |> require "status tool"
                     |> registrations.Add
 
@@ -450,11 +519,12 @@ module SimpleApp =
                                 limits.content
                                 limits.currentViews
                                 limits.work
-                                maximumThreads
+                                limits.decision
                                 limits.maximumContextUtf8Bytes
                                 limits.maximumHistoryFacts
                                 host.limits.maximumSubagents
-                                (int64 limits.modelAttemptMilliseconds)
+                                limits.modelAttemptMilliseconds
+                                limits.operationAttemptMilliseconds
                                 configured.environment
                                 configured.workingDirectory
                                 configured.tools
@@ -488,8 +558,11 @@ module SimpleApp =
                     |> Option.iter (fun childHost ->
                         Subagents.activate childHost provider.model |> require "subagent activation")
 
-                    let context = contextSettings limits registry
                     let output = outputHandler limits.content store stdout
+                    let scheduleReminder, cancelReminder = reminderAdapters limits.content
+
+                    let context =
+                        contextSettings limits registry output.fingerprint scheduleReminder.fingerprint
 
                     let loopSettings: AgentLoopSettings =
                         { contentLimits = limits.content
@@ -503,18 +576,20 @@ module SimpleApp =
                             fun current event ->
                                 AgentContext.build context store current event |> Result.mapError (sprintf "%A")
                           model = provider.model
-                          resolveEffect =
+                          resolveCapability =
                             function
-                            | Effect.Reply _ -> Some output
-                            | Effect.CallTool request -> ToolRegistry.resolve (ToolRequest.contract request) registry
-                            | _ -> None }
+                            | CapabilityCall.Reply _ -> Some output
+                            | CapabilityCall.Tool request ->
+                                ToolRegistry.resolve (ToolRequest.contract request) registry
+                            | CapabilityCall.ScheduleReminder _ -> Some scheduleReminder
+                            | CapabilityCall.CancelReminder _ -> Some cancelReminder }
 
                     let! recovered =
                         AgentLoop.recover
                             limits.content
                             services.clock
                             loopSettings.operationAttemptTimeout
-                            loopSettings.resolveEffect
+                            loopSettings.resolveCapability
                             store
                             cancellation
 
@@ -540,7 +615,14 @@ module SimpleApp =
                     let excludedThreadIds () =
                         subagentHost |> Option.map Subagents.childThreadIds |> Option.defaultValue []
 
-                    do! drain host.limits.maximumCadenceSteps loopSettings store excludedThreadIds cancellation
+                    do!
+                        drain
+                            host.limits.maximumConcurrentCalls
+                            host.limits.maximumCadenceSteps
+                            loopSettings
+                            store
+                            excludedThreadIds
+                            cancellation
 
                     let inputSource =
                         EventSource.tryCreate "console" "stdin" None |> require "input source"
@@ -552,46 +634,69 @@ module SimpleApp =
                     let mutable sequence = 0L
                     let mutable pending = readLine ()
 
-                    while reading do
-                        match! waitForInputOrDue services store excludedThreadIds pending cancellation with
-                        | None ->
-                            do! drain host.limits.maximumCadenceSteps loopSettings store excludedThreadIds cancellation
-                        | Some None ->
-                            do! drain host.limits.maximumCadenceSteps loopSettings store excludedThreadIds cancellation
-                            reading <- false
-                        | Some(Some line) ->
-                            sequence <- sequence + 1L
+                    let disconnected =
+                        TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously).Task
 
-                            if not (String.IsNullOrWhiteSpace line) then
-                                let text =
-                                    ExactText.tryCreate (int64 host.limits.maximumInputUtf8Bytes) line
-                                    |> require "input"
-
-                                state <-
-                                    AgentSession.read maximumThreads limits.currentViews store
-                                    |> require "agent state"
-
-                                admit
-                                    services
-                                    limits
-                                    store
-                                    state
-                                    selectedThread
-                                    runIdentity
-                                    inputSource
-                                    EventKind.Input
-                                    sequence
-                                    [ AgentContent.Text text ]
-
+                    try
+                        while reading do
+                            match! waitForInputOrDue services store excludedThreadIds pending cancellation with
+                            | None ->
                                 do!
                                     drain
+                                        host.limits.maximumConcurrentCalls
+                                        host.limits.maximumCadenceSteps
+                                        loopSettings
+                                        store
+                                        excludedThreadIds
+                                        cancellation
+                            | Some None ->
+                                do!
+                                    drain
+                                        host.limits.maximumConcurrentCalls
                                         host.limits.maximumCadenceSteps
                                         loopSettings
                                         store
                                         excludedThreadIds
                                         cancellation
 
-                            pending <- readLine ()
+                                if options.mode = CliMode.Serve then
+                                    pending <- disconnected
+                                else
+                                    reading <- false
+                            | Some(Some line) ->
+                                sequence <- sequence + 1L
+
+                                if not (String.IsNullOrWhiteSpace line) then
+                                    let text =
+                                        ExactText.tryCreate (int64 host.limits.maximumInputUtf8Bytes) line
+                                        |> require "input"
+
+                                    state <- AgentSession.read limits.currentViews store |> require "agent state"
+
+                                    admit
+                                        services
+                                        limits
+                                        store
+                                        state
+                                        selectedThread
+                                        runIdentity
+                                        inputSource
+                                        EventKind.Input
+                                        sequence
+                                        [ ContentPart.Text text ]
+
+                                    do!
+                                        drain
+                                            host.limits.maximumConcurrentCalls
+                                            host.limits.maximumCadenceSteps
+                                            loopSettings
+                                            store
+                                            excludedThreadIds
+                                            cancellation
+
+                                pending <- readLine ()
+                    with :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                        ()
 
                     subagentHost |> Option.iter Subagents.close
                     subagentHostClosed <- true

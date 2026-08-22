@@ -11,11 +11,8 @@ open Galatea.Core
 open Galatea.Runtime
 
 type private StartRequest =
-    { initial: StateContent
-      toolNames: string list
-      maximumTurns: int
-      maximumActionsPerTurn: int
-      maximumDurationMilliseconds: int64 }
+    { initial: AgentContent
+      toolNames: string list }
 
 type private PendingSession =
     { handle: string
@@ -30,17 +27,16 @@ type SubagentHost =
         { contentLimits: ContentLimits
           viewLimits: CurrentViewLimits
           workLimits: AgentWorkLimits
-          maximumThreads: int
+          decisionLimits: DecisionLimits
           maximumContextBytes: int64
           maximumHistoryFacts: int
           maximumActive: int
-          maximumTurns: int
-          maximumActionsPerTurn: int
-          maximumDurationMilliseconds: int64
-          environment: StateContent
-          decisionFormat: StateContent
+          modelAttemptTimeout: TimeSpan
+          operationAttemptTimeout: TimeSpan
+          environment: AgentContent
+          decisionFormat: AgentContent
           workingDirectory: NonBlankText
-          allowed: Map<string, ToolPublication * EffectHandler>
+          allowed: Map<string, ToolPublication * CapabilityAdapter>
           store: AgentStore
           clock: unit -> int64
           syncRoot: obj
@@ -49,7 +45,7 @@ type SubagentHost =
           pending: Queue<PendingSession>
           queued: HashSet<string>
           shutdown: CancellationTokenSource
-          mutable model: AgentModel option }
+          mutable model: ModelAdapter option }
 
 [<RequireQualifiedAccess>]
 type SubagentsFailure =
@@ -61,14 +57,14 @@ module Subagents =
     [<RequireQualifiedAccess>]
     type private Request =
         | Start of StartRequest
-        | Steer of handle: string * message: StateContent
+        | Steer of handle: string * message: AgentContent
         | Cancel of handle: string
 
     let private textContent (limits: ContentLimits) (value: string) =
         ExactText.tryCreate limits.maxInlineUtf8Bytes value
         |> Result.mapError (sprintf "%A")
         |> Result.bind (fun text ->
-            StateContent.tryCreate limits [ AgentContent.Text text ]
+            AgentContent.tryCreate limits [ ContentPart.Text text ]
             |> Result.mapError (sprintf "%A"))
 
     let private diagnostic (limits: ContentLimits) (status: string) (reason: string) =
@@ -98,22 +94,6 @@ module Subagents =
         else
             Error(sprintf "field '%s' must be a string" name)
 
-    let private integer32 name (value: JsonElement) =
-        let mutable parsed = 0
-
-        if value.ValueKind = JsonValueKind.Number && value.TryGetInt32(&parsed) then
-            Ok parsed
-        else
-            Error(sprintf "field '%s' must be a signed 32-bit integer" name)
-
-    let private integer64 name (value: JsonElement) =
-        let mutable parsed = 0L
-
-        if value.ValueKind = JsonValueKind.Number && value.TryGetInt64(&parsed) then
-            Ok parsed
-        else
-            Error(sprintf "field '%s' must be a signed 64-bit integer" name)
-
     let private optional (name: string) parse (root: JsonElement) =
         match root.TryGetProperty name with
         | false, _ -> Ok None
@@ -133,71 +113,39 @@ module Subagents =
             collect [] values
 
     let private parseStart (host: SubagentHost) (root: JsonElement) =
-        match
-            unknown
-                (set
-                    [ "operation"
-                      "prompt"
-                      "material"
-                      "tools"
-                      "maximum_turns"
-                      "maximum_actions_per_turn"
-                      "maximum_duration_ms" ])
-                root
-        with
+        match unknown (set [ "operation"; "prompt"; "material"; "tools" ]) root with
         | Some field -> Error(sprintf "subagent start does not accept field '%s'" field)
         | None ->
             match
                 required "prompt" root |> Result.bind (stringValue "prompt"),
                 optional "material" strings root,
-                optional "tools" strings root,
-                optional "maximum_turns" integer32 root,
-                optional "maximum_actions_per_turn" integer32 root,
-                optional "maximum_duration_ms" integer64 root
+                optional "tools" strings root
             with
-            | Ok prompt, Ok material, Ok tools, Ok turns, Ok actions, Ok duration ->
+            | Ok prompt, Ok material, Ok tools ->
                 let names = Option.defaultValue [] tools
-                let maximumTurns = Option.defaultValue host.maximumTurns turns
-                let maximumActions = Option.defaultValue host.maximumActionsPerTurn actions
-                let maximumDuration = Option.defaultValue host.maximumDurationMilliseconds duration
 
                 if names.Length <> (names |> List.distinct |> List.length) then
                     Error "field 'tools' must not contain duplicate names"
                 elif names |> List.exists (fun name -> not (Map.containsKey name host.allowed)) then
                     Error "field 'tools' selects a tool outside the configured child surface"
-                elif maximumTurns < 1 || maximumTurns > host.maximumTurns then
-                    Error "field 'maximum_turns' exceeds the configured child bound"
-                elif maximumActions < 0 || maximumActions > host.maximumActionsPerTurn then
-                    Error "field 'maximum_actions_per_turn' exceeds the configured child bound"
-                elif maximumDuration < 1L || maximumDuration > host.maximumDurationMilliseconds then
-                    Error "field 'maximum_duration_ms' exceeds the configured child bound"
                 else
                     let parts = prompt :: Option.defaultValue [] material
 
                     let rec content collected =
                         function
                         | [] ->
-                            StateContent.tryCreate host.contentLimits (List.rev collected)
+                            AgentContent.tryCreate host.contentLimits (List.rev collected)
                             |> Result.mapError (sprintf "%A")
                         | value :: tail ->
                             ExactText.tryCreate host.contentLimits.maxInlineUtf8Bytes value
                             |> Result.mapError (sprintf "%A")
-                            |> Result.bind (fun text -> content (AgentContent.Text text :: collected) tail)
+                            |> Result.bind (fun text -> content (ContentPart.Text text :: collected) tail)
 
                     content [] parts
-                    |> Result.map (fun initial ->
-                        Request.Start
-                            { initial = initial
-                              toolNames = names
-                              maximumTurns = maximumTurns
-                              maximumActionsPerTurn = maximumActions
-                              maximumDurationMilliseconds = maximumDuration })
-            | Error failure, _, _, _, _, _
-            | _, Error failure, _, _, _, _
-            | _, _, Error failure, _, _, _
-            | _, _, _, Error failure, _, _
-            | _, _, _, _, Error failure, _
-            | _, _, _, _, _, Error failure -> Error failure
+                    |> Result.map (fun initial -> Request.Start { initial = initial; toolNames = names })
+            | Error failure, _, _
+            | _, Error failure, _
+            | _, _, Error failure -> Error failure
 
     let private parseHandle value =
         stringValue "handle" value
@@ -251,8 +199,8 @@ module Subagents =
             EventSource.tryCreate "subagent" channel (Some value)
             |> Result.mapError (sprintf "%A"))
 
-    let private storedSessions maximumThreads store =
-        AgentStore.threadsByFirstEventAdapter maximumThreads "subagent" store
+    let private storedSessions store =
+        AgentStore.activeThreadsByFirstEventAdapter "subagent" store
         |> Result.mapError (sprintf "%A")
         |> Result.bind (fun threads ->
             threads
@@ -317,8 +265,8 @@ module Subagents =
                     id
                     parentThread
                     source
-                    EventKind.OperationChange
-                    (StateContent.content content)
+                    EventKind.CapabilityResult
+                    (AgentContent.content content)
                     (host.clock ())
             with
             | Ok(_, created) -> Ok created
@@ -327,8 +275,8 @@ module Subagents =
                 |> Result.bind (fun exists -> if exists then Ok false else Error(sprintf "%A" failure))
 
     let private reportText content =
-        match StateContent.content content with
-        | [ AgentContent.Text text ] -> Ok(ExactText.value text)
+        match AgentContent.content content with
+        | [ ContentPart.Text text ] -> Ok(ExactText.value text)
         | _ -> Error "a scratch report must be one text reply"
 
     let private publicationName publication =
@@ -343,11 +291,11 @@ module Subagents =
 
     let private capabilities selectedTools =
         let values =
-            [ EffectCapability.Reply; EffectCapability.Continue ]
+            [ DecisionPermission.Call Capability.Reply; DecisionPermission.Continue ]
             @ (selectedTools
-               |> List.map (fst >> ToolPublication.contract >> EffectCapability.Tool))
+               |> List.map (fst >> ToolPublication.contract >> Capability.Tool >> DecisionPermission.Call))
 
-        EffectCapabilities.tryCreate values.Length values
+        DecisionPermissions.tryCreate values.Length values
         |> Result.mapError (sprintf "%A")
 
     let private isolatedViews (host: SubagentHost) =
@@ -356,76 +304,70 @@ module Subagents =
 
     let private childContext
         (host: SubagentHost)
-        (selectedTools: (ToolPublication * EffectHandler) list)
+        (selectedTools: (ToolPublication * CapabilityAdapter) list)
+        (reply: CapabilityAdapter)
         (state: AgentState)
         (event: AgentEvent)
         =
-        match
-            AgentSession.readThreadVersion (AgentEvent.thread event) host.store,
-            isolatedViews host,
-            capabilities selectedTools
-        with
-        | Error failure, _, _ -> Error(sprintf "%A" failure)
-        | Ok None, _, _ -> Error "the scratch thread is missing"
-        | _, Error failure, _
-        | _, _, Error failure -> Error failure
-        | Ok(Some(threadRevision, thread)), Ok views, Ok allowed ->
-            AgentHistory.read
-                host.contentLimits
-                host.maximumHistoryFacts
-                (AgentState.agent state)
-                (ThreadContext.id thread)
-                host.store
+        match isolatedViews host, capabilities selectedTools with
+        | Error failure, _
+        | _, Error failure -> Error failure
+        | Ok views, Ok allowed ->
+            let fingerprints =
+                (Capability.Reply, reply.fingerprint)
+                :: (selectedTools
+                    |> List.map (fun (publication, adapter) ->
+                        Capability.Tool(ToolPublication.contract publication), adapter.fingerprint))
+                |> Map.ofList
+
+            let settings: AgentContextSettings =
+                { contentLimits = host.contentLimits
+                  maximumUtf8Bytes = host.maximumContextBytes
+                  maximumHistoryFacts = host.maximumHistoryFacts
+                  decisionLimits = host.decisionLimits
+                  instruction = host.environment
+                  decisionFormat = host.decisionFormat
+                  permissions = allowed
+                  capabilityFingerprints = fingerprints }
+
+            AgentContext.buildWithViews settings views host.store state event
             |> Result.mapError (sprintf "%A")
-            |> Result.bind (fun history ->
-                Context.build
-                    host.maximumContextBytes
-                    host.environment
-                    host.decisionFormat
-                    thread
-                    views
-                    event
-                    allowed
-                    history.items
-                    history.omitted
-                |> Result.mapError (sprintf "%A")
-                |> Result.map (fun context ->
-                    { context = context
-                      views = views
-                      threadRevision = threadRevision
-                      usesAgentViews = false }))
 
     let private completionHandler (host: SubagentHost) (parentThread: ThreadId) (handle: string) =
         { adapter = "subagent:reply"
-          policy = AttemptPolicy.Repeatable
-          recover =
-            Some(fun _ effect _ ->
+          fingerprint = CapabilityFingerprint.derive [ "subagent:reply"; ThreadId.toText parentThread; handle ]
+          replayPolicy = ReplayPolicy.Repeatable
+          createsResultEvent = false
+          exclusionKey = fun _ _ -> Ok None
+          reconcile =
+            Some(fun _ call _ ->
                 let result =
-                    match effect with
-                    | Effect.Reply content ->
+                    match call with
+                    | CapabilityCall.Reply content ->
                         match reportText content with
-                        | Error failure -> EffectResult.Refused(diagnostic host.contentLimits "refused" failure)
+                        | Error failure -> CallOutcome.Refused(diagnostic host.contentLimits "refused" failure)
                         | Ok report ->
                             match emitTerminal host parentThread handle "completed" (Some report) with
-                            | Ok _ -> EffectResult.Returned None
-                            | Error failure -> EffectResult.Unknown(diagnostic host.contentLimits "uncertain" failure)
+                            | Ok _ -> CallOutcome.Returned None
+                            | Error failure ->
+                                CallOutcome.Indeterminate(diagnostic host.contentLimits "indeterminate" failure)
                     | _ ->
-                        EffectResult.Refused(diagnostic host.contentLimits "refused" "scratch reply handler mismatch")
+                        CallOutcome.Refused(diagnostic host.contentLimits "refused" "scratch reply handler mismatch")
 
-                Task.FromResult(Some result))
+                Task.FromResult result)
           execute =
-            fun _ effect _ ->
+            fun _ call _ ->
                 let result =
-                    match effect with
-                    | Effect.Reply content ->
+                    match call with
+                    | CapabilityCall.Reply content ->
                         match reportText content with
-                        | Error failure -> EffectResult.Refused(diagnostic host.contentLimits "refused" failure)
+                        | Error failure -> CallOutcome.Refused(diagnostic host.contentLimits "refused" failure)
                         | Ok report ->
                             match emitTerminal host parentThread handle "completed" (Some report) with
-                            | Ok _ -> EffectResult.Returned None
-                            | Error failure -> EffectResult.Unknown(diagnostic host.contentLimits "uncertain" failure)
-                    | _ ->
-                        EffectResult.Refused(diagnostic host.contentLimits "refused" "scratch reply handler mismatch")
+                            | Ok _ -> CallOutcome.Returned None
+                            | Error failure ->
+                                CallOutcome.Indeterminate(diagnostic host.contentLimits "indeterminate" failure)
+                    | _ -> CallOutcome.Refused(diagnostic host.contentLimits "refused" "scratch reply handler mismatch")
 
                 Task.FromResult result }
 
@@ -433,14 +375,15 @@ module Subagents =
         (host: SubagentHost)
         (parentThread: ThreadId)
         (handle: string)
-        (request: StartRequest)
-        (selectedTools: (ToolPublication * EffectHandler) list)
-        (model: AgentModel)
+        (selectedTools: (ToolPublication * CapabilityAdapter) list)
+        (model: ModelAdapter)
         =
         let byContract =
             selectedTools
             |> List.map (fun (publication, handler) -> ToolPublication.contract publication, handler)
             |> Map.ofList
+
+        let reply = completionHandler host parentThread handle
 
         let childModel =
             { adapter = model.adapter + ":subagent"
@@ -451,23 +394,30 @@ module Subagents =
 
                         return
                             match outcome with
-                            | AgentModelResult.Decided(decision, evidence) ->
-                                let effects = Decision.effects decision
+                            | CallOutcome.Returned response ->
+                                let decision = response.decision
+                                let calls = Decision.calls decision
 
-                                let replies =
-                                    effects
-                                    |> List.filter (function
-                                        | Effect.Reply _ -> true
+                                let hasReply =
+                                    calls
+                                    |> List.exists (function
+                                        | CapabilityCall.Reply _ -> true
                                         | _ -> false)
 
-                                if effects.Length > request.maximumActionsPerTurn then
-                                    AgentModelResult.Refused(Utf8.encode "scratch action limit exceeded")
-                                elif not (List.isEmpty replies) && effects.Length <> 1 then
-                                    AgentModelResult.Refused(
-                                        Utf8.encode "a scratch reply must be the complete decision"
+                                if
+                                    hasReply
+                                    && (calls.Length <> 1
+                                        || not (List.isEmpty (Decision.changes decision))
+                                        || Option.isSome (Decision.continuation decision))
+                                then
+                                    CallOutcome.Refused(
+                                        diagnostic
+                                            host.contentLimits
+                                            "refused"
+                                            "a scratch reply must be the complete decision"
                                     )
                                 else
-                                    AgentModelResult.Decided(decision, evidence)
+                                    CallOutcome.Returned response
                             | other -> other
                     } }
 
@@ -475,15 +425,15 @@ module Subagents =
           viewLimits = host.viewLimits
           workLimits = host.workLimits
           decisionBlocker = terminalId handle |> Result.map Some |> Result.defaultWith invalidOp
-          modelAttemptTimeout = TimeSpan.FromMilliseconds(float request.maximumDurationMilliseconds)
-          operationAttemptTimeout = TimeSpan.FromMilliseconds(float request.maximumDurationMilliseconds)
+          modelAttemptTimeout = host.modelAttemptTimeout
+          operationAttemptTimeout = host.operationAttemptTimeout
           clock = host.clock
-          buildContext = childContext host selectedTools
+          buildContext = childContext host selectedTools reply
           model = childModel
-          resolveEffect =
+          resolveCapability =
             function
-            | Effect.Reply _ -> Some(completionHandler host parentThread handle)
-            | Effect.CallTool tool -> Map.tryFind (ToolRequest.contract tool) byContract
+            | CapabilityCall.Reply _ -> Some reply
+            | CapabilityCall.Tool tool -> Map.tryFind (ToolRequest.contract tool) byContract
             | _ -> None }
 
     let private ensureSession (host: SubagentHost) (handle: string) (request: StartRequest) =
@@ -491,7 +441,7 @@ module Subagents =
         | Error failure, _ -> Error failure
         | _, Error failure -> Error(sprintf "%A" failure)
         | Ok child, Ok parent ->
-            AgentSession.ensureThread host.maximumThreads child host.workingDirectory host.store
+            AgentSession.ensureThread child host.workingDirectory host.store
             |> Result.mapError (sprintf "%A")
             |> Result.map (fun result ->
                 lock host.syncRoot (fun () ->
@@ -514,17 +464,17 @@ module Subagents =
                             child
                             source
                             EventKind.Input
-                            (StateContent.content request.initial)
+                            (AgentContent.content request.initial)
                             (host.clock ())
                         |> Result.mapError (sprintf "%A")
                         |> Result.map (fun (_, eventCreated) ->
                             ThreadContext.id parent, child, threadCreated || eventCreated))))
 
     let private startRequestFor (host: SubagentHost) (handle: string) =
-        AgentOperation.effect host.store handle
+        AgentOperation.call host.store handle
         |> Result.mapError (sprintf "%A")
         |> Result.bind (function
-            | Effect.CallTool tool ->
+            | CapabilityCall.Tool tool ->
                 parse host (ToolRequest.input tool)
                 |> Result.bind (function
                     | Request.Start request -> Ok request
@@ -544,7 +494,7 @@ module Subagents =
                     do! Task.Delay(20, host.shutdown.Token)
                     return! cleanTerminalThread settings host child
                 | Ok _ ->
-                    let! advanced = AgentLoop.advanceEffectInThread settings host.store child host.shutdown.Token
+                    let! advanced = AgentLoop.advanceCapabilityInThread settings host.store child host.shutdown.Token
 
                     match advanced with
                     | Error _ ->
@@ -555,7 +505,6 @@ module Subagents =
                         do! Task.Delay(20, host.shutdown.Token)
                         return! cleanTerminalThread settings host child
                     | Ok AgentLoopStep.OperationProcessed -> return! cleanTerminalThread settings host child
-                    | Ok AgentLoopStep.EventProcessed -> invalidOp "terminal cleanup advanced a model event"
         }
 
     let rec private runSession
@@ -567,21 +516,17 @@ module Subagents =
         (cancellation: CancellationToken)
         =
         task {
+            let mutable cleanupComplete = false
+
             try
                 let model =
                     host.model
                     |> Option.defaultWith (fun () -> invalidOp "the subagent model is not active")
 
                 let tools = selected host request.toolNames
-                let settings = sessionSettings host parent handle request tools model
+                let settings = sessionSettings host parent handle tools model
 
                 try
-                    let startedAt =
-                        AgentStore.readOperation host.store handle
-                        |> Result.map _.createdAt
-                        |> Result.defaultWith (fun failure ->
-                            invalidOp (sprintf "could not read the subagent start: %A" failure))
-
                     let mutable running = true
 
                     while running && not cancellation.IsCancellationRequested do
@@ -591,35 +536,17 @@ module Subagents =
                             running <- false
                         | Ok true -> running <- false
                         | Ok false ->
-                            match AgentSession.readThread child host.store with
+                            let! advanced = AgentLoop.advanceThread settings host.store child cancellation
+
+                            match advanced with
                             | Error failure ->
                                 fail host parent handle (sprintf "%A" failure)
                                 running <- false
-                            | Ok current ->
-                                let turn =
-                                    current |> Option.map ThreadContext.turn |> Option.defaultValue Int64.MaxValue
-
-                                let elapsed = max 0L (host.clock () - startedAt)
-
-                                if turn >= int64 request.maximumTurns then
-                                    fail host parent handle "the scratch model-turn limit was exhausted"
-                                    running <- false
-                                elif elapsed >= request.maximumDurationMilliseconds then
-                                    fail host parent handle "the scratch duration was exhausted"
-                                    running <- false
-                                else
-                                    let! advanced = AgentLoop.advanceThread settings host.store child cancellation
-
-                                    match advanced with
-                                    | Error failure ->
-                                        fail host parent handle (sprintf "%A" failure)
-                                        running <- false
-                                    | Ok AgentLoopStep.Idle ->
-                                        fail host parent handle "the scratch context ended without a reply"
-                                        running <- false
-                                    | Ok AgentLoopStep.RetryLater -> do! Task.Delay(20, cancellation)
-                                    | Ok AgentLoopStep.EventProcessed
-                                    | Ok AgentLoopStep.OperationProcessed -> ()
+                            | Ok AgentLoopStep.Idle ->
+                                fail host parent handle "the scratch context ended without a reply"
+                                running <- false
+                            | Ok AgentLoopStep.RetryLater -> do! Task.Delay(20, cancellation)
+                            | Ok AgentLoopStep.OperationProcessed -> ()
                 with
                 | :? OperationCanceledException -> ()
                 | failure ->
@@ -632,11 +559,12 @@ module Subagents =
                 | Ok true when not host.shutdown.IsCancellationRequested ->
                     try
                         do! cleanTerminalThread settings host child
+                        cleanupComplete <- true
                     with :? OperationCanceledException ->
                         ()
                 | _ -> ()
             finally
-                completeRunning host handle
+                completeRunning host handle (if cleanupComplete then Some child else None)
         }
 
     and private launchLocked (host: SubagentHost) (session: PendingSession) =
@@ -649,13 +577,21 @@ module Subagents =
 
         host.running.Add(session.handle, (cancellation, work))
 
-    and private completeRunning (host: SubagentHost) (handle: string) =
+    and private completeRunning (host: SubagentHost) (handle: string) completedChild =
         lock host.syncRoot (fun () ->
             match host.running.TryGetValue handle with
             | true, (cancellation, _) ->
                 host.running.Remove handle |> ignore
                 cancellation.Dispose()
             | _ -> ()
+
+            match completedChild with
+            | Some child ->
+                match host.children.TryGetValue handle with
+                | true, existing when existing = ThreadId.toText child -> host.children.Remove handle |> ignore
+                | true, _ -> invalidOp "one subagent handle resolved to two child threads"
+                | false, _ -> ()
+            | None -> ()
 
             while not host.shutdown.IsCancellationRequested
                   && host.running.Count < host.maximumActive
@@ -701,7 +637,7 @@ module Subagents =
                               child = child }
                         |> Result.map (fun started -> created, started))))
 
-    let private steer (host: SubagentHost) (operationId: string) (handle: string) (message: StateContent) =
+    let private steer (host: SubagentHost) (operationId: string) (handle: string) (message: AgentContent) =
         startRequestFor host handle
         |> Result.bind (fun request ->
             terminalExists host handle
@@ -723,7 +659,7 @@ module Subagents =
                                     child
                                     source
                                     EventKind.Input
-                                    (StateContent.content message)
+                                    (AgentContent.content message)
                                     (host.clock ())
                                 |> Result.mapError (sprintf "%A")
                                 |> Result.bind (fun _ ->
@@ -765,14 +701,14 @@ module Subagents =
         extra |> Option.iter (fun (name, value) -> root[name] <- JsonValue.Create value)
         root.ToJsonString() |> textContent host.contentLimits
 
-    let private execute (host: SubagentHost) (operationId: string) (effect: Effect) =
-        match effect with
-        | Effect.CallTool tool ->
+    let private execute (host: SubagentHost) (operationId: string) (call: CapabilityCall) =
+        match call with
+        | CapabilityCall.Tool tool ->
             match parse host (ToolRequest.input tool) with
-            | Error failure -> EffectResult.Refused(diagnostic host.contentLimits "refused" failure)
+            | Error failure -> CallOutcome.Refused(diagnostic host.contentLimits "refused" failure)
             | Ok(Request.Start request) ->
                 match startOrResume host operationId request with
-                | Error failure -> EffectResult.Refused(diagnostic host.contentLimits "refused" failure)
+                | Error failure -> CallOutcome.Refused(diagnostic host.contentLimits "refused" failure)
                 | Ok(created, started) ->
                     let status =
                         if created then "started"
@@ -780,36 +716,38 @@ module Subagents =
                         else "terminal"
 
                     match childThread operationId with
-                    | Error failure -> EffectResult.Unknown(diagnostic host.contentLimits "uncertain" failure)
+                    | Error failure -> CallOutcome.Indeterminate(diagnostic host.contentLimits "indeterminate" failure)
                     | Ok child ->
                         match response host status operationId (Some("child_thread", ThreadId.toText child)) with
-                        | Ok content -> EffectResult.Returned(Some content)
-                        | Error failure -> EffectResult.Unknown(diagnostic host.contentLimits "uncertain" failure)
+                        | Ok content -> CallOutcome.Returned(Some content)
+                        | Error failure ->
+                            CallOutcome.Indeterminate(diagnostic host.contentLimits "indeterminate" failure)
             | Ok(Request.Steer(handle, message)) ->
                 match steer host operationId handle message with
-                | Error failure -> EffectResult.Refused(diagnostic host.contentLimits "refused" failure)
+                | Error failure -> CallOutcome.Refused(diagnostic host.contentLimits "refused" failure)
                 | Ok active ->
                     match response host (if active then "accepted" else "inactive") handle None with
-                    | Ok content -> EffectResult.Returned(Some content)
-                    | Error failure -> EffectResult.Unknown(diagnostic host.contentLimits "uncertain" failure)
+                    | Ok content -> CallOutcome.Returned(Some content)
+                    | Error failure -> CallOutcome.Indeterminate(diagnostic host.contentLimits "indeterminate" failure)
             | Ok(Request.Cancel handle) ->
                 match cancel host handle with
-                | Error failure -> EffectResult.Refused(diagnostic host.contentLimits "refused" failure)
+                | Error failure -> CallOutcome.Refused(diagnostic host.contentLimits "refused" failure)
                 | Ok active ->
                     match response host (if active then "accepted" else "inactive") handle None with
-                    | Ok content -> EffectResult.Returned(Some content)
-                    | Error failure -> EffectResult.Unknown(diagnostic host.contentLimits "uncertain" failure)
-        | _ -> EffectResult.Refused(diagnostic host.contentLimits "refused" "subagent handles only tool calls")
+                    | Ok content -> CallOutcome.Returned(Some content)
+                    | Error failure -> CallOutcome.Indeterminate(diagnostic host.contentLimits "indeterminate" failure)
+        | _ -> CallOutcome.Refused(diagnostic host.contentLimits "refused" "subagent handles only tool calls")
 
     let create
         contentLimits
         viewLimits
         workLimits
-        maximumThreads
+        decisionLimits
         maximumContextBytes
         maximumHistoryFacts
         maximumActive
-        maximumDurationMilliseconds
+        modelAttemptMilliseconds
+        operationAttemptMilliseconds
         environment
         workingDirectory
         allowedNames
@@ -820,11 +758,11 @@ module Subagents =
         if contentLimits.maxParts < 1 || contentLimits.maxInlineUtf8Bytes < 512L then
             Error SubagentsFailure.InvalidContentLimits
         elif
-            maximumThreads < 1
-            || maximumContextBytes < 1L
+            maximumContextBytes < 1L
             || maximumHistoryFacts < 0
             || maximumActive < 1
-            || maximumDurationMilliseconds < 1L
+            || modelAttemptMilliseconds < 1
+            || operationAttemptMilliseconds < 1
             || String.IsNullOrWhiteSpace environment
             || String.IsNullOrWhiteSpace workingDirectory
             || not (Directory.Exists workingDirectory)
@@ -862,7 +800,7 @@ module Subagents =
                 | Ok environmentContent, Ok decisionFormat, Ok directory ->
                     let children = Dictionary<string, string>(StringComparer.Ordinal)
 
-                    match storedSessions maximumThreads store with
+                    match storedSessions store with
                     | Error failure -> Error(SubagentsFailure.InvalidConfiguration failure)
                     | Ok sessions ->
                         sessions
@@ -872,13 +810,12 @@ module Subagents =
                             { contentLimits = contentLimits
                               viewLimits = viewLimits
                               workLimits = workLimits
-                              maximumThreads = maximumThreads
+                              decisionLimits = decisionLimits
                               maximumContextBytes = maximumContextBytes
                               maximumHistoryFacts = maximumHistoryFacts
                               maximumActive = maximumActive
-                              maximumTurns = 16
-                              maximumActionsPerTurn = 4
-                              maximumDurationMilliseconds = maximumDurationMilliseconds
+                              modelAttemptTimeout = TimeSpan.FromMilliseconds(float modelAttemptMilliseconds)
+                              operationAttemptTimeout = TimeSpan.FromMilliseconds(float operationAttemptMilliseconds)
                               environment = environmentContent
                               decisionFormat = decisionFormat
                               workingDirectory = directory
@@ -898,16 +835,38 @@ module Subagents =
                               model = None }
 
                         let handler =
+                            let fingerprintMaterial =
+                                [ yield "subagent"
+                                  yield "environment=" + environment
+                                  yield "working-directory=" + workingDirectory
+
+                                  for name, (publication, adapter) in Map.toList host.allowed do
+                                      yield "tool=" + name
+
+                                      yield
+                                          "contract="
+                                          + (publication
+                                             |> ToolPublication.contract
+                                             |> ToolContractKey.digest
+                                             |> ContentDigest.toText)
+
+                                      yield
+                                          "adapter="
+                                          + (adapter.fingerprint |> CapabilityFingerprint.digest |> ContentDigest.toText) ]
+
                             { adapter = "subagent"
-                              policy = AttemptPolicy.Repeatable
-                              recover =
-                                Some(fun operationId effect cancellation ->
+                              fingerprint = CapabilityFingerprint.derive fingerprintMaterial
+                              replayPolicy = ReplayPolicy.Repeatable
+                              createsResultEvent = true
+                              exclusionKey = fun _ _ -> Ok None
+                              reconcile =
+                                Some(fun context call cancellation ->
                                     cancellation.ThrowIfCancellationRequested()
-                                    Task.FromResult(Some(execute host operationId effect)))
+                                    Task.FromResult(execute host (OperationId.toText context.operationId) call))
                               execute =
-                                fun operationId effect cancellation ->
+                                fun context call cancellation ->
                                     cancellation.ThrowIfCancellationRequested()
-                                    Task.FromResult(execute host operationId effect) }
+                                    Task.FromResult(execute host (OperationId.toText context.operationId) call) }
 
                         let names = host.allowed |> Map.keys |> Seq.toArray |> JsonSerializer.Serialize
 
@@ -915,15 +874,15 @@ module Subagents =
                             host,
                             { name = "subagent"
                               description =
-                                "Start, steer, or cancel one bounded scratch context. It receives explicit material and a selected subset of the configured child tools, then reports through a stable handle."
+                                "Start, steer, or cancel one isolated scratch context. It receives explicit material and a selected subset of the configured child tools, then reports through a stable handle."
                               inputSchema =
                                 "{\"oneOf\":[{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"operation\",\"prompt\"],\"properties\":{\"operation\":{\"const\":\"start\"},\"prompt\":{\"type\":\"string\"},\"material\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":"
                                 + names
-                                + "}},\"maximum_turns\":{\"type\":\"integer\",\"minimum\":1},\"maximum_actions_per_turn\":{\"type\":\"integer\",\"minimum\":0},\"maximum_duration_ms\":{\"type\":\"integer\",\"minimum\":1}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"operation\",\"handle\",\"message\"],\"properties\":{\"operation\":{\"const\":\"steer\"},\"handle\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"operation\",\"handle\"],\"properties\":{\"operation\":{\"const\":\"cancel\"},\"handle\":{\"type\":\"string\"}}}]}"
+                                + "}}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"operation\",\"handle\",\"message\"],\"properties\":{\"operation\":{\"const\":\"steer\"},\"handle\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"operation\",\"handle\"],\"properties\":{\"operation\":{\"const\":\"cancel\"},\"handle\":{\"type\":\"string\"}}}]}"
                               handler = handler }
                         )
 
-    let activate (host: SubagentHost) (model: AgentModel) =
+    let activate (host: SubagentHost) (model: ModelAdapter) =
         lock host.syncRoot (fun () ->
             if host.model.IsSome then
                 Error "the subagent host is already active"
@@ -950,7 +909,7 @@ module Subagents =
                         AgentStore.closeThreadModelWork host.store child (host.clock ())
                         |> Result.mapError (sprintf "%A")
                         |> Result.bind (fun _ ->
-                            AgentStore.hasEffectWorkInThread host.store child (host.clock ())
+                            AgentStore.hasCapabilityWorkInThread host.store child (host.clock ())
                             |> Result.mapError (sprintf "%A"))
                         |> Result.bind (function
                             | false -> cleanTerminal tail

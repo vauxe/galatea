@@ -42,7 +42,7 @@ type AgentRecallItem =
       kind: string
       sources: string list
       exactness: AgentRecallExactness
-      content: StateContent option
+      content: AgentContent option
       contentReference: ExactContentRef option }
 
 type AgentRecallPage =
@@ -126,9 +126,7 @@ module AgentRecall =
 
     let private encodeCursor (cursor: RecallCursor) =
         [ cursor.signature
-          cursor.historyThrough.events.ToString(CultureInfo.InvariantCulture)
-          cursor.historyThrough.operations.ToString(CultureInfo.InvariantCulture)
-          cursor.historyThrough.observations.ToString(CultureInfo.InvariantCulture)
+          cursor.historyThrough.position.ToString(CultureInfo.InvariantCulture)
           cursor.stateRevision.ToString(CultureInfo.InvariantCulture)
           cursor.contentThrough.ToString(CultureInfo.InvariantCulture)
           cursor.scope.ToString(CultureInfo.InvariantCulture)
@@ -159,9 +157,7 @@ module AgentRecall =
                 try
                     match Utf8.decode(bytes).Split '\n' with
                     | [| cursorSignature
-                         eventsThrough
-                         operationsThrough
-                         observationsThrough
+                         historyThrough
                          stateRevision
                          contentThrough
                          scope
@@ -171,26 +167,20 @@ module AgentRecall =
                         String.Equals(cursorSignature, expectedSignature, StringComparison.Ordinal)
                         ->
                         match
-                            int64Value eventsThrough,
-                            int64Value operationsThrough,
-                            int64Value observationsThrough,
+                            int64Value historyThrough,
                             int64Value stateRevision,
                             int64Value contentThrough,
                             intValue scope,
                             int64Value historyAfter,
                             int64Value contentAfter
                         with
-                        | Some eventCeiling,
-                          Some operationCeiling,
-                          Some observationCeiling,
+                        | Some historyCeiling,
                           Some revision,
                           Some contentCeiling,
                           Some currentScope,
                           Some historyPosition,
                           Some contentPosition when
-                            eventCeiling >= 0L
-                            && operationCeiling >= 0L
-                            && observationCeiling >= 0L
+                            historyCeiling >= 0L
                             && revision >= 0L
                             && contentCeiling >= 0L
                             && currentScope >= 0
@@ -201,10 +191,7 @@ module AgentRecall =
                             ->
                             Some
                                 { signature = cursorSignature
-                                  historyThrough =
-                                    { events = eventCeiling
-                                      operations = operationCeiling
-                                      observations = observationCeiling }
+                                  historyThrough = { position = historyCeiling }
                                   stateRevision = revision
                                   contentThrough = contentCeiling
                                   scope = currentScope
@@ -253,12 +240,12 @@ module AgentRecall =
         | HistoryCandidateKind.Event EventKind.Input -> "input"
         | HistoryCandidateKind.Event EventKind.Startup -> "startup"
         | HistoryCandidateKind.Event EventKind.Reminder -> "reminder"
-        | HistoryCandidateKind.Event EventKind.OperationChange -> "operation_change"
+        | HistoryCandidateKind.Event EventKind.CapabilityResult -> "capability_result"
         | HistoryCandidateKind.Event EventKind.Continuation -> "continuation"
         | HistoryCandidateKind.Reply -> "reply"
         | HistoryCandidateKind.StateChange -> "state_change"
         | HistoryCandidateKind.Operation -> "operation"
-        | HistoryCandidateKind.Observation -> "observation"
+        | HistoryCandidateKind.Result -> "result"
         | HistoryCandidateKind.Failure -> "failure"
 
     let private historySources =
@@ -344,9 +331,9 @@ module AgentRecall =
 
     let private partText =
         function
-        | AgentContent.Text text -> ExactText.value text
-        | AgentContent.Media reference
-        | AgentContent.Reference reference ->
+        | ContentPart.Text text -> ExactText.value text
+        | ContentPart.Media reference
+        | ContentPart.Reference reference ->
             String.concat
                 " "
                 [ reference |> ExactContentRef.digest |> ContentDigest.toText
@@ -362,7 +349,7 @@ module AgentRecall =
           yield! item.sources
 
           match item.content with
-          | Some content -> yield! content |> StateContent.content |> List.map partText
+          | Some content -> yield! content |> AgentContent.content |> List.map partText
           | None -> ()
 
           match item.contentReference with
@@ -439,7 +426,7 @@ module AgentRecall =
                     { signature = filterSignature
                       historyThrough = snapshot.history
                       stateRevision = snapshot.state.revision
-                      contentThrough = max 0L (snapshot.state.nextPublicationPosition - 1L)
+                      contentThrough = max 0L (snapshot.state.nextPosition - 1L)
                       scope = nextScope request.filter 0
                       historyAfter = 0L
                       memoryAfter = None

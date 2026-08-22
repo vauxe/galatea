@@ -27,8 +27,8 @@ let private limits: ContentLimits =
 let private content value =
     [ ExactText.tryCreate limits.maxInlineUtf8Bytes value
       |> requireOk "text"
-      |> AgentContent.Text ]
-    |> StateContent.tryCreate limits
+      |> ContentPart.Text ]
+    |> AgentContent.tryCreate limits
     |> requireOk "content"
 
 let private directory () =
@@ -115,7 +115,7 @@ let ``MCP discovery publishes only server tools`` () =
     Expect.equal declaration.publicName "remote_echo" "the server tool is namespaced"
     Expect.equal declaration.serverName "echo" "the declaration retains the server name"
 
-let ``mounted MCP tools use the common effect handler`` () =
+let ``mounted MCP tools use the common capability adapter`` () =
     let path = directory ()
     use store = AgentStore.create path [| 0uy |] 1L |> requireOk "store"
     let mutable toolCalls = 0
@@ -136,7 +136,10 @@ let ``mounted MCP tools use the common effect handler`` () =
                                 """{"tools":[{"name":"echo","description":"Echo text.","inputSchema":{"type":"object"}}]}"""
                     | "tools/call" ->
                         toolCalls <- toolCalls + 1
-                        return json """{"content":[{"type":"text","text":"mounted-ok"}]}"""
+
+                        return
+                            json
+                                """{"content":[{"type":"audio","data":"AQID","mimeType":"audio/wav"},{"type":"text","text":"mounted-ok"}]}"""
                     | value -> return failwithf "unexpected MCP method %s" value
                 }
           notify = fun _ _ -> Task.FromResult()
@@ -168,15 +171,25 @@ let ``mounted MCP tools use the common effect handler`` () =
 
         let result =
             handler.execute
-                "operation-1"
-                (Effect.CallTool(ToolRequest.create contract (content "{}")))
+                (Galatea.TestSupport.attemptContext "operation-1")
+                (CapabilityCall.Tool(ToolRequest.create contract (content "{}")))
                 Threading.CancellationToken.None
             |> _.GetAwaiter().GetResult()
 
         match result with
-        | EffectResult.Returned(Some value) ->
-            Expect.equal value (content "mounted-ok") "MCP output returns through StateContent"
-        | other -> failtestf "unexpected MCP effect result: %A" other
+        | CallOutcome.Returned(Some value) ->
+            match AgentContent.content value with
+            | [ ContentPart.Media audio; ContentPart.Text text ] ->
+                Expect.equal (ExactText.value text) "mounted-ok" "text returns through AgentContent"
+                Expect.equal (ExactContentRef.mediaType audio) "audio/wav" "audio keeps its media type"
+
+                Expect.equal
+                    (AgentContentStore.read limits.maxReferencedBytes store audio
+                     |> requireOk "audio bytes")
+                    [| 1uy; 2uy; 3uy |]
+                    "audio keeps its exact bytes"
+            | content -> failtestf "unexpected MCP content: %A" content
+        | other -> failtestf "unexpected MCP call result: %A" other
 
         Expect.equal toolCalls 1 "one committed handler call reaches MCP once"
     finally
@@ -192,5 +205,5 @@ let tests =
                 testCase "MCP timeout closes the physical transport" ``MCP timeout closes the physical transport``
                 testCase "MCP discovery publishes only server tools" ``MCP discovery publishes only server tools``
                 testCase
-                    "mounted MCP tools use the common effect handler"
-                    ``mounted MCP tools use the common effect handler`` ] ]
+                    "mounted MCP tools use the common capability adapter"
+                    ``mounted MCP tools use the common capability adapter`` ] ]

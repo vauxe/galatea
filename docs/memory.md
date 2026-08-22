@@ -2,8 +2,8 @@
 
 ## Current State
 
-Galatea stores one typed `AgentState` snapshot containing the agent identity,
-default thread identity, and `CurrentViews`:
+Galatea stores one typed `AgentState` containing the agent identity, default
+thread identity, and `CurrentViews`:
 
 ```fsharp
 type CurrentViews =
@@ -13,43 +13,42 @@ type CurrentViews =
           memoryValues: Map<MemoryItemId, Memory> }
 ```
 
-Profile, goals, and memories are shared by the agent. Each thread has its own
-identity, turn, working directory, events, and projected history. Scratch
-subagents use ordinary child threads but receive an isolated empty goal and
-memory view when their model context is built.
+The profile, goals, and memories are shared by regular threads. Each thread has
+its own identity, turn, working directory, revision, Events, and projected
+history. A scratch thread receives an isolated context with empty shared goal
+and memory views.
 
-Opening a session validates thread and current-view counts against active
-configuration. The `state` table stores shared views, their transaction
-revision, causal and publication position allocators, and durable scheduler
-cursors. The `threads` table stores each thread context and its own revision.
+The `state` row stores the current shared snapshot, revision, global position
+allocator, and update time. The `threads` table stores one current context and
+revision per thread. Opening a store validates both the typed payloads and the
+configured view limits.
 
-## State Effects
+## State Changes
 
-Core recognizes these current-state effects:
+Core defines these current-state transitions:
 
-- `ReplaceProfile` replaces profile content;
+- `ReplaceProfile` replaces the profile content;
 - `CreateGoal` creates an active goal with a derived identity;
 - `ReviseGoal` replaces one goal's content;
-- `ChangeGoalStatus` changes one goal's typed status;
+- `ChangeGoalStatus` changes one goal's status;
 - `CreateMemory` creates a memory with a derived identity;
 - `ReviseMemory` replaces one memory body;
 - `SetMemoryPin` changes context priority;
 - `RetireMemory` removes one memory from the current view.
 
-Core validates the complete decision before Runtime writes it. Identity lookup,
-collection capacity, capability checks, and conflicting mutations are resolved
-together. Runtime then checks exact content and evidence references in the
-commit transaction. A successful decision advances its thread snapshot and
-revision. It writes a new shared snapshot only when a state effect changes the
-current views. All effect operations commit in the same transaction.
+`DecisionBasis` records the revisions required by the proposed changes. Core
+validates the complete Decision first. Runtime checks those revisions and every
+referenced content object in the commit transaction. Unrelated state changes
+remain intact because the basis names the exact values it depends on.
 
-The settled operation remains a causal history row after a current value
-changes. Current views answer “what is true now”; history answers “which
-committed fact produced it.”
+The Decision, revised current state, capability Operations, and optional
+continuation commit atomically. Causal Events, Operations, and Attempts remain
+in history after current values change. Current views answer what is true now;
+history answers which committed facts led there.
 
-## Goals
+## Goals and Memories
 
-A goal contains a stable identity, content, and one status:
+A goal has a stable identity, content, and one status:
 
 ```fsharp
 type GoalStatus =
@@ -59,17 +58,12 @@ type GoalStatus =
     | Retired of reason
 ```
 
-Completion evidence contains one or more unique references to an event,
-history fact, or content digest. Current evidence references also protect old
-detail from retention.
+Completion evidence contains unique references to Events, history records, or
+content digests. Active and deferred goals occupy current-goal capacity.
+Completion and retirement preserve their causal transition while releasing
+that capacity.
 
-A history identity carries its source record kind and typed event, operation,
-or observation identity. Runtime can therefore validate an evidence reference
-directly against its owning causal row.
-
-## Memories
-
-A memory contains a stable identity, a body, and a pin:
+A memory has a stable identity, typed body, evidence, and pin:
 
 ```fsharp
 type MemoryKind =
@@ -84,177 +78,168 @@ type MemoryPin =
     | Pinned
 ```
 
-Every memory body has nonempty evidence and typed content. Inference confidence
-is from 0 through 1 and includes explicit uncertainty. A summary records scope
-and known omissions. Pinning changes context selection order while retaining
-the same body and evidence.
+An inference records confidence from 0 through 1 and explicit uncertainty. A
+summary records its scope and known omissions. Pinning changes deterministic
+context priority without replacing the body or its evidence.
 
 ## Content
 
-State and event content is a nonempty list of typed parts:
+Semantic content is a bounded, non-empty `AgentContent` containing typed parts:
 
 ```fsharp
-type AgentContent =
+[<RequireQualifiedAccess>]
+type ContentPart =
     | Text of ExactText
     | Media of ExactContentRef
     | Reference of ExactContentRef
 ```
 
-`ExactText` validates UTF-8 and records byte length. A content reference carries
-a digest, media type, byte length, and optional bounded preview. Content limits
-bound part count, inline bytes, referenced bytes, and preview bytes.
+`ExactText` validates UTF-8 and records its byte length. An exact content
+reference carries a SHA-256 digest, media type, byte length, and optional
+bounded preview. Content limits bound part count, inline bytes, referenced
+bytes, and preview bytes.
 
-Referenced bytes live under `store/content/<digest>`. Publication writes and
-synchronizes the file, verifies its digest, and inserts matching
-`content_objects` metadata. Reads compare reference, metadata, file length, and
-digest before returning bytes.
+Referenced bytes live under `store/content/<digest>`. Publication stages and
+synchronizes the file, verifies its digest, then inserts matching
+`content_objects` metadata. Reads verify the requested reference, metadata,
+file length, and digest before returning bytes.
 
-## Events
+## Events and Progress
 
-An event is a typed reason for one model decision:
+An Event is an immutable reason for one model Decision:
 
 ```fsharp
+[<RequireQualifiedAccess>]
 type EventKind =
     | Input
     | Startup
     | Reminder
-    | OperationChange
+    | CapabilityResult
     | Continuation
 ```
 
-Each event carries an identity, thread, source, kind, and bounded content. Input
-adapters supply named sources. Peer and subagent events include authenticated
-principals. Reminder, continuation, and operation-result events derive stable
-identities from committed parents.
+Every Event carries a stable identity, thread, source, kind, content digest,
+and optional retained payload. Input adapters supply named sources and optional
+authenticated principals. Derived Events use identities computed from their
+committed parent.
 
-An event moves from `Ready` to `Running` when its model operation is created,
-then to `Settled` in the atomic decision commit. An explicit model refusal or
-failure settles that model operation and returns the event to `Ready`. An
-unknown result records the attempt as `Unknown`, leaves the event `Running`,
-and returns the same repeatable model operation to `Ready` for another attempt.
+Admission writes an Event and its model Operation together. The model
+Operation state derives the Event's view:
 
-External admission deduplicates by stable identity, source, kind, thread, and
-payload digest before checking pending-event capacity. An exact retry returns
-the existing event. A reused identity with different meaning is a conflict.
-Startup, continuation, reminder, and operation-result events use internal
-admission because they record lifecycle or already committed work.
+| model Operation | Event progress |
+|---|---|
+| `Open` | pending |
+| `Blocked` | blocked |
+| `Settled` | handled |
+
+External admission deduplicates by Event identity, thread, source, kind, and
+payload digest before checking pending capacity. An exact retry returns the
+existing Event; a collision with different meaning fails.
 
 ## History Projection
 
-History is read from durable rows rather than copied into another table. For
-the selected thread, Runtime projects:
+History is projected directly from the three causal records:
 
-- settled input, startup, reminder, and continuation events;
-- every committed effect operation;
-- observations of those effect operations.
+- settled Events that carry user or derived input;
+- committed capability Operations;
+- terminal capability Attempts and their outcomes.
 
-Each `HistoryCandidate` has a derived identity, global position, timestamp,
-typed source, typed kind, and one detail state:
+Each `HistoryCandidate` has a typed identity, global position, timestamp,
+source, kind, and one detail state:
 
-- `Available` carries exact retained content;
-- `Empty` records an intentionally content-free fact;
-- `Unavailable` records a retained causal fact whose old payload detail was
-  compacted.
+- `Available` carries retained exact content;
+- `Empty` records a content-free fact;
+- `Unavailable` records a causal fact whose detail cannot be resolved.
 
-State effects project as state changes. Replies project as agent messages. Tool
-requests, reminders, cancellations, and continuations project as operations.
-Returned results project as observations; refused, failed, and unknown results
-project as failures.
+Reply Operations project as agent replies. Other capability Operations project
+as requests. Returned Attempts project as results; refused, failed, retry, and
+indeterminate Attempts project as failures with their bounded problem. A
+capability-result Event triggers the next Decision, while the causal Attempt is
+the corresponding result fact in model-visible history.
 
-An `OperationChange` event is represented by its observation after the event
-settles. This keeps one causal fact in model-visible history while still using
-the event to trigger a decision.
+Global positions give a deterministic order across record kinds without a
+separate history table.
 
-## Context Selection
+## Model Context
 
-`AgentContext.build` combines current state, one event, capabilities, and a
-bounded history window. Required context contains:
+`AgentContext.build` combines one triggering Event with current state,
+capabilities, and a bounded history window. Required context contains:
 
-- runtime instruction and decision format;
-- selected thread;
-- current profile;
-- triggering event;
-- exact effect capabilities.
+- the runtime instruction and Decision format;
+- the selected thread and profile;
+- the triggering Event;
+- the exact allowed state changes and capability contracts.
 
 The remaining byte budget is filled in this order:
 
 1. goals in stable identity order;
-2. the most recent selected history facts, retained in chronological order;
-3. memories, with pinned values before unpinned values.
+2. the newest selected history facts, presented chronologically;
+3. memories, pinned before unpinned.
 
-`max_history_facts` limits rows considered from SQLite. `max_context_bytes`
-limits the estimated complete context. The result reports omitted goal,
-history, and memory counts. Required material must fit before the context is
-constructed.
+`max_history_facts` limits candidate rows read from SQLite.
+`max_context_bytes` limits the estimated complete context. Omission descriptors
+report exact omitted counts and stable recall selectors. Required material is
+validated before an Event is accepted as pending.
 
 The provider bridge renders the typed context into protocol-neutral messages.
-It preserves positions, content references, thread metadata, capabilities,
+It preserves positions, references, thread metadata, capability contracts,
 sources, and omission counts.
 
-## Status
+## Status and Recall
 
-The always-published `status` tool reads a bounded current snapshot. Its result
-contains:
+The always-published `status` tool returns a bounded snapshot with:
 
-- agent and state identity;
-- profile, goals, memories, and threads;
-- counts by event, operation, attempt, and observation state;
-- pending events and open operations;
-- used and maximum pending-event, active-operation, and reminder capacity;
-- retained content count and offered tool names.
+- agent identity, state revision, profile, goals, memories, and threads;
+- Event progress counts;
+- Operation and Attempt state counts;
+- pending Events and open Operations;
+- pending-Event, active-Operation, reminder, and content-object usage;
+- the offered tool names.
 
-Large results first reduce item detail while preserving totals and capacity.
-`status` is a repeatable read and uses the ordinary tool operation lifecycle.
-
-## Recall
+Large results reduce item detail while preserving totals and capacities.
 
 The always-published `recall` tool searches three scopes:
 
-| scope | contents |
+| scope | content |
 |---|---|
-| `history` | the selected thread's projected durable history |
-| `memory` | current agent memories |
+| `history` | projected history for the selected thread |
+| `memory` | current memories |
 | `content` | retained content metadata and exact references |
 
-Filters select case-insensitive text, exact source, kind, identity, and inclusive
-recorded-time bounds. Results report `exact`, `reference`, or `unavailable`
-exactness. A content item returns its digest reference; retained history and
-memory may return inline typed content.
-
-Pagination tokens bind the original filter to the settled-event publication
-ceiling, the operation and observation insertion ceilings, one shared-state revision,
-and one monotonic content position. New work therefore enters a later search
-rather than changing the current page sequence. Page size is reduced when
-needed to fit the result content bound.
+Filters select text, source, kind, identity, and inclusive recorded-time bounds.
+Each result reports `exact`, `reference`, or `unavailable`. Pagination tokens
+bind the filter to a fixed history position, shared-state revision, and content
+position. New commits therefore appear in a later search instead of changing
+the current page sequence.
 
 ## Retention
 
-`retained_history_positions` defines the recent global-position window for
-settled payload detail. Bounded compaction passes clear eligible payload bytes
-outside that window while retaining identity, position, source metadata, kind,
-state or outcome, and payload digest.
+Event and capability-Operation payloads remain available by default. Setting
+`max_history_bytes` enables bounded retirement passes. A pass counts retained
+payload bytes and clears the oldest eligible detail until the configured budget
+is met or its scan and mutation bounds are reached.
 
-Compaction protects:
+The pass protects:
 
-- event and history details referenced by current goal or memory evidence;
-- every unsettled event or operation;
-- operations with running attempts;
-- model contexts whose child operations remain unsettled;
-- observations whose derived events remain unsettled;
-- active subagent handles and their operation ancestry.
+- facts referenced by current memory evidence;
+- every unsettled Event and Operation;
+- running Attempts and their Operation ancestry;
+- model context required by unsettled child Operations;
+- active scratch-subagent handles and their ancestry.
 
-Stable payload digests keep admission deduplication valid after detail
-compaction. History and recall expose compacted facts as `unavailable` rather
-than inventing content.
+Stable identities, positions, source metadata, lifecycle, outcomes, and payload
+digests remain durable. History and recall expose retired detail as
+`unavailable`.
 
 After the database pass, Runtime removes unreferenced `content_objects`, their
-digest files, orphan digest files, and recognized crash staging files. Each pass
-has row, scan, object, and file bounds. The host runs a pass after recovery and
-before a clean close.
+digest files, orphan digest files, and recognized staging files. Database
+mutations, ancestry expansion, content scanning, and file cleanup all have
+per-pass bounds. The host runs retention after recovery and before a clean
+close.
 
 ## Generated Views
 
-Runtime projects current state into:
+Runtime projects the current shared state to:
 
 ```text
 store/views/profile.md
@@ -262,8 +247,6 @@ store/views/goals.md
 store/views/memory.md
 ```
 
-Each file identifies itself as generated from `agent.sqlite`. State commits and
-store restore request a rebuild. Each output is staged, synchronized, and
-replaced as one file. The files are readable exports; store state remains the
-source used by the loop. `AgentViews.rebuild` provides an explicit rebuild and
-reports filesystem failures to its caller.
+Each file identifies `agent.sqlite` as its source. A state commit or restore
+requests a rebuild. Each file is staged, synchronized, and replaced as one
+unit. The views are readable exports; the loop reads SQLite.

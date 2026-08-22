@@ -13,9 +13,12 @@ let private requireOk label =
 
 let private handler name =
     { adapter = name
-      policy = AttemptPolicy.Repeatable
-      recover = None
-      execute = fun _ _ _ -> Task.FromResult(EffectResult.Returned None) }
+      fingerprint = CapabilityFingerprint.derive [ name ]
+      replayPolicy = ReplayPolicy.Repeatable
+      createsResultEvent = true
+      exclusionKey = fun _ _ -> Ok None
+      reconcile = None
+      execute = fun _ _ _ -> Task.FromResult(CallOutcome.Returned None) }
 
 let private registration name description schema =
     { name = name
@@ -52,9 +55,9 @@ let ``registry derives exact contracts and resolves their handlers`` () =
         Expect.isSome resolved "every published contract has one handler"
 
     Expect.equal
-        (ToolRegistry.capabilities registry |> EffectCapabilities.values |> Set.ofList)
+        (ToolRegistry.permissions registry |> DecisionPermissions.values |> Set.ofList)
         (publications
-         |> List.map (ToolPublication.contract >> EffectCapability.Tool)
+         |> List.map (ToolPublication.contract >> Capability.Tool >> DecisionPermission.Call)
          |> Set.ofList)
         "the offered capabilities are exactly the published contracts"
 

@@ -37,19 +37,15 @@ module internal ShellWorkerStore =
     [<Literal>]
     let internal consumerFileName = "consumer.json"
 
-    [<Literal>]
-    let internal outputFileName = "output.bin"
-
     type internal Launch =
         { session: string
           actionId: OperationId
           program: string
           arguments: string list
           workingDirectory: string
-          maximumOutputBytes: int64
-          maximumInputBytes: int64
-          maximumSessionMilliseconds: int64
-          maximumRequests: int64 }
+          terminationIsConclusive: bool
+          maximumBufferedOutputBytes: int64
+          maximumInputBytes: int64 }
 
     type internal WorkerState =
         { revision: int64
@@ -60,7 +56,6 @@ module internal ShellWorkerStore =
           startedAt: int64
           inputClosed: bool
           capturedBytes: int64
-          observedBytes: int64
           firstMissingByte: int64 option
           captureReason: string option
           exitCode: int option
@@ -203,7 +198,25 @@ module internal ShellWorkerStore =
     let internal consumerPath directory =
         Path.Combine(directory, consumerFileName)
 
-    let internal outputPath directory = Path.Combine(directory, outputFileName)
+    let internal outputDirectory directory = Path.Combine(directory, "output")
+
+    let internal outputSegmentPath directory (startOffset: int64) =
+        Path.Combine(outputDirectory directory, startOffset.ToString("D20", CultureInfo.InvariantCulture) + ".bin")
+
+    let internal outputSegments directory =
+        if not (Directory.Exists(outputDirectory directory)) then
+            []
+        else
+            Directory.EnumerateFiles(outputDirectory directory, "*.bin")
+            |> Seq.map (fun path ->
+                let name = Path.GetFileNameWithoutExtension path
+
+                match Int64.TryParse(name, NumberStyles.None, CultureInfo.InvariantCulture) with
+                | true, startOffset when startOffset >= 0L -> startOffset, path, FileInfo(path).Length
+                | _ -> invalidOp "stored shell output segment has an invalid identity")
+            |> Seq.sortBy (fun (startOffset, _, _) -> startOffset)
+            |> List.ofSeq
+
     let internal requestDirectory directory = Path.Combine(directory, "requests")
 
     let internal acknowledgementDirectory directory =
@@ -248,10 +261,9 @@ module internal ShellWorkerStore =
         addString root "action_id" (OperationId.toText launch.actionId)
         addString root "program" launch.program
         addString root "working_directory" launch.workingDirectory
-        addInt64 root "maximum_output_bytes" launch.maximumOutputBytes
+        addBool root "termination_is_conclusive" launch.terminationIsConclusive
+        addInt64 root "maximum_buffered_output_bytes" launch.maximumBufferedOutputBytes
         addInt64 root "maximum_input_bytes" launch.maximumInputBytes
-        addInt64 root "maximum_session_milliseconds" launch.maximumSessionMilliseconds
-        addInt64 root "maximum_requests" launch.maximumRequests
         let arguments = JsonArray()
 
         launch.arguments
@@ -277,10 +289,9 @@ module internal ShellWorkerStore =
             |> Seq.map _.GetString()
             |> List.ofSeq
           workingDirectory = root.GetProperty("working_directory").GetString()
-          maximumOutputBytes = root.GetProperty("maximum_output_bytes").GetInt64()
-          maximumInputBytes = root.GetProperty("maximum_input_bytes").GetInt64()
-          maximumSessionMilliseconds = root.GetProperty("maximum_session_milliseconds").GetInt64()
-          maximumRequests = root.GetProperty("maximum_requests").GetInt64() }
+          terminationIsConclusive = root.GetProperty("termination_is_conclusive").GetBoolean()
+          maximumBufferedOutputBytes = root.GetProperty("maximum_buffered_output_bytes").GetInt64()
+          maximumInputBytes = root.GetProperty("maximum_input_bytes").GetInt64() }
 
     let internal stateJson (state: WorkerState) =
         let root = JsonObject()
@@ -293,7 +304,6 @@ module internal ShellWorkerStore =
         addInt64 root "started_at" state.startedAt
         addBool root "input_closed" state.inputClosed
         addInt64 root "captured_bytes" state.capturedBytes
-        addInt64 root "observed_bytes" state.observedBytes
         state.firstMissingByte |> Option.iter (addInt64 root "first_missing_byte")
 
         state.captureReason
@@ -327,7 +337,6 @@ module internal ShellWorkerStore =
           startedAt = root.GetProperty("started_at").GetInt64()
           inputClosed = root.GetProperty("input_closed").GetBoolean()
           capturedBytes = root.GetProperty("captured_bytes").GetInt64()
-          observedBytes = root.GetProperty("observed_bytes").GetInt64()
           firstMissingByte = optionalInt64 root "first_missing_byte"
           captureReason = optionalString root "capture_reason"
           exitCode = optionalInt root "exit_code"
@@ -343,7 +352,6 @@ module internal ShellWorkerStore =
           startedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
           inputClosed = false
           capturedBytes = 0L
-          observedBytes = 0L
           firstMissingByte = None
           captureReason = None
           exitCode = None

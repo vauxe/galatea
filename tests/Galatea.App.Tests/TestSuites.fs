@@ -6,6 +6,9 @@ let tests =
     testList
         "Galatea.App.TestSuites"
         [ ConfigTests.tests
+          DockerSandboxTests.tests
+          AgentPluginsTests.tests
+          AgentActivationTests.tests
           ToolRegistryTests.tests
           SkillsTests.tests
           StateToolsTests.tests

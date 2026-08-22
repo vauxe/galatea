@@ -15,8 +15,8 @@ let private contentLimits: ContentLimits =
       maxPreviewUtf8Bytes = 32L }
 
 let private content value =
-    [ ExactText.tryCreate 64L value |> requireOk |> AgentContent.Text ]
-    |> StateContent.tryCreate contentLimits
+    [ ExactText.tryCreate 64L value |> requireOk |> ContentPart.Text ]
+    |> AgentContent.tryCreate contentLimits
     |> requireOk
 
 let private nonBlank value =
@@ -30,47 +30,60 @@ let private goalId = GoalId.derive [ "decision-goal" ] |> requireOk
 let private tool =
     ToolContractKey.create (nonBlank "search") (ContentDigest.compute 1L [| 1uy |] |> requireOk)
 
-let ``a decision is one ordered list of effects`` () =
-    let effects =
-        [ Effect.ReplaceProfile(content "profile")
-          Effect.CallTool(ToolRequest.create tool (content "query"))
-          Effect.Reply(content "answer")
-          Effect.Continue(content "continue") ]
+let ``a decision separates changes calls and continuation`` () =
+    let changes = [ StateChange.ReplaceProfile(content "profile") ]
 
-    let decision = Decision.tryCreate { maxEffects = 4 } effects |> requireOk
+    let calls =
+        [ CapabilityCall.Tool(ToolRequest.create tool (content "query"))
+          CapabilityCall.Reply(content "answer") ]
 
-    Expect.equal (Decision.effects decision) effects "state and external effects retain model order"
+    let continuation = Some(content "continue")
 
-let ``a decision rejects conflicting effects`` () =
-    let revise = Effect.ReviseGoal(goalId, content "revised")
+    let decision =
+        Decision.tryCreate { maxActions = 4 } changes calls continuation |> requireOk
 
-    let defer = Effect.ChangeGoalStatus(goalId, GoalStatus.Deferred(nonBlank "waiting"))
+    Expect.equal (Decision.changes decision) changes "state changes retain model order"
+    Expect.equal (Decision.calls decision) calls "capability calls retain model order"
+    Expect.equal (Decision.continuation decision) continuation "continuation is an internal turn request"
 
-    match Decision.tryCreate { maxEffects = 2 } [ revise; defer ] with
+let ``a decision rejects conflicting actions`` () =
+    let revise = StateChange.ReviseGoal(goalId, content "revised")
+
+    let defer =
+        StateChange.ChangeGoalStatus(goalId, GoalStatus.Deferred(nonBlank "waiting"))
+
+    match Decision.tryCreate { maxActions = 2 } [ revise; defer ] [] None with
     | Error(DecisionError.DuplicateMutation(StateMutationTarget.Goal actual)) ->
         Expect.equal actual goalId "the conflicting current value is reported"
     | result -> failtestf "expected a duplicate-mutation rejection, got %A" result
 
     Expect.isError
-        (Decision.tryCreate { maxEffects = 2 } [ Effect.Reply(content "first"); Effect.Reply(content "second") ])
+        (Decision.tryCreate
+            { maxActions = 2 }
+            []
+            [ CapabilityCall.Reply(content "first")
+              CapabilityCall.Reply(content "second") ]
+            None)
         "one decision cannot reply twice"
 
-    Expect.isError
-        (Decision.tryCreate { maxEffects = 2 } [ Effect.Continue(content "first"); Effect.Continue(content "second") ])
-        "one decision cannot request two continuations"
-
 let ``decision size has one bound`` () =
-    Expect.isError (Decision.tryCreate { maxEffects = -1 } []) "a negative effect limit is invalid"
+    Expect.isError (Decision.tryCreate { maxActions = -1 } [] [] None) "a negative action limit is invalid"
 
     Expect.isError
-        (Decision.tryCreate { maxEffects = 0 } [ Effect.CreateGoal(content "goal") ])
-        "all effect cases share the same count bound"
+        (Decision.tryCreate { maxActions = 0 } [ StateChange.CreateGoal(content "goal") ] [] None)
+        "all decision actions share the same count bound"
+
+    Expect.isError
+        (Decision.tryCreate { maxActions = 0 } [] [] (Some(content "continue")))
+        "a continuation consumes the decision action bound"
 
 let tests =
     testList
         "Galatea.Core.DecisionTests"
         [ testList
               "unit"
-              [ testCase "a decision is one ordered list of effects" ``a decision is one ordered list of effects``
-                testCase "a decision rejects conflicting effects" ``a decision rejects conflicting effects``
+              [ testCase
+                    "a decision separates changes calls and continuation"
+                    ``a decision separates changes calls and continuation``
+                testCase "a decision rejects conflicting actions" ``a decision rejects conflicting actions``
                 testCase "decision size has one bound" ``decision size has one bound`` ] ]

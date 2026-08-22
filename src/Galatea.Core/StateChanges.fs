@@ -54,25 +54,25 @@ type StateContentError =
     | Empty
     | Invalid of ContentValidationError
 
-type StateContent = private StateContent of AgentContent list
+type AgentContent = private AgentContent of ContentPart list
 
-module StateContent =
+module AgentContent =
     let tryCreate limits content =
         match content with
         | [] -> Error StateContentError.Empty
         | _ ->
-            AgentContent.validate limits content
+            ContentPart.validate limits content
             |> Result.mapError StateContentError.Invalid
-            |> Result.map (fun () -> StateContent content)
+            |> Result.map (fun () -> AgentContent content)
 
-    let content (StateContent value) = value
+    let content (AgentContent value) = value
 
-    let references (StateContent value) =
+    let references (AgentContent value) =
         value
         |> List.choose (function
-            | AgentContent.Media reference
-            | AgentContent.Reference reference -> Some reference
-            | AgentContent.Text _ -> None)
+            | ContentPart.Media reference
+            | ContentPart.Reference reference -> Some reference
+            | ContentPart.Text _ -> None)
 
 [<RequireQualifiedAccess>]
 type GoalStatus =
@@ -82,14 +82,14 @@ type GoalStatus =
     | Retired of reason: NonBlankText
 
 module GoalStatus =
-    let evidence =
+    let isCurrent =
         function
-        | GoalStatus.Completed(_, evidence) -> Some evidence
         | GoalStatus.Active
-        | GoalStatus.Deferred _
-        | GoalStatus.Retired _ -> None
+        | GoalStatus.Deferred _ -> true
+        | GoalStatus.Completed _
+        | GoalStatus.Retired _ -> false
 
-type Profile = private { contentValue: StateContent }
+type Profile = private { contentValue: AgentContent }
 
 module Profile =
     let create content = { contentValue = content }
@@ -99,7 +99,7 @@ module Profile =
 type Goal =
     private
         { idValue: GoalId
-          contentValue: StateContent
+          contentValue: AgentContent
           statusValue: GoalStatus }
 
 module Goal =
@@ -145,7 +145,7 @@ type MemoryKind =
 
 type MemoryBody =
     private
-        { contentValue: StateContent
+        { contentValue: AgentContent
           evidenceValue: Evidence
           kindValue: MemoryKind }
 

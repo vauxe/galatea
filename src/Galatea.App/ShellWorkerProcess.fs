@@ -156,6 +156,10 @@ module internal ShellWorkerProcess =
 
         if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
             info.FileName <- "/usr/bin/setsid"
+            info.ArgumentList.Add "/bin/sh"
+            info.ArgumentList.Add "-c"
+            info.ArgumentList.Add "exec \"$@\" 2>&1"
+            info.ArgumentList.Add "galatea-shell"
             info.ArgumentList.Add launch.program
         else
             info.FileName <- launch.program
@@ -176,8 +180,9 @@ module internal ShellWorkerProcess =
         if current.status = "starting" || current.status = "running" then
             let durableCaptured =
                 try
-                    let maximum = (readLaunch directory).maximumOutputBytes
-                    min maximum (FileInfo(outputPath directory).Length)
+                    outputSegments directory
+                    |> List.map (fun (startOffset, _, byteLength) -> startOffset + byteLength)
+                    |> List.fold max current.capturedBytes
                 with _ ->
                     current.capturedBytes
 
@@ -185,7 +190,6 @@ module internal ShellWorkerProcess =
                 revision = current.revision + 1L
                 status = "lost"
                 capturedBytes = max current.capturedBytes durableCaptured
-                observedBytes = max current.observedBytes durableCaptured
                 ownershipComplete = false
                 reason = Some reason }
             |> writeState directory
@@ -213,35 +217,79 @@ module internal ShellWorkerProcess =
 
                     writeState directory state)
 
-            let capture (buffer: byte[]) count =
-                if count > 0 then
-                    lock gate (fun () ->
-                        let observedBefore = state.observedBytes
-                        let mutable retained = 0
-                        let mutable reason = state.captureReason
-                        let mutable firstMissing = state.firstMissingByte
+            let mutable reservedOutputBytes = 0L
 
-                        if firstMissing.IsNone && state.capturedBytes < launch.maximumOutputBytes then
-                            retained <- int (min (int64 count) (launch.maximumOutputBytes - state.capturedBytes))
+            let outputSegmentBytes = min launch.maximumBufferedOutputBytes (1024L * 1024L)
 
-                            try
-                                Durable.append (outputPath directory) buffer retained
-                            with failure ->
-                                retained <- 0
-                                firstMissing <- Some observedBefore
-                                reason <- Some("durable output write failed: " + failure.Message)
+            let collectConsumedSegments consumed =
+                for startOffset, path, byteLength in outputSegments directory do
+                    if startOffset + byteLength <= consumed then
+                        try
+                            File.Delete path
+                        with
+                        | :? IOException
+                        | :? UnauthorizedAccessException -> ()
 
-                        if retained < count && firstMissing.IsNone then
-                            firstMissing <- Some(observedBefore + int64 retained)
-                            reason <- Some "retained output limit reached"
+            let reserveOutput maximum =
+                lock gate (fun () ->
+                    let consumed = readConsumed directory
+
+                    if consumed < 0L || consumed > state.capturedBytes then
+                        invalidOp "shell output consumption is outside captured output"
+
+                    collectConsumedSegments consumed
+
+                    let available =
+                        launch.maximumBufferedOutputBytes
+                        - (state.capturedBytes - consumed)
+                        - reservedOutputBytes
+
+                    let reserved = int (min (int64 maximum) (max 0L available))
+                    reservedOutputBytes <- reservedOutputBytes + int64 reserved
+                    reserved)
+
+            let completeOutputReservation reservation (buffer: byte[]) count =
+                lock gate (fun () ->
+                    if reservation < 1 || count < 0 || count > reservation then
+                        invalidOp "shell output reservation is invalid"
+
+                    reservedOutputBytes <- reservedOutputBytes - int64 reservation
+
+                    if reservedOutputBytes < 0L then
+                        invalidOp "shell output reservation accounting is invalid"
+
+                    if count > 0 then
+                        let mutable sourceOffset = 0
+                        let mutable capturedThrough = state.capturedBytes
+
+                        while sourceOffset < count do
+                            let existing =
+                                outputSegments directory
+                                |> List.tryLast
+                                |> Option.filter (fun (startOffset, _, byteLength) ->
+                                    startOffset + byteLength = capturedThrough && byteLength < outputSegmentBytes)
+
+                            let path, available, append =
+                                match existing with
+                                | Some(_, path, byteLength) -> path, outputSegmentBytes - byteLength, true
+                                | None -> outputSegmentPath directory capturedThrough, outputSegmentBytes, false
+
+                            let writeCount = min (count - sourceOffset) (int available)
+
+                            let bytes = buffer.AsSpan(sourceOffset, writeCount).ToArray()
+
+                            if append then
+                                Durable.append path bytes writeCount
+                            else
+                                Durable.writeNew path bytes
+
+                            sourceOffset <- sourceOffset + writeCount
+                            capturedThrough <- capturedThrough + int64 writeCount
 
                         state <-
                             { state with
                                 revision = state.revision + 1L
-                                capturedBytes = state.capturedBytes + int64 retained
-                                observedBytes = state.observedBytes + int64 count
-                                firstMissingByte = firstMissing
-                                captureReason = reason }
+                                capturedBytes = capturedThrough }
 
                         writeState directory state)
 
@@ -251,7 +299,7 @@ module internal ShellWorkerProcess =
                         current
                     else
                         { current with
-                            firstMissingByte = Some current.observedBytes
+                            firstMissingByte = Some current.capturedBytes
                             captureReason = Some reason })
 
             use command = new Process(StartInfo = commandStartInfo launch)
@@ -306,16 +354,31 @@ module internal ShellWorkerProcess =
                     task {
                         let buffer = Array.zeroCreate<byte> 8192
                         let mutable reading = true
+                        let mutable reservation = 0
 
                         try
-                            while reading do
-                                let! count = stream.ReadAsync(buffer.AsMemory())
+                            try
+                                while reading do
+                                    while reservation = 0 do
+                                        reservation <- reserveOutput buffer.Length
 
-                                if count = 0 then reading <- false else capture buffer count
-                        with
-                        | :? ObjectDisposedException when terminationRequested -> ()
-                        | :? IOException when terminationRequested -> ()
-                        | failure -> markCaptureLoss ("output capture failed: " + failure.Message)
+                                        if reservation = 0 then
+                                            do! Task.Delay 20
+
+                                    let held = reservation
+                                    let! count = stream.ReadAsync(buffer.AsMemory(0, held))
+                                    reservation <- 0
+                                    completeOutputReservation held buffer count
+
+                                    if count = 0 then
+                                        reading <- false
+                            with
+                            | :? ObjectDisposedException when terminationRequested -> ()
+                            | :? IOException when terminationRequested -> ()
+                            | failure -> markCaptureLoss ("output capture failed: " + failure.Message)
+                        finally
+                            if reservation > 0 then
+                                lock gate (fun () -> reservedOutputBytes <- reservedOutputBytes - int64 reservation)
                     }
 
                 let pumps =
@@ -325,52 +388,46 @@ module internal ShellWorkerProcess =
                     )
 
                 let mutable rootExitCode = None
-                let mutable processedRequests = 0L
                 let mutable finished = false
 
                 while not finished do
                     for path in
                         (Directory.EnumerateFiles(requestDirectory directory, "*.json")
-                         |> Seq.truncate (int launch.maximumRequests + 1)
+                         |> Seq.filter (fun path ->
+                             let request = readRequest path
+                             not (File.Exists(acknowledgementPath directory request.operationId)))
                          |> Seq.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))) do
                         let request = readRequest path
-                        let ackPath = acknowledgementPath directory request.operationId
 
-                        if not (File.Exists ackPath) then
-                            if processedRequests >= launch.maximumRequests then
-                                acknowledge request.operationId "refused" (Some "session request limit reached")
+                        match request.operation with
+                        | "interact" ->
+                            if
+                                request.input
+                                |> Option.exists (fun value -> value.LongLength > launch.maximumInputBytes)
+                            then
+                                acknowledge request.operationId "refused" (Some "input exceeds session limit")
+                            elif inputClosed || rootExitCode.IsSome then
+                                acknowledge request.operationId "refused" (Some "session input is closed")
                             else
-                                processedRequests <- processedRequests + 1L
+                                try
+                                    request.input
+                                    |> Option.iter (fun value ->
+                                        command.StandardInput.BaseStream.Write(value, 0, value.Length)
+                                        command.StandardInput.BaseStream.Flush())
 
-                                match request.operation with
-                                | "interact" ->
-                                    if
-                                        request.input
-                                        |> Option.exists (fun value -> value.LongLength > launch.maximumInputBytes)
-                                    then
-                                        acknowledge request.operationId "refused" (Some "input exceeds session limit")
-                                    elif inputClosed || rootExitCode.IsSome then
-                                        acknowledge request.operationId "refused" (Some "session input is closed")
-                                    else
-                                        try
-                                            request.input
-                                            |> Option.iter (fun value ->
-                                                command.StandardInput.BaseStream.Write(value, 0, value.Length)
-                                                command.StandardInput.BaseStream.Flush())
+                                    if request.eof then
+                                        closeInput ()
 
-                                            if request.eof then
-                                                closeInput ()
-
-                                            acknowledge request.operationId "applied" None
-                                        with failure ->
-                                            acknowledge
-                                                request.operationId
-                                                "uncertain"
-                                                (Some("session input may be partial: " + failure.Message))
-                                | "terminate" ->
-                                    terminate (Some "termination requested")
                                     acknowledge request.operationId "applied" None
-                                | _ -> acknowledge request.operationId "refused" (Some "unknown session operation")
+                                with failure ->
+                                    acknowledge
+                                        request.operationId
+                                        "indeterminate"
+                                        (Some("session input may be partial: " + failure.Message))
+                        | "terminate" ->
+                            terminate (Some "termination requested")
+                            acknowledge request.operationId "applied" None
+                        | _ -> acknowledge request.operationId "refused" (Some "unknown session operation")
 
                     if rootExitCode.IsNone && command.HasExited then
                         rootExitCode <- Some command.ExitCode
@@ -380,48 +437,32 @@ module internal ShellWorkerProcess =
                         with _ ->
                             ()
 
-                    let elapsed = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - state.startedAt
-
-                    if elapsed >= launch.maximumSessionMilliseconds then
-                        terminate (Some "session lifetime limit reached")
-
                     let ownedRunning =
                         if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
                             rootExitCode.IsNone || not (List.isEmpty (ownedDescendants command.Id))
                         else
                             not command.HasExited
 
-                    if rootExitCode.IsSome && not ownedRunning then
-                        let mutable captureClosed = false
+                    if rootExitCode.IsSome && not ownedRunning && pumps.IsCompleted then
+                        do! pumps
 
-                        try
-                            do! pumps.WaitAsync(TimeSpan.FromSeconds 1.0)
-                            captureClosed <- true
-                        with :? TimeoutException ->
-                            markCaptureLoss "output pipes remained open after the owned process set stopped"
-
-                            try
-                                command.StandardOutput.BaseStream.Dispose()
-                                command.StandardError.BaseStream.Dispose()
-                            with _ ->
-                                ()
+                        let ownershipComplete = not terminationRequested || launch.terminationIsConclusive
 
                         let finalStatus =
-                            if captureClosed then
-                                if terminationRequested then "terminated" else "exited"
-                            else
-                                "lost"
+                            if not ownershipComplete then "lost"
+                            elif terminationRequested then "terminated"
+                            else "exited"
 
                         update (fun current ->
                             { current with
                                 status = finalStatus
                                 exitCode = rootExitCode
-                                ownershipComplete = captureClosed
+                                ownershipComplete = ownershipComplete
                                 reason =
-                                    if captureClosed then
+                                    if ownershipComplete then
                                         terminationReason
                                     else
-                                        Some "detected output owner outside the controlled process set" })
+                                        Some "sandbox command termination could not be confirmed" })
 
                         finished <- true
                     else

@@ -1,7 +1,6 @@
 namespace Galatea.App
 
 open System
-open System.Globalization
 open System.Text.Json
 open Galatea.Core
 open Galatea.App.ProviderProtocol
@@ -44,15 +43,17 @@ module DecisionProjection =
     let format =
         """Write user-facing replies as ordinary assistant content. Call each offered external tool directly with its native arguments.
 
-Each galatea_* function contributes one effect. Galatea validates every state change, reminder, reply, continuation, and external tool call together and commits the complete decision atomically. Use only identities present in the context. A state function may be called more than once only when the calls mutate different existing targets. Galatea derives identities for newly created state and reminders.
+Each galatea_* function contributes one decision action. Galatea validates every state change, reminder, reply, continuation, and external tool call together and commits the complete decision atomically. Use only identities present in the context. A state function may be called more than once when the calls mutate different existing targets. Galatea derives identities for newly created state. A reminder key names one active reminder in the current thread.
 
-Call galatea_continue only when it is offered and another internal model turn is required. Its content stays internal. Ordinary assistant content is a reply and must be text because the configured console output is text-only. Empty output is valid when no effect is required."""
+Call galatea_continue only when it is offered and another internal model turn is required. Its content stays internal. Ordinary assistant content is a reply and must be text because the configured console output is text-only. An empty decision is valid."""
 
     exception private ProjectionFailure of string
 
-    type private ProjectedEffect =
+    type private ProjectedAction =
         | ReplyMarker
-        | Direct of Effect
+        | Change of StateChange
+        | Call of CapabilityCall
+        | Continuation of AgentContent
 
     let private reject path message =
         raise (ProjectionFailure(sprintf "%s %s" path message))
@@ -142,7 +143,7 @@ Call galatea_continue only when it is offered and another internal model turn is
             required path "text" root
             |> stringValue (path + ".text")
             |> exact limits.maxInlineUtf8Bytes (path + ".text")
-            |> AgentContent.Text
+            |> Galatea.Core.ContentPart.Text
         | "media"
         | "reference" ->
             let accepted =
@@ -180,16 +181,16 @@ Call galatea_continue only when it is offered and another internal model turn is
                 |> require path (fun failure -> sprintf "is invalid: %A" failure)
 
             if String.Equals(kind, "media", StringComparison.Ordinal) then
-                AgentContent.Media reference
+                Galatea.Core.ContentPart.Media reference
             else
-                AgentContent.Reference reference
+                Galatea.Core.ContentPart.Reference reference
         | other -> reject (path + ".type") (sprintf "has unsupported value '%s'" other)
 
     let private stateContent limits path value =
         value
         |> arrayValue path
         |> List.mapi (fun index part -> jsonContentPart limits (sprintf "%s[%d]" path index) part)
-        |> StateContent.tryCreate limits
+        |> AgentContent.tryCreate limits
         |> require path (fun failure -> sprintf "is invalid: %A" failure)
 
     let private evidenceReference path value =
@@ -345,7 +346,7 @@ Call galatea_continue only when it is offered and another internal model turn is
                 None)
         |> Option.defaultWith (fun () -> reject path (sprintf "has unsupported value '%s'" text))
 
-    let private reminderSchedule path value =
+    let private reminderDue path value =
         let root = objectValue path value
         let kind = required path "kind" root |> stringValue (path + ".kind")
 
@@ -356,7 +357,7 @@ Call galatea_continue only when it is offered and another internal model turn is
             required path "at" root
             |> integer64 (path + ".at")
             |> Instant
-            |> ReminderScheduleRequest.Absolute
+            |> ReminderDue.Absolute
         | "relative" ->
             allowed path (set [ "kind"; "after_ms" ]) root
             let delay = required path "after_ms" root |> integer64 (path + ".after_ms")
@@ -364,128 +365,76 @@ Call galatea_continue only when it is offered and another internal model turn is
             if delay < 0L then
                 reject (path + ".after_ms") "must be non-negative"
 
-            ReminderScheduleRequest.Relative delay
-        | "elapsed" ->
-            allowed path (set [ "kind"; "every_ms" ]) root
-            let interval = required path "every_ms" root |> integer64 (path + ".every_ms")
-
-            if interval <= 0L then
-                reject (path + ".every_ms") "must be positive"
-
-            ReminderScheduleRequest.Elapsed interval
-        | "calendar" ->
-            allowed path (set [ "kind"; "first_local"; "time_zone"; "months"; "days"; "skipped"; "repeated" ]) root
-
-            let localText =
-                required path "first_local" root |> stringValue (path + ".first_local")
-
-            let mutable local = DateTime.MinValue
-
-            if
-                not (
-                    DateTime.TryParseExact(
-                        localText,
-                        "yyyy-MM-dd'T'HH:mm:ss.fff",
-                        CultureInfo.InvariantCulture,
-                        DateTimeStyles.None,
-                        &local
-                    )
-                )
-            then
-                reject (path + ".first_local") "must use yyyy-MM-ddTHH:mm:ss.fff without an offset"
-
-            let step =
-                ReminderCalendarStep.tryCreate
-                    (required path "months" root |> integer32 (path + ".months"))
-                    (required path "days" root |> integer32 (path + ".days"))
-                |> require path (fun failure -> sprintf "has an invalid step: %A" failure)
-
-            let skipped =
-                required path "skipped" root
-                |> enumValue
-                    (path + ".skipped")
-                    [ "offset_before", ReminderSkippedTimeResolution.OffsetBefore
-                      "offset_after", ReminderSkippedTimeResolution.OffsetAfter ]
-
-            let repeated =
-                required path "repeated" root
-                |> enumValue
-                    (path + ".repeated")
-                    [ "earlier", ReminderRepeatedTimeResolution.Earlier
-                      "later", ReminderRepeatedTimeResolution.Later ]
-
-            ReminderCalendarRule.tryCreate
-                (DateTime.SpecifyKind(local, DateTimeKind.Unspecified))
-                (required path "time_zone" root |> stringValue (path + ".time_zone"))
-                step
-                skipped
-                repeated
-            |> require path (fun failure -> sprintf "is invalid: %A" failure)
-            |> ReminderScheduleRequest.Calendar
+            ReminderDue.Relative delay
         | other -> reject (path + ".kind") (sprintf "has unsupported value '%s'" other)
 
-    let private reminderEffect limits path tool root =
+    let private reminderKey path value =
+        value
+        |> stringValue path
+        |> ReminderKey.tryCreate
+        |> require path (fun failure -> sprintf "is invalid: %A" failure)
+
+    let private reminderCall limits path tool root =
         match tool with
         | value when String.Equals(value, scheduleReminderToolName, StringComparison.Ordinal) ->
-            allowed path (set [ "schedule"; "content" ]) root
+            allowed path (set [ "key"; "due"; "content" ]) root
 
-            Effect.ScheduleReminder(
-                required path "schedule" root |> reminderSchedule (path + ".schedule"),
+            CapabilityCall.ScheduleReminder(
+                required path "key" root |> reminderKey (path + ".key"),
+                required path "due" root |> reminderDue (path + ".due"),
                 required path "content" root |> stateContent limits (path + ".content")
             )
         | value when String.Equals(value, cancelReminderToolName, StringComparison.Ordinal) ->
-            allowed path (set [ "reminder_id" ]) root
+            allowed path (set [ "key" ]) root
 
-            required path "reminder_id" root
-            |> stringValue (path + ".reminder_id")
-            |> ReminderId.tryParse
-            |> require (path + ".reminder_id") (fun failure -> sprintf "is invalid: %A" failure)
-            |> Effect.CancelReminder
-        | _ -> invalidOp "unknown reminder effect tool"
+            required path "key" root
+            |> reminderKey (path + ".key")
+            |> CapabilityCall.CancelReminder
+        | _ -> invalidOp "unknown reminder tool"
 
-    let private stateEffect limits path tool root =
+    let private stateChange limits path tool root =
         match tool with
         | value when String.Equals(value, replaceProfileToolName, StringComparison.Ordinal) ->
             allowed path (set [ "content" ]) root
 
             required path "content" root
             |> stateContent limits (path + ".content")
-            |> Effect.ReplaceProfile
+            |> StateChange.ReplaceProfile
         | value when String.Equals(value, createGoalToolName, StringComparison.Ordinal) ->
             allowed path (set [ "content" ]) root
 
             required path "content" root
             |> stateContent limits (path + ".content")
-            |> Effect.CreateGoal
+            |> StateChange.CreateGoal
         | value when String.Equals(value, reviseGoalToolName, StringComparison.Ordinal) ->
             allowed path (set [ "goal_id"; "content" ]) root
 
-            Effect.ReviseGoal(
+            StateChange.ReviseGoal(
                 required path "goal_id" root |> goalId (path + ".goal_id"),
                 required path "content" root |> stateContent limits (path + ".content")
             )
         | value when String.Equals(value, changeGoalStatusToolName, StringComparison.Ordinal) ->
             allowed path (set [ "goal_id"; "status" ]) root
 
-            Effect.ChangeGoalStatus(
+            StateChange.ChangeGoalStatus(
                 required path "goal_id" root |> goalId (path + ".goal_id"),
                 required path "status" root |> goalStatus (path + ".status")
             )
         | value when String.Equals(value, createMemoryToolName, StringComparison.Ordinal) ->
             allowed path (set [ "content"; "evidence"; "memory_kind"; "pin" ]) root
 
-            Effect.CreateMemory(memoryBody limits path root, required path "pin" root |> memoryPin (path + ".pin"))
+            StateChange.CreateMemory(memoryBody limits path root, required path "pin" root |> memoryPin (path + ".pin"))
         | value when String.Equals(value, reviseMemoryToolName, StringComparison.Ordinal) ->
             allowed path (set [ "memory_id"; "content"; "evidence"; "memory_kind" ]) root
 
-            Effect.ReviseMemory(
+            StateChange.ReviseMemory(
                 required path "memory_id" root |> memoryId (path + ".memory_id"),
                 memoryBody limits path root
             )
         | value when String.Equals(value, setMemoryPinToolName, StringComparison.Ordinal) ->
             allowed path (set [ "memory_id"; "pin" ]) root
 
-            Effect.SetMemoryPin(
+            StateChange.SetMemoryPin(
                 required path "memory_id" root |> memoryId (path + ".memory_id"),
                 required path "pin" root |> memoryPin (path + ".pin")
             )
@@ -494,8 +443,8 @@ Call galatea_continue only when it is offered and another internal model turn is
 
             required path "memory_id" root
             |> memoryId (path + ".memory_id")
-            |> Effect.RetireMemory
-        | _ -> invalidOp "unknown state effect tool"
+            |> StateChange.RetireMemory
+        | _ -> invalidOp "unknown state tool"
 
     let private contentPartSchema =
         """{"oneOf":[{"type":"object","additionalProperties":false,"required":["type","text"],"properties":{"type":{"const":"text"},"text":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["type","digest","media_type","byte_length"],"properties":{"type":{"const":"media"},"digest":{"type":"string"},"media_type":{"type":"string"},"byte_length":{"type":"integer","minimum":0}}},{"type":"object","additionalProperties":false,"required":["type","digest","media_type","byte_length"],"properties":{"type":{"const":"reference"},"digest":{"type":"string"},"media_type":{"type":"string"},"byte_length":{"type":"integer","minimum":0},"preview":{"type":"string"}}}]}"""
@@ -531,8 +480,11 @@ Call galatea_continue only when it is offered and another internal model turn is
     let private stringSchema = "{\"type\":\"string\"}"
     let private pinSchema = "{\"enum\":[\"pinned\",\"unpinned\"]}"
 
-    let private reminderScheduleSchema =
-        """{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","at"],"properties":{"kind":{"const":"absolute"},"at":{"type":"integer"}}},{"type":"object","additionalProperties":false,"required":["kind","after_ms"],"properties":{"kind":{"const":"relative"},"after_ms":{"type":"integer","minimum":0}}},{"type":"object","additionalProperties":false,"required":["kind","every_ms"],"properties":{"kind":{"const":"elapsed"},"every_ms":{"type":"integer","minimum":1}}},{"type":"object","additionalProperties":false,"required":["kind","first_local","time_zone","months","days","skipped","repeated"],"properties":{"kind":{"const":"calendar"},"first_local":{"type":"string"},"time_zone":{"type":"string","minLength":1},"months":{"type":"integer","minimum":0},"days":{"type":"integer","minimum":0},"skipped":{"enum":["offset_before","offset_after"]},"repeated":{"enum":["earlier","later"]}}}]}"""
+    let private reminderDueSchema =
+        """{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","at"],"properties":{"kind":{"const":"absolute"},"at":{"type":"integer"}}},{"type":"object","additionalProperties":false,"required":["kind","after_ms"],"properties":{"kind":{"const":"relative"},"after_ms":{"type":"integer","minimum":0}}}]}"""
+
+    let private reminderKeySchema =
+        """{"type":"string","pattern":"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$","maxLength":64}"""
 
     let private definition name description requiredFields properties =
         { tool = ToolName name
@@ -593,14 +545,14 @@ Call galatea_continue only when it is offered and another internal model turn is
     let private reminderDefinitions =
         [ definition
               scheduleReminderToolName
-              "Schedule content to return to this thread as a future event."
-              [ "schedule"; "content" ]
-              [ "schedule", reminderScheduleSchema; "content", contentSchema ]
+              "Schedule one future event under a caller-selected key."
+              [ "key"; "due"; "content" ]
+              [ "key", reminderKeySchema; "due", reminderDueSchema; "content", contentSchema ]
           definition
               cancelReminderToolName
-              "Cancel future delivery of one active reminder."
-              [ "reminder_id" ]
-              [ "reminder_id", stringSchema ] ]
+              "Cancel the active reminder with this key in the current thread."
+              [ "key" ]
+              [ "key", reminderKeySchema ] ]
 
     let private stateToolNames =
         stateDefinitions
@@ -626,8 +578,30 @@ Call galatea_continue only when it is offered and another internal model turn is
           description = publication |> ToolPublication.description |> ExactText.value
           schema = Some(publication |> ToolPublication.inputSchema |> ExactText.value) }
 
-    let internal targetDefinitions allowState allowReminders allowContinuation publications =
-        (if allowState then stateDefinitions else [])
+    let private stateKind =
+        function
+        | name when String.Equals(name, replaceProfileToolName, StringComparison.Ordinal) ->
+            Some StateChangeKind.Profile
+        | name when
+            String.Equals(name, createGoalToolName, StringComparison.Ordinal)
+            || String.Equals(name, reviseGoalToolName, StringComparison.Ordinal)
+            || String.Equals(name, changeGoalStatusToolName, StringComparison.Ordinal)
+            ->
+            Some StateChangeKind.Goal
+        | name when
+            String.Equals(name, createMemoryToolName, StringComparison.Ordinal)
+            || String.Equals(name, reviseMemoryToolName, StringComparison.Ordinal)
+            || String.Equals(name, setMemoryPinToolName, StringComparison.Ordinal)
+            || String.Equals(name, retireMemoryToolName, StringComparison.Ordinal)
+            ->
+            Some StateChangeKind.Memory
+        | _ -> None
+
+    let internal targetDefinitions allowedChanges allowReminders allowContinuation publications =
+        (stateDefinitions
+         |> List.filter (fun definition ->
+             let (ToolName name) = definition.tool
+             stateKind name |> Option.exists (fun kind -> Set.contains kind allowedChanges)))
         @ (if allowReminders then reminderDefinitions else [])
         @ (if allowContinuation then [ continuationDefinition ] else [])
         @ (publications |> List.map publicationDefinition)
@@ -650,23 +624,24 @@ Call galatea_continue only when it is offered and another internal model turn is
         let input =
             raw
             |> exact limits.maxInlineUtf8Bytes path
-            |> AgentContent.Text
+            |> Galatea.Core.ContentPart.Text
             |> List.singleton
-            |> StateContent.tryCreate limits
+            |> AgentContent.tryCreate limits
             |> require path (fun failure -> sprintf "is invalid: %A" failure)
 
         ToolRequest.create (ToolPublication.contract publication) input
 
     let private replyPart limits path =
         function
-        | ContentPart.Text text -> text |> exact limits.maxInlineUtf8Bytes path |> AgentContent.Text
-        | ContentPart.Image _
-        | ContentPart.Referenced _ -> reject path "reply content must use text parts"
+        | ProviderProtocol.ContentPart.Text text ->
+            text |> exact limits.maxInlineUtf8Bytes path |> Galatea.Core.ContentPart.Text
+        | ProviderProtocol.ContentPart.Image _
+        | ProviderProtocol.ContentPart.Referenced _ -> reject path "reply content must use text parts"
 
     let private decode
         contentLimits
         decisionLimits
-        allowStateEffects
+        allowedChanges
         allowReminders
         allowContinuation
         publications
@@ -683,8 +658,8 @@ Call galatea_continue only when it is offered and another internal model turn is
                     |> List.map (fun publication -> toolName publication, publication)
                     |> Map.ofList
 
-                let effects = ResizeArray<ProjectedEffect>()
-                let reply = ResizeArray<AgentContent>()
+                let actions = ResizeArray<ProjectedAction>()
+                let reply = ResizeArray<Galatea.Core.ContentPart>()
                 let mutable hasReply = false
 
                 response.parts
@@ -694,7 +669,7 @@ Call galatea_continue only when it is offered and another internal model turn is
                     match part with
                     | ModelContent content ->
                         if not hasReply then
-                            effects.Add ReplyMarker
+                            actions.Add ReplyMarker
                             hasReply <- true
 
                         reply.Add(replyPart contentLimits path content)
@@ -707,15 +682,19 @@ Call galatea_continue only when it is offered and another internal model turn is
                             |> require path id
 
                         if stateTool name then
-                            if not allowStateEffects then
+                            let kind =
+                                stateKind name
+                                |> Option.defaultWith (fun () -> invalidOp "state tool has no state kind")
+
+                            if not (Set.contains kind allowedChanges) then
                                 reject path (sprintf "selects unavailable state function '%s'" name)
 
-                            stateEffect contentLimits path name root |> Direct |> effects.Add
+                            stateChange contentLimits path name root |> Change |> actions.Add
                         elif Set.contains name reminderToolNames then
                             if not allowReminders then
                                 reject path (sprintf "selects unavailable reminder function '%s'" name)
 
-                            reminderEffect contentLimits path name root |> Direct |> effects.Add
+                            reminderCall contentLimits path name root |> Call |> actions.Add
                         elif String.Equals(name, continuationToolName, StringComparison.Ordinal) then
                             if not allowContinuation then
                                 reject path "selects unavailable internal continuation"
@@ -724,43 +703,72 @@ Call galatea_continue only when it is offered and another internal model turn is
 
                             required path "content" root
                             |> stateContent contentLimits (path + ".content")
-                            |> Effect.Continue
-                            |> Direct
-                            |> effects.Add
+                            |> Continuation
+                            |> actions.Add
                         else
                             match Map.tryFind name offered with
                             | None -> reject path (sprintf "selects unavailable tool '%s'" name)
                             | Some publication ->
                                 root
                                 |> toolRequest contentLimits (path + ".arguments") publication
-                                |> Effect.CallTool
-                                |> Direct
-                                |> effects.Add)
+                                |> CapabilityCall.Tool
+                                |> Call
+                                |> actions.Add)
 
                 let replyContent =
                     if hasReply then
                         reply
                         |> List.ofSeq
-                        |> StateContent.tryCreate contentLimits
+                        |> AgentContent.tryCreate contentLimits
                         |> require "$.parts" (fun failure -> sprintf "reply content is invalid: %A" failure)
                         |> Some
                     else
                         None
 
-                let projectedEffects =
-                    effects
+                let projectedActions =
+                    actions
                     |> Seq.map (function
                         | ReplyMarker ->
                             replyContent
                             |> Option.defaultWith (fun () -> invalidOp "reply marker has no content")
-                            |> Effect.Reply
-                        | Direct effect -> effect)
+                            |> CapabilityCall.Reply
+                            |> Call
+                        | action -> action)
                     |> List.ofSeq
 
-                Decision.tryCreate decisionLimits projectedEffects
+                let changes =
+                    projectedActions
+                    |> List.choose (function
+                        | Change change -> Some change
+                        | _ -> None)
+
+                let calls =
+                    projectedActions
+                    |> List.choose (function
+                        | Call call -> Some call
+                        | _ -> None)
+
+                let continuations =
+                    projectedActions
+                    |> List.choose (function
+                        | Continuation content -> Some content
+                        | _ -> None)
+
+                if continuations.Length > 1 then
+                    reject "$.parts" "contains more than one continuation"
+
+                Decision.tryCreate decisionLimits changes calls (List.tryHead continuations)
                 |> Result.mapError (fun failure -> sprintf "target decision is invalid: %A" failure)
             with ProjectionFailure failure ->
                 Error failure
 
-    let decodeTarget contentLimits decisionLimits allowState allowReminders allowContinuation publications response =
-        decode contentLimits decisionLimits allowState allowReminders allowContinuation publications response
+    let decodeTarget
+        contentLimits
+        decisionLimits
+        allowedChanges
+        allowReminders
+        allowContinuation
+        publications
+        response
+        =
+        decode contentLimits decisionLimits allowedChanges allowReminders allowContinuation publications response

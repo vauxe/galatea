@@ -10,26 +10,34 @@ type AgentInboxFailure =
 
 module AgentInbox =
 
+    let internal encodedEventRow source createdAt event =
+        let payload = Codec.encode event
+
+        { id = event |> AgentEvent.id |> EventId.toText
+          position = 0L
+          threadId = event |> AgentEvent.thread |> ThreadId.toText
+          kind = AgentEvent.kind event
+          source = Codec.encode source
+          payloadDigest = PayloadDigest.compute payload
+          payload = Some payload
+          createdAt = createdAt },
+        payload
+
     let private references content =
         content
         |> List.choose (function
-            | AgentContent.Media reference
-            | AgentContent.Reference reference -> Some reference
-            | AgentContent.Text _ -> None)
+            | ContentPart.Media reference
+            | ContentPart.Reference reference -> Some reference
+            | ContentPart.Text _ -> None)
         |> List.distinct
 
     let private admitUsing admit limits id thread source kind content createdAt =
         AgentEvent.tryAdmit limits id thread source kind content
         |> Result.mapError AgentInboxFailure.InvalidEvent
         |> Result.bind (fun event ->
-            admit
-                (EventId.toText id)
-                (ThreadId.toText thread)
-                kind
-                (Codec.encode source)
-                (Codec.encode event)
-                (references content)
-                createdAt
+            let row, payload = encodedEventRow source createdAt event
+
+            admit row.id row.threadId row.kind row.source payload (references content) row.createdAt
             |> Result.mapError AgentInboxFailure.Store
             |> Result.map (fun admitted -> event, admitted.created))
 
@@ -47,16 +55,18 @@ module AgentInbox =
         AgentEvent.tryAdmit limits id thread source kind content
         |> Result.mapError AgentInboxFailure.InvalidEvent
         |> Result.bind (fun event ->
+            let row, payload = encodedEventRow source createdAt event
+
             AgentStore.admitExternalEvent
                 workLimits
                 directory
-                (EventId.toText id)
-                (ThreadId.toText thread)
-                kind
-                (Codec.encode source)
-                (Codec.encode event)
+                row.id
+                row.threadId
+                row.kind
+                row.source
+                payload
                 (references content)
-                createdAt
+                row.createdAt
             |> Result.mapError AgentInboxFailure.Store
             |> Result.map (fun admitted -> event, admitted.created))
 

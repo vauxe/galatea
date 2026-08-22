@@ -64,13 +64,13 @@ type HistoryCandidateKind =
     | Reply
     | StateChange
     | Operation
-    | Observation
+    | Result
     | Failure
 
 [<RequireQualifiedAccess>]
 type HistoryDetail =
     | Empty
-    | Available of StateContent
+    | Available of AgentContent
     | Unavailable
 
 type HistoryCandidate =
@@ -105,8 +105,8 @@ type ContextOmissions =
 
 type ModelContext =
     internal
-        { instructionValue: StateContent
-          decisionFormatValue: StateContent
+        { instructionValue: AgentContent
+          decisionFormatValue: AgentContent
           threadValue: ThreadContext
           profileValue: Profile
           goalsValue: Goal list
@@ -114,7 +114,7 @@ type ModelContext =
           memoriesValue: Memory list
           omissionsValue: ContextOmissions
           eventValue: AgentEvent
-          capabilitiesValue: EffectCapabilities }
+          permissionsValue: DecisionPermissions }
 
 module ModelContext =
     let instruction context = context.instructionValue
@@ -126,7 +126,7 @@ module ModelContext =
     let memories context = context.memoriesValue
     let omissions context = context.omissionsValue
     let event context = context.eventValue
-    let capabilities context = context.capabilitiesValue
+    let permissions context = context.permissionsValue
 
 [<RequireQualifiedAccess>]
 type ContextBuildError =

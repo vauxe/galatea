@@ -9,16 +9,27 @@ let private log message =
 
 let private run options =
     use input = Console.OpenStandardInput()
+    use shutdown = new CancellationTokenSource()
 
-    SimpleApp.run
-        (SimpleApp.services ())
-        (Directory.GetCurrentDirectory())
-        options
-        input
-        Console.Out
-        Console.Error
-        CancellationToken.None
-    |> fun work -> work.GetAwaiter().GetResult()
+    let cancel =
+        ConsoleCancelEventHandler(fun _ event ->
+            event.Cancel <- true
+            shutdown.Cancel())
+
+    Console.CancelKeyPress.AddHandler cancel
+
+    try
+        SimpleApp.run
+            (SimpleApp.services ())
+            (Directory.GetCurrentDirectory())
+            options
+            input
+            Console.Out
+            Console.Error
+            shutdown.Token
+        |> fun work -> work.GetAwaiter().GetResult()
+    finally
+        Console.CancelKeyPress.RemoveHandler cancel
 
 [<EntryPoint>]
 let main arguments =

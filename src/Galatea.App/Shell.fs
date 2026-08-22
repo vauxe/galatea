@@ -10,52 +10,68 @@ open Galatea.Core
 open Galatea.Runtime
 
 [<RequireQualifiedAccess>]
-type ShellAuthorityFailure =
-    | InvalidProgram
-    | InvalidArguments
+type ShellAuthorityFailure = | WorkspaceMismatch
+
+[<RequireQualifiedAccess>]
+type private ShellTarget =
+    | Host of program: string * arguments: string list
+    | DockerSandbox of DockerSandboxBinding
 
 type ShellAuthority =
     private
-        { programValue: string
-          argumentValues: string list
+        { targetValue: ShellTarget
           localValue: LocalAuthority }
 
 module ShellAuthority =
 
-    let tryCreate (program: string) (arguments: string list) (local: LocalAuthority) =
-        if String.IsNullOrWhiteSpace program then
-            Error ShellAuthorityFailure.InvalidProgram
-        elif
-            arguments.Length > 64
-            || (arguments
-                |> List.exists (fun value ->
-                    isNull value
-                    || (try
-                            int64 (Utf8.byteCount value) > 4096L
-                        with :? EncoderFallbackException ->
-                            true)))
+    let internal createHostForTests program arguments local =
+        { targetValue = ShellTarget.Host(program, arguments)
+          localValue = local }
+
+    let tryCreateDocker binding local =
+        if
+            not (String.Equals(DockerSandbox.workspace binding, LocalAuthority.root local, LocalFilePath.comparison))
         then
-            Error ShellAuthorityFailure.InvalidArguments
+            Error ShellAuthorityFailure.WorkspaceMismatch
         else
-            try
-                let normalized = Path.GetFullPath program
+            Ok
+                { targetValue = ShellTarget.DockerSandbox binding
+                  localValue = local }
 
-                if not (File.Exists normalized) || int64 (Utf8.byteCount normalized) > 4096L then
-                    Error ShellAuthorityFailure.InvalidProgram
-                else
-                    Ok
-                        { programValue = normalized
-                          argumentValues = arguments
-                          localValue = local }
-            with
-            | :? ArgumentException
-            | :? NotSupportedException
-            | :? PathTooLongException
-            | :? EncoderFallbackException -> Error ShellAuthorityFailure.InvalidProgram
-
-    let program authority = authority.programValue
-    let arguments authority = authority.argumentValues
     let local authority = authority.localValue
+
+    let fingerprintMaterial authority =
+        match authority.targetValue with
+        | ShellTarget.Host(program, arguments) ->
+            "host" :: program :: (arguments |> List.map (fun value -> "arg=" + value))
+        | ShellTarget.DockerSandbox binding ->
+            [ "docker-sandbox"
+              binding
+              |> DockerSandbox.fingerprint
+              |> CapabilityFingerprint.digest
+              |> ContentDigest.toText ]
+
+    let internal plan workingDirectory command authority =
+        match authority.targetValue with
+        | ShellTarget.Host(program, arguments) ->
+            Ok
+                { program = program
+                  arguments = arguments @ [ command ]
+                  hostWorkingDirectory = workingDirectory
+                  terminationIsConclusive = true }
+        | ShellTarget.DockerSandbox binding ->
+            DockerSandbox.validatePolicy binding
+            |> Result.mapError (sprintf "%A")
+            |> Result.map (fun () ->
+                { program = DockerSandbox.cli binding
+                  arguments = DockerSandbox.execArguments binding workingDirectory command
+                  hostWorkingDirectory = DockerSandbox.workspace binding
+                  terminationIsConclusive = false })
+
+    let description authority =
+        match authority.targetValue with
+        | ShellTarget.Host _ -> "configured host process"
+        | ShellTarget.DockerSandbox _ -> "Docker Sandbox"
 
 [<RequireQualifiedAccess>]
 type ShellFailure =
@@ -74,7 +90,7 @@ module Shell =
         ExactText.tryCreate limits.maxInlineUtf8Bytes value
         |> Result.mapError (sprintf "%A")
         |> Result.bind (fun text ->
-            StateContent.tryCreate limits [ AgentContent.Text text ]
+            AgentContent.tryCreate limits [ ContentPart.Text text ]
             |> Result.mapError (sprintf "%A"))
 
     let private boundedUtf8 (maximum: int64) (value: string) =
@@ -97,7 +113,6 @@ module Shell =
     let private diagnostic (limits: ContentLimits) (status: string) (reason: string) =
         let root = JsonObject()
         root["status"] <- JsonValue.Create status
-        root["mode"] <- JsonValue.Create "unconfined"
         root["transport"] <- JsonValue.Create "pipe"
         root["reason"] <- JsonValue.Create(boundedUtf8 384L reason)
 
@@ -177,7 +192,7 @@ module Shell =
                 optional "eof" boolean root,
                 optional "wait_ms" integer32 root
             with
-            | Ok session, Ok input, Ok eof, Ok wait ->
+            | Ok session, Ok input, Ok eof, Ok wait when ShellWorkerStore.validSession session ->
                 try
                     Ok(
                         Interact(
@@ -189,6 +204,7 @@ module Shell =
                     )
                 with :? EncoderFallbackException ->
                     Error "field 'input' must be valid UTF-8"
+            | Ok _, Ok _, Ok _, Ok _ -> Error "field 'session' is not a shell session identity"
             | Error failure, _, _, _
             | _, Error failure, _, _
             | _, _, Error failure, _
@@ -199,7 +215,9 @@ module Shell =
         | Some field -> Error(sprintf "shell terminate does not accept field '%s'" field)
         | None ->
             match required "session" root |> Result.bind (nonBlank "session"), optional "wait_ms" integer32 root with
-            | Ok session, Ok wait -> Ok(Terminate(session, Option.defaultValue 0 wait))
+            | Ok session, Ok wait when ShellWorkerStore.validSession session ->
+                Ok(Terminate(session, Option.defaultValue 0 wait))
+            | Ok _, Ok _ -> Error "field 'session' is not a shell session identity"
             | Error failure, _
             | _, Error failure -> Error failure
 
@@ -225,7 +243,6 @@ module Shell =
         let root = JsonObject()
         let state = ShellSnapshot.commandState snapshot
         root["status"] <- JsonValue.Create "ok"
-        root["mode"] <- JsonValue.Create "unconfined"
         root["transport"] <- JsonValue.Create "pipe"
         root["session"] <- JsonValue.Create(ShellSnapshot.session snapshot)
         root["command_state"] <- JsonValue.Create(commandState state)
@@ -265,7 +282,7 @@ module Shell =
                         ExactText.tryCreate limits.maxInlineUtf8Bytes (Utf8.decode output)
                     with
                     | Ok header, Ok body ->
-                        StateContent.tryCreate limits [ AgentContent.Text header; AgentContent.Text body ]
+                        AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Text body ]
                         |> Result.mapError (sprintf "%A")
                         |> Some
                     | _ -> None
@@ -281,7 +298,7 @@ module Shell =
                     ExactText.tryCreate limits.maxInlineUtf8Bytes (metadata snapshot "content_ref")
                     |> Result.mapError (sprintf "%A")
                     |> Result.bind (fun header ->
-                        StateContent.tryCreate limits [ AgentContent.Text header; AgentContent.Reference reference ]
+                        AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Reference reference ]
                         |> Result.mapError (sprintf "%A")))
 
     let private workingDirectory localLimits authority store operationId requested =
@@ -312,13 +329,13 @@ module Shell =
         let complete result =
             match result with
             | Error(ShellBackendFailure.Refused failure) ->
-                EffectResult.Refused(diagnostic contentLimits "refused" failure)
-            | Error(ShellBackendFailure.Uncertain failure) ->
-                EffectResult.Unknown(diagnostic contentLimits "uncertain" failure)
+                CallOutcome.Refused(diagnostic contentLimits "refused" failure)
+            | Error(ShellBackendFailure.Indeterminate failure) ->
+                CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
             | Ok snapshot ->
                 match resultContent contentLimits clock store snapshot with
-                | Ok content -> EffectResult.Returned(Some content)
-                | Error failure -> EffectResult.Unknown(diagnostic contentLimits "uncertain" failure)
+                | Ok content -> CallOutcome.Returned(Some content)
+                | Error failure -> CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
 
         let invoke operationId action input cancellation =
             task {
@@ -362,11 +379,11 @@ module Shell =
                             backend.InteractAsync(action, session, bytes, eof, wait, cancellation)
                         | ShellOperationState.Refused failure ->
                             System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Refused failure))
-                        | ShellOperationState.Uncertain failure ->
-                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Uncertain failure))
+                        | ShellOperationState.Indeterminate failure ->
+                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Indeterminate failure))
                         | ShellOperationState.SessionMissing ->
                             System.Threading.Tasks.Task.FromResult(
-                                Error(ShellBackendFailure.Uncertain "the shell session record is unavailable")
+                                Error(ShellBackendFailure.Indeterminate "the shell session record is unavailable")
                             )
                     | Terminate(session, wait) ->
                         match backend.OperationState(session, action) with
@@ -375,11 +392,11 @@ module Shell =
                         | ShellOperationState.Applied -> backend.TerminateAsync(action, session, wait, cancellation)
                         | ShellOperationState.Refused failure ->
                             System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Refused failure))
-                        | ShellOperationState.Uncertain failure ->
-                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Uncertain failure))
+                        | ShellOperationState.Indeterminate failure ->
+                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Indeterminate failure))
                         | ShellOperationState.SessionMissing ->
                             System.Threading.Tasks.Task.FromResult(
-                                Error(ShellBackendFailure.Uncertain "the shell session record is unavailable")
+                                Error(ShellBackendFailure.Indeterminate "the shell session record is unavailable")
                             )
                     | Run(_, _, _, true) ->
                         System.Threading.Tasks.Task.FromResult(
@@ -389,31 +406,73 @@ module Shell =
                 return complete result
             }
 
-        let parsed operationId effect =
-            match effect with
-            | Effect.CallTool request ->
+        let parsed operationId call =
+            match call with
+            | CapabilityCall.Tool request ->
                 match OperationId.tryParse operationId, parse (ToolRequest.input request) with
                 | Error _, _ ->
-                    Error(EffectResult.Unknown(diagnostic contentLimits "uncertain" "invalid operation identity"))
-                | _, Error failure -> Error(EffectResult.Refused(diagnostic contentLimits "refused" failure))
+                    Error(
+                        CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" "invalid operation identity")
+                    )
+                | _, Error failure -> Error(CallOutcome.Refused(diagnostic contentLimits "refused" failure))
                 | Ok action, Ok input -> Ok(action, input)
-            | _ -> Error(EffectResult.Refused(diagnostic contentLimits "refused" "shell handles only tool calls"))
+            | _ -> Error(CallOutcome.Refused(diagnostic contentLimits "refused" "shell handles only tool calls"))
+
+        let exclusionKey operationId call =
+            let session =
+                match call with
+                | CapabilityCall.Tool request ->
+                    parse (ToolRequest.input request)
+                    |> Result.map (function
+                        | Run _ -> ShellWorker.deriveSession operationId
+                        | Interact(session, _, _, _)
+                        | Terminate(session, _) -> session)
+                | _ -> Error "shell handles only tool calls"
+
+            session
+            |> Result.mapError (fun failure -> diagnostic contentLimits "refused" failure)
+            |> Result.map (fun value ->
+                let text =
+                    ExactText.tryCreate 128L ("shell:" + value)
+                    |> Result.defaultWith (fun failure ->
+                        invalidOp (sprintf "invalid shell exclusion text: %A" failure))
+
+                text
+                |> NonBlankText.tryCreate
+                |> Result.map (ExclusionKey.create >> Some)
+                |> Result.defaultWith (fun failure -> invalidOp (sprintf "invalid shell exclusion key: %A" failure)))
 
         { adapter = "local:shell"
-          policy = AttemptPolicy.AtMostOnce
-          recover =
-            Some(fun operationId effect cancellation ->
+          fingerprint =
+            CapabilityFingerprint.derive (
+                [ "local:shell"
+                  "root=" + LocalAuthority.root (ShellAuthority.local authority) ]
+                @ ShellAuthority.fingerprintMaterial authority
+                @ (ShellAuthority.local authority
+                   |> LocalAuthority.excluded
+                   |> List.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
+                   |> List.map (fun path -> "exclude=" + path))
+            )
+          replayPolicy = ReplayPolicy.AtMostOnce
+          createsResultEvent = true
+          exclusionKey = exclusionKey
+          reconcile =
+            Some(fun context call cancellation ->
                 task {
-                    match parsed operationId effect with
-                    | Error result -> return Some result
+                    let operationId = OperationId.toText context.operationId
+
+                    match parsed operationId call with
+                    | Error result -> return result
                     | Ok(action, input) ->
                         let! result = recover operationId action input cancellation
-                        return Some result
+                        return result
                 })
           execute =
-            fun operationId effect cancellation ->
+            fun context call cancellation ->
                 task {
-                    match parsed operationId effect with
+                    let operationId = OperationId.toText context.operationId
+
+                    match parsed operationId call with
                     | Error result -> return result
                     | Ok(action, input) -> return! invoke operationId action input cancellation
                 } }
@@ -442,8 +501,7 @@ module Shell =
             let backend =
                 ShellWorker.Backend(
                     root,
-                    ShellAuthority.program authority,
-                    ShellAuthority.arguments authority,
+                    (fun workingDirectory command -> ShellAuthority.plan workingDirectory command authority),
                     workerLimits,
                     store
                 )
@@ -451,7 +509,9 @@ module Shell =
             Ok
                 { name = "shell"
                   description =
-                    "Run, interact with, or terminate a durable command session through the configured unconfined pipe adapter. Input is exact UTF-8; terminal mode is unavailable."
+                    "Run, interact with, or terminate a durable command session through "
+                    + ShellAuthority.description authority
+                    + ". Input is exact UTF-8; terminal mode is unavailable."
                   inputSchema =
                     """{"oneOf":[{"type":"object","additionalProperties":false,"required":["operation","command"],"properties":{"operation":{"const":"run"},"command":{"type":"string","minLength":1},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0},"terminal":{"type":"boolean"}}},{"type":"object","additionalProperties":false,"required":["operation","session"],"properties":{"operation":{"const":"interact"},"session":{"type":"string","minLength":1},"input":{"type":"string"},"eof":{"type":"boolean"},"wait_ms":{"type":"integer","minimum":0}}},{"type":"object","additionalProperties":false,"required":["operation","session"],"properties":{"operation":{"const":"terminate"},"session":{"type":"string","minLength":1},"wait_ms":{"type":"integer","minimum":0}}}]}"""
                   handler = handler localLimits contentLimits authority clock store backend }

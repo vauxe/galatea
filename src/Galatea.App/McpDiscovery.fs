@@ -7,24 +7,27 @@ open System.Threading.Tasks
 
 module internal McpDiscovery =
 
-    [<Literal>]
-    let internal maxImageBytes = 8_388_608
-
-    let internal decodeImage (label: string) (mediaType: string) (encoded: string) : Result<byte[], string> =
-        if not (Format.isImageMediaType mediaType) then
+    let private decodeMedia maximumBytes label acceptsMediaType (mediaType: string) (encoded: string) =
+        if not (acceptsMediaType mediaType) then
             Error(sprintf "%s has unsupported media type: %s" label mediaType)
-        elif encoded.Length > maxImageBytes / 3 * 4 + 8 then
-            Error(sprintf "%s exceeded the 8 MiB ingest bound" label)
+        elif int64 encoded.Length > maximumBytes / 3L * 4L + 8L then
+            Error(sprintf "%s exceeded the configured content bound" label)
         else
             try
                 let bytes = Convert.FromBase64String encoded
 
-                if bytes.Length <= maxImageBytes then
+                if bytes.LongLength <= maximumBytes then
                     Ok bytes
                 else
-                    Error(sprintf "%s exceeded the 8 MiB ingest bound" label)
+                    Error(sprintf "%s exceeded the configured content bound" label)
             with :? FormatException ->
                 Error(sprintf "%s contained invalid base64" label)
+
+    let internal decodeImage maximumBytes label mediaType encoded =
+        decodeMedia maximumBytes label Format.isImageMediaType mediaType encoded
+
+    let internal decodeAudio maximumBytes label mediaType encoded =
+        decodeMedia maximumBytes label Format.isAudioMediaType mediaType encoded
 
     type internal MountedDeclaration =
         { publicName: string

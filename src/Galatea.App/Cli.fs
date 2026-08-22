@@ -7,6 +7,7 @@ open Galatea.Core
 type CliMode =
     | Create
     | Open
+    | Serve
 
 [<RequireQualifiedAccess>]
 type ThreadSelection =
@@ -43,6 +44,7 @@ module Cli =
         function
         | "create" -> Ok CliMode.Create
         | "open" -> Ok CliMode.Open
+        | "serve" -> Ok CliMode.Serve
         | value -> error (CliFailure.UnknownMode value)
 
     let private valueOption name index (arguments: string[]) =
@@ -102,8 +104,8 @@ module Cli =
                         match selectedMode, existingThread, newThread with
                         | CliMode.Create, Some _, _
                         | CliMode.Create, _, true -> error CliFailure.ThreadOptionNotAllowed
-                        | CliMode.Open, Some _, true -> error CliFailure.ConflictingThreadOptions
-                        | CliMode.Open, Some value, false ->
+                        | (CliMode.Open | CliMode.Serve), Some _, true -> error CliFailure.ConflictingThreadOptions
+                        | (CliMode.Open | CliMode.Serve), Some value, false ->
                             match ThreadId.tryParse value with
                             | Error _ -> error (CliFailure.InvalidThread value)
                             | Ok threadId ->
@@ -112,7 +114,7 @@ module Cli =
                                       agentDirectory = agent
                                       thread = ThreadSelection.Existing threadId
                                       workingDirectory = Map.tryFind "cwd" values }
-                        | CliMode.Open, None, true ->
+                        | (CliMode.Open | CliMode.Serve), None, true ->
                             Ok
                                 { mode = selectedMode
                                   agentDirectory = agent

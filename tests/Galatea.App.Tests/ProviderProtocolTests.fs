@@ -34,7 +34,7 @@ let private nonBlank value =
     exact value |> NonBlankText.tryCreate |> requireOk "nonblank text"
 
 let private stateContent value =
-    StateContent.tryCreate contentLimits [ AgentContent.Text(exact value) ]
+    AgentContent.tryCreate contentLimits [ ContentPart.Text(exact value) ]
     |> requireOk "state content"
 
 let ``provider inputs preserve roles and source attribution`` () =
@@ -115,8 +115,7 @@ let ``provider context includes typed evidence and memory metadata`` () =
     let evidence =
         Evidence.tryCreate 1 [ EvidenceRef.Event eventId ] |> requireOk "evidence"
 
-    let goal =
-        Goal.create goalId (stateContent "goal") (GoalStatus.Completed(nonBlank "done", evidence))
+    let goal = Goal.create goalId (stateContent "goal") GoalStatus.Active
 
     let memory =
         Memory.create
@@ -143,11 +142,14 @@ let ``provider context includes typed evidence and memory metadata`` () =
     let source = EventSource.tryCreate "test" "input" None |> requireOk "source"
 
     let event =
-        AgentEvent.tryAdmit contentLimits eventId threadId source EventKind.Input [ AgentContent.Text(exact "ask") ]
+        AgentEvent.tryAdmit contentLimits eventId threadId source EventKind.Input [ ContentPart.Text(exact "ask") ]
         |> requireOk "event"
 
     let capabilities =
-        EffectCapabilities.tryCreate 2 [ EffectCapability.State; EffectCapability.Reply ]
+        DecisionPermissions.tryCreate
+            2
+            [ DecisionPermission.Change StateChangeKind.Profile
+              DecisionPermission.Call Capability.Reply ]
         |> requireOk "capabilities"
 
     let history =
@@ -184,10 +186,10 @@ let ``provider context includes typed evidence and memory metadata`` () =
                 Task.FromResult(ModelResponse.ofParts [] None) }
 
     let model =
-        ProviderBridge.tryCreate contentLimits { maxEffects = 8 } 1_000_000L [] client
+        ProviderBridge.tryCreate contentLimits { maxActions = 8 } 1_000_000L [] client
         |> requireOk "provider bridge"
 
-    model.decide "model-operation" context CancellationToken.None
+    model.decide (Galatea.TestSupport.attemptContext "model-operation") context CancellationToken.None
     |> complete
     |> ignore
 
@@ -198,7 +200,7 @@ let ``provider context includes typed evidence and memory metadata`` () =
     let recent = frame.recent |> List.collect _.content |> Format.partsText
     let evidenceText = "event:" + EventId.toText eventId
 
-    Expect.stringContains recent evidenceText "completed goal evidence reaches the provider"
+    Expect.stringContains recent "[goal id=" "the active goal reaches the provider"
     Expect.stringContains recent ("evidence=\"" + evidenceText + "\"") "memory evidence reaches the provider"
     Expect.stringContains recent "position=42" "the global history position reaches the provider"
 
