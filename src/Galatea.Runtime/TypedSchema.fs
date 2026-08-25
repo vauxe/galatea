@@ -333,6 +333,9 @@ type private Table =
 
 module TypedSchema =
 
+    [<Literal>]
+    let internal operationsReadyIndex = "operations_ready_position"
+
     let private quote (value: string) =
         "\"" + value.Replace("\"", "\"\"") + "\""
 
@@ -371,12 +374,12 @@ module TypedSchema =
                 "length(payload_digest) = 64"
                 "payload_digest NOT GLOB '*[^0-9a-f]*'"
                 "payload IS NULL OR length(payload) > 0" ]
-              []
+              [ index "events_thread_position" [ "thread_id"; "position" ] false None ]
           table
               "operations"
               typeof<OperationRow>
               [ "id" ]
-              [ [ "position" ]; [ "id"; "event_id"; "thread_id" ] ]
+              [ [ "position" ] ]
               [ foreignKey [ "event_id"; "thread_id" ] "events" [ "id"; "thread_id" ] (Some "CASCADE")
                 foreignKey [ "parent_attempt_id" ] "attempts" [ "id" ] None ]
               [ "position > 0"
@@ -389,7 +392,13 @@ module TypedSchema =
                 "fingerprint IS NULL OR (length(fingerprint) = 64 AND fingerprint NOT GLOB '*[^0-9a-f]*')"
                 "reserves_reminder_slot = 0 OR (kind = 'capability' AND subject_id IS NOT NULL)"
                 "(state = 'blocked') = (problem IS NOT NULL)" ]
-              [ index "operations_ready_position" [ "kind"; "ready_at"; "position" ] false (Some "state = 'open'")
+              [ index operationsReadyIndex [ "ready_at"; "position" ] false (Some "state = 'open'")
+                index "operations_thread_position" [ "thread_id"; "position" ] false None
+                index
+                    "operations_unsettled_facts"
+                    [ "position"; "kind"; "creates_result_event"; "reserves_reminder_slot" ]
+                    false
+                    (Some "state <> 'settled'")
                 index
                     "operations_parent_position"
                     [ "parent_attempt_id"; "parent_position" ]
