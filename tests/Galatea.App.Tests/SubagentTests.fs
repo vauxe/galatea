@@ -21,6 +21,19 @@ let private oneText (content: AgentContent) =
     | [ ContentPart.Text text ] -> ExactText.value text
     | parts -> failtestf "expected one text part, got %A" parts
 
+let private observeOperationId (registration: ToolRegistration) =
+    let mutable operationId = None
+    let handler = registration.handler
+
+    { registration with
+        handler =
+            { handler with
+                execute =
+                    fun context call cancellationToken ->
+                        operationId <- Some(OperationId.toText context.operationId)
+                        handler.execute context call cancellationToken } },
+    fun () -> operationId
+
 let ``scratch context is isolated and reports through its stable start operation`` () =
     let root =
         Path.Combine(Path.GetTempPath(), "galatea-subagent-test-" + Guid.NewGuid().ToString("N"))
@@ -84,8 +97,10 @@ let ``scratch context is isolated and reports through its stable start operation
 
         host <- Some childHost
 
+        let observedRegistration, startOperation = observeOperationId registration
+
         let registry =
-            ToolRegistry.tryCreate 8 4096L 16_384L [ registration ]
+            ToolRegistry.tryCreate 8 4096L 16_384L [ observedRegistration ]
             |> requireOk "tool registry"
 
         let contract =
@@ -177,7 +192,8 @@ let ``scratch context is isolated and reports through its stable start operation
               model = model
               resolveCapability =
                 function
-                | CapabilityCall.Tool request when ToolRequest.contract request = contract -> Some registration.handler
+                | CapabilityCall.Tool request when ToolRequest.contract request = contract ->
+                    Some observedRegistration.handler
                 | _ -> None }
 
         let advance label =
@@ -205,9 +221,8 @@ let ``scratch context is isolated and reports through its stable start operation
         Expect.equal (advance "subagent start") AgentLoopStep.OperationProcessed "the start is observed"
 
         let handle =
-            AgentStore.operationIdsByAdapter 8 "subagent" store
-            |> requireOk "subagent operations"
-            |> List.exactlyOne
+            startOperation ()
+            |> Option.defaultWith (fun () -> failtest "the subagent start operation was not observed")
 
         let terminalId =
             EventId.derive [ handle; "subagent-terminal" ]
@@ -410,8 +425,10 @@ let ``cancellation closes model work and drains previously committed tools`` () 
 
         host <- Some childHost
 
+        let observedRegistration, startOperation = observeOperationId registration
+
         let subagentContract =
-            ToolRegistry.tryCreate 1 4096L 16_384L [ registration ]
+            ToolRegistry.tryCreate 1 4096L 16_384L [ observedRegistration ]
             |> requireOk "subagent registry"
             |> ToolRegistry.publications
             |> List.exactlyOne
@@ -494,7 +511,7 @@ let ``cancellation closes model work and drains previously committed tools`` () 
               resolveCapability =
                 function
                 | CapabilityCall.Tool request when ToolRequest.contract request = subagentContract ->
-                    Some registration.handler
+                    Some observedRegistration.handler
                 | _ -> None }
 
         let advance label =
@@ -525,9 +542,8 @@ let ``cancellation closes model work and drains previously committed tools`` () 
         Expect.equal (advance "subagent start") AgentLoopStep.OperationProcessed "the child starts"
 
         let handle =
-            AgentStore.operationIdsByAdapter 8 "subagent" store
-            |> requireOk "subagent operations"
-            |> List.exactlyOne
+            startOperation ()
+            |> Option.defaultWith (fun () -> failtest "the subagent start operation was not observed")
 
         firstToolEntered.Task.WaitAsync(TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
 
