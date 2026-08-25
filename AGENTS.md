@@ -4,8 +4,8 @@ This file defines contributor and agent workflow. It is not a design spec.
 
 For ordinary implementation and review work, read:
 
-1. [ARCHITECTURE.md](ARCHITECTURE.md) — rationale, state model, and transition contract.
-2. [README.md](README.md) — overview and implementation status.
+1. [README.md](README.md) — overview, implementation status, and documentation map.
+2. [ARCHITECTURE.md](ARCHITECTURE.md) — rationale, state model, and transition contract.
 
 Then read only the relevant subsystem notes under `docs/`.
 
@@ -13,8 +13,8 @@ Then read only the relevant subsystem notes under `docs/`.
 
 | path | responsibility |
 |---|---|
-| `src/Galatea.Core` | Pure record transitions, pending-work rules, and model-context construction. |
-| `src/Galatea.Runtime` | Single-writer loop, store, attempts, persistence, recovery, and serialization. |
+| `src/Galatea.Core` | Pure semantic types, Decision validation, record transitions, and model-context construction. |
+| `src/Galatea.Runtime` | Single-writer loop, admission, capacity, store, attempts, persistence, recovery, and serialization. |
 | `src/Galatea.App` | Agent-directory configuration, input, provider, tool, output, MCP, subagent, peer, and process adapters. |
 | `mcp/` | Project-owned external MCP adapters; outside `src/Galatea.Runtime` and `src/Galatea.Core`. |
 | `seed/` | Agent seed material; not developer documentation. |

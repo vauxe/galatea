@@ -329,6 +329,7 @@ type DecisionError =
     | InvalidLimit
     | LimitExceeded
     | DuplicateMutation of StateMutationTarget
+    | DuplicateReminderKey of ReminderKey
     | MultipleReplies
 
 type Decision =
@@ -376,15 +377,20 @@ module Decision =
 
             let validateCall result call =
                 result
-                |> Result.bind (fun replySeen ->
+                |> Result.bind (fun (replySeen, reminderKeys) ->
                     match call with
                     | CapabilityCall.Reply _ when replySeen -> Error DecisionError.MultipleReplies
-                    | CapabilityCall.Reply _ -> Ok true
-                    | _ -> Ok replySeen)
+                    | CapabilityCall.Reply _ -> Ok(true, reminderKeys)
+                    | CapabilityCall.ScheduleReminder(key, _, _)
+                    | CapabilityCall.CancelReminder key when Set.contains key reminderKeys ->
+                        Error(DecisionError.DuplicateReminderKey key)
+                    | CapabilityCall.ScheduleReminder(key, _, _)
+                    | CapabilityCall.CancelReminder key -> Ok(replySeen, Set.add key reminderKeys)
+                    | _ -> Ok(replySeen, reminderKeys))
 
             changes
             |> List.fold validateChange (Ok Set.empty)
-            |> Result.bind (fun _ -> calls |> List.fold validateCall (Ok false))
+            |> Result.bind (fun _ -> calls |> List.fold validateCall (Ok(false, Set.empty)))
             |> Result.map (fun _ ->
                 { changesValue = changes
                   callsValue = calls

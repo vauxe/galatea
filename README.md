@@ -5,7 +5,9 @@ semantic state and causal history across model calls and host restarts. Model
 and capability waits may overlap; short SQLite transactions order every
 durable change.
 
-[ARCHITECTURE.md](ARCHITECTURE.md) defines the design and invariants.
+Start here for the current product and implementation. Then read
+[ARCHITECTURE.md](ARCHITECTURE.md) for the design and invariants, followed by
+only the subsystem notes relevant to your change.
 
 ## Quick Start
 
@@ -109,16 +111,16 @@ and examples.
 Ordinary tests use local and fake providers. Live-provider checks use separate
 authorization and credentials.
 
-## Extension Boundaries
+## Extension Model
 
-The App layer composes four directions without adding feature-specific Runtime
-state:
+The bundled client is the CLI. Other clients and input or output adapters fit
+four existing boundaries without adding feature-specific Runtime state:
 
 | direction | contract | examples |
 |---|---|---|
-| environment to agent | sourced, deduplicated Event admission | console input, ASR, webhooks, external schedules |
+| environment to agent | sourced, bounded, deduplicated Event admission | console input, ASR, webhooks, external schedules |
 | agent to environment | `CapabilityAdapter` | tools, replies, TTS, notifications, devices, peers |
-| client to and from agent | admission plus bounded projections and host actions | CLI, TUI, web, desktop, voice |
+| client to and from agent | admission plus bounded projections | CLI; possible TUI, web, desktop, and voice clients |
 | agent to model | `ModelAdapter` | hosted APIs and local model services |
 
 `AgentActivation` validates one agent directory, resolves limits, validates
@@ -132,8 +134,8 @@ semantic transition is the reason to change Core or Runtime.
 
 | path | responsibility |
 |---|---|
-| `src/Galatea.Core` | pure semantic types, decisions, transitions, pending-work rules, and context selection |
-| `src/Galatea.Runtime` | ordered persistence, scheduling, attempts, recovery, history, retention, views, and backup |
+| `src/Galatea.Core` | pure semantic types, decisions, transitions, and context selection |
+| `src/Galatea.Runtime` | admission, capacity, ordered persistence, scheduling, attempts, recovery, history, retention, views, and backup |
 | `src/Galatea.App` | host activation, CLI, providers, built-in tools, packages, Docker Sandbox, MCP, subagents, and peers |
 | `mcp/` | project-owned external MCP adapters |
 | `seed/` | seed material used when an agent is created |
@@ -148,6 +150,7 @@ semantic transition is the reason to change Core or Runtime.
 | How are state, history, memory, recall, and retention handled? | [State, History, and Context](docs/memory.md) |
 | How are provider messages converted to decisions? | [Provider Boundary](docs/providers.md) |
 | How are built-in and MCP tools published and executed? | [Tool Interface](docs/tool-interface.md) |
+| How are project-owned MCP servers built and mounted? | [Project MCP Servers](mcp/README.md) |
 | How do durable command sessions work? | [Shell](docs/shell.md) |
 | How do scratch subagents and persistent peers work? | [Subagents and Peers](docs/subagents.md) |
 | What authority applies to configured adapters? | [Process and Network Boundary](docs/sandbox.md) |

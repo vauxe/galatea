@@ -143,21 +143,6 @@ let ``transition accepts only offered capabilities`` () =
         Expect.equal actual otherContract "the contract digest is part of the capability"
     | result -> failtestf "expected unavailable tool contract, got %A" result
 
-let ``one decision cannot race two calls for the same reminder key`` () =
-    let key = ReminderKey.tryCreate "daily" |> requireOk
-
-    let conflicting =
-        decision
-            []
-            [ CapabilityCall.ScheduleReminder(key, ReminderDue.Relative 100L, content "later")
-              CapabilityCall.CancelReminder key ]
-            None
-
-    match Transition.validate viewLimits (initialViews ()) event allBasis conflicting with
-    | Error(TransitionError.DuplicateReminderKey actual) ->
-        Expect.equal actual key "the conflicting reminder key is identified"
-    | result -> failtestf "expected duplicate reminder-key rejection, got %A" result
-
 let ``valid transition applies state once and preserves call order`` () =
     let original = initialViews ()
 
@@ -284,9 +269,6 @@ let tests =
               "unit"
               [ testCase "a basis can select no shared state" ``a basis can select no shared state``
                 testCase "transition accepts only offered capabilities" ``transition accepts only offered capabilities``
-                testCase
-                    "one decision cannot race two calls for the same reminder key"
-                    ``one decision cannot race two calls for the same reminder key``
                 testCase
                     "valid transition applies state once and preserves call order"
                     ``valid transition applies state once and preserves call order``

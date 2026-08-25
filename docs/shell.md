@@ -128,5 +128,9 @@ A Runtime Attempt deadline ends the current wait without claiming that the
 worker or sandboxed command stopped. Reconciliation later observes the same
 session and control identity.
 
+The portable Runtime backup excludes `store/shell-sessions/`. Establish the
+quiescent shell boundary in [Layout and Configuration](layout-and-config.md)
+before creating one.
+
 [Tool Interface](tool-interface.md) defines the common capability lifecycle.
 [Process and Network Boundary](sandbox.md) defines authority.

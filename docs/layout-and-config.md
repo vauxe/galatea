@@ -3,7 +3,7 @@
 ## Agent Directory
 
 `--agent` selects one existing absolute or relative directory. Galatea resolves
-it to an absolute path and uses only files below that selected directory:
+it to an absolute path. This is the agent-owned layout:
 
 ```text
 <agent>/
@@ -23,6 +23,10 @@ it to an absolute path and uses only files below that selected directory:
     views/goals.md
     views/memory.md
 ```
+
+Configuration may explicitly authorize resources outside this directory:
+credential files, a local workspace and sandbox, MCP commands or URLs, and peer
+agent directories. Their owning sections below define those boundaries.
 
 `config.json` is strict UTF-8 JSON, at most 1 MiB, with unique recognized
 fields. `seed.md` is strict UTF-8 and initializes the profile during `create`.
@@ -181,6 +185,21 @@ valid Agent Skills below the fixed `skills/` component. Package failures stop
 activation; unsupported or invalid optional components and invalid individual
 Skills produce startup notices.
 
+A minimal manifest is:
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "research-tools"
+}
+```
+
+Both the configured directory selection and manifest `name` use the Agent
+Plugins package-name syntax: 1 to 64 lowercase ASCII letters, digits, dots, or
+hyphens, beginning and ending with a letter or digit, with no `--` or `..`.
+The selection chooses the local directory. The manifest name is the portable
+package identity, so the two values may differ.
+
 `tools.skills` defaults to `true`. When enabled, Galatea also discovers direct
 packages under `<agent>/skills/`. A valid immediate child contains `SKILL.md`
 with Agent Skills YAML frontmatter. The `name` equals the directory name and
@@ -293,9 +312,9 @@ All configured limits are positive whole numbers. Defaults are:
 | `max_model_envelope_bytes` | 16,777,216 | retained neutral provider evidence |
 | `model_attempt_ms` | 600,000 | one model Attempt wait |
 | `operation_attempt_ms` | 600,000 | one capability Attempt wait |
-| `max_pending_events` | 128 | admitted external Events awaiting settlement |
+| `max_pending_events` | 128 | unsettled model Events and reserved capability-result Events |
 | `max_active_operations` | 512 | unsettled capability Operations |
-| `max_reminders` | 64 | active reminder subjects |
+| `max_reminders` | 64 | unsettled Operations that reserve reminder slots |
 | `max_subagents` | 8 | running scratch agents |
 | `max_concurrent_calls` | 8 | calls started in one scheduler wave |
 | `max_tools` | 256 | published external tools and configured mounts |
@@ -329,10 +348,19 @@ agent.sqlite
 content/<digest>
 ```
 
-`Backup.restore` validates the manifest, exact SQLite catalog, database facts,
-and content digests before publishing a new store directory. Source and
-destination may not overlap, and the destination must be absent.
+`Backup.restore` validates the manifest and database digest, exact SQLite
+catalog, SQLite integrity and foreign keys, current agent identity, catalogued
+content metadata, and content-file digests before publishing a new store
+directory. Source and destination may not overlap, and the destination must be
+absent.
 
 The backup covers Runtime state and catalogued content. Agent configuration,
 seed material, packages, and credential sources belong to the deployment and
 are copied under its policy. Generated views can be rebuilt from SQLite.
+
+`store/shell-sessions/` is live adapter state and is outside this portable
+artifact. Before `Backup.create`, stop the owner loop and ensure every shell
+session is terminal with `ownership_complete`, with all shell Operations
+settled. The caller establishes this quiescent boundary. Other unfinished
+Runtime work remains in SQLite and follows its normal recovery policy after
+restore.

@@ -36,10 +36,12 @@ Core defines these current-state transitions:
 - `SetMemoryPin` changes context priority;
 - `RetireMemory` removes one memory from the current view.
 
-`DecisionBasis` records the revisions required by the proposed changes. Core
-validates the complete Decision first. Runtime checks those revisions and every
-referenced content object in the commit transaction. Unrelated state changes
-remain intact because the basis names the exact values it depends on.
+`DecisionBasis` records the thread revision and the revision of the profile and
+each goal or memory selected into `ModelContext`. Core rejects a mutation of an
+existing value that was not selected. Runtime checks the recorded revisions and
+every referenced content object in the commit transaction. A change to an
+unselected value does not stale the Decision because that value did not inform
+the model and the Decision cannot mutate it.
 
 The Decision, revised current state, capability Operations, and optional
 continuation commit atomically. Causal Events, Operations, and Attempts remain
@@ -140,9 +142,9 @@ existing Event; a collision with different meaning fails.
 
 History is projected directly from the three causal records:
 
-- settled Events that carry user or derived input;
-- committed capability Operations;
-- terminal capability Attempts and their outcomes.
+- every Event in the selected thread;
+- every committed capability Operation in that thread;
+- every terminal model or capability Attempt in that thread.
 
 Each `HistoryCandidate` has a typed identity, global position, timestamp,
 source, kind, and one detail state:
@@ -163,12 +165,16 @@ separate history table.
 ## Model Context
 
 `AgentContext.build` combines one triggering Event with current state,
-capabilities, and a bounded history window. Required context contains:
+permissions, capability fingerprints, and a bounded history window. Required
+`ModelContext` contains:
 
 - the runtime instruction and Decision format;
 - the selected thread and profile;
 - the triggering Event;
-- the exact allowed state changes and capability contracts.
+- the exact Decision permissions.
+
+`ProviderBridge` joins the exact published tool declarations when it renders
+that context. `DecisionBasis` binds the corresponding capability fingerprints.
 
 The remaining byte budget is filled in this order:
 
@@ -178,25 +184,30 @@ The remaining byte budget is filled in this order:
 
 `max_history_facts` limits candidate rows read from SQLite.
 `max_context_bytes` limits the estimated complete context. Omission descriptors
-report exact omitted counts and stable recall selectors. Required material is
-validated before an Event is accepted as pending.
+report exact omitted counts. Recall uses its own filters and snapshot-bound
+pagination cursors.
+
+Event admission enforces Event validity and pending-Event-slot bounds. When the
+eligible model Operation runs, Runtime builds and validates the required
+context before it records a running model Attempt or calls the provider.
 
 The provider bridge renders the typed context into protocol-neutral messages.
-It preserves positions, references, thread metadata, capability contracts,
-sources, and omission counts.
+It preserves positions, references, thread metadata, tool contracts, sources,
+and omission counts.
 
 ## Status and Recall
 
 The always-published `status` tool returns a bounded snapshot with:
 
-- agent identity, state revision, profile, goals, memories, and threads;
+- agent identity, state revision, profile, goals, memory totals, and threads;
 - Event progress counts;
 - Operation and Attempt state counts;
-- pending Events and open Operations;
-- pending-Event, active-Operation, reminder, and content-object usage;
+- bounded pages of unsettled Events and Operations;
+- pending-Event-slot, active-Operation, reminder, and content-object usage;
 - the offered tool names.
 
-Large results reduce item detail while preserving totals and capacities.
+Large results remove item detail and content while preserving state-count and
+capacity summaries.
 
 The always-published `recall` tool searches three scopes:
 

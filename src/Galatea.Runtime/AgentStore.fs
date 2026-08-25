@@ -36,6 +36,11 @@ module AgentWorkLimits =
     let maximumActiveOperations limits = limits.activeOperationsValue
     let maximumReminders limits = limits.remindersValue
 
+type AgentWorkUsage =
+    { pendingEventSlots: int64
+      activeOperations: int64
+      reminders: int64 }
+
 [<RequireQualifiedAccess>]
 type AgentStoreFailure =
     | InvalidPath
@@ -552,31 +557,34 @@ module AgentStore =
               fingerprint = None
               replayPolicy = ReplayPolicy.Repeatable
               createsResultEvent = false
+              reservesReminderSlot = false
               exclusionKey = None
               createdAt = createdAt
               updatedAt = createdAt })
 
-    let private countOpen connection transaction condition =
+    let private countUnsettled connection transaction condition =
         scalarInt64
             connection
             transaction
-            ("SELECT COUNT(*) FROM operations WHERE state <> 'settled' AND "
+            ("SELECT COUNT(*) FROM operations WHERE state <> 'settled' AND ("
              + condition
-             + ";")
+             + ");")
             []
 
+    let internal readWorkUsage connection transaction =
+        { pendingEventSlots =
+            countUnsettled connection transaction "kind = 'model' OR (kind = 'capability' AND creates_result_event = 1)"
+          activeOperations = countUnsettled connection transaction "kind = 'capability'"
+          reminders = countUnsettled connection transaction "reserves_reminder_slot = 1" }
+
     let private ensureCapacity limits pendingChange activeChange reminderChange connection transaction =
-        let pending =
-            countOpen connection transaction "kind = 'model' OR (kind = 'capability' AND creates_result_event = 1)"
+        let usage = readWorkUsage connection transaction
 
-        let active = countOpen connection transaction "kind = 'capability'"
-        let reminderCount = countOpen connection transaction "subject_id IS NOT NULL"
-
-        if pending + int64 pendingChange > int64 (AgentWorkLimits.maximumPendingEvents limits) then
+        if usage.pendingEventSlots + int64 pendingChange > int64 (AgentWorkLimits.maximumPendingEvents limits) then
             Error AgentWorkLimit.PendingEvents
-        elif active + int64 activeChange > int64 (AgentWorkLimits.maximumActiveOperations limits) then
+        elif usage.activeOperations + int64 activeChange > int64 (AgentWorkLimits.maximumActiveOperations limits) then
             Error AgentWorkLimit.ActiveOperations
-        elif reminderCount + int64 reminderChange > int64 (AgentWorkLimits.maximumReminders limits) then
+        elif usage.reminders + int64 reminderChange > int64 (AgentWorkLimits.maximumReminders limits) then
             Error AgentWorkLimit.Reminders
         else
             Ok()
@@ -1180,9 +1188,9 @@ module AgentStore =
                             |> List.filter (fun row -> row.state <> OperationState.Settled)
                             |> List.length
 
-                        let reminders =
+                        let reminderSlots =
                             write.calls
-                            |> List.filter (fun row -> row.subjectId.IsSome && row.state <> OperationState.Settled)
+                            |> List.filter (fun row -> row.reservesReminderSlot && row.state <> OperationState.Settled)
                             |> List.length
 
                         let resultEvents = write.calls |> List.filter _.createsResultEvent |> List.length
@@ -1195,7 +1203,7 @@ module AgentStore =
                                     limits
                                     (resultEvents + (if Option.isSome write.continuation then 1 else 0) - 1)
                                     activeCalls
-                                    reminders
+                                    reminderSlots
                                     connection
                                     transaction
                                 |> Result.mapError DecisionCommitRejection.WorkLimit

@@ -69,6 +69,7 @@ type OperationRow =
       fingerprint: string option
       replayPolicy: ReplayPolicy
       createsResultEvent: bool
+      reservesReminderSlot: bool
       exclusionKey: string option
       createdAt: int64
       updatedAt: int64 }
@@ -386,6 +387,7 @@ module TypedSchema =
                 "(kind = 'model') = (adapter IS NULL)"
                 "(kind = 'model') = (fingerprint IS NULL)"
                 "fingerprint IS NULL OR (length(fingerprint) = 64 AND fingerprint NOT GLOB '*[^0-9a-f]*')"
+                "reserves_reminder_slot = 0 OR (kind = 'capability' AND subject_id IS NOT NULL)"
                 "(state = 'blocked') = (problem IS NOT NULL)" ]
               [ index "operations_ready_position" [ "kind"; "ready_at"; "position" ] false (Some "state = 'open'")
                 index
