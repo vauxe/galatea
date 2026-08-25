@@ -562,20 +562,24 @@ module AgentStore =
               createdAt = createdAt
               updatedAt = createdAt })
 
-    let private countUnsettled connection transaction condition =
-        scalarInt64
-            connection
-            transaction
-            ("SELECT COUNT(*) FROM operations WHERE state <> 'settled' AND ("
-             + condition
-             + ");")
-            []
+    let internal workUsageSql =
+        "SELECT "
+        + "COUNT(*) FILTER (WHERE kind = 'model' OR (kind = 'capability' AND creates_result_event = 1)), "
+        + "COUNT(*) FILTER (WHERE kind = 'capability'), "
+        + "COUNT(*) FILTER (WHERE reserves_reminder_slot = 1) "
+        + "FROM operations WHERE state <> 'settled';"
 
-    let internal readWorkUsage connection transaction =
-        { pendingEventSlots =
-            countUnsettled connection transaction "kind = 'model' OR (kind = 'capability' AND creates_result_event = 1)"
-          activeOperations = countUnsettled connection transaction "kind = 'capability'"
-          reminders = countUnsettled connection transaction "reserves_reminder_slot = 1" }
+    let internal readWorkUsage (connection: SqliteConnection) (transaction: SqliteTransaction) =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- workUsageSql
+
+        use reader = command.ExecuteReader()
+        reader.Read() |> ignore
+
+        { pendingEventSlots = reader.GetInt64 0
+          activeOperations = reader.GetInt64 1
+          reminders = reader.GetInt64 2 }
 
     let private ensureCapacity limits pendingChange activeChange reminderChange connection transaction =
         let usage = readWorkUsage connection transaction
@@ -773,35 +777,38 @@ module AgentStore =
         |> List.mapi (fun index value ->
             "@excluded_" + index.ToString(Globalization.CultureInfo.InvariantCulture), value)
 
+    let internal eligibleOperationSql (threadId: string option) capabilityOnly excludedParameterNames =
+        let filters =
+            [ yield "o.state = 'open'"
+              yield "o.ready_at <= @now"
+              yield
+                  "NOT EXISTS (SELECT 1 FROM attempts running WHERE running.operation_id = o.id AND running.completed_at IS NULL)"
+              yield
+                  "(o.exclusion_key IS NULL OR NOT EXISTS (SELECT 1 FROM operations prior WHERE prior.id <> o.id AND prior.exclusion_key = o.exclusion_key AND prior.state <> 'settled' AND prior.position < o.position))"
+
+              match threadId with
+              | Some _ -> yield "o.thread_id = @thread_id"
+              | None -> ()
+
+              if capabilityOnly then
+                  yield "o.kind = 'capability'"
+
+              for name in excludedParameterNames do
+                  yield "o.thread_id <> " + name ]
+
+        RowCodec.selectSql<OperationRow> "operations"
+        + " o INDEXED BY "
+        + TypedSchema.operationsReadyIndex
+        + " WHERE "
+        + String.concat " AND " filters
+        + " ORDER BY o.ready_at, o.position LIMIT 1;"
+
     let private nextEligibleIn threadId capabilityOnly excluded now store =
         readSnapshot store (fun connection transaction ->
             use command = connection.CreateCommand()
             command.Transaction <- transaction
             let excludedParameters = excludedThreadParameters excluded
-
-            let filters =
-                [ yield "o.state = 'open'"
-                  yield "o.ready_at <= @now"
-                  yield
-                      "NOT EXISTS (SELECT 1 FROM attempts running WHERE running.operation_id = o.id AND running.completed_at IS NULL)"
-                  yield
-                      "(o.exclusion_key IS NULL OR NOT EXISTS (SELECT 1 FROM operations prior WHERE prior.id <> o.id AND prior.exclusion_key = o.exclusion_key AND prior.state <> 'settled' AND prior.position < o.position))"
-
-                  match threadId with
-                  | Some _ -> yield "o.thread_id = @thread_id"
-                  | None -> ()
-
-                  if capabilityOnly then
-                      yield "o.kind = 'capability'"
-
-                  for name, _ in excludedParameters do
-                      yield "o.thread_id <> " + name ]
-
-            command.CommandText <-
-                RowCodec.selectSql<OperationRow> "operations"
-                + " o WHERE "
-                + String.concat " AND " filters
-                + " ORDER BY o.ready_at, o.position LIMIT 1;"
+            command.CommandText <- eligibleOperationSql threadId capabilityOnly (excludedParameters |> List.map fst)
 
             command.Parameters.AddWithValue("@now", now) |> ignore
 
@@ -1479,13 +1486,14 @@ module AgentStore =
 
             Ok())
 
+    let internal capabilityWorkInThreadSql =
+        "SELECT EXISTS(SELECT 1 FROM operations INDEXED BY "
+        + TypedSchema.operationsReadyIndex
+        + " WHERE thread_id = @thread AND kind = 'capability' AND state = 'open' AND ready_at <= @now);"
+
     let hasCapabilityWorkInThread store threadId now =
         readSnapshot store (fun connection transaction ->
-            (scalarInt64
-                connection
-                transaction
-                "SELECT EXISTS(SELECT 1 FROM operations WHERE thread_id = @thread AND kind = 'capability' AND state = 'open' AND ready_at <= @now);"
-                [ "@thread", box threadId; "@now", box now ]) = 1L)
+            (scalarInt64 connection transaction capabilityWorkInThreadSql [ "@thread", box threadId; "@now", box now ]) = 1L)
 
     let threadNeedsTerminalCleanup store threadId =
         readSnapshot store (fun connection transaction ->

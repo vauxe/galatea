@@ -11,6 +11,56 @@ let private openMemory () =
     connection.Open()
     connection
 
+let private stringsAt ordinal sql (connection: SqliteConnection) =
+    use command = connection.CreateCommand()
+    command.CommandText <- sql
+    use reader = command.ExecuteReader()
+    let values = ResizeArray<string>()
+
+    while reader.Read() do
+        values.Add(reader.GetString ordinal)
+
+    List.ofSeq values
+
+let private indexColumns name connection =
+    stringsAt 2 (sprintf "PRAGMA index_info('%s');" name) connection
+
+let private uniqueIndexColumns table (connection: SqliteConnection) =
+    use command = connection.CreateCommand()
+    command.CommandText <- sprintf "PRAGMA index_list('%s');" table
+    use reader = command.ExecuteReader()
+    let names = ResizeArray<string>()
+
+    while reader.Read() do
+        if reader.GetInt64 2 = 1L then
+            names.Add(reader.GetString 1)
+
+    reader.Close()
+
+    names
+    |> Seq.map (fun name -> indexColumns name connection)
+    |> Seq.sort
+    |> List.ofSeq
+
+let private queryPlan parameters sql (connection: SqliteConnection) =
+    use command = connection.CreateCommand()
+    command.CommandText <- "EXPLAIN QUERY PLAN " + sql
+
+    for name, value in parameters do
+        command.Parameters.AddWithValue(name, value) |> ignore
+
+    use reader = command.ExecuteReader()
+    let details = ResizeArray<string>()
+
+    while reader.Read() do
+        details.Add(reader.GetString 3)
+
+    List.ofSeq details
+
+let private usesPlanDetail (expected: string) (plan: string list) =
+    plan
+    |> List.exists (fun detail -> detail.Contains(expected, StringComparison.Ordinal))
+
 let ``schema creates the six durable-fact tables`` () =
     use connection = openMemory ()
     TypedSchema.create connection
@@ -48,20 +98,17 @@ let ``generated rows contain only their owned facts`` () =
     TypedSchema.create connection
 
     let columns table =
-        use command = connection.CreateCommand()
-        command.CommandText <- sprintf "PRAGMA table_info('%s');" table
-        use reader = command.ExecuteReader()
-        let names = ResizeArray<string>()
-
-        while reader.Read() do
-            names.Add(reader.GetString 1)
-
-        List.ofSeq names
+        stringsAt 1 (sprintf "PRAGMA table_info('%s');" table) connection
 
     Expect.sequenceEqual
         (columns "state")
         [ "id"; "revision"; "next_position"; "payload"; "updated_at" ]
         "state owns semantic state and the global causal position allocator"
+
+    Expect.sequenceEqual
+        (columns "threads")
+        [ "id"; "revision"; "payload" ]
+        "a thread owns its current context and concurrency revision"
 
     Expect.sequenceEqual
         (columns "events")
@@ -74,6 +121,30 @@ let ``generated rows contain only their owned facts`` () =
           "payload"
           "created_at" ]
         "an event is an immutable sourced input fact"
+
+    Expect.sequenceEqual
+        (columns "operations")
+        [ "id"
+          "position"
+          "thread_id"
+          "event_id"
+          "subject_id"
+          "parent_attempt_id"
+          "parent_position"
+          "kind"
+          "payload"
+          "state"
+          "problem"
+          "ready_at"
+          "adapter"
+          "fingerprint"
+          "replay_policy"
+          "creates_result_event"
+          "reserves_reminder_slot"
+          "exclusion_key"
+          "created_at"
+          "updated_at" ]
+        "an operation owns one logical intent and its lifecycle"
 
     Expect.sequenceEqual
         (columns "attempts")
@@ -93,6 +164,87 @@ let ``generated rows contain only their owned facts`` () =
           "decision"
           "decision_outcome" ]
         "an attempt owns both physical execution and immutable completion"
+
+    Expect.sequenceEqual
+        (columns "content_objects")
+        [ "position"; "digest"; "media_type"; "byte_length"; "created_at" ]
+        "content object paths derive from their catalogued digest"
+
+let ``schema keeps only uniqueness that protects independent facts`` () =
+    use connection = openMemory ()
+    TypedSchema.create connection
+
+    Expect.sequenceEqual
+        (uniqueIndexColumns "operations" connection)
+        [ [ "id" ]
+          [ "parent_attempt_id"; "parent_position" ]
+          [ "position" ]
+          [ "subject_id" ] ]
+        "the operation identity already makes an identity-event-thread unique constraint redundant"
+
+let ``schema indexes bounded work and per-thread history access`` () =
+    use connection = openMemory ()
+    TypedSchema.create connection
+
+    [ TypedSchema.operationsReadyIndex, [ "ready_at"; "position" ]
+      "operations_unsettled_facts", [ "position"; "kind"; "creates_result_event"; "reserves_reminder_slot" ]
+      "events_thread_position", [ "thread_id"; "position" ]
+      "operations_thread_position", [ "thread_id"; "position" ] ]
+    |> List.iter (fun (name, expected) ->
+        Expect.sequenceEqual (indexColumns name connection) expected $"{name} follows its query shape")
+
+    [ "capacity", AgentStore.workUsageSql, "operations_unsettled_facts", None
+      "unsettled retention",
+      "SELECT id FROM operations WHERE state <> 'settled' ORDER BY position LIMIT 10;",
+      "operations_unsettled_facts",
+      Some "TEMP B-TREE"
+      "event history",
+      "SELECT id FROM events WHERE thread_id = 'thread' AND position <= 100 ORDER BY position DESC LIMIT 10;",
+      "events_thread_position",
+      None
+      "operation history",
+      "SELECT id FROM operations WHERE thread_id = 'thread' AND kind = 'capability' AND position <= 100 ORDER BY position DESC LIMIT 10;",
+      "operations_thread_position",
+      None ]
+    |> List.iter (fun (useCase, sql, expected, forbidden) ->
+        let plan = queryPlan [] sql connection
+        Expect.isTrue (usesPlanDetail expected plan) $"{useCase} uses {expected}"
+
+        forbidden
+        |> Option.iter (fun detail -> Expect.isFalse (usesPlanDetail detail plan) $"{useCase} avoids {detail}"))
+
+    [ "global", None, false, []
+      "excluded-thread", None, false, [ "@excluded_0" ]
+      "thread", Some "thread", false, []
+      "thread capability", Some "thread", true, [] ]
+    |> List.iter (fun (useCase, threadId, capabilityOnly, excludedParameterNames) ->
+        let sql =
+            AgentStore.eligibleOperationSql threadId capabilityOnly excludedParameterNames
+
+        let parameters =
+            [ yield "@now", box 0L
+
+              match threadId with
+              | Some value -> yield "@thread_id", box value
+              | None -> ()
+
+              for name in excludedParameterNames do
+                  yield name, box "excluded" ]
+
+        let plan = queryPlan parameters sql connection
+
+        Expect.isTrue
+            (usesPlanDetail TypedSchema.operationsReadyIndex plan)
+            $"{useCase} scheduling stays within the bounded open working set"
+
+        Expect.isFalse (usesPlanDetail "TEMP B-TREE" plan) $"{useCase} scheduling follows ready order directly")
+
+    let capabilityWorkPlan =
+        queryPlan [ "@thread", box "thread"; "@now", box 0L ] AgentStore.capabilityWorkInThreadSql connection
+
+    Expect.isTrue
+        (usesPlanDetail TypedSchema.operationsReadyIndex capabilityWorkPlan)
+        "capability polling stays within the bounded open working set"
 
 let private eventRow: EventRow =
     { id = "event-1"
@@ -258,6 +410,12 @@ let tests =
                 testCase
                     "generated rows contain only their owned facts"
                     ``generated rows contain only their owned facts``
+                testCase
+                    "schema keeps only uniqueness that protects independent facts"
+                    ``schema keeps only uniqueness that protects independent facts``
+                testCase
+                    "schema indexes bounded work and per-thread history access"
+                    ``schema indexes bounded work and per-thread history access``
                 testCase
                     "record types generate columns binding and reading"
                     ``record types generate columns binding and reading``
