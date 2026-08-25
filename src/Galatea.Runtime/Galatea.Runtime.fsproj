@@ -42,6 +42,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Galatea.App" />
+    <InternalsVisibleTo Include="Galatea.App.Tests" />
     <InternalsVisibleTo Include="Galatea.Runtime.Tests" />
   </ItemGroup>
 

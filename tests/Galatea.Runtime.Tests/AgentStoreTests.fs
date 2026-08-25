@@ -42,6 +42,14 @@ let private createStore () =
     let state = AgentSession.read viewLimits store |> requireOk "read state"
     store, state, AgentState.defaultThread state
 
+let ``store implementation is not a public runtime API`` () =
+    let storeModule =
+        typeof<AgentStore>.Assembly.GetType("Galatea.Runtime.AgentStoreModule")
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> failtest "AgentStore module was not found")
+
+    Expect.isTrue storeModule.IsNotPublic "raw persistence stays behind the semantic runtime APIs"
+
 let private source = EventSource.tryCreate "test" "input" None |> requireOk "source"
 
 let private eventId value =
@@ -480,6 +488,9 @@ let tests =
         [ testList
               "unit"
               [ testCase
+                    "store implementation is not a public runtime API"
+                    ``store implementation is not a public runtime API``
+                testCase
                     "event admission is atomic idempotent and ordered"
                     ``event admission is atomic idempotent and ordered``
                 testCase

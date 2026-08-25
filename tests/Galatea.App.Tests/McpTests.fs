@@ -117,7 +117,19 @@ let ``MCP discovery publishes only server tools`` () =
 
 let ``mounted MCP tools use the common capability adapter`` () =
     let path = directory ()
-    use store = AgentStore.create path [| 0uy |] 1L |> requireOk "store"
+
+    let seed = ExactText.tryCreate limits.maxInlineUtf8Bytes "seed" |> requireOk "seed"
+
+    let workingDirectory =
+        ExactText.tryCreate limits.maxInlineUtf8Bytes path
+        |> requireOk "working directory"
+        |> NonBlankText.tryCreate
+        |> requireOk "working directory"
+
+    use store =
+        AgentSession.create path seed workingDirectory (Instant 1L) limits
+        |> requireOk "store"
+
     let mutable toolCalls = 0
     let mutable disposed = false
 

@@ -121,7 +121,7 @@ type internal DecisionCommitResult =
     | Applied
     | NotApplied of DecisionCommitRejection
 
-module AgentStore =
+module internal AgentStore =
 
     [<Literal>]
     let private databaseFile = "agent.sqlite"
@@ -236,7 +236,7 @@ module AgentStore =
         | :? InvalidOperationException as failure ->
             error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
 
-    let internal readSnapshot (store: AgentStore) work =
+    let readSnapshot (store: AgentStore) work =
         try
             use connection = openConnection SqliteOpenMode.ReadOnly store.databasePathValue
             use transaction = connection.BeginTransaction()
@@ -251,7 +251,7 @@ module AgentStore =
         | :? InvalidOperationException as failure ->
             error store.databasePathValue (AgentStoreFailure.Storage failure.Message)
 
-    let internal writeTransaction store work = protect store work
+    let writeTransaction store work = protect store work
 
     let private reservePositionsIn (connection: SqliteConnection) (transaction: SqliteTransaction) count =
         if count < 1L then
@@ -288,10 +288,8 @@ module AgentStore =
 
             Ok()
 
-    let reservePositions count store =
-        protect store (fun connection transaction -> reservePositionsIn connection transaction count)
-
-    let nextPosition store = reservePositions 1L store
+    let nextPosition store =
+        protect store (fun connection transaction -> reservePositionsIn connection transaction 1L)
 
     let private createState (connection: SqliteConnection) payload threads updatedAt =
         use transaction = connection.BeginTransaction()
@@ -351,7 +349,7 @@ module AgentStore =
     let create directory payload updatedAt =
         createStore directory payload [] updatedAt
 
-    let internal createWithThreads directory payload threads updatedAt =
+    let createWithThreads directory payload threads updatedAt =
         createStore directory payload threads updatedAt
 
     let openExisting directory =
@@ -386,7 +384,7 @@ module AgentStore =
                     error databasePath (AgentStoreFailure.Storage failure.Message)
 
     let databasePath store = store.databasePathValue
-    let internal withContentLock store work = lock store.contentGate work
+    let withContentLock store work = lock store.contentGate work
 
     let readState store =
         readSnapshot store (fun connection transaction -> readById<StateRow> "state" connection transaction "current")
@@ -562,14 +560,14 @@ module AgentStore =
               createdAt = createdAt
               updatedAt = createdAt })
 
-    let internal workUsageSql =
+    let workUsageSql =
         "SELECT "
         + "COUNT(*) FILTER (WHERE kind = 'model' OR (kind = 'capability' AND creates_result_event = 1)), "
         + "COUNT(*) FILTER (WHERE kind = 'capability'), "
         + "COUNT(*) FILTER (WHERE reserves_reminder_slot = 1) "
         + "FROM operations WHERE state <> 'settled';"
 
-    let internal readWorkUsage (connection: SqliteConnection) (transaction: SqliteTransaction) =
+    let readWorkUsage (connection: SqliteConnection) (transaction: SqliteTransaction) =
         use command = connection.CreateCommand()
         command.Transaction <- transaction
         command.CommandText <- workUsageSql
@@ -688,11 +686,6 @@ module AgentStore =
             | :? UnauthorizedAccessException as failure ->
                 error databasePath (AgentStoreFailure.Storage failure.Message)
 
-    let appendEvent store (event: EventRow) =
-        protect store (fun connection transaction ->
-            retainPosition connection transaction event.position
-            |> Result.map (fun () -> insert<EventRow> "events" connection transaction event))
-
     let appendOperation store (operation: OperationRow) =
         protect store (fun connection transaction ->
             retainPosition connection transaction operation.position
@@ -777,7 +770,7 @@ module AgentStore =
         |> List.mapi (fun index value ->
             "@excluded_" + index.ToString(Globalization.CultureInfo.InvariantCulture), value)
 
-    let internal eligibleOperationSql (threadId: string option) capabilityOnly excludedParameterNames =
+    let eligibleOperationSql (threadId: string option) capabilityOnly excludedParameterNames =
         let filters =
             [ yield "o.state = 'open'"
               yield "o.ready_at <= @now"
@@ -997,7 +990,7 @@ module AgentStore =
                 else
                     Error AgentStoreFailure.Conflict
 
-    let internal completeAttempt store attemptId completedAt outcome decision decisionOutcome completion =
+    let completeAttempt store attemptId completedAt outcome decision decisionOutcome completion =
         protect store (fun connection transaction ->
             completeAttemptIn connection transaction attemptId completedAt outcome decision decisionOutcome completion
             |> Result.map ignore)
@@ -1013,16 +1006,7 @@ module AgentStore =
                 insert<OperationRow> "operations" connection transaction operation
                 event))
 
-    let internal resolveBlockedOperation
-        store
-        operationId
-        adapter
-        resolvedAt
-        outcome
-        completion
-        references
-        resultEvent
-        =
+    let resolveBlockedOperation store operationId adapter resolvedAt outcome completion references resultEvent =
         let target =
             match completion with
             | OperationCompletion.Settle -> Ok("settled", resolvedAt)
@@ -1106,16 +1090,7 @@ module AgentStore =
                         Error AgentStoreFailure.InvalidReference))
             (Ok())
 
-    let internal completeCapability
-        store
-        attemptId
-        completedAt
-        outcome
-        completion
-        references
-        canceledReminder
-        resultEvent
-        =
+    let completeCapability store attemptId completedAt outcome completion references canceledReminder resultEvent =
         protect store (fun connection transaction ->
             if not (contentReferencesExist connection transaction references) then
                 Error AgentStoreFailure.InvalidReference
@@ -1135,7 +1110,7 @@ module AgentStore =
                     | None, _ -> Ok None
                     | Some _, _ -> Error AgentStoreFailure.Conflict))
 
-    let internal commitDecision
+    let commitDecision
         limits
         store
         attemptId
@@ -1314,14 +1289,14 @@ module AgentStore =
             HistoryFact.Attempt(attempt, operation)
         | value -> invalidOp ("unknown history fact " + value)
 
-    let internal recallSnapshot store =
+    let recallSnapshot store =
         readSnapshot store (fun connection transaction ->
             let state = readById<StateRow> "state" connection transaction "current"
 
             { state = state
               history = { position = state.nextPosition - 1L } })
 
-    let internal historyWindow maximumFacts threadId store =
+    let historyWindow maximumFacts threadId store =
         if maximumFacts < 0 then
             error store.databasePathValue AgentStoreFailure.Conflict
         else
@@ -1359,7 +1334,7 @@ module AgentStore =
                 { facts = facts
                   omittedCount = max 0L (count - int64 facts.Length) })
 
-    let internal historyRange maximumFacts threadId afterPosition through store =
+    let historyRange maximumFacts threadId afterPosition through store =
         if maximumFacts < 1 || afterPosition < 0L || through.position < afterPosition then
             error store.databasePathValue AgentStoreFailure.Conflict
         else
@@ -1393,27 +1368,6 @@ module AgentStore =
                     |> Option.map (fun (_, _, value) -> value)
                     |> Option.defaultValue afterPosition
                   hasMore = hasMore })
-
-    let operationIdsByAdapter maximumItems adapter store =
-        if maximumItems < 0 || String.IsNullOrWhiteSpace adapter then
-            error store.databasePathValue AgentStoreFailure.Conflict
-        else
-            readSnapshot store (fun connection transaction ->
-                use command = connection.CreateCommand()
-                command.Transaction <- transaction
-
-                command.CommandText <-
-                    "SELECT operation_id FROM attempts WHERE adapter = @adapter GROUP BY operation_id ORDER BY MIN(position) LIMIT @limit;"
-
-                command.Parameters.AddWithValue("@adapter", adapter) |> ignore
-                command.Parameters.AddWithValue("@limit", maximumItems) |> ignore
-                use reader = command.ExecuteReader()
-                let values = ResizeArray<string>()
-
-                while reader.Read() do
-                    values.Add(reader.GetString 0)
-
-                List.ofSeq values)
 
     let activeThreadsByFirstEventAdapter adapter store =
         if String.IsNullOrWhiteSpace adapter then
@@ -1486,7 +1440,7 @@ module AgentStore =
 
             Ok())
 
-    let internal capabilityWorkInThreadSql =
+    let capabilityWorkInThreadSql =
         "SELECT EXISTS(SELECT 1 FROM operations INDEXED BY "
         + TypedSchema.operationsReadyIndex
         + " WHERE thread_id = @thread AND kind = 'capability' AND state = 'open' AND ready_at <= @now);"
