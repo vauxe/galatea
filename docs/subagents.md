@@ -87,7 +87,7 @@ resolves and fingerprints:
 - the receiver store path and agent identity;
 - the receiver default thread;
 - the effective content limits;
-- pending-Event, active-Operation, and reminder limits.
+- pending-Event-slot, active-Operation, and reminder limits.
 
 One receiver identity may have one alias, and an agent cannot configure itself
 as a peer. Before every delivery, Galatea rereads and verifies the same

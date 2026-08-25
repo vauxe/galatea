@@ -16,7 +16,9 @@ type ModelAdapter =
 
 `AttemptContext` supplies the stable Operation, Attempt kind, and deadline.
 `ModelContext` is the complete typed semantic input. A returned response
-contains one validated `Decision` and exact bounded provider evidence.
+contains one structurally decoded `Decision` and exact bounded provider
+evidence. Core performs semantic transition validation after the provider
+returns.
 
 App keeps provider wire types outside this contract. `ProviderBridge` converts
 the Core context to a protocol-neutral `ModelFrame`. Each provider adapter
@@ -79,8 +81,9 @@ incomplete Decision.
 ## Durable Model Lifecycle
 
 Runtime creates the running model Attempt before invoking the provider. The
-Attempt stores the exact `ModelContext` and `DecisionBasis`. The provider call
-runs outside SQLite and receives the Attempt deadline and cancellation token.
+Attempt stores the `ModelContext` passed to the provider and the
+`DecisionBasis` built beside it. The provider call runs outside SQLite and
+receives the Attempt deadline and cancellation token.
 
 Outcome handling follows the common lifecycle:
 

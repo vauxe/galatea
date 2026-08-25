@@ -5,7 +5,7 @@ adapters and do not reference `Galatea.Core` or `Galatea.Runtime`.
 
 Configure them under `tools.mcp`. Galatea initializes each server, discovers
 its tools, publishes them as `<prefix>_<server-name>`, and runs calls through
-the common operation, attempt, and observation path.
+the common Operation, Attempt, and optional result-Event path.
 
 ## Reusable Stdio Server
 
@@ -27,7 +27,7 @@ A tool supplies a name, description, input schema, and asynchronous handler.
 Returned text and image parts become an MCP result. A handler exception becomes
 `isError: true` after the handler has stopped. When cleanup cannot prove that
 external work stopped, the server returns a protocol failure so Galatea records
-the call outcome as unknown.
+the call outcome as `Indeterminate`.
 
 ## Claude Code Server
 

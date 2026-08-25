@@ -26,6 +26,10 @@ let private exact value =
 let private nonBlank value =
     exact value |> NonBlankText.tryCreate |> requireOk "nonblank"
 
+let private content value =
+    AgentContent.tryCreate limits [ ContentPart.Text(exact value) ]
+    |> requireOk "content"
+
 let ``inspection derives lifecycle views from operations and attempts`` () =
     let directory =
         Path.Combine(Path.GetTempPath(), "galatea-inspection-test-" + Guid.NewGuid().ToString("N"))
@@ -52,7 +56,7 @@ let ``inspection derives lifecycle views from operations and attempts`` () =
     Expect.equal before.eventCounts[EventProgress.Pending] 1L "open model work makes its event pending"
     Expect.equal before.operationCounts[OperationState.Open] 1L "logical work is counted once"
     Expect.equal before.attemptCounts[AttemptProgress.Running] 0L "ready work has no physical owner"
-    Expect.equal before.pendingEvents.Head.progress EventProgress.Pending "bounded detail carries the derived view"
+    Expect.equal before.unsettledEvents.Head.progress EventProgress.Pending "bounded detail carries the derived view"
 
     let _, attempt =
         AgentStore.startAttempt store operationText AttemptKind.Execute "model" 11L 20L (Some [| 1uy |])
@@ -80,10 +84,87 @@ let ``inspection derives lifecycle views from operations and attempts`` () =
     Expect.equal blocked.eventCounts[EventProgress.Blocked] 1L "the model operation owns event progress"
     Expect.equal blocked.operationCounts[OperationState.Blocked] 1L "blocked intent remains operator-visible"
     Expect.equal blocked.attemptCounts[AttemptProgress.Completed] 1L "the physical call is terminal"
-    Expect.equal blocked.pendingEvents.Head.progress EventProgress.Blocked "bounded event detail stays consistent"
+    Expect.equal blocked.unsettledEventCount 1L "blocked model work remains in the unsettled Event page"
+    Expect.equal blocked.unsettledEvents.Head.progress EventProgress.Blocked "bounded event detail stays consistent"
+
+    let reminder = ReminderKey.tryCreate "daily" |> requireOk "reminder"
+
+    let reminderOperation =
+        { id =
+            OperationId.derive [ "inspection-reminder" ]
+            |> requireOk "reminder operation"
+            |> OperationId.toText
+          position = 20L
+          threadId = ThreadId.toText thread
+          eventId = EventId.toText event
+          subjectId = Some "inspection-reminder-subject"
+          parentAttemptId = Some attempt.id
+          parentPosition = Some 0L
+          kind = OperationKind.Capability
+          payload =
+            Some(Codec.encode (CapabilityCall.ScheduleReminder(reminder, ReminderDue.Relative 100L, content "later")))
+          state = OperationState.Blocked
+          problem = Some(Codec.encode "blocked")
+          readyAt = 12L
+          adapter = Some "reminder"
+          fingerprint = Some(String.replicate 64 "a")
+          replayPolicy = ReplayPolicy.Repeatable
+          createsResultEvent = true
+          reservesReminderSlot = true
+          exclusionKey = None
+          createdAt = 12L
+          updatedAt = 12L }
+
+    AgentStore.appendOperation store reminderOperation
+    |> requireOk "append blocked reminder"
+
+    let settledResultOperation =
+        { reminderOperation with
+            id =
+                OperationId.derive [ "inspection-settled-result" ]
+                |> requireOk "settled operation"
+                |> OperationId.toText
+            position = 21L
+            subjectId = None
+            parentPosition = Some 1L
+            payload = Some(Codec.encode (CapabilityCall.Reply(content "done")))
+            state = OperationState.Settled
+            problem = None
+            reservesReminderSlot = false }
+
+    AgentStore.appendOperation store settledResultOperation
+    |> requireOk "append settled result operation"
+
+    let subagentContract =
+        ToolContractKey.create
+            (nonBlank "subagent")
+            (ContentDigest.compute 1L [| 1uy |] |> requireOk "subagent contract digest")
+
+    let subagentOperation =
+        { reminderOperation with
+            id =
+                OperationId.derive [ "inspection-subagent" ]
+                |> requireOk "subagent operation"
+                |> OperationId.toText
+            position = 22L
+            subjectId = Some "inspection-subagent-terminal-event"
+            parentPosition = Some 2L
+            payload = Some(Codec.encode (CapabilityCall.Tool(ToolRequest.create subagentContract (content "start"))))
+            adapter = Some "subagent"
+            fingerprint = Some(String.replicate 64 "b")
+            reservesReminderSlot = false }
+
+    AgentStore.appendOperation store subagentOperation
+    |> requireOk "append blocked subagent"
+
+    let reserved = AgentInspection.read 8 store |> requireOk "reserved status"
+    Expect.equal reserved.unsettledEventCount 1L "the result reservation is not yet an Event"
+    Expect.equal reserved.workUsage.pendingEventSlots 3L "both capability results retain Event slots"
+    Expect.equal reserved.workUsage.activeOperations 2L "both blocked capabilities remain active"
+    Expect.equal reserved.workUsage.reminders 1L "only the blocked reminder retains a reminder slot"
 
     Expect.equal
-        (blocked.latestEvent |> Option.map (_.event.id))
+        (reserved.latestEvent |> Option.map (_.event.id))
         (Some(EventId.toText event))
         "latest input remains visible"
 

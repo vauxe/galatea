@@ -92,9 +92,11 @@ reachability, and physical resource lifetime.
 ## Extension Guidance
 
 A new adapter declares its authority in configuration and incorporates every
-behavior-affecting non-secret value into its capability fingerprint. It validates
-untrusted input before committing work, applies byte and concurrency bounds,
-and returns the common outcome that matches what its boundary can prove.
+behavior-affecting non-secret value into its capability fingerprint. Its
+publication and typed call envelope are checked before commitment. During
+execution, it validates the remaining input before an external effect, applies
+byte and concurrency bounds, and returns the common outcome that matches what
+its boundary can prove.
 
 An in-process UI reads bounded Runtime projections and submits sourced Events.
 An out-of-process UI may use HTTP, WebSocket, or a broker, but its authenticated
