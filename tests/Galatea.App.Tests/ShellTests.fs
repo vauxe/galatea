@@ -229,9 +229,22 @@ let ``shell keeps one durable session across adapter reconstruction`` () =
         let session = startedMetadata.GetProperty("session").GetString()
         cleanupSession <- Some session
         Expect.equal (startedMetadata.GetProperty("command_state").GetString()) "running" "the command is live"
-        Expect.equal (shellBody started) (String.replicate 64 "A") "one observation stays within the active buffer"
 
         registration <- createRegistration ()
+
+        let firstOutput =
+            match AgentContent.content started with
+            | [ ContentPart.Text _; ContentPart.Text body ] -> ExactText.value body
+            | [ ContentPart.Text _ ] ->
+                invoke (
+                    "{\"operation\":\"interact\",\"session\":"
+                    + JsonSerializer.Serialize session
+                    + ",\"wait_ms\":3000}"
+                )
+                |> shellBody
+            | value -> failtestf "shell result has invalid content: %A" value
+
+        Expect.equal firstOutput (String.replicate 64 "A") "one observation stays within the active buffer"
 
         let interacted =
             invoke (
