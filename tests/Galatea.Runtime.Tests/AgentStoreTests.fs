@@ -172,6 +172,7 @@ let private childOperation parent event thread position identity exclusion =
       fingerprint = Some(String.replicate 64 "a")
       replayPolicy = ReplayPolicy.Repeatable
       createsResultEvent = false
+      reservesReminderSlot = false
       exclusionKey = exclusion
       createdAt = 1L
       updatedAt = 1L }

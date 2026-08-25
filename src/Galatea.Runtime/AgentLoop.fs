@@ -263,13 +263,14 @@ module AgentLoop =
                     | Error value, _ -> Error(AgentLoopFailure.Context(sprintf "%A" (Problem.detail value)))
                     | _, Error failure -> Error failure
                     | Ok exclusion, Ok readyAt ->
-                        let subject =
+                        let subjectAndReminderSlot =
                             match call with
-                            | CapabilityCall.ScheduleReminder(key, _, _) -> reminderId threadId key |> Result.map Some
-                            | _ -> Ok None
+                            | CapabilityCall.ScheduleReminder(key, _, _) ->
+                                reminderId threadId key |> Result.map (fun id -> Some id, true)
+                            | _ -> Ok(None, false)
 
-                        subject
-                        |> Result.map (fun subject ->
+                        subjectAndReminderSlot
+                        |> Result.map (fun (subject, reservesReminderSlot) ->
                             { id = OperationId.toText operationId
                               position = 0L
                               threadId = threadId
@@ -290,6 +291,7 @@ module AgentLoop =
                                 |> Some
                               replayPolicy = adapter.replayPolicy
                               createsResultEvent = adapter.createsResultEvent
+                              reservesReminderSlot = reservesReminderSlot
                               exclusionKey = exclusion |> Option.map ExclusionKey.value
                               createdAt = createdAt
                               updatedAt = createdAt }))

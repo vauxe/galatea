@@ -66,6 +66,21 @@ let ``a decision rejects conflicting actions`` () =
             None)
         "one decision cannot reply twice"
 
+let ``one decision cannot race two calls for the same reminder key`` () =
+    let reminder = ReminderKey.tryCreate "daily" |> requireOk
+
+    match
+        Decision.tryCreate
+            { maxActions = 2 }
+            []
+            [ CapabilityCall.ScheduleReminder(reminder, ReminderDue.Relative 100L, content "later")
+              CapabilityCall.CancelReminder reminder ]
+            None
+    with
+    | Error(DecisionError.DuplicateReminderKey actual) ->
+        Expect.equal actual reminder "the conflicting reminder key is identified"
+    | result -> failtestf "expected duplicate reminder-key rejection, got %A" result
+
 let ``decision size has one bound`` () =
     Expect.isError (Decision.tryCreate { maxActions = -1 } [] [] None) "a negative action limit is invalid"
 
@@ -86,4 +101,7 @@ let tests =
                     "a decision separates changes calls and continuation"
                     ``a decision separates changes calls and continuation``
                 testCase "a decision rejects conflicting actions" ``a decision rejects conflicting actions``
+                testCase
+                    "one decision cannot race two calls for the same reminder key"
+                    ``one decision cannot race two calls for the same reminder key``
                 testCase "decision size has one bound" ``decision size has one bound`` ] ]

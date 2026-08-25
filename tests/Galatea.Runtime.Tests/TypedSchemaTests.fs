@@ -126,6 +126,7 @@ let private modelOperation: OperationRow =
       fingerprint = None
       replayPolicy = ReplayPolicy.Repeatable
       createsResultEvent = false
+      reservesReminderSlot = false
       exclusionKey = None
       createdAt = 1L
       updatedAt = 1L }
@@ -225,10 +226,20 @@ let ``attempt completion and causal relations are enforced by SQLite`` () =
 
     insert "operations" connection child |> ignore
 
+    let reminderWithoutSubject =
+        { child with
+            id = "operation-invalid-reminder"
+            position = 7L
+            reservesReminderSlot = true }
+
+    Expect.throwsT<SqliteException>
+        (fun () -> insert "operations" connection reminderWithoutSubject |> ignore)
+        "a reminder reservation has a durable reminder subject"
+
     let orphan =
         { child with
             id = "operation-orphan"
-            position = 7L
+            position = 8L
             parentAttemptId = Some "missing-attempt" }
 
     Expect.throwsT<SqliteException>

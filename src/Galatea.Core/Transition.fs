@@ -45,7 +45,6 @@ type TransitionError =
     | MissingMemory of MemoryItemId
     | IdentityCollision of StateMutationTarget
     | IdentityFailure of IdentityError
-    | DuplicateReminderKey of ReminderKey
 
 module Transition =
 
@@ -106,23 +105,6 @@ module Transition =
                 else
                     Some(TransitionError.UnselectedMutation target)))
         |> Option.map Error
-        |> Option.defaultValue (Ok())
-
-    let private validateCallIndependence decision =
-        decision
-        |> Decision.calls
-        |> List.fold
-            (fun (keys, duplicate) call ->
-                match duplicate, call with
-                | Some _, _ -> keys, duplicate
-                | None, CapabilityCall.ScheduleReminder(key, _, _)
-                | None, CapabilityCall.CancelReminder key when Set.contains key keys -> keys, Some key
-                | None, CapabilityCall.ScheduleReminder(key, _, _)
-                | None, CapabilityCall.CancelReminder key -> Set.add key keys, None
-                | None, _ -> keys, None)
-            (Set.empty, None)
-        |> snd
-        |> Option.map (TransitionError.DuplicateReminderKey >> Error)
         |> Option.defaultValue (Ok())
 
     let private deriveGoal eventId (position: int) =
@@ -248,7 +230,6 @@ module Transition =
         validateLimits limits state
         |> Result.bind (fun () -> validatePermissions basis decision)
         |> Result.bind (fun () -> validateMutationSelection basis decision)
-        |> Result.bind (fun () -> validateCallIndependence decision)
         |> Result.bind (fun () -> applyChanges event state decision)
         |> Result.bind (fun (next, changes) ->
             validateLimits limits next

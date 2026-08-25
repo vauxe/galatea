@@ -560,7 +560,7 @@ let ``cancellation closes model work and drains previously committed tools`` () 
         waitUntil "terminal cleanup settles every child event" (fun () ->
             AgentInspection.read 128 store
             |> requireOk "inspection"
-            |> _.pendingEvents
+            |> _.unsettledEvents
             |> List.exists (fun status -> status.event.threadId = child)
             |> not)
 
@@ -570,7 +570,7 @@ let ``cancellation closes model work and drains previously committed tools`` () 
         let openChildOperations =
             AgentInspection.read 128 store
             |> requireOk "final inspection"
-            |> _.openOperations
+            |> _.unsettledOperations
             |> List.filter (fun operation -> operation.threadId = child)
 
         Expect.equal

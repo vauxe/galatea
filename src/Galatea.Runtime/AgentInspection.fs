@@ -26,12 +26,11 @@ type AgentStoreStatus =
       operationCounts: Map<OperationState, int64>
       attemptCounts: Map<AttemptProgress, int64>
       contentObjectCount: int64
-      pendingEventCount: int64
-      openOperationCount: int64
-      activeOperationCount: int64
-      activeReminderCount: int64
-      pendingEvents: AgentEventStatus list
-      openOperations: OperationRow list
+      unsettledEventCount: int64
+      unsettledOperationCount: int64
+      workUsage: AgentWorkUsage
+      unsettledEvents: AgentEventStatus list
+      unsettledOperations: OperationRow list
       latestEvent: AgentEventStatus option }
 
 type AgentContentObjectItem =
@@ -116,7 +115,7 @@ module AgentInspection =
 
         List.ofSeq selected
 
-    let private pendingEvents (connection: SqliteConnection) (transaction: SqliteTransaction) maximum =
+    let private unsettledEvents (connection: SqliteConnection) (transaction: SqliteTransaction) maximum =
         use command = connection.CreateCommand()
         command.Transaction <- transaction
 
@@ -187,40 +186,39 @@ module AgentInspection =
 
                 let attemptStates = [ AttemptProgress.Running; AttemptProgress.Completed ]
 
-                let openOperations =
+                let eventCounts =
+                    eventStates
+                    |> List.map (fun value -> value, eventCount connection transaction value)
+                    |> Map.ofList
+
+                let operationCounts =
+                    operationStates
+                    |> List.map (fun value -> value, operationCount connection transaction value)
+                    |> Map.ofList
+
+                let attemptCounts =
+                    attemptStates
+                    |> List.map (fun value -> value, attemptCount connection transaction value)
+                    |> Map.ofList
+
+                let unsettledOperations =
                     rows<OperationRow> connection transaction "operations" "state <> 'settled'" "position" maximumItems
+
+                let workUsage = AgentStore.readWorkUsage connection transaction
 
                 { stateRevision = state.revision
                   nextPosition = state.nextPosition
                   stateUpdatedAt = state.updatedAt
-                  eventCounts =
-                    eventStates
-                    |> List.map (fun value -> value, eventCount connection transaction value)
-                    |> Map.ofList
-                  operationCounts =
-                    operationStates
-                    |> List.map (fun value -> value, operationCount connection transaction value)
-                    |> Map.ofList
-                  attemptCounts =
-                    attemptStates
-                    |> List.map (fun value -> value, attemptCount connection transaction value)
-                    |> Map.ofList
+                  eventCounts = eventCounts
+                  operationCounts = operationCounts
+                  attemptCounts = attemptCounts
                   contentObjectCount = scalar connection transaction "SELECT COUNT(*) FROM content_objects;"
-                  pendingEventCount = eventCount connection transaction EventProgress.Pending
-                  openOperationCount =
-                    scalar connection transaction "SELECT COUNT(*) FROM operations WHERE state <> 'settled';"
-                  activeOperationCount =
-                    scalar
-                        connection
-                        transaction
-                        "SELECT COUNT(*) FROM operations WHERE kind = 'capability' AND state <> 'settled';"
-                  activeReminderCount =
-                    scalar
-                        connection
-                        transaction
-                        "SELECT COUNT(*) FROM operations WHERE subject_id IS NOT NULL AND state = 'open';"
-                  pendingEvents = pendingEvents connection transaction maximumItems
-                  openOperations = openOperations
+                  unsettledEventCount = eventCounts[EventProgress.Pending] + eventCounts[EventProgress.Blocked]
+                  unsettledOperationCount =
+                    operationCounts[OperationState.Open] + operationCounts[OperationState.Blocked]
+                  workUsage = workUsage
+                  unsettledEvents = unsettledEvents connection transaction maximumItems
+                  unsettledOperations = unsettledOperations
                   latestEvent = latestEvent connection transaction })
             |> Result.mapError AgentInspectionFailure.Store
 

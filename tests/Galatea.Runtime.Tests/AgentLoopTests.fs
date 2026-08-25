@@ -146,7 +146,7 @@ let private modelOperation event =
 let private operationByCall matches fixture =
     AgentInspection.read 32 fixture.store
     |> requireOk "inspection"
-    |> _.openOperations
+    |> _.unsettledOperations
     |> List.find (fun operation ->
         operation.kind = OperationKind.Capability
         && (StoredPayload.call operation |> Result.toOption |> Option.exists matches))
@@ -228,6 +228,46 @@ let ``an applied decision commits state and child calls before execution`` () =
         (DecisionBasis.capabilityFingerprint Capability.Reply request.basis)
         (Some replyFingerprint)
         "the exact activated contract is frozen before the provider call"
+
+let ``a reminder call explicitly reserves reminder capacity`` () =
+    let reminderFingerprint = fingerprint "reminder"
+    let key = ReminderKey.tryCreate "daily" |> requireOk "reminder key"
+
+    let reminder =
+        capabilityAdapter "reminder" reminderFingerprint ReplayPolicy.Repeatable true None (fun _ _ _ ->
+            Task.FromResult(CallOutcome.Returned None))
+
+    let call =
+        CapabilityCall.ScheduleReminder(key, ReminderDue.Relative 1000L, content "continue later")
+
+    let fixture =
+        createFixture
+            (permissions [ DecisionPermission.Call Capability.Reminder ])
+            (Map.ofList [ Capability.Reminder, reminderFingerprint ])
+            (model (fun _ _ _ -> Task.FromResult(CallOutcome.Returned(response (decision [] [ call ] None)))))
+            (function
+            | CapabilityCall.ScheduleReminder _ -> Some reminder
+            | _ -> None)
+            (TimeSpan.FromSeconds 1.0)
+
+    use store = fixture.store
+    admit fixture "reminder-reservation" None |> ignore
+    Expect.equal (advance fixture) AgentLoopStep.OperationProcessed "the reminder Decision commits"
+
+    let operation =
+        operationByCall
+            (function
+            | CapabilityCall.ScheduleReminder _ -> true
+            | _ -> false)
+            fixture
+
+    Expect.isTrue operation.reservesReminderSlot "the semantic reminder call owns its capacity slot"
+    Expect.isSome operation.subjectId "the reminder has its stable cancellation identity"
+
+    Expect.equal
+        (AgentInspection.read 8 store |> requireOk "inspection" |> _.workUsage.reminders)
+        1L
+        "status and admission read the same reminder reservation"
 
 let ``a capability result becomes an ordinary event and model operation`` () =
     let toolName = nonBlank "lookup"
@@ -489,7 +529,7 @@ let ``an unavailable decision reference rejects the attempt atomically`` () =
     Expect.isEmpty
         (AgentInspection.read 16 store
          |> requireOk "inspection"
-         |> _.openOperations
+         |> _.unsettledOperations
          |> List.filter (fun candidate -> candidate.kind = OperationKind.Capability))
         "no partial reply operation is committed"
 
@@ -844,6 +884,9 @@ let tests =
               [ testCase
                     "an applied decision commits state and child calls before execution"
                     ``an applied decision commits state and child calls before execution``
+                testCase
+                    "a reminder call explicitly reserves reminder capacity"
+                    ``a reminder call explicitly reserves reminder capacity``
                 testCase
                     "a capability result becomes an ordinary event and model operation"
                     ``a capability result becomes an ordinary event and model operation``

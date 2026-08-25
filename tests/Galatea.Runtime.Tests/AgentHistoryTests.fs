@@ -88,6 +88,7 @@ let private child parent event thread kind call identity position =
       fingerprint = Some(String.replicate 64 "a")
       replayPolicy = ReplayPolicy.Repeatable
       createsResultEvent = false
+      reservesReminderSlot = false
       exclusionKey = None
       createdAt = position
       updatedAt = position }

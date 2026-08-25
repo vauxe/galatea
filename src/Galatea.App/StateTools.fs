@@ -240,20 +240,20 @@ module StateTools =
         let capacity = JsonObject()
 
         capacity["pending_events"] <-
-            capacityNode snapshot.pendingEventCount (AgentWorkLimits.maximumPendingEvents workLimits)
+            capacityNode snapshot.workUsage.pendingEventSlots (AgentWorkLimits.maximumPendingEvents workLimits)
 
         capacity["active_operations"] <-
-            capacityNode snapshot.activeOperationCount (AgentWorkLimits.maximumActiveOperations workLimits)
+            capacityNode snapshot.workUsage.activeOperations (AgentWorkLimits.maximumActiveOperations workLimits)
 
-        capacity["reminders"] <- capacityNode snapshot.activeReminderCount (AgentWorkLimits.maximumReminders workLimits)
+        capacity["reminders"] <- capacityNode snapshot.workUsage.reminders (AgentWorkLimits.maximumReminders workLimits)
 
         root["work_capacity"] <- capacity
 
         root["pending_events"] <-
-            page includeItems maximumItems snapshot.pendingEventCount snapshot.pendingEvents eventNode
+            page includeItems maximumItems snapshot.unsettledEventCount snapshot.unsettledEvents eventNode
 
         root["open_operations"] <-
-            page includeItems maximumItems snapshot.openOperationCount snapshot.openOperations operationNode
+            page includeItems maximumItems snapshot.unsettledOperationCount snapshot.unsettledOperations operationNode
 
         snapshot.latestEvent
         |> Option.iter (fun value -> root["latest_event"] <- eventNode value)

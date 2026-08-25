@@ -71,10 +71,17 @@ type CapabilityAdapter =
           -> Task<CallOutcome<AgentContent option>> }
 ```
 
-Runtime validates the request and derives its exclusion key before committing
-the Operation. It stores a running Attempt before calling `execute` or
-`reconcile`. The adapter receives stable Operation and Attempt identities,
-Attempt kind, deadline, exact call, and cancellation.
+App's provider decoder accepts only strict JSON-object arguments and creates a
+bounded `ToolRequest`. Core validates the typed `CapabilityCall` and its
+contract permission. Before committing the Operation, Runtime resolves the
+adapter and calls `exclusionKey`; that function may reject input needed to
+identify a shared resource. The adapter's decoder is the executable validator
+for the remaining tool-specific fields. It runs in `execute` or `reconcile`
+after Runtime stores a running Attempt.
+
+The adapter receives stable Operation and Attempt identities, Attempt kind,
+deadline, exact call, and cancellation. The published JSON Schema defines the
+model-facing contract and contributes to the contract key.
 
 The adapter returns one common outcome:
 
