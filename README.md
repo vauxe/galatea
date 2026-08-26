@@ -74,12 +74,10 @@ input while scheduling and recovery continue until cancellation.
 Supported model kinds are `stub`, `openai-chat`, `openai-responses`,
 `anthropic`, `openai-chatgpt`, and `openai-chatgpt-lite`.
 
-API-key providers read the environment variable named by `key_env`. ChatGPT
-providers read a Codex authentication file. Configuration stores credential
-locations rather than credential values.
+`config.json` selects credential sources; credentials stay outside it.
 
-See [Layout and Configuration](docs/layout-and-config.md) for the exact schema
-and examples.
+See [Layout and Configuration](docs/layout-and-config.md) for the configuration
+reference and examples.
 
 ## Implemented Design
 
