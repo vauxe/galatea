@@ -104,7 +104,9 @@ API-key providers use:
 `kind` may be `openai-chat`, `openai-responses`, or `anthropic`. `model` and
 `key_env` are required. `base_url`, `max_tokens`, and `reasoning_effort` are
 optional, except Anthropic requires `max_tokens`. The configuration contains an
-environment-variable name, not the credential value.
+environment-variable name, not the credential value. `base_url` accepts an
+absolute HTTP or HTTPS URL. Use HTTP only for a trusted loopback endpoint
+because provider requests carry the selected credential.
 
 ChatGPT/Codex providers use:
 
@@ -119,9 +121,12 @@ ChatGPT/Codex providers use:
 }
 ```
 
-`kind` may be `openai-chatgpt` or `openai-chatgpt-lite`. `auth_file` and
-`reasoning_effort` are optional. When `auth_file` is omitted, the adapter uses
-the configured Codex authentication source's default path.
+`kind` may be `openai-chatgpt` or `openai-chatgpt-lite`. `auth_file` is an
+optional absolute path. When omitted, the adapter uses `auth.json` under
+`CODEX_HOME`, or `.codex/auth.json` under the user profile when `CODEX_HOME` is
+unset. Token refresh atomically replaces the selected file. The file must be
+writable, and only one process may write it while Galatea runs.
+`reasoning_effort` is optional.
 
 The stub accepts only `{ "kind": "stub" }`.
 
@@ -336,9 +341,8 @@ host loop; `serve` continues with later drain cycles.
 
 ## Store and Backup
 
-The SQLite catalog is generated from the F# row records and validated exactly
-on open. The six tables are `state`, `threads`, `events`, `operations`,
-`attempts`, and `content_objects`.
+Runtime generates the SQLite catalog from the F# row records, validates it
+exactly on open, and does not migrate it. A mismatch stops activation.
 
 `Galatea.Runtime.Backup.create` writes a new artifact containing:
 
