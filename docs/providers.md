@@ -1,6 +1,12 @@
-# Provider Boundary
+# Provider boundary
 
-## Runtime Contract
+The model provider receives a bounded view of the agent and proposes one
+structured `Decision`. It never writes agent state or starts tools directly.
+The [Architecture](../ARCHITECTURE.md#core-concepts) defines this lifecycle.
+Provider configuration fields are defined in
+[Layout and configuration](layout-and-config.md#model-providers).
+
+## Runtime contract
 
 Runtime depends on one provider-independent adapter:
 
@@ -14,28 +20,31 @@ type ModelAdapter =
           -> Task<CallOutcome<Galatea.Core.ModelResponse>> }
 ```
 
-`AttemptContext` supplies the stable Operation, Attempt kind, and deadline.
+`AttemptContext` supplies stable Operation and Attempt identities, the Attempt
+kind, and the deadline.
+
 `ModelContext` is the complete typed semantic input. A returned response
 contains one structurally decoded `Decision` and exact bounded provider
 evidence. Core performs semantic transition validation after the provider
 returns.
 
-App keeps provider wire types outside this contract. `ProviderBridge` converts
-the Core context to a protocol-neutral `ModelFrame`. Each provider adapter
-converts that frame to its native request and converts the native response back
-to ordered neutral content and tool-call parts.
+App keeps protocol-specific request and response types outside this contract.
+`ProviderBridge` converts the Core context to a `ModelFrame`, a neutral form
+shared by all providers. Each adapter renders that frame as its native request,
+then converts the native response back to ordered neutral content and tool-call
+parts.
 
-## Request Projection
+## Request projection
 
 One frame contains:
 
 - system content with the instruction, Decision format, thread, profile,
-  permissions, capability catalog, and omission counts;
+  permissions, available capability descriptions, and omission counts;
 - goals, selected history, memories, and the triggering Event;
-- a deterministically sorted tool catalog;
-- a stable model-turn identity derived from the model Operation.
+- tool declarations in deterministic order;
+- a model-turn identity derived from the current Attempt.
 
-Content remains typed until the wire adapter renders it. Text is copied
+Content remains typed until the provider adapter renders it. Text is copied
 exactly. Images use retained digest-addressed blobs. References carry their
 digest, media type, byte length, and preview. History keeps its identity,
 position, timestamp, kind, and source.
@@ -43,7 +52,7 @@ position, timestamp, kind, and source.
 `max_provider_response_bytes` bounds provider bytes. The neutral evidence
 stored for one response is bounded by `max_model_envelope_bytes`.
 
-## Decision Projection
+## Response decoding
 
 State permissions publish these semantic functions when allowed:
 
@@ -78,7 +87,7 @@ continuation, unique reminder keys, and one mutation for each existing state
 target. A provider response stopped at its output limit is refused as an
 incomplete Decision.
 
-## Durable Model Lifecycle
+## Durable model lifecycle
 
 Runtime creates the running model Attempt before invoking the provider. The
 Attempt stores the `ModelContext` passed to the provider and the
@@ -89,21 +98,21 @@ Outcome handling follows the common lifecycle:
 
 | outcome | Operation transition |
 |---|---|
-| returned Decision, applied | settle the model Operation and atomically commit state and child work |
+| returned Decision, applied | mark the model Operation `Settled` and atomically commit state and child work |
 | returned Decision, stale or rejected | record `DecisionOutcome`; retry the same model Operation with a fresh Attempt |
 | `RetryAt` | reopen at the supplied `ready_at` |
 | `Indeterminate` | record the terminal Attempt and retry the repeatable model Operation |
-| `Refused` or `Failed` | block the Operation with the bounded problem |
+| `Refused` or `Failed` | mark the Operation `Blocked` with the bounded problem |
 
 The provider response cannot mutate state directly. Only the later conditional
 Decision transaction can apply it. A late provider return changes state only
 while its exact Attempt is still running.
 
 Startup recovery marks an abandoned running model Attempt indeterminate and
-makes the same model Operation ready. A retry builds a fresh context unless the
-stored Attempt is being inspected as historical evidence.
+makes the same model Operation ready. A retry builds a fresh context; the
+stored Attempt remains historical evidence.
 
-## Supported Providers
+## Supported providers
 
 | `model.kind` | protocol |
 |---|---|
@@ -114,8 +123,8 @@ stored Attempt is being inspected as historical evidence.
 | `openai-chatgpt` | authenticated ChatGPT/Codex Responses transport |
 | `openai-chatgpt-lite` | Lite authenticated ChatGPT/Codex Responses transport |
 
-Each adapter owns one wire protocol and bounded decoder. It maps roles, content
-parts, tools, termination reasons, and usage data without changing Core
+Each adapter owns one external protocol and bounded decoder. It maps roles,
+content parts, tools, termination reasons, and usage data without changing Core
 semantics. HTTP bodies and streamed events stay within the configured response
 bound.
 
@@ -124,3 +133,11 @@ bound.
 The stub returns an empty Decision for startup. For another Event with text and
 reply permission, it returns that text as one reply. It supports the committed
 example and deterministic end-to-end tests without credentials.
+
+## Related documents
+
+| subject | document |
+|---|---|
+| context selection and revision checks | [State, history, and context](memory.md) |
+| tool publication and capability execution | [Tool interface](tool-interface.md) |
+| credentials and endpoint trust | [Security](../SECURITY.md#credentials-and-provider-data) |

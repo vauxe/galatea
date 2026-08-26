@@ -1,16 +1,21 @@
-# Project MCP Servers
+# Project MCP servers
 
 This directory contains MCP servers maintained with Galatea. They are external
 adapters and do not reference `Galatea.Core` or `Galatea.Runtime`.
 
 Configure them under `tools.mcp`. Galatea initializes each server, discovers
-its tools, publishes them as `<prefix>_<server-name>`, and runs calls through
+its tools, publishes them as `<prefix>_<tool-name>`, and runs calls through
 the common Operation, Attempt, and optional result-Event path.
+See [Tool interface](../docs/tool-interface.md#capability-lifecycle) for those
+lifecycle terms.
+The protocol subset below follows the
+[MCP 2025-11-25 specification](https://modelcontextprotocol.io/specification/2025-11-25).
 
-## Reusable Stdio Server
+## Reusable stdio server
 
 `Galatea.Mcp.ClaudeCode/Server.fs` contains a small stdio JSON-RPC 2.0 server
-loop. It supports the protocol surface used by Galatea:
+loop. It intentionally implements the MCP `2025-11-25` subset used by Galatea,
+not every feature in that protocol revision:
 
 - `initialize` for MCP revision `2025-11-25`;
 - `notifications/initialized`;
@@ -29,7 +34,7 @@ Returned text and image parts become an MCP result. A handler exception becomes
 external work stopped, the server returns a protocol failure so Galatea records
 the call outcome as `Indeterminate`.
 
-## Claude Code Server
+## Claude Code server
 
 `Galatea.Mcp.ClaudeCode` exposes two tools:
 
@@ -54,11 +59,20 @@ shutdown also stops tracked Claude processes.
 Claude's JSON result must contain a consistent result subtype, `session_id`,
 and `is_error`. A nonzero exit, CLI error result, malformed JSON, or bounded I/O
 failure becomes an MCP error result. Failure text includes bounded session and
-working-directory coordinates when Claude supplied them.
+working-directory details when Claude supplied them.
 
-## Mount Example
+## Build and mount
 
-Build the server, then use a stdio mount such as:
+From the repository root, restore dependencies and build the server:
+
+```sh
+dotnet restore galatea.slnx --locked-mode
+dotnet build mcp/Galatea.Mcp.ClaudeCode/Galatea.Mcp.ClaudeCode.fsproj \
+  --no-restore -c Release -v quiet -m:1
+```
+
+The following stdio mount assumes Galatea starts in the repository root. Use
+an absolute project path when the process has another working directory.
 
 ```json
 {
@@ -75,10 +89,10 @@ Build the server, then use a stdio mount such as:
           "arguments": [
             "run",
             "--project",
-            "mcp/Galatea.Mcp.ClaudeCode",
+            "mcp/Galatea.Mcp.ClaudeCode/Galatea.Mcp.ClaudeCode.fsproj",
             "-c",
             "Release",
-            "--no-restore"
+            "--no-build"
           ],
           "max_message_bytes": 16777216
         }

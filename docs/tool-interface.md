@@ -1,6 +1,11 @@
-# Tool Interface
+# Tool interface
 
-## One Capability Path
+A capability is an action that the model may request, such as calling a tool,
+sending a reply, or scheduling a reminder. Galatea never performs one as an
+unrecorded function call. It first commits one logical capability `Operation`,
+then records each execution as an `Attempt`.
+
+## Capability lifecycle
 
 Every model-visible external tool uses the same path:
 
@@ -19,7 +24,7 @@ reminders are other `CapabilityCall` variants and use the same Operation and
 Attempt lifecycle. Profile, goal, and memory updates are pure `StateChange`
 values applied inside the Decision transaction.
 
-## Publications and Registry
+## Publications and registry
 
 App registers a tool with:
 
@@ -45,11 +50,12 @@ Runtime resolves only that key. Changing any public field creates a different
 contract.
 
 The registry folds the public contract digest, adapter fingerprint, replay
-policy, and result-Event rule into the final capability fingerprint. Pending
-work therefore cannot silently move to a handler with different meaning.
-Names beginning with `galatea_` remain reserved for Core semantic functions.
+policy, and result-Event rule into the final capability fingerprint. This
+fingerprint is a digest used to detect changes in meaning. An Operation that is
+not yet `Settled` therefore cannot silently move to a different handler. Names
+beginning with `galatea_` remain reserved for Core semantic functions.
 
-## Adapter Contract
+## Adapter contract
 
 ```fsharp
 type CapabilityAdapter =
@@ -93,25 +99,70 @@ The adapter returns one common outcome:
 | `RetryAt` | safe to retry at or after an exact instant |
 | `Indeterminate` | the boundary cannot prove the external outcome |
 
-A returned content value is persisted by digest before the terminal Attempt
-commits. When `createsResultEvent` is true, terminal completion and the derived
-Event commit together. A conclusive `Refused` or `Failed` outcome also settles
-such an Operation and sends its bounded problem through that Event, so the
-model can correct the request. A capability without a result Event blocks on a
-conclusive problem because it has no causal feedback path. Content-free
-completion can settle without another model turn.
+Runtime tries to retain returned content by digest before the terminal Attempt
+commits. If retention fails, the Attempt records `RecordedOutput.NotStored`
+with the computed digest and a bounded problem; the adapter outcome remains
+`Returned`. When `createsResultEvent` is true, terminal completion and the
+derived Event commit together, and that Event carries the returned content
+when present. A conclusive `Refused` or `Failed` outcome also marks such an
+Operation `Settled` and sends its bounded problem through that Event, so the
+model can correct the request. A capability without a result Event is marked
+`Blocked` on a conclusive problem because it has no causal feedback path.
+Content-free completion can mark an Operation `Settled` without another model
+turn.
 
-`Repeatable` permits execution after an interrupted Attempt. `AtMostOnce`
-requires a reconciliation function or blocks after an indeterminate outcome.
-Adapter exceptions and expired waits become indeterminate at the Runtime
-boundary. A late return is accepted only while its exact Attempt remains
-running.
+`Repeatable` permits execution after an interrupted Attempt. After an
+indeterminate outcome, `AtMostOnce` needs a reconciliation function; without
+one, the Operation becomes `Blocked`. Reconciliation checks the original
+action's external result without repeating that action. Adapter exceptions and
+expired waits become indeterminate at the Runtime boundary. A late return is
+accepted only while its exact Attempt remains running.
 
 An exclusion key serializes Operations that share a stateful resource. An
 adapter without a key promises that different calls may overlap safely or owns
 its own internal serialization.
 
-## Built-in Surface
+## Operator resolution
+
+`AgentOperation.resolve` is a `Galatea.Runtime` host API, not a CLI command. A
+host uses it only after an Operation is `Blocked` and an operator or external
+reconciliation process has established new evidence.
+
+The resolution type is:
+
+```fsharp
+type BlockedOperationResolution =
+    | Retry of Problem
+    | Returned of AgentContent option
+    | Failed of Problem
+```
+
+The caller supplies content limits, an open store, the Operation identity, an
+`EventSource` that identifies the resolver, the resolution time, and one value
+above:
+
+```fsharp
+AgentOperation.resolve
+    contentLimits
+    store
+    operationId
+    source
+    resolvedAt
+    resolution
+```
+
+| resolution | effect |
+|---|---|
+| `Retry reason` | record a reconciliation Attempt and reopen the same Operation at `resolvedAt` |
+| `Returned content` | settle a capability Operation with the confirmed result; a model Operation cannot use this case |
+| `Failed reason` | settle the Operation with a confirmed failure |
+
+When the capability creates a result Event, `Returned` or `Failed` commits that
+Event with the resolution Attempt. The function returns the optional stored
+Event. It rejects a non-blocked Operation and never infers which resolution is
+safe; that evidence belongs to the host boundary.
+
+## Built-in tools
 
 The host composes one registry:
 
@@ -131,7 +182,7 @@ The host composes one registry:
 `status` and `recall` are always published. Other entries follow host
 configuration and activation. Console reply is a capability adapter but is
 published through the semantic reply permission rather than the external tool
-catalog.
+list.
 
 ## Skills
 
@@ -141,17 +192,17 @@ order. A valid package binds its directory, frontmatter name and description,
 and exact `SKILL.md` digest. Invalid individual packages produce notices and do
 not invalidate other packages.
 
-The `skill` tool supports catalog, instruction load, and resource load. The
-activated adapter fingerprint binds each instruction digest. Instruction loads
-recheck that digest. Resource loads accept a package name and relative path;
-their result carries the resource digest observed by that call. The path must
-remain inside the package through every segment and cannot traverse links.
+The `skill` tool lists activated packages and loads instructions or resources.
+The activated adapter fingerprint binds each instruction digest. Instruction
+loads recheck that digest. Resource loads accept a package name and relative
+path; their result carries the resource digest observed by that call. The path
+must remain inside the package through every segment and cannot traverse links.
 
 Strict UTF-8 files return inline when they fit. Binary or larger resource bytes
 become exact content references. Skill instructions influence the model only
 after the model loads them; package content does not expand host authority.
 
-## Local Files
+## Local file tools
 
 The local authority is one root plus explicit exclusions. Every selected path
 resolves from the Operation's recorded thread working directory, remains below
@@ -175,7 +226,7 @@ request before writing, then verifies each changed path. A failure after writes
 begin returns `Indeterminate` with confirmed and unresolved path states; its
 at-most-once Operation is not executed again automatically.
 
-## MCP Discovery
+## MCP discovery
 
 Each configured MCP mount activates atomically:
 
@@ -197,7 +248,7 @@ order under content bounds. `isError: true` becomes `Failed`. A malformed or
 unretainable post-call result becomes `Indeterminate` because the server may
 already have performed the call.
 
-## MCP Transports
+## MCP transports
 
 Stdio starts the configured executable and exchanges newline-delimited JSON-RPC
 2.0 over pipes. Writes are serialized; one reader routes response identities;
@@ -210,20 +261,28 @@ SSE responses, sends `MCP-Protocol-Version`, and retains one validated
 Redirects and cookies are disabled. Supported reverse requests receive a
 protocol response; unsupported requests receive a JSON-RPC error.
 
-## Console Reply
+## Console reply
 
 The reply adapter uses `AtMostOnce`. It accepts text content, reads the
 Operation's global position, writes one JSONL object to stdout, and flushes
-before returning content-free success:
+before returning content-free success. For example:
 
 ```json
 {"sequence":12,"text":"reply text"}
 ```
 
-## Trust Boundary
+## Trust boundary
 
 Tool arguments, declarations, results, files, process output, package content,
 and peer messages are untrusted input. Their owning adapters use strict bounded
 decoders, preserve source identity, and expose only explicitly configured
-authority. Runtime supplies durable intent and outcome; the App adapter and its
-execution environment supply external authority.
+authority. Runtime supplies durable request and outcome records; the App
+adapter and its execution environment supply external authority.
+
+## Related documents
+
+| subject | document |
+|---|---|
+| tool configuration | [Layout and configuration](layout-and-config.md) |
+| durable shell details | [Durable shell](shell.md) |
+| process and network authority | [Process and network boundary](sandbox.md) |

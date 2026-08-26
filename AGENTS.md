@@ -1,35 +1,69 @@
-# Galatea Agent Guide
+# Galatea agent guide
 
-This file defines contributor and agent workflow. It is not a design spec.
+This file defines contributor and agent workflow. It is not a design
+specification.
 
-For ordinary implementation and review work, read:
+## Read before changing code
 
-1. [README.md](README.md) — overview, implementation status, and documentation map.
-2. [ARCHITECTURE.md](ARCHITECTURE.md) — rationale, state model, and transition contract.
+1. Read [README.md](README.md) for the product, current capabilities, and
+   documentation map.
+2. Read [ARCHITECTURE.md](ARCHITECTURE.md) when a change affects semantics,
+   persistence, scheduling, recovery, or a layer boundary.
+3. Read only the subsystem document that owns the contract you will change.
 
-Then read only the relevant subsystem notes under `docs/`.
+| change area | owning document |
+|---|---|
+| CLI, directories, configuration, limits, backup | [Layout and configuration](docs/layout-and-config.md) |
+| state, history, context, recall, retention | [State, history, and context](docs/memory.md) |
+| model adapters and Decision decoding | [Provider boundary](docs/providers.md) |
+| tools, Skills, local files, MCP client | [Tool interface](docs/tool-interface.md) |
+| Docker Sandbox shell | [Durable shell](docs/shell.md) |
+| scratch subagents and persistent peers | [Subagents and peers](docs/subagents.md) |
+| process, network, and deployment authority | [Process and network boundary](docs/sandbox.md) |
+| project-owned MCP servers | [Project MCP servers](mcp/README.md) |
 
-## Current Code Map
+## Code ownership
 
 | path | responsibility |
 |---|---|
-| `src/Galatea.Core` | Pure semantic types, Decision validation, record transitions, and model-context construction. |
-| `src/Galatea.Runtime` | Single-writer loop, admission, capacity, store, attempts, persistence, recovery, and serialization. |
-| `src/Galatea.App` | Agent-directory configuration, input, provider, tool, output, MCP, subagent, peer, and process adapters. |
-| `mcp/` | Project-owned external MCP adapters; outside `src/Galatea.Runtime` and `src/Galatea.Core`. |
-| `seed/` | Agent seed material; not developer documentation. |
-| `docs/` | Detailed subsystem notes; not first-read entry points. |
+| `src/Galatea.Core` | semantic types, Decision validation, pure transitions, and model-context construction |
+| `src/Galatea.Runtime` | persistence, admission, capacity, scheduling, Attempts, recovery, history, retention, and backup |
+| `src/Galatea.App` | configuration, providers, tools, packages, processes, networks, peers, and user interfaces |
+| `mcp/` | project-owned external MCP adapters; outside Core and Runtime |
+| `seed/` | agent seed material; not developer documentation |
+| `docs/` | detailed subsystem contracts |
 
-## Documentation
+Dependencies point inward:
 
-- Use plain, direct English in authoritative developer docs and code comments.
-  Prefer short sentences and common words. State the rule before its reason.
-- `seed/seed.md` may use first-person agent text because it is seed
-  material. It is not an implicit process default.
-- Keep entry points and policy at the repository root. Put secondary design
-  notes under `docs/` and subsystem docs beside their subsystem.
+```text
+Galatea.App -> Galatea.Runtime -> Galatea.Core
+Galatea.App ------------------> Galatea.Core
+```
 
-## Build, Test, Run
+## Documentation rules
+
+- Give each document one primary job. README onboards, Architecture explains
+  why, subsystem documents define exact contracts, and Security defines trust
+  and reporting policy.
+- State the rule before its reason. Use short sentences, active voice, common
+  words, and sentence-case English headings.
+- Define a project-specific term when it first appears. Keep real type and
+  field names in code style, then explain them in ordinary language.
+- Put each fact in its owning document. Link to it instead of copying detailed
+  configuration, limits, or lifecycle rules into several files.
+- Describe the current implementation as current. Label proposals and future
+  extensions explicitly.
+- English documents are the committed source. Optional `*.zh-CN.md`
+  translations stay local and are not required or checked by CI.
+- Keep entry points and policy at the repository root. Put detailed subsystem
+  material under `docs/` or beside the subsystem.
+- `seed/seed.md` may use first-person agent text. It is runtime seed material,
+  not a contributor instruction.
+- Do not invent retrospective ADRs. Record a new ADR only when an actual,
+  expensive-to-reverse decision is made and after matching an established
+  repository convention.
+
+## Build, test, and run
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
@@ -47,7 +81,7 @@ dotnet run --project src/Galatea.App -- open --agent <agent-directory> --new-thr
 ```
 
 Use the solution graph build as the repository-wide gate. During an edit loop,
-build only the owning project; stale project references remain included:
+build the owning project; its referenced projects are still included:
 
 ```sh
 dotnet build src/Galatea.App/Galatea.App.fsproj --no-restore -v quiet -m:1
@@ -56,42 +90,40 @@ dotnet build tests/Galatea.App.Tests/Galatea.App.Tests.fsproj --no-restore -v qu
 
 | test kind | scope |
 |---|---|
-| `unit` | Fast and CI-suitable. App tests may use temporary files, environment variables, and local process state. |
-| `integration` | Real filesystem, process, or local HTTP behavior. |
-| `e2e` | Fully wired Runtime with a scripted or fake model adapter. |
-| `live` | Reserved for separately authorized real-provider checks; none are in the ordinary suite. |
+| `unit` | fast and CI-suitable; App tests may use temporary files, environment variables, and local process state |
+| `integration` | real filesystem, process, or local HTTP behavior |
+| `e2e` | fully wired Runtime with a scripted or fake model adapter |
+| `live` | separately authorized real-provider checks; none belong to the ordinary suite |
 
-Shell tests use Unix commands and are skipped elsewhere;
-shell resolution remains platform-aware. Full App tests bind loopback fake
-servers. If restricted sandboxing causes `TcpListener` to report
-`SocketException (13)`, rerun those tests outside that sandbox.
+Shell tests use Unix commands and are skipped elsewhere. Shell resolution
+remains platform-aware. Full App tests bind loopback fake servers. If a
+restricted sandbox causes `TcpListener` to report `SocketException (13)`,
+rerun those tests outside that sandbox.
 
-## Tooling And CI
+## Formatting and CI
 
-- `global.json` pins the .NET 10 SDK. `Directory.Build.props` treats compiler
-  warnings as errors.
-- Committed `packages.lock.json` files make restore reproducible. CI uses locked
-  restore and audits with
+- `global.json` pins the .NET 10 SDK.
+- `Directory.Build.props` treats compiler warnings as errors.
+- Committed `packages.lock.json` files support locked restore.
+- CI audits packages with
   `dotnet list galatea.slnx package --vulnerable --include-transitive --no-restore`.
-- Fantomas is pinned in `.config/dotnet-tools.json` and configured by
-  `.editorconfig`. Run `dotnet tool restore` once, then format with
-  `dotnet fantomas src tests mcp` or verify with
+- Fantomas is pinned in `.config/dotnet-tools.json`. Run `dotnet tool restore`
+  once, then use `dotnet fantomas src tests mcp` or
   `dotnet fantomas --check src tests mcp`.
-- G-Research F# analyzers run separately through the pinned
-  `fsharp-analyzers` CLI; they are not compiler checks. Production projects
-  carry analyzers-only `PackageReference` entries. Point `--analyzers-path` to
-  `~/.nuget/packages/g-research.fsharp.analyzers/*/analyzers/dotnet/fs`.
-  CI's `lint` job promotes the culture-sensitive `String.StartsWith` and
-  `EndsWith` checks (`GRA-STRING-001` and `GRA-STRING-002`) with
-  `--treat-as-error`; other findings remain warnings. The same job checks
-  Fantomas.
+- G-Research F# analyzers run through the pinned `fsharp-analyzers` CLI.
+  Production projects include analyzers-only package references. Point
+  `--analyzers-path` to
+  `~/.nuget/packages/g-research.fsharp.analyzers/<version>/analyzers/dotnet/fs`.
+- CI promotes `GRA-STRING-001` and `GRA-STRING-002` to errors. Other analyzer
+  findings remain warnings.
 
-## Secrets And Configuration
+## Secrets and configuration
 
-Provider API keys come only from environment variables named by `key_env`.
-`openai-chatgpt` and `openai-chatgpt-lite` use the non-key authentication path;
-see the [Quick Start](README.md#quick-start) and
-[configuration example](galatea.config.example.json).
+API keys come only from environment variables named by `key_env`.
+`openai-chatgpt` and `openai-chatgpt-lite` use the selected Codex `auth.json`.
+See [Layout and configuration](docs/layout-and-config.md#model-providers).
 
-Galatea never discovers configuration implicitly. `--agent` selects one
-directory whose `config.json` contains credential names, never raw secrets.
+Galatea does not discover configuration implicitly. `--agent` selects one
+directory whose `config.json` contains credential names or paths, never raw
+secrets. Do not commit a real agent directory, authentication file, or generated
+store.
