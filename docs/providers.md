@@ -114,10 +114,6 @@ stored Attempt is being inspected as historical evidence.
 | `openai-chatgpt` | authenticated ChatGPT/Codex Responses transport |
 | `openai-chatgpt-lite` | Lite authenticated ChatGPT/Codex Responses transport |
 
-API-key adapters read the environment variable selected by `key_env`.
-ChatGPT adapters use the configured Codex authentication file or its default
-path and refresh access through that authentication source.
-
 Each adapter owns one wire protocol and bounded decoder. It maps roles, content
 parts, tools, termination reasons, and usage data without changing Core
 semantics. HTTP bodies and streamed events stay within the configured response

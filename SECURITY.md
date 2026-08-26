@@ -30,9 +30,14 @@ The complete runtime boundary is documented in
 
 ## Provider Credentials
 
-API-key providers read one environment variable named by `key_env`. ChatGPT
-providers read the configured Codex `auth.json` or its default path and use its
-authenticated session source. Configuration does not contain API-key values.
+API-key providers read one environment variable named by `key_env` and send its
+value in request headers to the configured `base_url`. Use HTTP only for a
+trusted loopback endpoint; use HTTPS otherwise.
+
+ChatGPT providers use the selected Codex `auth.json`. Token refresh atomically
+replaces that file. Keep it secret and writable, and let only one process write
+it while Galatea runs. Configuration selects credential sources; it contains no
+credential values.
 
 Provider HTTP clients disable redirects and cookies. Each configured provider
 kind selects one explicit wire adapter and endpoint. Response bodies and stream
