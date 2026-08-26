@@ -1,18 +1,37 @@
 # Contributing
 
-Read [ARCHITECTURE.md](ARCHITECTURE.md) for the design contract and
-[AGENTS.md](AGENTS.md) for workflow, build, test, and run instructions. Code
-and documentation must describe the same implemented contract.
+Use this guide when proposing an issue or pull request. Follow
+[AGENTS.md](AGENTS.md) for required reading, repository commands, documentation
+rules, and verification. Start with [README.md](README.md) for product context.
 
-## Before A Commit
+Report security vulnerabilities through the private process in
+[SECURITY.md](SECURITY.md), not through a public issue.
 
-- Run relevant tests; the full suite should pass before commit.
-- For provider-wire changes, test the real provider when practical. Otherwise,
-  record why live verification was skipped.
-- Keep each English design document and its Chinese mirror structurally and
-  semantically aligned.
-- Review the change once from a fresh, adversarial context. Fix root causes, not
-  symptoms.
-- Use a clear conventional subject such as `feat(...)`, `fix(...)`,
-  `refactor(...)`, `test(...)`, or `docs(...)`.
-- Never commit a real agent `config.json`, credentials, or generated stores.
+## Propose a change
+
+- Describe the concrete trigger, user impact, and expected behavior.
+- Identify the document or layer that owns the affected contract.
+- For a broad semantic, persistence, security, or compatibility change, agree
+  on the direction before preparing a large implementation.
+
+A small, well-bounded correction can go directly to a pull request.
+
+## Open a pull request
+
+Keep the pull request limited to one reviewable purpose. Update code and its
+owning documentation together. Include:
+
+- what changed, why, and which observable behavior or contract it affects;
+- the exact verification commands and results, plus any relevant check that
+  was not run;
+- any compatibility or deployment action required from users.
+
+Link the motivating issue when one exists. Exclude unrelated cleanup, generated
+output, credentials, authentication files, real agent configuration, and
+generated stores.
+
+## Prepare commits
+
+- Use a conventional subject such as `feat(...)`, `fix(...)`, `refactor(...)`,
+  `test(...)`, or `docs(...)`.
+- Keep commits focused and stage only the reviewed scope.

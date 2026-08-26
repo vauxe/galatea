@@ -1,6 +1,11 @@
-# State, History, and Context
+# State, history, and context
 
-## Current State
+This document separates three questions: what current state the agent stores,
+which durable facts led there, and which subset of those facts a model sees on
+one call. Configuration fields and default limits are defined in
+[Layout and configuration](layout-and-config.md).
+
+## Current state
 
 Galatea stores one typed `AgentState` containing the agent identity, default
 thread identity, and `CurrentViews`:
@@ -20,10 +25,10 @@ and memory views.
 
 The `state` row stores the current shared snapshot, revision, global position
 allocator, and update time. The `threads` table stores one current context and
-revision per thread. Opening a store validates both the typed payloads and the
-configured view limits.
+revision per thread. Opening a store validates both the typed state values and
+the configured view limits.
 
-## State Changes
+## State changes
 
 Core defines these current-state transitions:
 
@@ -40,15 +45,15 @@ Core defines these current-state transitions:
 each goal or memory selected into `ModelContext`. Core rejects a mutation of an
 existing value that was not selected. Runtime checks the recorded revisions and
 every referenced content object in the commit transaction. A change to an
-unselected value does not stale the Decision because that value did not inform
-the model and the Decision cannot mutate it.
+unselected value does not make the Decision stale because that value did not
+inform the model and the Decision cannot mutate it.
 
 The Decision, revised current state, capability Operations, and optional
 continuation commit atomically. Causal Events, Operations, and Attempts remain
-in history after current values change. Current views answer what is true now;
-history answers which committed facts led there.
+in history after current values change. Current views show what is currently
+stored; history shows which committed facts led there.
 
-## Goals and Memories
+## Goals and memories
 
 A goal has a stable identity, content, and one status:
 
@@ -62,7 +67,7 @@ type GoalStatus =
 
 Completion evidence contains unique references to Events, history records, or
 content digests. Active and deferred goals occupy current-goal capacity.
-Completion and retirement preserve their causal transition while releasing
+The completion or retirement transition remains in history while releasing
 that capacity.
 
 A memory has a stable identity, typed body, evidence, and pin:
@@ -106,9 +111,9 @@ synchronizes the file, verifies its digest, then inserts matching
 `content_objects` metadata. Reads verify the requested reference, metadata,
 file length, and digest before returning bytes.
 
-## Events and Progress
+## Events and progress
 
-An Event is an immutable reason for one model Decision:
+An Event is a durable reason for one model Decision and has one of these kinds:
 
 ```fsharp
 [<RequireQualifiedAccess>]
@@ -121,9 +126,10 @@ type EventKind =
 ```
 
 Every Event carries a stable identity, thread, source, kind, content digest,
-and optional retained payload. Input adapters supply named sources and optional
-authenticated principals. Derived Events use identities computed from their
-committed parent.
+and optionally retained content. The identity, thread, source, kind, and digest
+do not change. Retention may remove only the optional content. Input adapters
+supply named sources and optional authenticated principals. Derived Events use
+identities computed from their committed parent.
 
 Admission writes an Event and its model Operation together. The model
 Operation state derives the Event's view:
@@ -135,10 +141,10 @@ Operation state derives the Event's view:
 | `Settled` | handled |
 
 External admission deduplicates by Event identity, thread, source, kind, and
-payload digest before checking pending capacity. An exact retry returns the
+content digest before checking pending capacity. An exact retry returns the
 existing Event; a collision with different meaning fails.
 
-## History Projection
+## History projection
 
 History is projected directly from the three causal records:
 
@@ -162,7 +168,7 @@ the corresponding result fact in model-visible history.
 Global positions give a deterministic order across record kinds without a
 separate history table.
 
-## Model Context
+## Model context
 
 `AgentContext.build` combines one triggering Event with current state,
 permissions, capability fingerprints, and a bounded history window. Required
@@ -195,14 +201,14 @@ The provider bridge renders the typed context into protocol-neutral messages.
 It preserves positions, references, thread metadata, tool contracts, sources,
 and omission counts.
 
-## Status and Recall
+## Status and recall
 
 The always-published `status` tool returns a bounded snapshot with:
 
 - agent identity, state revision, profile, goals, memory totals, and threads;
 - Event progress counts;
 - Operation and Attempt state counts;
-- bounded pages of unsettled Events and Operations;
+- bounded pages of Events and Operations that are not yet `Settled`;
 - pending-Event-slot, active-Operation, reminder, and content-object usage;
 - the offered tool names.
 
@@ -225,20 +231,20 @@ the current page sequence.
 
 ## Retention
 
-Event and capability-Operation payloads remain available by default. Setting
-`max_history_bytes` enables bounded retirement passes. A pass counts retained
-payload bytes and clears the oldest eligible detail until the configured budget
-is met or its scan and mutation bounds are reached.
+Content attached to Events and capability Operations remains available by
+default. Setting `max_history_bytes` enables bounded cleanup passes. A pass
+counts retained content bytes and removes the oldest eligible detail until the
+configured budget is met or its scan and mutation bounds are reached.
 
 The pass protects:
 
 - facts referenced by current memory evidence;
-- every unsettled Event and Operation;
+- every Operation that is not yet `Settled` and its causal ancestry;
 - running Attempts and their Operation ancestry;
-- model context required by unsettled child Operations;
+- model context required by child Operations that are not yet `Settled`;
 - active scratch-subagent handles and their ancestry.
 
-Stable identities, positions, source metadata, lifecycle, outcomes, and payload
+Stable identities, positions, source metadata, lifecycle, outcomes, and content
 digests remain durable. History and recall expose retired detail as
 `unavailable`.
 
@@ -248,7 +254,7 @@ mutations, ancestry expansion, content scanning, and file cleanup all have
 per-pass bounds. The host runs retention after recovery and before a clean
 close.
 
-## Generated Views
+## Generated views
 
 Runtime projects the current shared state to:
 
@@ -261,3 +267,11 @@ store/views/memory.md
 Each file identifies `agent.sqlite` as its source. A state commit or restore
 requests a rebuild. Each file is staged, synchronized, and replaced as one
 unit. The views are readable exports; the loop reads SQLite.
+
+## Related documents
+
+| subject | document |
+|---|---|
+| Decision validation and atomic commit | [Architecture](../ARCHITECTURE.md#decision-validation) |
+| provider projection | [Provider boundary](providers.md) |
+| `status` and `recall` publication | [Tool interface](tool-interface.md) |

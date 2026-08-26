@@ -1,17 +1,20 @@
-# Subagents and Peers
+# Subagents and peers
 
 Galatea supports two kinds of collaboration:
 
 - a scratch subagent is an isolated child thread in the same store;
 - a persistent peer is another configured agent store.
 
-Both reuse Events, Operations, Attempts, capability outcomes, and stable
-identities. They do not introduce another scheduler or persistence model.
+Both use the same Event, Operation, Attempt, outcome, scheduling, and
+persistence contracts as ordinary work. A scratch subagent runs a child loop
+in the current agent's process and store. A peer is an ordinary agent with its
+own store; a separate `open` or `serve` process schedules that store. Galatea
+defines no separate persistence format or scheduling rules for either.
 
-## Scratch Subagent
+## Scratch subagent
 
 `tools.subagents` activates one child environment, working directory, and
-maximum published-tool surface. The `subagent` tool accepts:
+maximum set of available tools. The `subagent` tool accepts:
 
 - `start` with a prompt, optional material, and a selected tool subset;
 - `steer` with a stable handle and message;
@@ -41,7 +44,7 @@ directory, and each allowed tool's public contract and adapter fingerprint. A
 pending child start cannot recover under a changed child environment or tool
 meaning.
 
-## Execution and Completion
+## Execution and completion
 
 Each child model call and capability call is an ordinary Operation on the child
 thread. Child runners and the main scheduler can overlap external waits;
@@ -58,15 +61,15 @@ parent thread:
 ```
 
 Runner failure reports `failed`; explicit cancellation reports `cancelled`.
-The terminal Event identity fences later model commits for that child. Already
-committed child capability Operations still complete or reconcile under the
-common lifecycle before terminal cleanup finishes.
+The terminal Event identity prevents later model Decisions for that child from
+committing. Already committed child capability Operations still complete or
+reconcile under the common lifecycle before terminal cleanup finishes.
 
-Steering derives one child Event from the steering Operation. Cancellation uses
-the same terminal Event identity as completion. These identities turn retry
-into lookup or exact admission.
+Each `steer` call derives one child Event from its Operation. Cancellation uses
+the same terminal Event identity as completion. On retry, these identities find
+the existing record or admit it exactly once.
 
-## Scratch Recovery
+## Scratch recovery
 
 The start Operation stores its terminal Event as `subject_id`. Startup scans
 subagent Operations whose terminal Event is still absent, reconstructs the
@@ -79,7 +82,7 @@ child or terminal report for the same logical call. Retention protects the
 required start Operation and ancestry while a child remains active or needs
 terminal cleanup.
 
-## Persistent Peer
+## Persistent peer
 
 `peers` maps a short alias to one created agent directory. Sender activation
 resolves and fingerprints:
@@ -99,7 +102,7 @@ sending Operation identity derives the receiver Event identity. Its source
 contains the authenticated sender agent identity and the
 `configured-local-agent-store` assurance label.
 
-## External Inbox
+## External inbox
 
 The receiver's restricted inbox transaction can:
 
@@ -109,8 +112,9 @@ The receiver's restricted inbox transaction can:
 4. admit one input Event and its model Operation;
 5. advance the global position and commit.
 
-It cannot change shared state, claim work, run tools, or access credentials.
-SQLite serializes this transaction with the receiver owner loop.
+It cannot change shared state, select work for execution, run tools, or access
+credentials. SQLite serializes this transaction with the receiver's scheduling
+and recovery loop.
 
 An exact retry returns the existing receiver Event. Different content under the
 same identity is refused. A capacity or identity failure commits nothing. A
@@ -118,5 +122,10 @@ storage failure whose commit cannot be observed becomes `Indeterminate`; retry
 uses the same identity and either finds the committed Event or performs the one
 missing admission.
 
-[Tool Interface](tool-interface.md) defines the common capability contract.
-[Process and Network Boundary](sandbox.md) defines authority.
+## Related documents
+
+| subject | document |
+|---|---|
+| subagent and peer configuration | [Layout and configuration](layout-and-config.md) |
+| common capability contract | [Tool interface](tool-interface.md) |
+| process and store authority | [Process and network boundary](sandbox.md) |

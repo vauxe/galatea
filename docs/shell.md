@@ -1,21 +1,16 @@
-# Durable Shell
+# Durable shell
 
-The `shell` capability runs a command through one verified Docker Sandbox and
-keeps a durable pipe session that can survive ordinary host-loop restarts.
+The `shell` capability—a model-requested external action—runs a command through
+one verified Docker Sandbox. It keeps the command identity, pipe state, and
+captured output on disk so an ordinary host-loop restart can resume the same
+session.
 
 ## Activation
 
-Production activation requires:
-
-- Linux or Android with `/usr/bin/setsid` for the host-side worker;
-- a configured local root and exclusions;
-- a verified Docker Sandbox binding whose workspace equals that root.
-
-Before the store opens, `AgentActivation` verifies the absolute standalone `sbx`
-executable, sandbox name, `shell` agent kind, exact workspace mount, and current
-policy JSON. The binding fingerprint includes CLI path and version, sandbox
-identity, workspace, and canonical policy digest. Each new command rechecks that
-policy digest before its launch plan is created.
+Production requires Linux or Android with `/usr/bin/setsid` and a verified
+Docker Sandbox binding whose workspace is the local file root. Exact
+configuration, exclusions, activation checks, and fingerprint inputs are
+defined in [Layout and configuration](layout-and-config.md#docker-sandbox-and-local-tools).
 
 For a selected working directory and command, the worker starts:
 
@@ -23,11 +18,14 @@ For a selected working directory and command, the worker starts:
 sbx exec -i --workdir <cwd> <sandbox> /bin/sh -c <command>
 ```
 
-The host-side worker starts in the configured workspace. Docker Sandbox owns
-the command's VM, filesystem, process, and network boundary. The selected `cwd`
-must remain inside the local root and outside every exclusion.
+The host-side worker is a helper process that keeps the command pipes and
+session records. The selected `cwd`, passed explicitly to Docker Sandbox,
+determines where the command runs; the helper's own working directory does not.
+Docker Sandbox owns the command's VM, filesystem, process, and network
+boundary. The selected `cwd` must remain inside the local root and outside every
+exclusion.
 
-## Tool Operations
+## Tool operations
 
 The JSON tool supports:
 
@@ -40,7 +38,7 @@ The adapter provides pipes, so `terminal: true` is refused. A REPL, debugger,
 server, or other long-running pipe process remains addressable through the
 returned session handle.
 
-## Identity and Ordering
+## Identity and ordering
 
 The launch Operation deterministically derives its session handle. Each
 interact or terminate Operation has its own stable identity. Durable state below
@@ -61,7 +59,7 @@ The shell adapter also derives `shell:<session>` as its exclusion key. Runtime
 therefore allows different sessions to overlap while serializing work for the
 same session.
 
-## Returned State
+## Returned state
 
 Every result reports one command state:
 
@@ -90,7 +88,7 @@ Attempt for the Operation that received the slice. Restart recovery can
 therefore redeliver an uncommitted slice without skipping accepted output.
 Fully consumed segments are then eligible for removal and buffer reuse.
 
-## Bounds and Backpressure
+## Bounds and backpressure
 
 The worker bounds command bytes, input bytes, unread captured output, one result
 slice, one call's wait, and active sessions. Current host values are:
@@ -108,7 +106,7 @@ When the unread buffer is full, the worker stops draining the pipe. Normal pipe
 backpressure then pauses further command output until committed slices release
 space.
 
-## Termination and Recovery
+## Termination and recovery
 
 The adapter uses `ReplayPolicy.AtMostOnce` with reconciliation. On recovery:
 
@@ -119,18 +117,21 @@ The adapter uses `ReplayPolicy.AtMostOnce` with reconciliation. On recovery:
 - missing or conflicting ownership evidence returns `Indeterminate`.
 
 The worker can conclusively own and terminate the local `sbx exec`
-process tree. Docker Sandbox may continue the remote command after that client
-is killed, so a requested termination of the production binding is reported as
-lost and becomes an indeterminate capability outcome. Natural attached-process
-completion remains observable through its exit status.
+process tree. Docker Sandbox may continue the sandboxed command after that
+client is killed, so a requested termination of the production binding is
+reported as lost and becomes an indeterminate capability outcome. Natural
+attached-process completion remains observable through its exit status.
 
 A Runtime Attempt deadline ends the current wait without claiming that the
 worker or sandboxed command stopped. Reconciliation later observes the same
 session and control identity.
 
-The portable Runtime backup excludes `store/shell-sessions/`. Establish the
-quiescent shell boundary in [Layout and Configuration](layout-and-config.md)
-before creating one.
+The portable Runtime backup excludes `store/shell-sessions/`.
 
-[Tool Interface](tool-interface.md) defines the common capability lifecycle.
-[Process and Network Boundary](sandbox.md) defines authority.
+## Related documents
+
+| subject | document |
+|---|---|
+| backup preconditions | [Layout and configuration](layout-and-config.md#store-and-backup) |
+| common capability lifecycle | [Tool interface](tool-interface.md) |
+| process and network authority | [Process and network boundary](sandbox.md) |
