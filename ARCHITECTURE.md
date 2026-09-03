@@ -1,11 +1,7 @@
 # Architecture
 
-This document answers three questions:
-
-1. Which facts does Galatea store?
-2. How does Galatea turn one input into a model call, state changes, and
-   external actions?
-3. Why are Core, Runtime, and App separate?
+This document explains the durable facts Galatea stores, how one Event becomes
+model and capability work, and why Core, Runtime, and App are separate.
 
 Use [README.md](README.md) to run Galatea. Use the subsystem documents for
 configuration fields, limits, and adapter-specific behavior.
@@ -41,12 +37,12 @@ described under [Persistence and scheduling](#persistence-and-scheduling).
 
 | term | meaning |
 |---|---|
-| Event | a stored input that gives the model a reason to make a Decision |
+| Event | a stored fact that gives the model a reason to make a Decision |
 | Decision | the model's structured proposal: state changes, capability calls, and an optional continuation |
 | Operation | the durable record of one logical request to a model or capability |
-| Attempt | one execution or external-result check for an Operation |
-| capability | an action the model may request through Runtime, such as a tool call, reminder, or reply |
-| `position` | an increasing sequence number assigned when an ordered durable record is committed |
+| Attempt | the durable record of one execution or result reconciliation for an Operation |
+| capability | a kind of action the model may request through Runtime; each concrete request is a `CapabilityCall` |
+| `position` | a global increasing sequence number assigned when an ordered durable record is committed |
 
 Retrying the same logical request creates another Attempt, not another
 Operation. A returned Decision is evidence on a model Attempt; it does not
@@ -54,40 +50,32 @@ change state until Core validates it and Runtime commits it.
 
 ## From input to result
 
-The complete loop is:
+An external input follows up to four phases. Derived Events return directly to
+model work:
 
 ```text
-Event -> model Operation -> Attempt -> Decision
-                                  |-> state changes
-                                  |-> capability Operation -> Attempt -> optional result Event
-                                  `-> optional continuation Event
+record input Event -> obtain Decision -> commit Decision
+                         ^                   |        |
+                         |                   |        `-> run capabilities
+                         |                   |                     |
+                         +-- continuation Event <-----'             |
+                         `------------- result Event <--------------'
 ```
 
-One pass follows these steps:
-
-1. An input adapter supplies a stable Event identity, thread, source, kind, and
-   content.
-2. Admission validates the Event and commits it with its model Operation before
-   acknowledging the input.
-3. The scheduler considers only Operations whose `ready_at` has arrived. It
-   chooses the earliest `ready_at`; equal times use the lowest durable
-   `position`.
-4. For a model Operation, Runtime reads the current state and Event, then
-   builds and validates `ModelContext` and `DecisionBasis`.
-5. Runtime conditionally claims the model Operation and creates its running
-   Attempt, storing the context and basis in the same transaction. It then
-   calls the provider outside the transaction.
-6. App decodes the provider response into a bounded Decision. Core validates
-   its permissions and state changes. Runtime then rechecks revisions and
-   referenced content in the commit transaction.
-7. The transaction commits all accepted state changes, capability Operations,
-   and the optional continuation Event, or none of them.
-8. Each capability Operation records its own running Attempt before external
-   I/O. A terminal result may create another Event, which re-enters the same
-   loop.
-
-`ready_at` is an eligibility time, not a submission order. `position` is only
-the deterministic tie-breaker among Operations with the same eligibility time.
+1. **Record the input.** An input adapter supplies a bounded Event with a stable
+   identity. Admission validates it and commits the Event with its model
+   Operation before acknowledging the input.
+2. **Ask the model.** Runtime builds `ModelContext` and `DecisionBasis` from one
+   state snapshot. A claim transaction stores both values with a running model
+   Attempt. Runtime then calls the provider outside the transaction.
+3. **Commit the Decision.** App decodes a bounded Decision, Core validates it,
+   and Runtime rechecks the recorded revisions and content references. One
+   transaction commits all accepted state changes, capability Operations, and
+   the optional continuation Event, or none of them. A continuation Event
+   returns directly to model work.
+4. **Run capabilities and feed results back.** Each capability Operation records
+   a running Attempt before external I/O. A terminal result may create another
+   Event, which returns to model work.
 
 ## Layer responsibilities
 
@@ -156,10 +144,18 @@ Every Operation is in one state:
 | `Settled` | its lifecycle is complete |
 | `Blocked` | Runtime cannot continue safely without explicit resolution |
 
+`ready_at` is the earliest time an Open Operation may be selected; it is not a
+submission order. Among Operations that also satisfy the constraints below,
+the scheduler chooses the earliest `ready_at`; equal times use the lowest
+`position`.
+
 Claiming an Operation and inserting its running Attempt are one transaction.
-Constraints permit one running Attempt per Operation, one running model Attempt
-per thread, and one running Attempt per exclusion key. Independent calls may
-overlap under `max_concurrent_calls`.
+Operations that share an exclusion key run in `position` order. A later
+Operation cannot become eligible until every earlier Operation with that key is
+`Settled`, so a `Blocked` predecessor also blocks the queue. Claims allow at
+most one running Attempt per Operation, one running model Attempt per thread,
+and one running Attempt per exclusion key. Independent calls may overlap under
+`max_concurrent_calls`.
 
 Capacity is derived from Operations that are not `Settled`. Blocked work keeps
 its capacity until it is resolved. This avoids a second set of mutable counters
