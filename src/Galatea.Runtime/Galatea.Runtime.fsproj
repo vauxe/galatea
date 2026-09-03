@@ -5,7 +5,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="TypedSchema.fs" />
+    <Compile Include="AgentStoreSchema.fs" />
     <Compile Include="Codec.fs" />
     <Compile Include="AgentStore.fs" />
     <Compile Include="AgentInspection.fs" />

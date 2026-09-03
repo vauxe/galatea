@@ -3,5 +3,7 @@
     <IsPackable>false</IsPackable>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Nullable>enable</Nullable>
+    <WarnOn>$(WarnOn);1182</WarnOn>
   </PropertyGroup>
 </Project>

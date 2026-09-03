@@ -27,6 +27,7 @@ module StateTools =
         |> Result.defaultWith (fun _ ->
             textContent limits "{\"status\":\"refused\"}"
             |> Result.defaultWith (fun failure -> invalidOp ("invalid state-tool diagnostic: " + failure)))
+        |> Problem.create
 
     let private contentNode content =
         let values = JsonArray()
@@ -139,7 +140,7 @@ module StateTools =
         item["created_at"] <- JsonValue.Create event.createdAt
         item
 
-    let private operationNode (operation: OperationRow) =
+    let private operationNode (operation: AgentOperationItem) =
         let item = JsonObject()
         item["id"] <- JsonValue.Create operation.id
         item["position"] <- JsonValue.Create operation.position

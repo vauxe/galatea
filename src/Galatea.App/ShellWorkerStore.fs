@@ -99,6 +99,17 @@ module internal ShellWorkerStore =
 
     module internal Durable =
 
+        let private pathPart label path value =
+            value
+            |> Option.ofObj
+            |> Option.defaultWith (fun () -> invalidOp (sprintf "path has no %s: %s" label path))
+
+        let private parentDirectory (path: string) =
+            pathPart "parent directory" path (Path.GetDirectoryName path)
+
+        let private fileName (path: string) =
+            pathPart "file name" path (Path.GetFileName path)
+
         let syncDirectory (directory: string) =
             if not (OperatingSystem.IsWindows()) then
                 let descriptor = Native.openDirectory (directory, 0)
@@ -114,18 +125,19 @@ module internal ShellWorkerStore =
 
         let ensureDirectory (path: string) =
             if not (Directory.Exists path) then
-                let parent = Path.GetDirectoryName path
+                let parent = Path.GetDirectoryName path |> Option.ofObj
                 Directory.CreateDirectory path |> ignore
 
-                if not (String.IsNullOrEmpty parent) then
-                    syncDirectory parent
+                parent
+                |> Option.filter (String.IsNullOrEmpty >> not)
+                |> Option.iter syncDirectory
 
         let internal writeTemp (path: string) (bytes: byte[]) =
-            let directory = Path.GetDirectoryName path
+            let directory = parentDirectory path
             ensureDirectory directory
 
             let temporary =
-                Path.Combine(directory, "." + Path.GetFileName path + "." + Guid.NewGuid().ToString("N") + ".tmp")
+                Path.Combine(directory, "." + fileName path + "." + Guid.NewGuid().ToString("N") + ".tmp")
 
             try
                 let write () =
@@ -151,7 +163,7 @@ module internal ShellWorkerStore =
 
             try
                 File.Move(temporary, path, true)
-                syncDirectory (Path.GetDirectoryName path)
+                syncDirectory (parentDirectory path)
             finally
                 try
                     if File.Exists temporary then
@@ -164,7 +176,7 @@ module internal ShellWorkerStore =
 
             try
                 File.Move(temporary, path, false)
-                syncDirectory (Path.GetDirectoryName path)
+                syncDirectory (parentDirectory path)
             finally
                 try
                     if File.Exists temporary then
@@ -209,7 +221,10 @@ module internal ShellWorkerStore =
         else
             Directory.EnumerateFiles(outputDirectory directory, "*.bin")
             |> Seq.map (fun path ->
-                let name = Path.GetFileNameWithoutExtension path
+                let name =
+                    Path.GetFileNameWithoutExtension path
+                    |> Option.ofObj
+                    |> Option.defaultWith (fun () -> invalidOp ("output segment has no file name: " + path))
 
                 match Int64.TryParse(name, NumberStyles.None, CultureInfo.InvariantCulture) with
                 | true, startOffset when startOffset >= 0L -> startOffset, path, FileInfo(path).Length
@@ -248,8 +263,13 @@ module internal ShellWorkerStore =
 
     let internal optionalString (root: JsonElement) (name: string) =
         match root.TryGetProperty name with
-        | true, value when value.ValueKind = JsonValueKind.String -> Some(value.GetString())
+        | true, value when value.ValueKind = JsonValueKind.String -> value.GetString() |> Option.ofObj
         | _ -> None
+
+    let internal requiredString (root: JsonElement) (name: string) =
+        match root.GetProperty(name).GetString() |> Option.ofObj with
+        | Some value -> value
+        | None -> invalidOp (sprintf "shell record field '%s' is not a string" name)
 
     let internal parseDocument (path: string) =
         JsonDocument.Parse(Durable.readBytes 1_048_576 path)
@@ -279,16 +299,19 @@ module internal ShellWorkerStore =
         if root.GetProperty("version").GetInt32() <> 1 then
             invalidOp "unsupported shell launch record"
 
-        { session = root.GetProperty("session").GetString()
+        { session = requiredString root "session"
           actionId =
-            OperationId.tryParse (root.GetProperty("action_id").GetString())
+            OperationId.tryParse (requiredString root "action_id")
             |> Result.defaultWith (fun failure -> invalidOp (sprintf "invalid shell launch action: %A" failure))
-          program = root.GetProperty("program").GetString()
+          program = requiredString root "program"
           arguments =
             root.GetProperty("arguments").EnumerateArray()
-            |> Seq.map _.GetString()
+            |> Seq.map (fun value ->
+                value.GetString()
+                |> Option.ofObj
+                |> Option.defaultWith (fun () -> invalidOp "shell launch argument is not a string"))
             |> List.ofSeq
-          workingDirectory = root.GetProperty("working_directory").GetString()
+          workingDirectory = requiredString root "working_directory"
           terminationIsConclusive = root.GetProperty("termination_is_conclusive").GetBoolean()
           maximumBufferedOutputBytes = root.GetProperty("maximum_buffered_output_bytes").GetInt64()
           maximumInputBytes = root.GetProperty("maximum_input_bytes").GetInt64() }
@@ -330,7 +353,7 @@ module internal ShellWorkerStore =
             invalidOp "unsupported shell state"
 
         { revision = root.GetProperty("revision").GetInt64()
-          status = root.GetProperty("status").GetString()
+          status = requiredString root "status"
           workerPid = root.GetProperty("worker_pid").GetInt32()
           workerStartTicks = root.GetProperty("worker_start_ticks").GetInt64()
           childPid = optionalInt root "child_pid"
@@ -417,8 +440,8 @@ module internal ShellWorkerStore =
             invalidOp "unsupported shell request"
 
         { sequence = root.GetProperty("sequence").GetInt64()
-          operationId = root.GetProperty("operation_id").GetString()
-          operation = root.GetProperty("operation").GetString()
+          operationId = requiredString root "operation_id"
+          operation = requiredString root "operation"
           input = optionalString root "input_base64" |> Option.map Convert.FromBase64String
           eof = root.GetProperty("eof").GetBoolean() }
 
@@ -436,7 +459,7 @@ module internal ShellWorkerStore =
         if root.GetProperty("version").GetInt32() <> 1 then
             invalidOp "unsupported shell acknowledgement"
 
-        { status = root.GetProperty("status").GetString()
+        { status = requiredString root "status"
           reason = optionalString root "reason" }
 
     let internal observationJson (observation: Observation) =
@@ -455,14 +478,13 @@ module internal ShellWorkerStore =
             invalidOp "unsupported shell observation"
 
         { actionId =
-            OperationId.tryParse (root.GetProperty("action_id").GetString())
+            OperationId.tryParse (requiredString root "action_id")
             |> Result.defaultWith (fun failure -> invalidOp (sprintf "invalid shell observation action: %A" failure))
           startOffset = root.GetProperty("start_offset").GetInt64()
           endOffset = root.GetProperty("end_offset").GetInt64() }
 
     let internal validSession (value: string) =
-        not (isNull value)
-        && value.Length = 72
+        value.Length = 72
         && value.StartsWith("session_", StringComparison.Ordinal)
         && (value.Substring(8)
             |> Seq.forall (fun character ->

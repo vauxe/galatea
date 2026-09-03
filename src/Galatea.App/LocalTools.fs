@@ -27,6 +27,7 @@ module LocalTools =
         |> Result.defaultWith (fun _ ->
             textContent limits "{\"status\":\"refused\"}"
             |> Result.defaultWith (fun failure -> invalidOp ("invalid local-tool diagnostic: " + failure)))
+        |> Problem.create
 
     let private unknown accepted (root: JsonElement) =
         root.EnumerateObject()
@@ -39,10 +40,7 @@ module LocalTools =
         | false, _ -> Error(sprintf "field '%s' is required" name)
 
     let private stringValue name (value: JsonElement) =
-        if value.ValueKind = JsonValueKind.String && not (isNull (value.GetString())) then
-            Ok(value.GetString())
-        else
-            Error(sprintf "field '%s' must be a string" name)
+        JsonValue.toResult (sprintf "field '%s' must be a string" name) value
 
     let private nonBlank name value =
         stringValue name value
@@ -468,7 +466,7 @@ module LocalTools =
                                 | Error failure -> return CallOutcome.Indeterminate(diagnostic contentLimits failure)
                             | LocalPatchOutcome.Indeterminate report ->
                                 match patchPayload "indeterminate" report |> textContent contentLimits with
-                                | Ok result -> return CallOutcome.Indeterminate result
+                                | Ok result -> return CallOutcome.Indeterminate(Problem.create result)
                                 | Error failure -> return CallOutcome.Indeterminate(diagnostic contentLimits failure)
                     | _ -> return CallOutcome.Refused(diagnostic contentLimits "apply_patch handles only tool calls")
                 } }

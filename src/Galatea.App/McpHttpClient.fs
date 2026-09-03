@@ -26,11 +26,14 @@ module internal McpHttpClient =
             invalidArg (nameof maxResponseBytes) "MCP response limit must be positive"
 
         match Uri.TryCreate(url, UriKind.Absolute) with
-        | true, uri when
-            (uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps)
-            && not (String.IsNullOrWhiteSpace uri.Host)
-            ->
-            ()
+        | true, candidate ->
+            match candidate |> Option.ofObj with
+            | Some uri when
+                (uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps)
+                && not (String.IsNullOrWhiteSpace uri.Host)
+                ->
+                ()
+            | _ -> invalidArg (nameof url) "MCP URL must be an absolute http or https URI"
         | _ -> invalidArg (nameof url) "MCP URL must be an absolute http or https URI"
 
         let http =
@@ -102,7 +105,7 @@ module internal McpHttpClient =
                 raise (InvalidDataException("mcp response is not valid JSON", error))
 
         let acceptSession allowNewSession (response: HttpResponseMessage) =
-            let mutable values: IEnumerable<string> = null
+            let mutable values: IEnumerable<string> = Seq.empty
 
             if response.Headers.TryGetValues("Mcp-Session-Id", &values) then
                 let ids = List.ofSeq values
@@ -166,8 +169,8 @@ module internal McpHttpClient =
                         sprintf
                             "mcp HTTP %d: %s"
                             (int response.StatusCode)
-                            (if Format.scalarCount body > 300 then
-                                 Format.prefixScalars 300 body
+                            (if UnicodeText.scalarCount body > 300 then
+                                 UnicodeText.prefixScalars 300 body
                              else
                                  body)
 
@@ -190,7 +193,7 @@ module internal McpHttpClient =
                     let mediaType =
                         match response.Content.Headers.ContentType with
                         | null -> ""
-                        | contentType -> contentType.MediaType
+                        | contentType -> contentType.MediaType |> Option.ofObj |> Option.defaultValue ""
 
                     if String.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase) then
                         let! body = HttpBody.readUtf8 maxResponseBytes response.Content ct
@@ -337,7 +340,7 @@ module internal McpHttpClient =
                     | _ ->
                         let original = ExceptionDispatchInfo.Capture error
                         original.Throw()
-                        return Unchecked.defaultof<JsonElement option>
+                        return raise error
             }
 
         let call method params' =

@@ -1,4 +1,4 @@
-module Galatea.Runtime.TypedSchemaTests
+module Galatea.Runtime.AgentStoreSchemaTests
 
 open System
 open Expecto
@@ -63,7 +63,7 @@ let private usesPlanDetail (expected: string) (plan: string list) =
 
 let ``schema creates the six durable-fact tables`` () =
     use connection = openMemory ()
-    TypedSchema.create connection
+    AgentStoreSchema.create connection
 
     use command = connection.CreateCommand()
 
@@ -81,21 +81,24 @@ let ``schema creates the six durable-fact tables`` () =
         [ "attempts"; "content_objects"; "events"; "operations"; "state"; "threads" ]
         "each table owns one durable fact with a distinct lifecycle"
 
-    Expect.equal (TypedSchema.validate connection) (Ok()) "the generated catalog validates from the same definition"
+    Expect.equal
+        (AgentStoreSchema.validate connection)
+        (Ok())
+        "the generated catalog validates from the same definition"
 
 let ``schema validation compares the exact generated catalog`` () =
     use connection = openMemory ()
-    TypedSchema.create connection
+    AgentStoreSchema.create connection
 
     use command = connection.CreateCommand()
     command.CommandText <- "CREATE TABLE unexpected (id INTEGER PRIMARY KEY) STRICT;"
     command.ExecuteNonQuery() |> ignore
 
-    Expect.isError (TypedSchema.validate connection) "an unexpected catalog entry changes the structural contract"
+    Expect.isError (AgentStoreSchema.validate connection) "an unexpected catalog entry changes the structural contract"
 
 let ``generated rows contain only their owned facts`` () =
     use connection = openMemory ()
-    TypedSchema.create connection
+    AgentStoreSchema.create connection
 
     let columns table =
         stringsAt 1 (sprintf "PRAGMA table_info('%s');" table) connection
@@ -172,7 +175,7 @@ let ``generated rows contain only their owned facts`` () =
 
 let ``schema keeps only uniqueness that protects independent facts`` () =
     use connection = openMemory ()
-    TypedSchema.create connection
+    AgentStoreSchema.create connection
 
     Expect.sequenceEqual
         (uniqueIndexColumns "operations" connection)
@@ -184,9 +187,9 @@ let ``schema keeps only uniqueness that protects independent facts`` () =
 
 let ``schema indexes bounded work and per-thread history access`` () =
     use connection = openMemory ()
-    TypedSchema.create connection
+    AgentStoreSchema.create connection
 
-    [ TypedSchema.operationsReadyIndex, [ "ready_at"; "position" ]
+    [ AgentStoreSchema.operationsReadyIndex, [ "ready_at"; "position" ]
       "operations_unsettled_facts", [ "position"; "kind"; "creates_result_event"; "reserves_reminder_slot" ]
       "events_thread_position", [ "thread_id"; "position" ]
       "operations_thread_position", [ "thread_id"; "position" ] ]
@@ -234,7 +237,7 @@ let ``schema indexes bounded work and per-thread history access`` () =
         let plan = queryPlan parameters sql connection
 
         Expect.isTrue
-            (usesPlanDetail TypedSchema.operationsReadyIndex plan)
+            (usesPlanDetail AgentStoreSchema.operationsReadyIndex plan)
             $"{useCase} scheduling stays within the bounded open working set"
 
         Expect.isFalse (usesPlanDetail "TEMP B-TREE" plan) $"{useCase} scheduling follows ready order directly")
@@ -243,7 +246,7 @@ let ``schema indexes bounded work and per-thread history access`` () =
         queryPlan [ "@thread", box "thread"; "@now", box 0L ] AgentStore.capabilityWorkInThreadSql connection
 
     Expect.isTrue
-        (usesPlanDetail TypedSchema.operationsReadyIndex capabilityWorkPlan)
+        (usesPlanDetail AgentStoreSchema.operationsReadyIndex capabilityWorkPlan)
         "capability polling stays within the bounded open working set"
 
 let private eventRow: EventRow =
@@ -291,7 +294,7 @@ let private insert<'row> table (connection: SqliteConnection) (row: 'row) =
 
 let ``record types generate columns binding and reading`` () =
     use connection = openMemory ()
-    TypedSchema.create connection
+    AgentStoreSchema.create connection
 
     insert "threads" connection threadRow |> ignore
     insert "events" connection eventRow |> ignore
@@ -307,7 +310,7 @@ let ``record types generate columns binding and reading`` () =
 
 let ``attempt completion and causal relations are enforced by SQLite`` () =
     use connection = openMemory ()
-    TypedSchema.create connection
+    AgentStoreSchema.create connection
 
     let orphanEvent =
         { eventRow with
@@ -400,7 +403,7 @@ let ``attempt completion and causal relations are enforced by SQLite`` () =
 
 let tests =
     testList
-        "Galatea.Runtime.TypedSchemaTests"
+        "Galatea.Runtime.AgentStoreSchemaTests"
         [ testList
               "unit"
               [ testCase "schema creates the six durable-fact tables" ``schema creates the six durable-fact tables``

@@ -62,7 +62,7 @@ module Cli =
                 Ok value
 
     let parse (arguments: string[]) =
-        if isNull arguments || arguments.Length = 0 then
+        if arguments.Length = 0 then
             error CliFailure.MissingMode
         else
             match mode arguments[0] with

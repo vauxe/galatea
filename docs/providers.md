@@ -34,6 +34,14 @@ shared by all providers. Each adapter renders that frame as its native request,
 then converts the native response back to ordered neutral content and tool-call
 parts.
 
+The protocol client returns a typed `ModelCallOutcome`. A native response is
+`Returned`; a conclusive rejection is `Refused`; an invalid successful response
+is `Failed`; a provider-directed delay is `RetryAfter`; and an uncertain
+transport result is `Indeterminate`. The bridge is the only place that converts
+the relative delay to Runtime's absolute `RetryAt`. Caller cancellation still
+propagates through the cancellation token instead of becoming a provider
+outcome.
+
 ## Request projection
 
 One frame contains:
@@ -103,6 +111,12 @@ Outcome handling follows the common lifecycle:
 | `RetryAt` | reopen at the supplied `ready_at` |
 | `Indeterminate` | record the terminal Attempt and retry the repeatable model Operation |
 | `Refused` or `Failed` | mark the Operation `Blocked` with the bounded problem |
+
+HTTP 408, 425, 429, and 5xx responses become `RetryAfter`; a valid
+`Retry-After` header controls the delay. Other non-success statuses, including
+401 after request-scoped credential recovery, are conclusive `Refused`
+outcomes. Provider response decoding never infers retryability from exception
+text.
 
 The provider response cannot mutate state directly. Only the later conditional
 Decision transaction can apply it. A late provider return changes state only

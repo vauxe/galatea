@@ -48,6 +48,7 @@ module PeerMessaging =
         |> Result.defaultWith (fun _ ->
             textContent limits "{\"status\":\"unavailable\"}"
             |> Result.defaultWith (fun failure -> invalidOp ("invalid peer diagnostic: " + failure)))
+        |> Problem.create
 
     let private configuration directory =
         AgentDirectory.select directory
@@ -100,22 +101,20 @@ module PeerMessaging =
             | Some property -> Error(sprintf "message does not accept field '%s'" property.Name)
             | None ->
                 match root.TryGetProperty "peer", root.TryGetProperty "message" with
-                | (true, peer), (true, message) when
-                    peer.ValueKind = JsonValueKind.String
-                    && message.ValueKind = JsonValueKind.String
-                    && not (isNull (peer.GetString()))
-                    && not (isNull (message.GetString()))
-                    ->
-                    match Map.tryFind (peer.GetString()) byName with
-                    | None -> Error(sprintf "peer '%s' is not configured" (peer.GetString()))
-                    | Some _ when String.IsNullOrWhiteSpace(message.GetString()) -> Error "message must not be blank"
-                    | Some endpoint ->
-                        ExactText.tryCreate limits.maxInlineUtf8Bytes (message.GetString())
-                        |> Result.mapError (sprintf "%A")
-                        |> Result.bind (fun text ->
-                            AgentContent.tryCreate limits [ ContentPart.Text text ]
-                            |> Result.mapError (sprintf "%A"))
-                        |> Result.map (fun content -> endpoint, content)
+                | (true, peer), (true, message) ->
+                    match JsonValue.tryString peer, JsonValue.tryString message with
+                    | Some peerName, Some text ->
+                        match Map.tryFind peerName byName with
+                        | None -> Error(sprintf "peer '%s' is not configured" peerName)
+                        | Some _ when String.IsNullOrWhiteSpace text -> Error "message must not be blank"
+                        | Some endpoint ->
+                            ExactText.tryCreate limits.maxInlineUtf8Bytes text
+                            |> Result.mapError (sprintf "%A")
+                            |> Result.bind (fun exact ->
+                                AgentContent.tryCreate limits [ ContentPart.Text exact ]
+                                |> Result.mapError (sprintf "%A"))
+                            |> Result.map (fun content -> endpoint, content)
+                    | _ -> Error "message requires string fields 'peer' and 'message'"
                 | _ -> Error "message requires string fields 'peer' and 'message'")
 
     let private source sender =

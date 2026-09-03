@@ -77,10 +77,7 @@ module AgentPlugins =
         |> Option.defaultValue (Ok())
 
     let private requireString selection path (value: JsonElement) =
-        if value.ValueKind = JsonValueKind.String && not (isNull (value.GetString())) then
-            Ok(value.GetString())
-        else
-            invalidPlugin selection (path + " must be a string")
+        JsonValue.toResult (AgentPluginsFailure.InvalidPlugin(selection + ": " + path + " must be a string")) value
 
     let private validateAuthor selection (value: JsonElement) =
         if value.ValueKind <> JsonValueKind.Object then

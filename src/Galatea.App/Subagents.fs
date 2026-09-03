@@ -77,6 +77,7 @@ module Subagents =
         |> Result.defaultWith (fun _ ->
             textContent limits "{\"status\":\"unavailable\"}"
             |> Result.defaultWith (fun failure -> invalidOp ("invalid subagent diagnostic: " + failure)))
+        |> Problem.create
 
     let private unknown (accepted: Set<string>) (root: JsonElement) =
         root.EnumerateObject()
@@ -89,10 +90,7 @@ module Subagents =
         | false, _ -> Error(sprintf "field '%s' is required" name)
 
     let private stringValue name (value: JsonElement) =
-        if value.ValueKind = JsonValueKind.String && not (isNull (value.GetString())) then
-            Ok(value.GetString())
-        else
-            Error(sprintf "field '%s' must be a string" name)
+        JsonValue.toResult (sprintf "field '%s' must be a string" name) value
 
     let private optional (name: string) parse (root: JsonElement) =
         match root.TryGetProperty name with

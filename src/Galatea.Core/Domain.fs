@@ -99,21 +99,19 @@ module ContentDigest =
     let private toDigest (bytes: byte[]) =
         bytes |> ContentAddress.digestBytes |> ContentDigest
 
-    let compute maximumBytes (bytes: byte[]) =
+    let compute maximumBytes (bytes: byte array | null) =
         if maximumBytes < 0L then
             Error(ContentError.InvalidLimit ContentValueLimit.Bytes)
-        elif isNull bytes then
-            Error ContentError.MissingBytes
-        elif bytes.LongLength > maximumBytes then
-            Error(ContentError.LimitExceeded ContentValueLimit.Bytes)
         else
-            Ok(toDigest bytes)
+            match bytes with
+            | null -> Error ContentError.MissingBytes
+            | bytes when bytes.LongLength > maximumBytes -> Error(ContentError.LimitExceeded ContentValueLimit.Bytes)
+            | bytes -> Ok(toDigest bytes)
 
-    let tryParse (value: string) =
-        if not (ContentAddress.isDigestText value) then
-            Error ContentError.InvalidDigest
-        else
-            Ok(ContentDigest value)
+    let tryParse (value: string | null) =
+        match Option.ofObj value with
+        | Some value when ContentAddress.isDigestText value -> Ok(ContentDigest value)
+        | _ -> Error ContentError.InvalidDigest
 
     let toText (ContentDigest value) = value
 
@@ -121,23 +119,24 @@ module ContentDigest =
 type ExactText = private ExactText of value: string * utf8ByteLength: int64
 
 module ExactText =
-    let tryCreate maximumUtf8Bytes (value: string) =
+    let tryCreate maximumUtf8Bytes (value: string | null) =
         if maximumUtf8Bytes < 0L then
             Error(ContentError.InvalidLimit ContentValueLimit.TextUtf8Bytes)
-        elif isNull value then
-            Error ContentError.MissingText
-        elif int64 value.Length > maximumUtf8Bytes then
-            Error(ContentError.LimitExceeded ContentValueLimit.TextUtf8Bytes)
         else
-            try
-                let actual = int64 (Utf8.byteCount value)
+            match value with
+            | null -> Error ContentError.MissingText
+            | value when int64 value.Length > maximumUtf8Bytes ->
+                Error(ContentError.LimitExceeded ContentValueLimit.TextUtf8Bytes)
+            | value ->
+                try
+                    let actual = int64 (Utf8.byteCount value)
 
-                if actual > maximumUtf8Bytes then
-                    Error(ContentError.LimitExceeded ContentValueLimit.TextUtf8Bytes)
-                else
-                    Ok(ExactText(value, actual))
-            with :? EncoderFallbackException ->
-                Error ContentError.InvalidText
+                    if actual > maximumUtf8Bytes then
+                        Error(ContentError.LimitExceeded ContentValueLimit.TextUtf8Bytes)
+                    else
+                        Ok(ExactText(value, actual))
+                with :? EncoderFallbackException ->
+                    Error ContentError.InvalidText
 
     let value (ExactText(value, _)) = value
     let utf8ByteLength (ExactText(_, byteLength)) = byteLength
@@ -152,14 +151,16 @@ type ExactContentRef =
 module ExactContentRef =
     let private maximumMediaTypeUtf8Bytes = 256
 
-    let tryCreate digest (mediaType: string) byteLength preview =
-        if String.IsNullOrEmpty mediaType || mediaType.Length > maximumMediaTypeUtf8Bytes then
+    let tryCreate digest (mediaType: string | null) byteLength preview =
+        match Option.ofObj mediaType with
+        | None -> Error ContentError.InvalidMediaType
+        | Some mediaType when
+            String.IsNullOrWhiteSpace mediaType
+            || mediaType.Length > maximumMediaTypeUtf8Bytes
+            ->
             Error ContentError.InvalidMediaType
-        elif String.IsNullOrWhiteSpace mediaType then
-            Error ContentError.InvalidMediaType
-        elif byteLength < 0L then
-            Error ContentError.NegativeByteLength
-        else
+        | Some _ when byteLength < 0L -> Error ContentError.NegativeByteLength
+        | Some mediaType ->
             try
                 if Utf8.byteCount mediaType > maximumMediaTypeUtf8Bytes then
                     Error ContentError.InvalidMediaType

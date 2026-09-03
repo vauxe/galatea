@@ -13,11 +13,7 @@ module internal McpHandshake =
             invalidOp "mcp initialize result must be a JSON object"
 
         match initRes.TryGetProperty "protocolVersion" with
-        | true, version when
-            version.ValueKind = JsonValueKind.String
-            && version.GetString() = protocolVersion
-            ->
-            ()
+        | true, version when JsonValue.tryString version = Some protocolVersion -> ()
         | _ -> invalidOp (sprintf "mcp server did not negotiate protocol version %s" protocolVersion)
 
         let capabilities =

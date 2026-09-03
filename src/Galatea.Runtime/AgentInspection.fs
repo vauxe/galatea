@@ -1,6 +1,7 @@
 namespace Galatea.Runtime
 
 open System
+open Galatea.Core
 open Microsoft.Data.Sqlite
 
 [<RequireQualifiedAccess>]
@@ -14,9 +15,26 @@ type AttemptProgress =
     | Running
     | Completed
 
+type AgentEventItem =
+    { id: string
+      position: int64
+      threadId: string
+      kind: EventKind
+      createdAt: int64 }
+
 type AgentEventStatus =
-    { event: EventRow
+    { event: AgentEventItem
       progress: EventProgress }
+
+type AgentOperationItem =
+    { id: string
+      position: int64
+      threadId: string
+      subjectId: string option
+      kind: OperationKind
+      state: OperationState
+      readyAt: int64
+      updatedAt: int64 }
 
 type AgentStoreStatus =
     { stateRevision: int64
@@ -30,7 +48,7 @@ type AgentStoreStatus =
       unsettledOperationCount: int64
       workUsage: AgentWorkUsage
       unsettledEvents: AgentEventStatus list
-      unsettledOperations: OperationRow list
+      unsettledOperations: AgentOperationItem list
       latestEvent: AgentEventStatus option }
 
 type AgentContentObjectItem =
@@ -51,6 +69,23 @@ type AgentInspectionFailure =
     | Store of AgentStoreError
 
 module AgentInspection =
+
+    let private eventItem (row: EventRow) =
+        { id = row.id
+          position = row.position
+          threadId = row.threadId
+          kind = row.kind
+          createdAt = row.createdAt }
+
+    let private operationItem (row: OperationRow) =
+        { id = row.id
+          position = row.position
+          threadId = row.threadId
+          subjectId = row.subjectId
+          kind = row.kind
+          state = row.state
+          readyAt = row.readyAt
+          updatedAt = row.updatedAt }
 
     let private scalar (connection: SqliteConnection) (transaction: SqliteTransaction) (sql: string) =
         use command = connection.CreateCommand()
@@ -134,7 +169,7 @@ module AgentInspection =
                 | value -> invalidOp ("invalid pending event operation state " + value)
 
             selected.Add
-                { event = RowCodec.read<EventRow> reader
+                { event = RowCodec.read<EventRow> reader |> eventItem
                   progress = progress }
 
         List.ofSeq selected
@@ -157,7 +192,7 @@ module AgentInspection =
                 | value -> invalidOp ("invalid event operation state " + value)
 
             Some
-                { event = RowCodec.read<EventRow> reader
+                { event = RowCodec.read<EventRow> reader |> eventItem
                   progress = progress }
         else
             None
@@ -203,6 +238,7 @@ module AgentInspection =
 
                 let unsettledOperations =
                     rows<OperationRow> connection transaction "operations" "state <> 'settled'" "position" maximumItems
+                    |> List.map operationItem
 
                 let workUsage = AgentStore.readWorkUsage connection transaction
 

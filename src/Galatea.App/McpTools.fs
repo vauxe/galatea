@@ -31,6 +31,7 @@ module McpTools =
         | Ok exact ->
             AgentContent.tryCreate limits [ ContentPart.Text exact ]
             |> Result.defaultWith (fun failure -> invalidOp (sprintf "invalid MCP diagnostic: %A" failure))
+            |> Problem.create
 
     let private resultParts maximumMediaBytes (response: JsonElement) =
         if response.ValueKind <> JsonValueKind.Object then
@@ -53,6 +54,11 @@ module McpTools =
             | Error failure, _
             | _, Error failure -> Error failure
             | Ok failed, Ok items ->
+                let stringProperty (name: string) (item: JsonElement) =
+                    match item.TryGetProperty name with
+                    | true, value -> JsonValue.tryString value
+                    | false, _ -> None
+
                 let rec convert converted (remaining: JsonElement list) =
                     match remaining with
                     | [] ->
@@ -70,44 +76,25 @@ module McpTools =
                         if item.ValueKind <> JsonValueKind.Object then
                             Error "MCP content items must be objects"
                         else
-                            match item.TryGetProperty "type" with
-                            | true, kind when kind.ValueKind = JsonValueKind.String ->
-                                match kind.GetString() with
-                                | "text" ->
-                                    match item.TryGetProperty "text" with
-                                    | true, text when text.ValueKind = JsonValueKind.String ->
-                                        convert (Text(text.GetString()) :: converted) tail
-                                    | _ -> Error "MCP text content requires string field 'text'"
-                                | "image" ->
-                                    match item.TryGetProperty "data", item.TryGetProperty "mimeType" with
-                                    | (true, data), (true, mediaType) when
-                                        data.ValueKind = JsonValueKind.String
-                                        && mediaType.ValueKind = JsonValueKind.String
-                                        ->
-                                        McpDiscovery.decodeImage
-                                            maximumMediaBytes
-                                            "MCP image"
-                                            (mediaType.GetString())
-                                            (data.GetString())
-                                        |> Result.bind (fun bytes ->
-                                            convert (Media(mediaType.GetString(), bytes) :: converted) tail)
-                                    | _ -> Error "MCP image content requires string fields 'data' and 'mimeType'"
-                                | "audio" ->
-                                    match item.TryGetProperty "data", item.TryGetProperty "mimeType" with
-                                    | (true, data), (true, mediaType) when
-                                        data.ValueKind = JsonValueKind.String
-                                        && mediaType.ValueKind = JsonValueKind.String
-                                        ->
-                                        McpDiscovery.decodeAudio
-                                            maximumMediaBytes
-                                            "MCP audio"
-                                            (mediaType.GetString())
-                                            (data.GetString())
-                                        |> Result.bind (fun bytes ->
-                                            convert (Media(mediaType.GetString(), bytes) :: converted) tail)
-                                    | _ -> Error "MCP audio content requires string fields 'data' and 'mimeType'"
-                                | value -> Error(sprintf "unsupported MCP content type '%s'" value)
-                            | _ -> Error "MCP content items require string field 'type'"
+                            match stringProperty "type" item with
+                            | Some "text" ->
+                                match stringProperty "text" item with
+                                | Some text -> convert (Text text :: converted) tail
+                                | None -> Error "MCP text content requires string field 'text'"
+                            | Some "image" ->
+                                match stringProperty "data" item, stringProperty "mimeType" item with
+                                | Some data, Some mediaType ->
+                                    McpDiscovery.decodeImage maximumMediaBytes "MCP image" mediaType data
+                                    |> Result.bind (fun bytes -> convert (Media(mediaType, bytes) :: converted) tail)
+                                | _ -> Error "MCP image content requires string fields 'data' and 'mimeType'"
+                            | Some "audio" ->
+                                match stringProperty "data" item, stringProperty "mimeType" item with
+                                | Some data, Some mediaType ->
+                                    McpDiscovery.decodeAudio maximumMediaBytes "MCP audio" mediaType data
+                                    |> Result.bind (fun bytes -> convert (Media(mediaType, bytes) :: converted) tail)
+                                | _ -> Error "MCP audio content requires string fields 'data' and 'mimeType'"
+                            | Some value -> Error(sprintf "unsupported MCP content type '%s'" value)
+                            | None -> Error "MCP content items require string field 'type'"
 
                 convert [] items
 
@@ -217,7 +204,7 @@ module McpTools =
                                     | Ok(failed, parts) ->
                                         match stateContent limits clock store parts with
                                         | Error failure -> return CallOutcome.Indeterminate(diagnostic limits failure)
-                                        | Ok content when failed -> return CallOutcome.Failed content
+                                        | Ok content when failed -> return CallOutcome.Failed(Problem.create content)
                                         | Ok content -> return CallOutcome.Returned(Some content)
                                 with :? McpSessionExpiredException as failure ->
                                     return CallOutcome.Refused(diagnostic limits failure.Message)

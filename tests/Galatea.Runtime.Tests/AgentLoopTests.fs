@@ -147,9 +147,11 @@ let private operationByCall matches fixture =
     AgentInspection.read 32 fixture.store
     |> requireOk "inspection"
     |> _.unsettledOperations
-    |> List.find (fun operation ->
-        operation.kind = OperationKind.Capability
-        && (StoredPayload.call operation |> Result.toOption |> Option.exists matches))
+    |> List.filter (fun operation -> operation.kind = OperationKind.Capability)
+    |> List.map (fun operation ->
+        AgentStore.readOperation fixture.store operation.id
+        |> requireOk "operation detail")
+    |> List.find (fun operation -> StoredPayload.call operation |> Result.toOption |> Option.exists matches)
 
 let ``an applied decision commits state and child calls before execution`` () =
     let replyFingerprint = fingerprint "reply"

@@ -6,10 +6,13 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="Model/Protocol.fs" />
-    <Compile Include="Format.fs" />
+    <Compile Include="Model/ProviderProtocol.fs" />
+    <Compile Include="Model/ProviderFormat.fs" />
+    <Compile Include="UnicodeText.fs" />
     <Compile Include="Json.fs" />
-    <Compile Include="BlobStore.fs" />
+    <Compile Include="Model/ProviderJson.fs" />
+    <Compile Include="Model/ProviderContent.fs" />
+    <Compile Include="AgentStoreBlobReader.fs" />
     <Compile Include="BoundedIO.fs" />
     <Compile Include="LocalFileContracts.fs" />
     <Compile Include="LocalFilePath.fs" />
@@ -27,6 +30,7 @@
     <Compile Include="DockerSandbox.fs" />
     <Compile Include="AgentPlugins.fs" />
     <Compile Include="Model/DecisionProjection.fs" />
+    <Compile Include="Model/ModelFrameProjection.fs" />
     <Compile Include="LimitWiring.fs" />
     <Compile Include="AgentActivation.fs" />
     <Compile Include="ToolRegistry.fs" />
@@ -37,6 +41,7 @@
     <Compile Include="StateTools.fs" />
     <Compile Include="RecallTool.fs" />
     <Compile Include="HttpBody.fs" />
+    <Compile Include="Model/ProviderHttp.fs" />
     <Compile Include="McpProtocolContracts.fs" />
     <Compile Include="McpMountContracts.fs" />
     <Compile Include="McpJsonRpcClient.fs" />
@@ -45,9 +50,8 @@
     <Compile Include="McpHttpClient.fs" />
     <Compile Include="McpDiscovery.fs" />
     <Compile Include="McpTools.fs" />
-    <Compile Include="Model/Common.fs" />
     <Compile Include="Subagents.fs" />
-    <Compile Include="Model/Bridge.fs" />
+    <Compile Include="Model/ProviderBridge.fs" />
     <Compile Include="Model/CodexAuth.fs" />
     <Compile Include="Model/OpenAiChat.fs" />
     <Compile Include="Model/OpenAiResponsesCodec.fs" />
@@ -56,7 +60,7 @@
     <Compile Include="Model/OpenAiResponses.fs" />
     <Compile Include="Model/Anthropic.fs" />
     <Compile Include="ProviderWiring.fs" />
-    <Compile Include="SimpleApp.fs" />
+    <Compile Include="AgentHost.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

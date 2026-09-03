@@ -73,6 +73,7 @@ let ``inspection derives lifecycle views from operations and attempts`` () =
             CallOutcome.Failed(
                 AgentContent.tryCreate limits [ ContentPart.Text(exact "failed") ]
                 |> requireOk "problem"
+                |> Problem.create
             )
         ))
         None

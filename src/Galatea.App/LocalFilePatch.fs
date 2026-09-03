@@ -197,7 +197,7 @@ module internal LocalFilePatch =
                             | LocalPatchChange.Create(_, content) ->
                                 try
                                     let bytes = Utf8.encode content
-                                    let parent = Path.GetDirectoryName path
+                                    let parent = Path.GetDirectoryName path |> Option.ofObj
 
                                     if
                                         bytes.LongLength > LocalFileLimits.maximumPatchUtf8Bytes limits
@@ -212,12 +212,12 @@ module internal LocalFilePatch =
                                             Some
                                                 { path = Some path
                                                   reason = LocalFileFailure.SnapshotChanged }
-                                    elif String.IsNullOrEmpty parent || not (Directory.Exists parent) then
+                                    elif parent |> Option.exists Directory.Exists |> not then
                                         failure <-
                                             Some
                                                 { path = Some path
                                                   reason = LocalFileFailure.Missing }
-                                    elif detectedLink (LocalAuthority.root authority) parent then
+                                    elif parent |> Option.exists (detectedLink (LocalAuthority.root authority)) then
                                         failure <-
                                             Some
                                                 { path = Some path
@@ -296,8 +296,14 @@ module internal LocalFilePatch =
                 | None -> Ok(List.ofSeq prepared)
 
     let private stagingPath (target: string) =
-        let directory = Path.GetDirectoryName target
-        Path.Combine(directory, "." + Path.GetFileName target + "." + Guid.NewGuid().ToString("N") + ".tmp")
+        let requiredPathPart label value =
+            value
+            |> Option.ofObj
+            |> Option.defaultWith (fun () -> invalidOp (sprintf "target has no %s: %s" label target))
+
+        let directory = requiredPathPart "parent directory" (Path.GetDirectoryName target)
+        let name = requiredPathPart "file name" (Path.GetFileName target)
+        Path.Combine(directory, "." + name + "." + Guid.NewGuid().ToString("N") + ".tmp")
 
     let private stage (prepared: PreparedPatch list) =
         try

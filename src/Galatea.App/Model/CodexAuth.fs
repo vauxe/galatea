@@ -76,7 +76,7 @@ module CodexAuth =
           workspace: bool }
 
     type Source =
-        { authorize: ModelCommon.RequestAuthorizer
+        { authorize: ProviderHttp.RequestAuthorizer
           sessionId: string
           newSession: unit -> Source }
 
@@ -275,19 +275,22 @@ module CodexAuth =
     let private parseTimestamp (root: JsonElement) =
         match root.TryGetProperty "last_refresh" with
         | false, _ -> None
-        | true, value when value.ValueKind = JsonValueKind.String ->
-            let text = value.GetString()
-            let timeSeparator = max (text.IndexOf 'T') (text.IndexOf 't')
+        | true, value ->
+            let text = JsonValue.tryString value
 
-            let hasExplicitOffset =
-                (text.Length > 0 && (text[text.Length - 1] = 'Z' || text[text.Length - 1] = 'z'))
-                || (timeSeparator >= 0
-                    && (text.LastIndexOf('+') > timeSeparator || text.LastIndexOf('-') > timeSeparator))
+            match text with
+            | None -> None
+            | Some text ->
+                let timeSeparator = max (text.IndexOf 'T') (text.IndexOf 't')
 
-            match hasExplicitOffset, value.TryGetDateTimeOffset() with
-            | true, (true, timestamp) -> Some timestamp
-            | _ -> None
-        | _ -> None
+                let hasExplicitOffset =
+                    (text.Length > 0 && (text[text.Length - 1] = 'Z' || text[text.Length - 1] = 'z'))
+                    || (timeSeparator >= 0
+                        && (text.LastIndexOf('+') > timeSeparator || text.LastIndexOf('-') > timeSeparator))
+
+                match hasExplicitOffset, value.TryGetDateTimeOffset() with
+                | true, (true, timestamp) -> Some timestamp
+                | _ -> None
 
     let parse (json: string) : Tokens option =
         try
@@ -316,7 +319,7 @@ module CodexAuth =
             // chatgptAuthTokens are ephemeral credentials owned by their host and stay in that source.
             let activeModeAllowsTokens =
                 match root.TryGetProperty "auth_mode" with
-                | true, value when value.ValueKind = JsonValueKind.String -> value.GetString() = "chatgpt"
+                | true, value when value.ValueKind = JsonValueKind.String -> JsonValue.tryString value = Some "chatgpt"
                 | true, value when value.ValueKind <> JsonValueKind.Null -> false
                 | _ ->
                     [ "personal_access_token"; "bedrock_api_key"; "OPENAI_API_KEY" ]
@@ -408,12 +411,10 @@ module CodexAuth =
                     match root.TryGetProperty name with
                     | false, _ -> Some None
                     | true, value when value.ValueKind = JsonValueKind.Null -> Some None
-                    | true, value when
-                        value.ValueKind = JsonValueKind.String
-                        && not (String.IsNullOrWhiteSpace(value.GetString()))
-                        ->
-                        Some(Some(value.GetString()))
-                    | _ -> None
+                    | true, value ->
+                        JsonValue.tryString value
+                        |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                        |> Option.map Some
 
                 match optional "id_token", optional "access_token", optional "refresh_token" with
                 | Some idToken, Some accessToken, Some refreshToken ->
@@ -650,7 +651,7 @@ module CodexAuth =
 
                         try
                             match permanentFailure with
-                            | Some detail -> return raise (ModelCommon.ProviderUnauthorized detail)
+                            | Some detail -> return raise (ProviderHttp.ProviderUnauthorized detail)
                             | None ->
                                 let forced = forceRefreshFor = Some current.accessToken
                                 let mustRefresh = not (usable current) || forced
@@ -665,7 +666,7 @@ module CodexAuth =
                                     | TransientFailure detail when forced ->
                                         return
                                             raise (
-                                                ModelCommon.ProviderUnauthorized(
+                                                ProviderHttp.ProviderUnauthorized(
                                                     "the bearer rejected by ChatGPT could not be refreshed: " + detail
                                                 )
                                             )
@@ -673,14 +674,14 @@ module CodexAuth =
                                     | PermanentFailure detail ->
                                         let detail = actionable detail
                                         permanentFailure <- Some detail
-                                        return raise (ModelCommon.ProviderUnauthorized detail)
+                                        return raise (ProviderHttp.ProviderUnauthorized detail)
                                     | Refreshed refreshed ->
                                         if principalOf refreshed <> Some principal then
                                             let detail =
                                                 "the ChatGPT refresh returned a different principal — run `codex login`"
 
                                             permanentFailure <- Some detail
-                                            return raise (ModelCommon.ProviderUnauthorized detail)
+                                            return raise (ProviderHttp.ProviderUnauthorized detail)
                                         else
                                             let! persisted = writeBackAsync path submitted refreshed
 
@@ -689,7 +690,7 @@ module CodexAuth =
                                                     "the ChatGPT credential changed or could not be persisted — restart after `codex login`"
 
                                                 permanentFailure <- Some detail
-                                                return raise (ModelCommon.ProviderUnauthorized detail)
+                                                return raise (ProviderHttp.ProviderUnauthorized detail)
                                             else
                                                 current <- refreshed
 
@@ -701,7 +702,7 @@ module CodexAuth =
 
                                                     return
                                                         raise (
-                                                            ModelCommon.ProviderUnauthorized(
+                                                            ProviderHttp.ProviderUnauthorized(
                                                                 "ChatGPT refresh did not replace the rejected model authorization"
                                                             )
                                                         )
@@ -712,7 +713,7 @@ module CodexAuth =
                             gate.Release() |> ignore
                     }
 
-                let rec requestAuthorization sessionId (tokens: Tokens) : ModelCommon.RequestAuthorization =
+                let rec requestAuthorization sessionId (tokens: Tokens) : ProviderHttp.RequestAuthorization =
                     { headers =
                         [ "Authorization", "Bearer " + tokens.accessToken
                           match tokens.accountId with
@@ -734,18 +735,18 @@ module CodexAuth =
                                 forceRefreshFor <- Some tokens.accessToken
 
                                 match action with
-                                | ModelCommon.RecordRejection -> return None
-                                | ModelCommon.RecoverRejection ->
+                                | ProviderHttp.RecordRejection -> return None
+                                | ProviderHttp.RecoverRejection ->
                                     try
                                         let! refreshed = credential CancellationToken.None
                                         return Some(requestAuthorization sessionId refreshed)
-                                    with :? ModelCommon.ProviderUnauthorized ->
+                                    with :? ProviderHttp.ProviderUnauthorized ->
                                         // The original 401 remains the request failure. Credential state records whether
                                         // a later Runtime-owned attempt may try refresh again.
                                         return None
                             }) }
 
-                let authorize (sessionId: string) (ct: CancellationToken) : Task<ModelCommon.RequestAuthorization> =
+                let authorize (sessionId: string) (ct: CancellationToken) : Task<ProviderHttp.RequestAuthorization> =
                     task {
                         let! tokens = credential ct
                         return requestAuthorization sessionId tokens

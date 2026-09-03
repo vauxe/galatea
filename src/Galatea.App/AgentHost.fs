@@ -9,13 +9,13 @@ open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 
-type AppResult = { agent: AgentId; thread: ThreadId }
+type internal AgentHostResult = { agent: AgentId; thread: ThreadId }
 
-type SimpleAppServices =
+type internal AgentHostServices =
     { clock: unit -> int64
       newRunIdentity: unit -> string }
 
-module SimpleApp =
+module internal AgentHost =
 
     exception private Abort of string
 
@@ -62,7 +62,8 @@ module SimpleApp =
             | ContentPart.Reference _ -> abort "console replies must contain text")
         |> String.concat "\n"
 
-    let private diagnostic limits message = stateContent limits message
+    let private diagnostic limits message =
+        stateContent limits message |> Problem.create
 
     let private outputHandler (limits: ContentLimits) (store: AgentStore) (writer: TextWriter) : CapabilityAdapter =
         { adapter = "console"
@@ -200,7 +201,7 @@ module SimpleApp =
         |> require "event identity"
 
     let private admit
-        (services: SimpleAppServices)
+        (services: AgentHostServices)
         (limits: ResolvedLimits)
         (store: AgentStore)
         (state: AgentState)
@@ -218,7 +219,7 @@ module SimpleApp =
         |> ignore
 
     let private admitStartup
-        (services: SimpleAppServices)
+        (services: AgentHostServices)
         (limits: ResolvedLimits)
         (store: AgentStore)
         (state: AgentState)
@@ -264,7 +265,7 @@ module SimpleApp =
         AgentRetention.compact limits protectedOperations store
 
     let private waitForInputOrDue
-        (services: SimpleAppServices)
+        (services: AgentHostServices)
         (store: AgentStore)
         excludedThreadIds
         (read: Task<string option>)
@@ -295,14 +296,14 @@ module SimpleApp =
         }
 
     let run
-        (services: SimpleAppServices)
+        (services: AgentHostServices)
         hostWorkingDirectory
         (options: CliOptions)
         (input: Stream)
         (stdout: TextWriter)
         (stderr: TextWriter)
         cancellation
-        : Task<Result<AppResult, string>> =
+        : Task<Result<AgentHostResult, string>> =
         task {
             try
                 let activation =
@@ -368,7 +369,7 @@ module SimpleApp =
                         |> ThreadContext.id
 
                 match requestedWorkingDirectory, options.thread with
-                | Some path, ThreadSelection.New -> ()
+                | Some _, ThreadSelection.New -> ()
                 | Some path, _ ->
                     AgentSession.setWorkingDirectory selectedThread (nonBlank 16_384L path) store
                     |> require "working directory"
@@ -549,7 +550,7 @@ module SimpleApp =
                         ProviderWiring.create limits host.model store |> require "provider"
 
                     let provider =
-                        ProviderWiring.activate limits (ToolRegistry.publications registry) baseProvider
+                        ProviderWiring.activate services.clock limits (ToolRegistry.publications registry) baseProvider
                         |> require "provider activation"
 
                     closeProvider <- provider.close
