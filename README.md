@@ -139,7 +139,6 @@ Choose a document by the question you need answered:
 | How does the durable shell behave? | [Durable shell](docs/shell.md) |
 | How do scratch subagents and persistent peers differ? | [Subagents and peers](docs/subagents.md) |
 | Which process and network permissions apply? | [Process and network boundary](docs/sandbox.md) |
-| How are project-owned MCP servers built and mounted? | [Project MCP servers](mcp/README.md) |
 
 Contributor workflow is in [AGENTS.md](AGENTS.md). Contribution requirements
 are in [CONTRIBUTING.md](CONTRIBUTING.md). Security reporting and deployment
@@ -152,7 +151,6 @@ guidance are in [SECURITY.md](SECURITY.md).
 | `src/Galatea.Core` | semantic types, context construction, Decision validation, and pure transitions |
 | `src/Galatea.Runtime` | persistence, scheduling, attempts, recovery, capacity, history, retention, and backup |
 | `src/Galatea.App` | configuration, providers, tools, packages, processes, networks, and user interfaces |
-| `mcp/` | project-owned external MCP adapters |
 | `seed/` | initial agent material |
 | `docs/` | detailed subsystem documentation |
 | `tests/` | Core, Runtime, and App test executables |

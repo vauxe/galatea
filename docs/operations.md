@@ -87,8 +87,6 @@ workspace must equal `tools.local.root`; see
 4. With a tool-using provider, ask it to call `status`. The returned
    `offered_tools` array contains each published `<prefix>_<tool-name>`.
 
-Use the project-owned server as a local example; its exact build and mount
-configuration is in [Project MCP servers](../mcp/README.md#build-and-mount).
 Transport fields and discovery limits are in
 [Layout and configuration](layout-and-config.md#mcp-mounts).
 
