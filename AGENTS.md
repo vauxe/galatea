@@ -20,7 +20,6 @@ specification.
 | Docker Sandbox shell | [Durable shell](docs/shell.md) |
 | scratch subagents and persistent peers | [Subagents and peers](docs/subagents.md) |
 | process, network, and deployment authority | [Process and network boundary](docs/sandbox.md) |
-| project-owned MCP servers | [Project MCP servers](mcp/README.md) |
 
 ## Code ownership
 
@@ -29,7 +28,6 @@ specification.
 | `src/Galatea.Core` | semantic types, Decision validation, pure transitions, and model-context construction |
 | `src/Galatea.Runtime` | persistence, admission, capacity, scheduling, Attempts, recovery, history, retention, and backup |
 | `src/Galatea.App` | configuration, providers, tools, packages, processes, networks, peers, and user interfaces |
-| `mcp/` | project-owned external MCP adapters; outside Core and Runtime |
 | `seed/` | agent seed material; not developer documentation |
 | `docs/` | detailed subsystem contracts |
 
@@ -108,8 +106,8 @@ rerun those tests outside that sandbox.
 - CI audits packages with
   `dotnet list galatea.slnx package --vulnerable --include-transitive --no-restore`.
 - Fantomas is pinned in `.config/dotnet-tools.json`. Run `dotnet tool restore`
-  once, then use `dotnet fantomas src tests mcp` or
-  `dotnet fantomas --check src tests mcp`.
+  once, then use `dotnet fantomas src tests` or
+  `dotnet fantomas --check src tests`.
 - G-Research F# analyzers run through the pinned `fsharp-analyzers` CLI.
   Production projects include analyzers-only package references. Point
   `--analyzers-path` to

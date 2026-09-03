@@ -31,7 +31,7 @@ jobs:
       - name: Restore tools
         run: dotnet tool restore
       - name: Format check (Fantomas)
-        run: dotnet fantomas --check src tests mcp
+        run: dotnet fantomas --check src tests
       - name: Restore packages (locked)
         run: dotnet restore galatea.slnx --locked-mode
       - name: Dependency audit
@@ -49,7 +49,6 @@ jobs:
             --project src/Galatea.Core/Galatea.Core.fsproj \
             --project src/Galatea.Runtime/Galatea.Runtime.fsproj \
             --project src/Galatea.App/Galatea.App.fsproj \
-            --project mcp/Galatea.Mcp.ClaudeCode/Galatea.Mcp.ClaudeCode.fsproj \
             --analyzers-path "$analyzers" --code-root . \
             --treat-as-error GRA-STRING-001 GRA-STRING-002
 
