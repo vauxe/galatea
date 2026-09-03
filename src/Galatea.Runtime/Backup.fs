@@ -104,16 +104,28 @@ module Backup =
               path = path
               reason = reason }
 
-    let private normalize operation (value: string) =
-        if String.IsNullOrWhiteSpace value then
-            error operation (if isNull value then "" else value) BackupFailure.InvalidPath
-        else
+    let private normalize operation (value: string | null) =
+        match Option.ofObj value with
+        | None -> error operation "" BackupFailure.InvalidPath
+        | Some value when String.IsNullOrWhiteSpace value -> error operation value BackupFailure.InvalidPath
+        | Some value ->
             try
                 Ok(Path.GetFullPath value)
             with
             | :? ArgumentException
             | :? NotSupportedException
             | :? PathTooLongException -> error operation value BackupFailure.InvalidPath
+
+    let private pathPart label getter path =
+        getter path
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> invalidOp (sprintf "path has no %s: %s" label path))
+
+    let private parentDirectory path =
+        pathPart "parent directory" Path.GetDirectoryName path
+
+    let private fileName path =
+        pathPart "file name" Path.GetFileName path
 
     let private pathComparison =
         if OperatingSystem.IsWindows() then
@@ -212,7 +224,7 @@ module Backup =
         let database = digestFile BackupLimit.DatabaseBytes limits.maximumDatabaseBytes path
         use connection = openDatabase SqliteOpenMode.ReadOnly path
 
-        match TypedSchema.validate connection with
+        match AgentStoreSchema.validate connection with
         | Error _ -> abort BackupFailure.InvalidDatabase
         | Ok() -> ()
 
@@ -257,10 +269,12 @@ module Backup =
     let private textField (values: Dictionary<string, JsonElement>) name =
         let value = values[name]
 
-        if value.ValueKind <> JsonValueKind.String || isNull (value.GetString()) then
+        if value.ValueKind <> JsonValueKind.String then
             abort BackupFailure.InvalidManifest
 
         value.GetString()
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> abort BackupFailure.InvalidManifest)
 
     let private int64Field (values: Dictionary<string, JsonElement>) name =
         let mutable parsed = 0L
@@ -491,8 +505,8 @@ module Backup =
         manifest
 
     let private stagingPath (finalPath: string) =
-        let parent = Path.GetDirectoryName finalPath
-        let name = Path.GetFileName finalPath
+        let parent = parentDirectory finalPath
+        let name = fileName finalPath
         Path.Combine(parent, "." + name + "." + Guid.NewGuid().ToString("N") + ".tmp")
 
     let private protect operation path work =
@@ -531,7 +545,7 @@ module Backup =
 
             for entry in catalog do
                 let sourcePath =
-                    contentPath (Path.GetDirectoryName(AgentStore.databasePath store)) entry.digest
+                    contentPath (parentDirectory (AgentStore.databasePath store)) entry.digest
 
                 let targetPath = contentPath staging entry.digest
                 copyFile BackupLimit.ContentObjectBytes limits.maximumContentObjectBytes sourcePath targetPath
@@ -548,7 +562,7 @@ module Backup =
         match normalize BackupOperation.Create backupDirectory with
         | Error failure -> Error failure
         | Ok target ->
-            let source = Path.GetDirectoryName(AgentStore.databasePath store)
+            let source = parentDirectory (AgentStore.databasePath store)
 
             if containsPath source target || containsPath target source then
                 error BackupOperation.Create target BackupFailure.OverlappingPath

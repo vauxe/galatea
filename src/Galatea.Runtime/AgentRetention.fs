@@ -275,7 +275,7 @@ module AgentRetention =
         value >= byte '0' && value <= byte '9' || value >= byte 'a' && value <= byte 'f'
 
     let private findDigests (bytes: byte[]) (digests: Collections.Generic.HashSet<string>) =
-        if not (isNull bytes) && bytes.Length >= 64 then
+        if bytes.Length >= 64 then
             let mutable offset = 0
 
             while offset <= bytes.Length - 64 do
@@ -413,6 +413,11 @@ module AgentRetention =
             ContentDigest.tryParse digest |> Result.isOk
             && (nonce |> Seq.forall Char.IsAsciiHexDigit)
 
+    let private fileName (path: string) =
+        Path.GetFileName path
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> invalidOp ("path has no file name: " + path))
+
     let private collectFiles limits collectedDigests store =
         let directory = AgentContentStore.contentDirectory store
         let mutable cleanupComplete = true
@@ -436,7 +441,7 @@ module AgentRetention =
                         && orphans < limits.maximumOrphanFilesPerPass
                     then
                         scanned <- scanned + 1
-                        let name = Path.GetFileName path
+                        let name = fileName path
 
                         match ContentDigest.tryParse name with
                         | Ok digest ->

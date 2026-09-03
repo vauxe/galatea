@@ -35,18 +35,27 @@ type ToolPublication =
 
 module ToolPublication =
 
-    let private exact field maximumBytes value =
+    let private exact field maximumBytes (value: string | null) =
         if maximumBytes <= 0L then
             Error ToolPublicationError.InvalidLimit
         else
             match ExactText.tryCreate maximumBytes value with
+            | Error ContentError.MissingText -> Error(ToolPublicationError.Missing field)
             | Error ContentError.InvalidText -> Error(ToolPublicationError.InvalidText field)
-            | Error _ -> Error(ToolPublicationError.TooLarge field)
+            | Error(ContentError.LimitExceeded _) -> Error(ToolPublicationError.TooLarge field)
+            | Error(ContentError.InvalidLimit _) -> Error ToolPublicationError.InvalidLimit
+            | Error error -> invalidOp (sprintf "ExactText returned an unrelated content error: %A" error)
             | Ok text when System.String.IsNullOrWhiteSpace(ExactText.value text) ->
                 Error(ToolPublicationError.Missing field)
             | Ok text -> Ok text
 
-    let tryCreate maximumDescriptionBytes maximumSchemaBytes name description inputSchema =
+    let tryCreate
+        maximumDescriptionBytes
+        maximumSchemaBytes
+        (name: string | null)
+        (description: string | null)
+        (inputSchema: string | null)
+        =
         match
             exact ToolPublicationField.Name 256L name,
             exact ToolPublicationField.Description maximumDescriptionBytes description,

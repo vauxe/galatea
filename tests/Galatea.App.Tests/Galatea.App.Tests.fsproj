@@ -23,9 +23,9 @@
     <Compile Include="PeerMessagingTests.fs" />
     <Compile Include="SubagentTests.fs" />
     <Compile Include="DecisionProjectionTests.fs" />
-    <Compile Include="ProviderProtocolTests.fs" />
+    <Compile Include="ProviderBoundaryTests.fs" />
     <Compile Include="McpTests.fs" />
-    <Compile Include="SimpleAppTests.fs" />
+    <Compile Include="AgentHostTests.fs" />
     <Compile Include="TestSuites.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

@@ -9,15 +9,21 @@ open Galatea.App.ProviderProtocol
 
 module Anthropic =
 
-    open ModelCommon
+    open ProviderJson
+    open ProviderContent
+    open ProviderHttp
+
+    // Deliberate protocol rejection is data. Unrelated InvalidOperationException values remain programming errors.
+    let private invalidOp message = ProviderFailure.invalidResponse message
 
     type private AnthropicPart =
         | AnthropicText of string
         | AnthropicCall of id: string * name: string * arguments: string
 
     let private requiredString kind field (block: JsonElement) =
-        match tryProp block field with
-        | Some value when value.ValueKind = JsonValueKind.String -> value.GetString()
+        match tryProperty block field with
+        | Some value ->
+            JsonValue.stringOr (fun () -> invalidOp (sprintf "Anthropic %s block missing %s" kind field)) value
         | _ -> invalidOp (sprintf "Anthropic %s block missing %s" kind field)
 
     let private requiredNonBlank kind field block =
@@ -29,16 +35,20 @@ module Anthropic =
             value
 
     let private requireDirectCaller (block: JsonElement) =
-        match tryProp block "caller" with
+        match tryProperty block "caller" with
         | None -> ()
         | Some caller when caller.ValueKind = JsonValueKind.Null -> ()
-        | Some caller when caller.ValueKind = JsonValueKind.Object && strProp caller "type" "" = "direct" -> ()
+        | Some caller when
+            caller.ValueKind = JsonValueKind.Object
+            && stringPropertyOr caller "type" "" = "direct"
+            ->
+            ()
         | _ -> invalidOp "Anthropic tool_use caller must be direct"
 
     let private anthropicParts (blocks: seq<JsonElement>) =
         let parts =
             [ for block in blocks do
-                  match strProp block "type" "" with
+                  match stringPropertyOr block "type" "" with
                   | "text" ->
                       let text = requiredString "text" "text" block
 
@@ -48,7 +58,7 @@ module Anthropic =
                       requireDirectCaller block
 
                       let input =
-                          match tryProp block "input" with
+                          match tryProperty block "input" with
                           | Some value when value.ValueKind = JsonValueKind.Object -> value.GetRawText()
                           | _ -> invalidOp "Anthropic tool_use block missing input"
 
@@ -77,18 +87,20 @@ module Anthropic =
 
     let anthropicMessages (blobs: BlobReader) (recent: Message list) : Task<obj list> =
         task {
-            let partOf = partContent nativeText (anthropicImg blobs)
+            let partOf = encodeContentPart textPart (anthropicImagePart blobs)
             let entries = Collections.Generic.List<string * obj[]>()
 
-            for t in prepare recent do
+            for t in prepareMessages recent do
                 match t.role with
                 | Agent ->
                     let blocks =
                         t.content
                         |> List.map (function
-                            | Text text -> nativeText text
-                            | Referenced reference -> nativeText (ContentRef.render reference)
-                            | Image _ -> invalidOp "Anthropic cannot represent an assistant-authored image")
+                            | Text text -> textPart text
+                            | Referenced reference -> textPart (ContentRef.render reference)
+                            | Image _ ->
+                                Microsoft.FSharp.Core.Operators.invalidOp
+                                    "Anthropic cannot represent an assistant-authored image")
                         |> List.toArray
 
                     entries.Add("assistant", blocks)
@@ -98,7 +110,7 @@ module Anthropic =
 
             return
                 entries
-                |> Seq.map (fun (role, content) -> box {| role = role; content = content |})
+                |> Seq.map (fun (role, content) -> box {| role = role; content = content |} |> nonNull)
                 |> List.ofSeq
         }
 
@@ -110,7 +122,8 @@ module Anthropic =
             box
                 {| name = n
                    description = s.description
-                   input_schema = schemaObj s |})
+                   input_schema = toolSchema s |}
+            |> nonNull)
         |> List.toArray
 
     type private AnthropicBlock =
@@ -147,13 +160,13 @@ module Anthropic =
     let private startBlock (block: JsonElement) =
         let source = block.Clone()
 
-        match strProp block "type" "" with
+        match stringPropertyOr block "type" "" with
         | "text" -> TextBlock(source, fragments (requiredString "text" "text" block))
         | "tool_use" ->
             requireDirectCaller block
 
             let initialInput =
-                match tryProp block "input" with
+                match tryProperty block "input" with
                 | Some input when
                     input.ValueKind = JsonValueKind.Object
                     && (input.EnumerateObject() |> Seq.isEmpty)
@@ -185,7 +198,7 @@ module Anthropic =
         if value = "" then fragments else value :: fragments
 
     let private applyDelta block (delta: JsonElement) =
-        match block, strProp delta "type" "" with
+        match block, stringPropertyOr delta "type" "" with
         | TextBlock(source, text), "text_delta" ->
             TextBlock(source, appendFragment (requiredString "text_delta" "text" delta) text)
         | ToolUseBlock(source, initialInput, input), "input_json_delta" ->
@@ -209,16 +222,16 @@ module Anthropic =
         let block = Collections.Generic.Dictionary<string, obj>()
 
         for field in source.EnumerateObject() do
-            block.Add(field.Name, box (field.Value.Clone()))
+            block.Add(field.Name, box (field.Value.Clone()) |> nonNull)
 
         for name, value in replacements do
             block.[name] <- value
 
-        box block
+        box block |> nonNull
 
     let private finishBlock =
         function
-        | TextBlock(source, text) -> replaceBlockFields source [ "text", box (completed text) ]
+        | TextBlock(source, text) -> replaceBlockFields source [ "text", box (completed text) |> nonNull ]
         | ToolUseBlock(source, initialInput, input) ->
             let streamed = completed input
 
@@ -236,17 +249,20 @@ module Anthropic =
                     else
                         invalidOp "Anthropic tool_use initial input contradicted its streamed deltas"
 
-            replaceBlockFields source [ "input", argsObj arguments ]
+            replaceBlockFields source [ "input", toolArguments arguments ]
         | ThinkingBlock(source, thinking, signature) ->
             let signature =
                 signature
                 |> Option.defaultWith (fun () -> invalidOp "Anthropic thinking block missing signature")
 
-            replaceBlockFields source [ "thinking", box (completed thinking); "signature", box signature ]
-        | RedactedThinkingBlock source -> box source
+            replaceBlockFields
+                source
+                [ "thinking", box (completed thinking) |> nonNull
+                  "signature", box signature |> nonNull ]
+        | RedactedThinkingBlock source -> box source |> nonNull
 
     let private eventIndex (root: JsonElement) =
-        match tryProp root "index" with
+        match tryProperty root "index" with
         | Some value when value.ValueKind = JsonValueKind.Number ->
             match value.TryGetInt32() with
             | true, index when index >= 0 -> index
@@ -254,10 +270,10 @@ module Anthropic =
         | _ -> invalidOp "Anthropic stream event is missing a content block index"
 
     let private cumulativeUsageValue name current (usage: JsonElement) =
-        match tryProp usage name with
+        match tryProperty usage name with
         | None -> Some current
         | Some value when value.ValueKind = JsonValueKind.Null -> Some current
-        | Some _ -> tryTokenProp usage name |> Option.map (max current)
+        | Some _ -> tryTokenCount usage name |> Option.map (max current)
 
     let private updateUsage current (usage: JsonElement) =
         current
@@ -287,7 +303,7 @@ module Anthropic =
         |> Option.bind (fun total -> add total usage.cacheWrite)
 
     let private absentOrNull field (element: JsonElement) =
-        match tryProp element field with
+        match tryProperty element field with
         | None -> true
         | Some value -> value.ValueKind = JsonValueKind.Null
 
@@ -296,19 +312,22 @@ module Anthropic =
             invalidOp ("Anthropic " + field + " contradicted stop_reason")
 
     let private refusalDetail (delta: JsonElement) =
-        match tryProp delta "stop_details" with
+        match tryProperty delta "stop_details" with
         | None -> "Anthropic response was refused"
         | Some details when details.ValueKind = JsonValueKind.Null -> "Anthropic response was refused"
         | Some details when details.ValueKind = JsonValueKind.Object ->
-            if strProp details "type" "" <> "refusal" then
+            if stringPropertyOr details "type" "" <> "refusal" then
                 invalidOp "Anthropic refusal stop_details type was malformed"
 
             let optionalString field =
-                match tryProp details field with
+                match tryProperty details field with
                 | None -> None
                 | Some value when value.ValueKind = JsonValueKind.Null -> None
-                | Some value when value.ValueKind = JsonValueKind.String -> Some(value.GetString())
-                | Some _ -> invalidOp ("Anthropic refusal stop_details " + field + " was malformed")
+                | Some value ->
+                    JsonValue.tryString value
+                    |> Option.defaultWith (fun () ->
+                        invalidOp ("Anthropic refusal stop_details " + field + " was malformed"))
+                    |> Some
 
             let category = optionalString "category"
             let explanation = optionalString "explanation"
@@ -327,12 +346,8 @@ module Anthropic =
             requireNoStopDetail "stop_details" delta
             ResponseStop(ModelTermination.Complete, Some false)
         | "stop_sequence" ->
-            match tryProp delta "stop_sequence" with
-            | Some value when
-                value.ValueKind = JsonValueKind.String
-                && not (String.IsNullOrWhiteSpace(value.GetString()))
-                ->
-                ()
+            match tryProperty delta "stop_sequence" with
+            | Some value when JsonValue.tryString value |> Option.exists (String.IsNullOrWhiteSpace >> not) -> ()
             | _ -> invalidOp "Anthropic stop_sequence reason was missing its stop sequence"
 
             requireNoStopDetail "stop_details" delta
@@ -357,13 +372,13 @@ module Anthropic =
             if not state.started || state.stopped then
                 invalidOp "Anthropic content event occurred outside an open message"
 
-        match strProp root "type" "" with
+        match stringPropertyOr root "type" "" with
         | "message_start" ->
             if state.started then
                 invalidOp "Anthropic stream started more than one message"
 
             let message =
-                match tryProp root "message" with
+                match tryProperty root "message" with
                 | Some value when value.ValueKind = JsonValueKind.Object -> value
                 | _ -> invalidOp "Anthropic message_start is missing its message"
 
@@ -372,7 +387,7 @@ module Anthropic =
             if requiredString "message" "role" message <> "assistant" then
                 invalidOp "Anthropic streamed message role must be assistant"
 
-            match tryProp message "content" with
+            match tryProperty message "content" with
             | Some content when content.ValueKind = JsonValueKind.Array && content.GetArrayLength() = 0 -> ()
             | _ -> invalidOp "Anthropic message_start content must be empty"
 
@@ -381,7 +396,7 @@ module Anthropic =
                     invalidOp ("Anthropic message_start " + field + " must be null")
 
             let usage =
-                match tryProp message "usage" with
+                match tryProperty message "usage" with
                 | None -> state.usage
                 | Some value when value.ValueKind = JsonValueKind.Null -> state.usage
                 | Some value when value.ValueKind = JsonValueKind.Object -> updateUsage state.usage value
@@ -402,7 +417,7 @@ module Anthropic =
                 invalidOp "Anthropic content block indexes must be contiguous"
 
             let block =
-                match tryProp root "content_block" with
+                match tryProperty root "content_block" with
                 | Some value when value.ValueKind = JsonValueKind.Object -> startBlock value
                 | _ -> invalidOp "Anthropic content_block_start is missing its block"
 
@@ -418,7 +433,7 @@ module Anthropic =
                 | _ -> invalidOp "Anthropic content delta has no matching started block"
 
             let delta =
-                match tryProp root "delta" with
+                match tryProperty root "delta" with
                 | Some value when value.ValueKind = JsonValueKind.Object -> value
                 | _ -> invalidOp "Anthropic content_block_delta is missing its delta"
 
@@ -444,17 +459,20 @@ module Anthropic =
                 invalidOp "Anthropic message_delta arrived before the content block stopped"
 
             let delta =
-                match tryProp root "delta" with
+                match tryProperty root "delta" with
                 | Some value when value.ValueKind = JsonValueKind.Object -> value
                 | _ -> invalidOp "Anthropic message_delta is missing its delta"
 
             let stop =
-                match tryProp delta "stop_reason" with
+                match tryProperty delta "stop_reason" with
                 | Some value when value.ValueKind = JsonValueKind.String ->
                     if state.stop.IsSome then
                         invalidOp "Anthropic stream reported more than one stop reason"
 
-                    Some(streamTermination delta (value.GetString()))
+                    let reason =
+                        JsonValue.stringOr (fun () -> invalidOp "Anthropic stop reason must not be null") value
+
+                    Some(streamTermination delta reason)
                 | Some value when value.ValueKind = JsonValueKind.Null ->
                     requireNoStopDetail "stop_sequence" delta
                     requireNoStopDetail "stop_details" delta
@@ -466,7 +484,7 @@ module Anthropic =
                 | _ -> invalidOp "Anthropic stop_reason is malformed"
 
             let usage =
-                match tryProp root "usage" with
+                match tryProperty root "usage" with
                 | None -> state.usage
                 | Some value when value.ValueKind = JsonValueKind.Null -> state.usage
                 | Some value when value.ValueKind = JsonValueKind.Object -> updateUsage state.usage value
@@ -488,8 +506,11 @@ module Anthropic =
             { state with stopped = true }
         | "error" ->
             let why =
-                match tryProp root "error" |> Option.bind (fun error -> tryProp error "message") with
-                | Some value when value.ValueKind = JsonValueKind.String -> value.GetString()
+                match
+                    tryProperty root "error"
+                    |> Option.bind (fun error -> tryProperty error "message")
+                with
+                | Some value -> JsonValue.tryString value |> Option.defaultValue "stream error"
                 | _ -> "stream error"
 
             invalidOp ("Anthropic stream failed: " + why)
@@ -539,7 +560,7 @@ module Anthropic =
                     ct
 
             if not stream.stopped then
-                failwith "anthropic stream ended before message_stop"
+                invalidOp "anthropic stream ended before message_stop"
 
             let termination, expectedToolUse, completedBlocks =
                 match stream.stop with
@@ -644,26 +665,27 @@ module Anthropic =
         { adapter = "anthropic"
           respond =
             fun prompt ct ->
-                task {
-                    do! validateFrameBlobs blobs prompt
-                    let! msgs = anthropicMessages blobs prompt.recent
+                captureOutcome ct (fun () ->
+                    task {
+                        do! validateFrameBlobs blobs prompt
+                        let! msgs = anthropicMessages blobs prompt.recent
 
-                    let body =
-                        anthropicBody
-                            model
-                            (renderSystem prompt)
-                            msgs
-                            (anthropicTools prompt.tools)
-                            maxTokens
-                            reasoningEffort
+                        let body =
+                            anthropicBody
+                                model
+                                (renderSystem prompt)
+                                msgs
+                                (anthropicTools prompt.tools)
+                                maxTokens
+                                reasoningEffort
 
-                    let! reply =
-                        anthropicStreamReply
-                            maxResponseBytes
-                            (baseUrl.TrimEnd '/' + "/v1/messages")
-                            (anthropicAuth key)
-                            body
-                            ct
+                        let! reply =
+                            anthropicStreamReply
+                                maxResponseBytes
+                                (baseUrl.TrimEnd '/' + "/v1/messages")
+                                (anthropicAuth key)
+                                body
+                                ct
 
-                    return reply
-                } }
+                        return reply
+                    }) }

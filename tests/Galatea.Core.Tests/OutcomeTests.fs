@@ -26,6 +26,9 @@ let ``one outcome algebra preserves invocation meaning`` () =
     Expect.equal (Problem.detail problem) (content "the call did not finish") "the problem retains bounded detail"
     Expect.equal retry (CallOutcome.RetryAt(Instant 42L, problem)) "retry time and reason stay together"
 
+let ``a problem is distinct from ordinary agent content`` () =
+    Expect.notEqual typeof<Problem> typeof<AgentContent> "the type system must distinguish failures from content"
+
 let ``attempt identity derives from its operation and number`` () =
     let operation = OperationId.derive [ "operation" ] |> requireOk
     let first = AttemptId.derive operation 1L |> requireOk
@@ -44,6 +47,9 @@ let tests =
               [ testCase
                     "one outcome algebra preserves invocation meaning"
                     ``one outcome algebra preserves invocation meaning``
+                testCase
+                    "a problem is distinct from ordinary agent content"
+                    ``a problem is distinct from ordinary agent content``
                 testCase
                     "attempt identity derives from its operation and number"
                     ``attempt identity derives from its operation and number`` ] ]

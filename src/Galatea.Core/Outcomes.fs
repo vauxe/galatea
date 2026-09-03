@@ -1,10 +1,11 @@
 namespace Galatea.Core
 
-type Problem = AgentContent
+[<Struct>]
+type Problem = private Problem of AgentContent
 
 module Problem =
-    let create (detail: AgentContent) : Problem = detail
-    let detail (problem: Problem) = problem
+    let create detail = Problem detail
+    let detail (Problem detail) = detail
 
 [<RequireQualifiedAccess>]
 type DecisionOutcome =

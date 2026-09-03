@@ -160,8 +160,7 @@ module DockerSandbox =
 
     let private stringProperty (name: string) (value: JsonElement) =
         match value.TryGetProperty name with
-        | true, property when property.ValueKind = JsonValueKind.String && not (isNull (property.GetString())) ->
-            Some(property.GetString())
+        | true, property -> JsonValue.tryString property
         | _ -> None
 
     let private hasUniqueProperties (value: JsonElement) =

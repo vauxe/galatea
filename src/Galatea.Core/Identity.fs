@@ -21,20 +21,21 @@ module private StableIdentity =
         match material with
         | [] -> Ok()
         | _ when remainingParts = 0 -> Error IdentityError.MaterialLimitExceeded
-        | value :: _ when isNull value -> Error IdentityError.InvalidMaterial
-        | value :: tail when value.Length > remainingBytes -> Error IdentityError.MaterialLimitExceeded
         | value :: tail ->
-            try
-                let byteLength = Utf8.byteCount value
+            if value.Length > remainingBytes then
+                Error IdentityError.MaterialLimitExceeded
+            else
+                try
+                    let byteLength = Utf8.byteCount value
 
-                if byteLength > remainingBytes then
-                    Error IdentityError.MaterialLimitExceeded
-                else
-                    validateMaterial (remainingParts - 1) (remainingBytes - byteLength) tail
-            with :? EncoderFallbackException ->
-                Error IdentityError.InvalidMaterial
+                    if byteLength > remainingBytes then
+                        Error IdentityError.MaterialLimitExceeded
+                    else
+                        validateMaterial (remainingParts - 1) (remainingBytes - byteLength) tail
+                with :? EncoderFallbackException ->
+                    Error IdentityError.InvalidMaterial
 
-    let derive kind material =
+    let derive (kind: string) (material: string list) =
         match material with
         | [] -> Error IdentityError.MissingMaterial
         | _ ->
@@ -46,27 +47,29 @@ module private StableIdentity =
 
                 Ok(kind + "_" + digest)
 
-    let tryParse kind (value: string) =
+    let tryParse kind (value: string | null) =
         let prefix = kind + "_"
 
-        if
-            isNull value
-            || value.Length <> prefix.Length + digestLength
-            || not (value.StartsWith(prefix, StringComparison.Ordinal))
-            || not (ContentAddress.isDigestText (value.Substring prefix.Length))
-        then
-            Error IdentityError.InvalidFormat
-        else
-            Ok value
+        match value with
+        | null -> Error IdentityError.InvalidFormat
+        | value ->
+            if
+                value.Length <> prefix.Length + digestLength
+                || not (value.StartsWith(prefix, StringComparison.Ordinal))
+                || not (ContentAddress.isDigestText (value.Substring prefix.Length))
+            then
+                Error IdentityError.InvalidFormat
+            else
+                Ok value
 
 [<Struct>]
 type AgentId = private AgentId of string
 
 module AgentId =
-    let derive material =
+    let derive (material: string list) =
         StableIdentity.derive "agent" material |> Result.map AgentId
 
-    let tryParse value =
+    let tryParse (value: string | null) =
         StableIdentity.tryParse "agent" value |> Result.map AgentId
 
     let toText (AgentId value) = value
@@ -75,10 +78,10 @@ module AgentId =
 type ThreadId = private ThreadId of string
 
 module ThreadId =
-    let derive material =
+    let derive (material: string list) =
         StableIdentity.derive "thread" material |> Result.map ThreadId
 
-    let tryParse value =
+    let tryParse (value: string | null) =
         StableIdentity.tryParse "thread" value |> Result.map ThreadId
 
     let toText (ThreadId value) = value
@@ -87,10 +90,10 @@ module ThreadId =
 type EventId = private EventId of string
 
 module EventId =
-    let derive material =
+    let derive (material: string list) =
         StableIdentity.derive "event" material |> Result.map EventId
 
-    let tryParse value =
+    let tryParse (value: string | null) =
         StableIdentity.tryParse "event" value |> Result.map EventId
 
     let toText (EventId value) = value
@@ -99,10 +102,10 @@ module EventId =
 type OperationId = private OperationId of string
 
 module OperationId =
-    let derive material =
+    let derive (material: string list) =
         StableIdentity.derive "operation" material |> Result.map OperationId
 
-    let tryParse value =
+    let tryParse (value: string | null) =
         StableIdentity.tryParse "operation" value |> Result.map OperationId
 
     let toText (OperationId value) = value
@@ -121,7 +124,7 @@ module AttemptId =
                   number.ToString(Globalization.CultureInfo.InvariantCulture) ]
             |> Result.map AttemptId
 
-    let tryParse value =
+    let tryParse (value: string | null) =
         StableIdentity.tryParse "attempt" value |> Result.map AttemptId
 
     let toText (AttemptId value) = value
@@ -160,33 +163,30 @@ module HistoryId =
 
     let private parse (prefix: string) (identityPrefix: string) parser wrap (value: string) =
         if
-            isNull value
-            || value.Length <> prefix.Length + 64
+            value.Length <> prefix.Length + 64
             || not (value.StartsWith(prefix, StringComparison.Ordinal))
         then
             Error IdentityError.InvalidFormat
         else
             parser (identityPrefix + value.Substring(prefix.Length)) |> Result.map wrap
 
-    let tryParse (value: string) =
-        if not (isNull value) && value.StartsWith(eventPrefix, StringComparison.Ordinal) then
+    let tryParse (value: string | null) =
+        match value with
+        | null -> Error IdentityError.InvalidFormat
+        | value when value.StartsWith(eventPrefix, StringComparison.Ordinal) ->
             parse eventPrefix "event_" EventId.tryParse ofEvent value
-        elif
-            not (isNull value)
-            && value.StartsWith(operationPrefix, StringComparison.Ordinal)
-        then
+        | value when value.StartsWith(operationPrefix, StringComparison.Ordinal) ->
             parse operationPrefix "operation_" OperationId.tryParse ofOperation value
-        else
-            parse attemptPrefix "attempt_" AttemptId.tryParse ofAttempt value
+        | value -> parse attemptPrefix "attempt_" AttemptId.tryParse ofAttempt value
 
 [<Struct>]
 type GoalId = private GoalId of string
 
 module GoalId =
-    let derive material =
+    let derive (material: string list) =
         StableIdentity.derive "goal" material |> Result.map GoalId
 
-    let tryParse value =
+    let tryParse (value: string | null) =
         StableIdentity.tryParse "goal" value |> Result.map GoalId
 
     let toText (GoalId value) = value
@@ -195,10 +195,10 @@ module GoalId =
 type MemoryItemId = private MemoryItemId of string
 
 module MemoryItemId =
-    let derive material =
+    let derive (material: string list) =
         StableIdentity.derive "memory" material |> Result.map MemoryItemId
 
-    let tryParse value =
+    let tryParse (value: string | null) =
         StableIdentity.tryParse "memory" value |> Result.map MemoryItemId
 
     let toText (MemoryItemId value) = value
@@ -217,18 +217,20 @@ module ReminderKey =
         || character = '_'
         || character = '.'
 
-    let tryCreate (value: string) =
-        if
-            isNull value
-            || value.Length < 1
-            || value.Length > 64
-            || not (Char.IsAsciiLetterOrDigit value[0])
-            || not (Char.IsAsciiLetterOrDigit value[value.Length - 1])
-            || value |> Seq.exists (validCharacter >> not)
-        then
-            Error ReminderKeyError.InvalidFormat
-        else
-            Ok(ReminderKey value)
+    let tryCreate (value: string | null) =
+        match value with
+        | null -> Error ReminderKeyError.InvalidFormat
+        | value ->
+            if
+                value.Length < 1
+                || value.Length > 64
+                || not (Char.IsAsciiLetterOrDigit value[0])
+                || not (Char.IsAsciiLetterOrDigit value[value.Length - 1])
+                || value |> Seq.exists (validCharacter >> not)
+            then
+                Error ReminderKeyError.InvalidFormat
+            else
+                Ok(ReminderKey value)
 
     let value (ReminderKey value) = value
 
@@ -236,10 +238,10 @@ module ReminderKey =
 type ReminderId = private ReminderId of string
 
 module ReminderId =
-    let derive material =
+    let derive (material: string list) =
         StableIdentity.derive "reminder" material |> Result.map ReminderId
 
-    let tryParse value =
+    let tryParse (value: string | null) =
         StableIdentity.tryParse "reminder" value |> Result.map ReminderId
 
     let toText (ReminderId value) = value

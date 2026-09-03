@@ -134,10 +134,12 @@ module HostConfig =
         | false, _ -> invalid (path + "." + name) "present"
 
     let private stringValue path (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.String || isNull (value.GetString()) then
+        if value.ValueKind <> JsonValueKind.String then
             invalid path "a string"
 
         value.GetString()
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> invalid path "a string")
 
     let private nonBlank path value =
         let text = stringValue path value
@@ -219,12 +221,15 @@ module HostConfig =
         let text = nonBlank path value
 
         match Uri.TryCreate(text, UriKind.Absolute) with
-        | true, uri when
-            (uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps)
-            && not (String.IsNullOrWhiteSpace uri.Host)
-            ->
-            text
-        | _ -> invalid path "an absolute HTTP or HTTPS URL"
+        | true, uri ->
+            match Option.ofObj uri with
+            | Some uri when
+                (uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps)
+                && not (String.IsNullOrWhiteSpace uri.Host)
+                ->
+                text
+            | _ -> invalid path "an absolute HTTP or HTTPS URL"
+        | false, _ -> invalid path "an absolute HTTP or HTTPS URL"
 
     let private strings path maximum (value: JsonElement) =
         if value.ValueKind <> JsonValueKind.Array then

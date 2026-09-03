@@ -95,7 +95,10 @@ module internal ShellWorker =
         if observation.actionId <> actionId then
             invalidOp "shell observation identity changed"
 
-        { sessionValue = Path.GetFileName directory
+        { sessionValue =
+            Path.GetFileName directory
+            |> Option.ofObj
+            |> Option.defaultWith (fun () -> invalidOp ("shell session path has no file name: " + directory))
           commandStateValue = commandState state
           captureStateValue = captureState state
           inputClosedValue = state.inputClosed

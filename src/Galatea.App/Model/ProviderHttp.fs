@@ -1,0 +1,204 @@
+namespace Galatea.App
+
+open System
+open System.IO
+open System.Net.Http
+open System.Text.Json
+open System.Threading.Tasks
+open Galatea.Core
+open Galatea.App.ProviderProtocol
+
+module ProviderHttp =
+
+    // Provider POSTs do not legitimately redirect. Following a 3xx could forward the request body and custom
+    // authorization headers to another origin. Automatic response decompression matches ordinary HTTP clients.
+    let internal http =
+        new HttpClient(
+            new SocketsHttpHandler(
+                PooledConnectionLifetime = TimeSpan.FromMinutes 2.0,
+                ConnectTimeout = TimeSpan.FromSeconds 10.0,
+                AllowAutoRedirect = false,
+                UseCookies = false,
+                AutomaticDecompression = Net.DecompressionMethods.All
+            ),
+            Timeout = Threading.Timeout.InfiniteTimeSpan
+        )
+
+    // Raised after a 401 and any request-scoped credential recovery. Recovery may prepare a later Runtime-owned
+    // attempt, but this request is never redispatched here.
+    exception ProviderUnauthorized of string
+
+    exception private ProviderHttpRefused of string
+    exception private ProviderHttpRetryAfter of TimeSpan * string
+
+    let captureOutcome
+        (cancellation: Threading.CancellationToken)
+        (call: unit -> Task<ModelResponse>)
+        : Task<ModelCallOutcome> =
+        task {
+            try
+                let! response = call ()
+                return ModelCallOutcome.Returned response
+            with
+            | :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                return raise (OperationCanceledException cancellation)
+            | ProviderUnauthorized detail -> return ModelCallOutcome.Refused detail
+            | ProviderHttpRefused detail -> return ModelCallOutcome.Refused detail
+            | ProviderHttpRetryAfter(delay, detail) -> return ModelCallOutcome.RetryAfter(delay, detail)
+            | ProviderFailure.InvalidResponse detail -> return ModelCallOutcome.Failed detail
+            | :? JsonException as failure -> return ModelCallOutcome.Failed failure.Message
+            | :? InvalidDataException as failure -> return ModelCallOutcome.Failed failure.Message
+            | :? HttpRequestException as failure -> return ModelCallOutcome.Indeterminate failure.Message
+            | :? Net.WebSockets.WebSocketException as failure -> return ModelCallOutcome.Indeterminate failure.Message
+            | :? IOException as failure -> return ModelCallOutcome.Indeterminate failure.Message
+            | :? TimeoutException as failure -> return ModelCallOutcome.Indeterminate failure.Message
+            | :? OperationCanceledException as failure -> return ModelCallOutcome.Indeterminate failure.Message
+        }
+
+    type UnauthorizedAction =
+        | RecordRejection
+        | RecoverRejection
+
+    // Authorization and its 401 marker belong to the same HTTP request. Keeping them together prevents a concurrent
+    // credential rotation from marking a different request's bearer as rejected.
+    type RequestAuthorization =
+        { headers: (string * string) list
+          onUnauthorized: (UnauthorizedAction -> Task<RequestAuthorization option>) option }
+
+    type RequestAuthorizer = Threading.CancellationToken -> Task<RequestAuthorization>
+
+    let private compressZstd value =
+        use compressor = new ZstdSharp.Compressor 3
+        // Wrap returns a span into a pooled buffer. Copy it before disposing the compressor.
+        (compressor.Wrap(ReadOnlySpan<byte>(Utf8.encode value))).ToArray()
+
+    let private retryDelay (response: HttpResponseMessage) =
+        match response.Headers.RetryAfter |> Option.ofObj with
+        | Some retry when retry.Delta.HasValue -> max TimeSpan.Zero retry.Delta.Value
+        | Some retry when retry.Date.HasValue -> max TimeSpan.Zero (retry.Date.Value - DateTimeOffset.UtcNow)
+        | _ -> TimeSpan.FromSeconds 1.0
+
+    let private failureDetails maxResponseBytes (content: HttpContent) cancellation =
+        task {
+            try
+                return! HttpBody.readUtf8 maxResponseBytes content cancellation
+            with
+            | :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                return raise (OperationCanceledException cancellation)
+            | :? HttpRequestException
+            | :? IOException
+            | :? InvalidDataException
+            | :? TaskCanceledException -> return ""
+        }
+
+    let private statusFailure (response: HttpResponseMessage) details =
+        let code = int response.StatusCode
+
+        let message =
+            if String.IsNullOrWhiteSpace details then
+                sprintf "provider HTTP %d" code
+            else
+                let bounded =
+                    if UnicodeText.scalarCount details > 300 then
+                        UnicodeText.prefixScalars 300 details
+                    else
+                        details
+
+                sprintf "provider HTTP %d: %s" code bounded
+
+        if code = 408 || code = 425 || code = 429 || (code >= 500 && code <= 599) then
+            ProviderHttpRetryAfter(retryDelay response, message)
+        else
+            ProviderHttpRefused message
+
+    let private sendOnce
+        maxResponseBytes
+        (url: string)
+        (authorize: RequestAuthorizer)
+        body
+        compress
+        (cancellation: Threading.CancellationToken)
+        =
+        let content: HttpContent =
+            if compress then
+                let compressed = new ByteArrayContent(compressZstd body)
+                compressed.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
+                compressed.Headers.ContentEncoding.Add "zstd"
+                compressed
+            else
+                let plain = new ByteArrayContent(Utf8.encode body)
+                plain.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
+                plain
+
+        task {
+            try
+                use request = new HttpRequestMessage(HttpMethod.Post, url)
+                request.Content <- content
+
+                // Resolve the credential at the last application-controlled boundary before external I/O.
+                let! authorization = authorize cancellation
+
+                for name, value in authorization.headers do
+                    if
+                        String.IsNullOrWhiteSpace name
+                        || value
+                           |> Seq.exists (fun character -> character < '\u0020' || character > '\u007e')
+                        || not (request.Headers.TryAddWithoutValidation(name, value))
+                    then
+                        invalidOp (sprintf "provider authorization produced an invalid HTTP header '%s'" name)
+
+                let! response = http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
+
+                if response.IsSuccessStatusCode then
+                    return response
+                else
+                    use failedResponse = response
+
+                    // Status is sufficient to reject this credential. Bounded body decoding is diagnostic only.
+                    if int failedResponse.StatusCode = 401 then
+                        match authorization.onUnauthorized with
+                        | Some recover ->
+                            let! _ = recover RecoverRejection
+                            ()
+                        | None -> ()
+
+                    let! details = failureDetails maxResponseBytes failedResponse.Content cancellation
+
+                    return raise (statusFailure failedResponse details)
+            with :? TaskCanceledException when cancellation.IsCancellationRequested ->
+                return raise (OperationCanceledException cancellation)
+        }
+
+    let readSseWithHeaders
+        maxResponseBytes
+        url
+        (authorize: RequestAuthorizer)
+        body
+        compress
+        onHeaders
+        onData
+        (cancellation: Threading.CancellationToken)
+        =
+        task {
+            use! response =
+                sendOnce
+                    maxResponseBytes
+                    url
+                    (fun token ->
+                        task {
+                            let! authorization = authorize token
+
+                            return
+                                { authorization with
+                                    headers = ("Accept", "text/event-stream") :: authorization.headers }
+                        })
+                    body
+                    compress
+                    cancellation
+
+            onHeaders response.Headers
+            do! HttpBody.readSse maxResponseBytes response.Content onData cancellation
+        }
+
+    let readSse maxResponseBytes url authorize body compress onData cancellation =
+        readSseWithHeaders maxResponseBytes url authorize body compress ignore onData cancellation

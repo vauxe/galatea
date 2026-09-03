@@ -22,19 +22,19 @@ type OperationState =
     | Settled
     | Blocked
 
-type StateRow =
+type internal StateRow =
     { id: string
       revision: int64
       nextPosition: int64
       payload: byte[]
       updatedAt: int64 }
 
-type ThreadRow =
+type internal ThreadRow =
     { id: string
       revision: int64
       payload: byte[] }
 
-type EventRow =
+type internal EventRow =
     { id: string
       position: int64
       threadId: string
@@ -47,12 +47,9 @@ type EventRow =
 module internal PayloadDigest =
 
     let compute (payload: byte[]) =
-        if isNull payload then
-            nullArg "payload"
-
         SHA256.HashData payload |> Convert.ToHexString |> _.ToLowerInvariant()
 
-type OperationRow =
+type internal OperationRow =
     { id: string
       position: int64
       threadId: string
@@ -74,7 +71,7 @@ type OperationRow =
       createdAt: int64
       updatedAt: int64 }
 
-type AttemptRow =
+type internal AttemptRow =
     { id: string
       position: int64
       operationId: string
@@ -91,7 +88,7 @@ type AttemptRow =
       decision: byte[] option
       decisionOutcome: byte[] option }
 
-type ContentObjectRow =
+type internal ContentObjectRow =
     { position: int64
       digest: string
       mediaType: string
@@ -108,6 +105,14 @@ type internal RowColumn =
 module private RowShape =
 
     let private optionDefinition = typedefof<option<_>>
+
+    let private reflectionFlags =
+        Reflection.BindingFlags.Public ||| Reflection.BindingFlags.NonPublic
+
+    let private requiredValue label (value: objnull) =
+        match value with
+        | null -> invalidOp (label + " is null")
+        | value -> value
 
     let isOption (value: Type) =
         value.IsGenericType && value.GetGenericTypeDefinition() = optionDefinition
@@ -135,8 +140,8 @@ module private RowShape =
         result.ToString()
 
     let private unionCases value =
-        if FSharpType.IsUnion value then
-            let cases = FSharpType.GetUnionCases value
+        if FSharpType.IsUnion(value, reflectionFlags) then
+            let cases = FSharpType.GetUnionCases(value, reflectionFlags)
 
             if cases |> Array.forall (fun case -> case.GetFields().Length = 0) then
                 Some cases
@@ -154,15 +159,16 @@ module private RowShape =
         | value when Option.isSome (unionCases value) -> "TEXT"
         | value -> invalidArg "row" (sprintf "unsupported storage field type %s" value.FullName)
 
-    let unionName value =
-        let case, _ = FSharpValue.GetUnionFields(value, value.GetType())
+    let unionName (value: objnull) =
+        let value = requiredValue "union value" value
+        let case, _ = FSharpValue.GetUnionFields(value, value.GetType(), reflectionFlags)
         snakeCase case.Name
 
     let columns (rowType: Type) =
-        if not (FSharpType.IsRecord rowType) then
+        if not (FSharpType.IsRecord(rowType, reflectionFlags)) then
             invalidArg "row" (sprintf "%s is not an F# record" rowType.FullName)
 
-        FSharpType.GetRecordFields rowType
+        FSharpType.GetRecordFields(rowType, reflectionFlags)
         |> Array.map (fun field ->
             let valueType = valueType field.PropertyType
 
@@ -182,15 +188,17 @@ module private RowShape =
               sqlType = sqlType valueType
               allowedSqlValues = allowedSqlValues })
 
-    let private optionValue (optionType: Type) value =
-        let case, fields = FSharpValue.GetUnionFields(value, optionType)
+    let private optionValue (optionType: Type) (value: objnull) : objnull =
+        let case, fields = FSharpValue.GetUnionFields(value, optionType, reflectionFlags)
 
         if case.GetFields().Length = 0 then
             box DBNull.Value
         else
             fields[0]
 
-    let private storageValue valueType value =
+    let private storageValue valueType (value: objnull) : objnull =
+        let value = requiredValue "row field" value
+
         if valueType = typeof<bool> then
             box (if unbox<bool> value then 1L else 0L)
         elif Option.isSome (unionCases valueType) then
@@ -198,7 +206,9 @@ module private RowShape =
         else
             value
 
-    let values (rowType: Type) (row: obj) =
+    let values (rowType: Type) (row: objnull) =
+        let row = requiredValue "row" row
+
         Array.map2
             (fun (field: Reflection.PropertyInfo) value ->
                 let inner = valueType field.PropertyType
@@ -212,8 +222,8 @@ module private RowShape =
                         storageValue inner unwrapped
                 else
                     storageValue inner value)
-            (FSharpType.GetRecordFields rowType)
-            (FSharpValue.GetRecordFields row)
+            (FSharpType.GetRecordFields(rowType, reflectionFlags))
+            (FSharpValue.GetRecordFields(row, reflectionFlags))
 
     let private readValue valueType (reader: SqliteDataReader) ordinal =
         if valueType = typeof<int64> then
@@ -228,24 +238,24 @@ module private RowShape =
             let stored = reader.GetString ordinal
 
             valueType
-            |> FSharpType.GetUnionCases
+            |> fun unionType -> FSharpType.GetUnionCases(unionType, reflectionFlags)
             |> Array.tryFind (fun case -> snakeCase case.Name = stored)
-            |> Option.map (fun case -> FSharpValue.MakeUnion(case, [||]))
+            |> Option.map (fun case -> FSharpValue.MakeUnion(case, [||], reflectionFlags))
             |> Option.defaultWith (fun () -> invalidOp (sprintf "invalid %s value '%s'" valueType.Name stored))
         else
             invalidOp (sprintf "unsupported storage field type %s" valueType.FullName)
 
-    let private option (valueType: Type) (value: obj option) =
+    let private option (valueType: Type) (value: objnull option) =
         let optionType = optionDefinition.MakeGenericType [| valueType |]
 
         let case =
-            FSharpType.GetUnionCases optionType
+            FSharpType.GetUnionCases(optionType, reflectionFlags)
             |> Array.find (fun candidate -> candidate.GetFields().Length = (if Option.isSome value then 1 else 0))
 
-        FSharpValue.MakeUnion(case, value |> Option.toArray)
+        FSharpValue.MakeUnion(case, value |> Option.toArray, reflectionFlags)
 
     let read (rowType: Type) (reader: SqliteDataReader) =
-        let fields = FSharpType.GetRecordFields rowType
+        let fields = FSharpType.GetRecordFields(rowType, reflectionFlags)
         let columns = columns rowType
 
         let values =
@@ -268,9 +278,9 @@ module private RowShape =
                 fields
                 columns
 
-        FSharpValue.MakeRecord(rowType, values)
+        FSharpValue.MakeRecord(rowType, values, reflectionFlags)
 
-module RowCodec =
+module internal RowCodec =
 
     let private quote (value: string) =
         "\"" + value.Replace("\"", "\"\"") + "\""
@@ -331,7 +341,7 @@ type private Table =
       checks: string list
       indexes: Index list }
 
-module TypedSchema =
+module internal AgentStoreSchema =
 
     [<Literal>]
     let internal operationsReadyIndex = "operations_ready_position"

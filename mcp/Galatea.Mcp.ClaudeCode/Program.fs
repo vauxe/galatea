@@ -193,7 +193,12 @@ let private runClaude
                                     OperationCanceledException(cancellationToken)
                             )
                     elif completed.IsFaulted then
-                        failure <- Some(completed.Exception.GetBaseException())
+                        failure <-
+                            completed.Exception
+                            |> Option.ofObj
+                            |> Option.map _.GetBaseException()
+                            |> Option.orElseWith (fun () ->
+                                Some(InvalidOperationException "faulted task had no exception"))
                     elif obj.ReferenceEquals(completed, exitT) then
                         stopped <- true
                         provenExited <- true
@@ -256,7 +261,10 @@ let private parseResult (s: string) : Result<ClaudeResult, string> =
 
         let requiredString (name: string) =
             match r.TryGetProperty name with
-            | true, value when value.ValueKind = JsonValueKind.String -> Ok(value.GetString())
+            | true, value when value.ValueKind = JsonValueKind.String ->
+                match value.GetString() |> Option.ofObj with
+                | Some text -> Ok text
+                | None -> Error(sprintf "string field '%s' was null" name)
             | _ -> Error(sprintf "missing string field '%s'" name)
 
         let requiredBool (name: string) =
@@ -271,7 +279,10 @@ let private parseResult (s: string) : Result<ClaudeResult, string> =
             match r.TryGetProperty "result" with
             | false, _ -> Ok None
             | true, value when value.ValueKind = JsonValueKind.Null -> Ok None
-            | true, value when value.ValueKind = JsonValueKind.String -> Ok(Some(value.GetString()))
+            | true, value when value.ValueKind = JsonValueKind.String ->
+                match value.GetString() |> Option.ofObj with
+                | Some text -> Ok(Some text)
+                | None -> Error "field 'result' was null"
             | _ -> Error "field 'result' must be a string when present"
 
         let errors =
@@ -281,7 +292,12 @@ let private parseResult (s: string) : Result<ClaudeResult, string> =
                 let values = value.EnumerateArray() |> Seq.toList
 
                 if values |> List.forall (fun item -> item.ValueKind = JsonValueKind.String) then
-                    Ok(Some(values |> List.map _.GetString()))
+                    let strings = values |> List.map (_.GetString() >> Option.ofObj)
+
+                    if strings |> List.forall Option.isSome then
+                        Ok(Some(strings |> List.choose id))
+                    else
+                        Error "field 'errors' must contain only strings"
                 else
                     Error "field 'errors' must contain only strings"
             | _ -> Error "field 'errors' must be an array when present"
@@ -364,7 +380,7 @@ let private argStr (args: JsonElement) (name: string) : string option =
     match args.ValueKind with
     | JsonValueKind.Object ->
         match args.TryGetProperty name with
-        | true, v when v.ValueKind = JsonValueKind.String -> Some(v.GetString())
+        | true, v when v.ValueKind = JsonValueKind.String -> v.GetString() |> Option.ofObj
         | _ -> None
     | _ -> None
 

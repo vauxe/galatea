@@ -15,10 +15,11 @@ let private repositoryRoot () =
     let rec find (directory: DirectoryInfo) =
         if File.Exists(Path.Combine(directory.FullName, "galatea.slnx")) then
             directory.FullName
-        elif isNull directory.Parent then
-            failtest "repository root was not found"
         else
-            find directory.Parent
+            directory.Parent
+            |> Option.ofObj
+            |> Option.map find
+            |> Option.defaultWith (fun () -> failtest "repository root was not found")
 
     find (DirectoryInfo AppContext.BaseDirectory)
 

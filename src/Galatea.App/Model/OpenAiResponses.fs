@@ -16,7 +16,8 @@ open Galatea.App.ProviderProtocol
 
 module OpenAiResponses =
 
-    open ModelCommon
+    open ProviderContent
+    open ProviderHttp
 
     let chatGptBaseUrl = OpenAiResponsesCodec.chatGptBaseUrl
 
@@ -66,114 +67,117 @@ module OpenAiResponses =
             | ChatGptStandard -> target.authorize
 
         let respond (prompt: ModelFrame) (ct: CancellationToken) =
-            task {
-                ct.ThrowIfCancellationRequested()
-                do! validateFrameBlobs blobs prompt
+            captureOutcome ct (fun () ->
+                task {
+                    ct.ThrowIfCancellationRequested()
+                    do! validateFrameBlobs blobs prompt
 
-                let! recentInput = responsesInput blobs prompt.recent
+                    let! recentInput = responsesInput blobs prompt.recent
 
-                let systemParts = prompt.system
-                let systemText = Format.partsText systemParts
+                    let systemParts = prompt.system
+                    let systemText = ProviderFormat.renderParts systemParts
 
-                let hasSystemImage =
-                    systemParts
-                    |> List.exists (function
-                        | Image _ -> true
-                        | Text _
-                        | Referenced _ -> false)
+                    let hasSystemImage =
+                        systemParts
+                        |> List.exists (function
+                            | Image _ -> true
+                            | Text _
+                            | Referenced _ -> false)
 
-                let! input, instructions =
-                    task {
-                        match target.dialect with
-                        | ChatGptLite ->
-                            if List.isEmpty systemParts then
-                                return recentInput, ""
-                            else
-                                let! content = responsesContent blobs systemParts
+                    let! input, instructions =
+                        task {
+                            match target.dialect with
+                            | ChatGptLite ->
+                                if List.isEmpty systemParts then
+                                    return recentInput, ""
+                                else
+                                    let! content = responsesContent blobs systemParts
 
-                                return
-                                    box
-                                        {| ``type`` = "message"
-                                           role = "developer"
-                                           content = content |}
-                                    :: recentInput,
-                                    ""
-                        | PublicApi
-                        | ChatGptStandard ->
-                            if hasSystemImage then
-                                let! content = responsesContent blobs systemParts
+                                    return
+                                        (box
+                                            {| ``type`` = "message"
+                                               role = "developer"
+                                               content = content |}
+                                         |> nonNull)
+                                        :: recentInput,
+                                        ""
+                            | PublicApi
+                            | ChatGptStandard ->
+                                if hasSystemImage then
+                                    let! content = responsesContent blobs systemParts
 
-                                return
-                                    box
-                                        {| ``type`` = "message"
-                                           role = "developer"
-                                           content = content |}
-                                    :: recentInput,
-                                    ""
-                            else
-                                return recentInput, systemText
-                    }
+                                    return
+                                        (box
+                                            {| ``type`` = "message"
+                                               role = "developer"
+                                               content = content |}
+                                         |> nonNull)
+                                        :: recentInput,
+                                        ""
+                                else
+                                    return recentInput, systemText
+                        }
 
-                let body =
-                    responsesBodyWith
-                        target.dialect
-                        (target.cacheKey systemText)
-                        model
-                        instructions
-                        input
-                        (responsesTools prompt.tools)
-                        target.maxTokens
-                        reasoningEffort
+                    let body =
+                        responsesBodyWith
+                            target.dialect
+                            (target.cacheKey systemText)
+                            model
+                            instructions
+                            input
+                            (responsesTools prompt.tools)
+                            target.maxTokens
+                            reasoningEffort
 
-                let url = target.baseUrl.TrimEnd '/' + "/responses"
-                // Blob reads have no cancellation channel; fence their completed request before provider IO.
-                ct.ThrowIfCancellationRequested()
+                    let url = target.baseUrl.TrimEnd '/' + "/responses"
+                    // Blob reads have no cancellation channel; fence their completed request before provider IO.
+                    ct.ThrowIfCancellationRequested()
 
-                match target.dialect with
-                | PublicApi ->
-                    // Authentication is resolved inside sendOnce at the last application-controlled boundary before IO.
-                    return! responsesStreamReply maxResponseBytes url httpAuthorize body target.compressRequest ct
-                | ChatGptStandard
-                | ChatGptLite ->
-                    match chatGptState with
-                    | None -> return invalidOp "ChatGPT transport state is missing"
-                    | Some state ->
-                        let lite = target.dialect = ChatGptLite
+                    match target.dialect with
+                    | PublicApi ->
+                        // Authentication is resolved inside sendOnce at the last application-controlled boundary before IO.
+                        return! responsesStreamReply maxResponseBytes url httpAuthorize body target.compressRequest ct
+                    | ChatGptStandard
+                    | ChatGptLite ->
+                        match chatGptState with
+                        | None -> return invalidOp "ChatGPT transport state is missing"
+                        | Some state ->
+                            let lite = target.dialect = ChatGptLite
 
-                        let turn = prompt.turn
+                            let turn = prompt.turn
 
-                        return!
-                            withChatGptSession state ct (fun sessionToken ->
-                                task {
-                                    let httpReply () =
-                                        chatGptHttpReplyUnderLease
-                                            state
-                                            turn
-                                            maxResponseBytes
-                                            url
-                                            httpAuthorize
-                                            body
-                                            target.compressRequest
-                                            sessionToken
-
-                                    match state.webSocketReuseMilliseconds with
-                                    | None -> return! httpReply ()
-                                    | Some _ ->
-                                        match!
-                                            chatGptWebSocketReplyUnderLease
+                            return!
+                                withChatGptSession state ct (fun sessionToken ->
+                                    task {
+                                        let httpReply () =
+                                            chatGptHttpReplyUnderLease
                                                 state
                                                 turn
-                                                lite
                                                 maxResponseBytes
                                                 url
-                                                target.authorize
+                                                httpAuthorize
                                                 body
+                                                target.compressRequest
                                                 sessionToken
-                                        with
-                                        | Some response -> return response
+
+                                        match state.webSocketReuseMilliseconds with
                                         | None -> return! httpReply ()
-                                })
-            }
+                                        | Some _ ->
+                                            match!
+                                                chatGptWebSocketReplyUnderLease
+                                                    state
+                                                    turn
+                                                    lite
+                                                    maxResponseBytes
+                                                    url
+                                                    target.authorize
+                                                    body
+                                                    sessionToken
+                                            with
+                                            | Some response -> return response
+                                            | None -> return! httpReply ()
+                                    })
+                })
 
         let client =
             { adapter = target.provider
@@ -202,7 +206,7 @@ module OpenAiResponses =
                     Task.FromResult
                         { headers = [ "Authorization", "Bearer " + key ]
                           onUnauthorized = None }
-              cacheKey = cacheKeyOf
+              cacheKey = cacheKey
               maxTokens = maxTokens
               compressRequest = false
               webSocketReuseMilliseconds = None }

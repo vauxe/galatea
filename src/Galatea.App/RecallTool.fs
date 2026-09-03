@@ -24,6 +24,7 @@ module RecallTool =
         |> Result.defaultWith (fun _ ->
             textContent limits "{\"status\":\"refused\"}"
             |> Result.defaultWith (fun failure -> invalidOp ("invalid recall diagnostic: " + failure)))
+        |> Problem.create
 
     let private unknown accepted (root: JsonElement) =
         root.EnumerateObject()
@@ -31,15 +32,13 @@ module RecallTool =
         |> Option.map _.Name
 
     let private stringValue name (value: JsonElement) =
-        if value.ValueKind = JsonValueKind.String && not (isNull (value.GetString())) then
-            let text = value.GetString()
-
+        match JsonValue.tryString value with
+        | Some text ->
             if String.IsNullOrWhiteSpace text then
                 Error(sprintf "field '%s' must not be blank" name)
             else
                 Ok text
-        else
-            Error(sprintf "field '%s' must be a string" name)
+        | None -> Error(sprintf "field '%s' must be a string" name)
 
     let private integer64 name (value: JsonElement) =
         let mutable parsed = 0L

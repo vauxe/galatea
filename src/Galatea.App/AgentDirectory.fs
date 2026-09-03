@@ -51,10 +51,11 @@ module AgentDirectory =
     let skillsDirectory directory = Path.Combine(path directory, "skills")
     let pluginsDirectory directory = Path.Combine(path directory, "plugins")
 
-    let select value =
-        if String.IsNullOrWhiteSpace value then
-            error (if isNull value then "" else value) AgentDirectoryFailure.InvalidPath
-        else
+    let select (value: string | null) =
+        match Option.ofObj value with
+        | None -> error "" AgentDirectoryFailure.InvalidPath
+        | Some value when String.IsNullOrWhiteSpace value -> error value AgentDirectoryFailure.InvalidPath
+        | Some value ->
             try
                 let normalized = Path.GetFullPath value
 

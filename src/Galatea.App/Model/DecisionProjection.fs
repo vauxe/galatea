@@ -93,10 +93,7 @@ Call galatea_continue only when it is offered and another internal model turn is
         | false, _ -> None
 
     let private stringValue path (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.String || isNull (value.GetString()) then
-            reject path "must be a string"
-
-        value.GetString()
+        JsonValue.stringOr (fun () -> reject path "must be a string") value
 
     let private integer64 path (value: JsonElement) =
         let mutable parsed = 0L
@@ -647,9 +644,7 @@ Call galatea_continue only when it is offered and another internal model turn is
         publications
         (response: ModelResponse)
         =
-        if isNull (box response) || isNull (box response.parts) then
-            Error "provider response is missing"
-        elif response.termination = ModelTermination.OutputLimit then
+        if response.termination = ModelTermination.OutputLimit then
             Error "provider output ended at its output limit"
         else
             try

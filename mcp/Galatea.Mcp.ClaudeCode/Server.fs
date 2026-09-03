@@ -19,7 +19,7 @@ module Server =
     let MaxMessageBytes = 16_777_216
 
     // A content part of a tool result. Text is the common case; Image carries a base64 payload + mime for a native
-    // image part (the client decodes it through its BlobStore port).
+    // image part (the client decodes it through its blob-reader port).
     type Part =
         | Text of string
         | Image of mime: string * data: string
@@ -30,7 +30,7 @@ module Server =
     type Tool =
         { name: string
           description: string
-          inputSchema: obj // a JSON Schema object for the arguments
+          inputSchema: objnull // a JSON Schema object for the arguments
           run: JsonElement -> CancellationToken -> Task<Part list> }
 
     // This exception bypasses an ordinary MCP isError result when cleanup cannot prove that external work stopped.
@@ -66,7 +66,7 @@ module Server =
             let start = if raw[0] = '-' then 1 else 0
             start < raw.Length && (raw.Substring(start) |> Seq.forall Char.IsAsciiDigit)
 
-    let private emptyObj: obj = Dictionary<string, obj>() // serializes to {}
+    let private emptyObj: objnull = Dictionary<string, objnull>() // serializes to {}
     let private emptyArgsDoc = JsonDocument.Parse "{}" // held so its RootElement (below) stays valid for the process's life
     let private emptyArgs = emptyArgsDoc.RootElement // a stable empty arguments element
 
@@ -123,7 +123,7 @@ module Server =
                         return raise (InvalidDataException("MCP message is not valid UTF-8", error))
             }
 
-    let private partObj (part: Part) : obj =
+    let private partObj (part: Part) : objnull =
         match part with
         | Text s -> box {| ``type`` = "text"; text = s |}
         | Image(mime, data) ->
@@ -168,8 +168,8 @@ module Server =
                         writeGate.Release() |> ignore
                 }
 
-            let responseLine (id: obj) (key: string) (payload: obj) =
-                let m = Dictionary<string, obj>()
+            let responseLine (id: objnull) (key: string) (payload: objnull) =
+                let m = Dictionary<string, objnull>()
                 m["jsonrpc"] <- "2.0"
                 m["id"] <- id
                 m[key] <- payload
@@ -187,7 +187,7 @@ module Server =
 
             // Serialize before writing. If a tool result fits the capture bound but its JSON wrapper does not, answer the
             // correlated request with a small protocol error instead of leaving the client to time out.
-            let respondValue (id: obj) (key: string) (payload: obj) : Task<unit> =
+            let respondValue (id: objnull) (key: string) (payload: objnull) : Task<unit> =
                 let line = responseLine id key payload
 
                 if utf8.GetByteCount line <= MaxMessageBytes then
@@ -205,7 +205,7 @@ module Server =
             let nullError code message =
                 respondValue null "error" (box {| code = code; message = message |})
 
-            let isErrorText (text: string) : obj =
+            let isErrorText (text: string) : objnull =
                 box
                     {| content = [| box {| ``type`` = "text"; text = text |} |]
                        isError = true |}
@@ -214,9 +214,14 @@ module Server =
             let activeSync = obj ()
             let mutable activeCall: ActiveCall option = None
 
+            let jsonString (value: JsonElement) =
+                value.GetString()
+                |> Option.ofObj
+                |> Option.defaultWith (fun () -> invalidOp "JSON string value was null")
+
             let requestIdKey (idEl: JsonElement) =
                 match idEl.ValueKind with
-                | JsonValueKind.String -> "s:" + idEl.GetString()
+                | JsonValueKind.String -> "s:" + jsonString idEl
                 | JsonValueKind.Number -> "n:" + idEl.GetRawText()
                 | _ -> invalidArg (nameof idEl) "JSON-RPC request id must be a string or number"
 
@@ -315,7 +320,7 @@ module Server =
                                     value.ValueKind = JsonValueKind.String
                                     && not (String.IsNullOrWhiteSpace(value.GetString()))
                                     ->
-                                    Some(value.GetString())
+                                    Some(jsonString value)
                                 | _ -> None
 
                             let arguments =
@@ -371,7 +376,7 @@ module Server =
 
                         let method =
                             match root.TryGetProperty "method" with
-                            | true, value when value.ValueKind = JsonValueKind.String -> Some(value.GetString())
+                            | true, value when value.ValueKind = JsonValueKind.String -> Some(jsonString value)
                             | _ -> None
 
                         let jsonRpcIsValid =
@@ -477,18 +482,15 @@ module Server =
                                 do! errorOf idEl -32000 "server busy"
                         | Request(idEl, method, paramsEl) ->
                             do! handle idEl method paramsEl CancellationToken.None ignore
-            with _ ->
-                () // stdin broke / was closed mid-read → end the loop and let the process exit
+            with
+            | :? IOException
+            | :? ObjectDisposedException -> () // the stdio transport closed; semantic or protocol defects still fail the process
 
             let active = lock activeSync (fun () -> activeCall)
 
             match active with
             | Some active ->
                 active.cancellation.Cancel()
-
-                try
-                    do! active.running
-                with _ ->
-                    ()
+                do! active.running
             | None -> ()
         }

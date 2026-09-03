@@ -226,7 +226,12 @@ let ``shell keeps one durable session across adapter reconstruction`` () =
                 "{\"operation\":\"run\",\"command\":\"printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'; IFS= read -r line; printf 'got:%s' \\\"$line\\\"; sleep 30\",\"wait_ms\":100}"
 
         let startedMetadata = shellMetadata started
-        let session = startedMetadata.GetProperty("session").GetString()
+
+        let session =
+            startedMetadata.GetProperty("session").GetString()
+            |> Option.ofObj
+            |> Option.defaultWith (fun () -> failtest "shell session was null")
+
         cleanupSession <- Some session
         Expect.equal (startedMetadata.GetProperty("command_state").GetString()) "running" "the command is live"
 

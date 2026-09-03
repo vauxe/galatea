@@ -24,10 +24,10 @@ module internal McpDiscovery =
                 Error(sprintf "%s contained invalid base64" label)
 
     let internal decodeImage maximumBytes label mediaType encoded =
-        decodeMedia maximumBytes label Format.isImageMediaType mediaType encoded
+        decodeMedia maximumBytes label ProviderFormat.isImageMediaType mediaType encoded
 
     let internal decodeAudio maximumBytes label mediaType encoded =
-        decodeMedia maximumBytes label Format.isAudioMediaType mediaType encoded
+        decodeMedia maximumBytes label ProviderFormat.isAudioMediaType mediaType encoded
 
     type internal MountedDeclaration =
         { publicName: string
@@ -38,8 +38,10 @@ module internal McpDiscovery =
     let private nextCursor methodName (response: JsonElement) =
         match response.TryGetProperty "nextCursor" with
         | false, _ -> None
-        | true, cursor when cursor.ValueKind = JsonValueKind.String -> Some(cursor.GetString())
-        | true, _ -> invalidOp (sprintf "mcp %s response nextCursor must be a string" methodName)
+        | true, cursor ->
+            match JsonValue.tryString cursor with
+            | Some value -> Some value
+            | None -> invalidOp (sprintf "mcp %s response nextCursor must be a string" methodName)
 
     [<Literal>]
     let private maxListPages = 256
@@ -48,8 +50,8 @@ module internal McpDiscovery =
     let private maxListItems = 4096
 
     let private cursorForError (cursor: string) =
-        if Format.scalarCount cursor > 80 then
-            Format.prefixScalars 80 cursor + "..."
+        if UnicodeText.scalarCount cursor > 80 then
+            UnicodeText.prefixScalars 80 cursor + "..."
         else
             cursor
 
@@ -70,7 +72,7 @@ module internal McpDiscovery =
                     | None -> McpJsonRpcClient.emptyObj
                     | Some value ->
                         seenCursors <- Set.add value seenCursors
-                        box {| cursor = value |}
+                        box {| cursor = value |} |> nonNull
 
                 pages <- pages + 1
                 let! response = client.call methodName parameters
@@ -100,7 +102,7 @@ module internal McpDiscovery =
     let private namespaced prefix serverName =
         let publicName = prefix + "_" + serverName
 
-        if not (Format.isValidToolName publicName) then
+        if not (ProviderFormat.isValidToolName publicName) then
             invalidOp (
                 sprintf
                     "MCP tool name '%s' cannot be published: model-facing names must match [a-zA-Z0-9_-]{1,64}"
@@ -113,11 +115,7 @@ module internal McpDiscovery =
         let advertisedName =
             if value.ValueKind = JsonValueKind.Object then
                 match value.TryGetProperty "name" with
-                | true, name when
-                    name.ValueKind = JsonValueKind.String
-                    && not (String.IsNullOrWhiteSpace(name.GetString()))
-                    ->
-                    Some(name.GetString())
+                | true, name -> JsonValue.tryString name |> Option.filter (String.IsNullOrWhiteSpace >> not)
                 | _ -> None
             else
                 None
@@ -134,20 +132,22 @@ module internal McpDiscovery =
 
         let serverName =
             match parsed.TryGetProperty "name" with
-            | true, name when
-                name.ValueKind = JsonValueKind.String
-                && not (String.IsNullOrWhiteSpace(name.GetString()))
-                ->
-                name.GetString()
+            | true, name ->
+                JsonValue.tryString name
+                |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                |> Option.defaultWith (fun () ->
+                    invalidOp (sprintf "MCP prefix '%s' advertised a tool without a non-blank name" prefix))
             | _ -> invalidOp (sprintf "MCP prefix '%s' advertised a tool without a non-blank name" prefix)
 
         let publicName = namespaced prefix serverName
 
         let description =
             match parsed.TryGetProperty "description" with
-            | true, text when text.ValueKind = JsonValueKind.String -> text.GetString()
+            | true, text ->
+                JsonValue.stringOr
+                    (fun () -> invalidOp (sprintf "MCP tool '%s' description must be a string" publicName))
+                    text
             | false, _ -> serverName
-            | true, _ -> invalidOp (sprintf "MCP tool '%s' description must be a string" publicName)
 
         let schema =
             match parsed.TryGetProperty "inputSchema" with
@@ -216,5 +216,5 @@ module internal McpDiscovery =
                     ()
 
                 original.Throw()
-                return Unchecked.defaultof<MountedDeclaration list * McpClient>
+                return raise error
         }

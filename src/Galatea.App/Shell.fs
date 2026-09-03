@@ -121,6 +121,7 @@ module Shell =
         |> Result.defaultWith (fun _ ->
             textContent limits "{\"status\":\"unavailable\"}"
             |> Result.defaultWith (fun failure -> invalidOp ("invalid shell diagnostic: " + failure)))
+        |> Problem.create
 
     let private unknown (accepted: Set<string>) (root: JsonElement) =
         root.EnumerateObject()
@@ -133,10 +134,7 @@ module Shell =
         | false, _ -> Error(sprintf "field '%s' is required" name)
 
     let private stringValue name (value: JsonElement) =
-        if value.ValueKind = JsonValueKind.String && not (isNull (value.GetString())) then
-            Ok(value.GetString())
-        else
-            Error(sprintf "field '%s' must be a string" name)
+        JsonValue.toResult (sprintf "field '%s' must be a string" name) value
 
     let private nonBlank name value =
         stringValue name value
@@ -496,7 +494,13 @@ module Shell =
             Error ShellFailure.InvalidObservationLimit
         else
             let root =
-                Path.Combine(Path.GetDirectoryName(AgentStore.databasePath store), "shell-sessions")
+                let databaseDirectory =
+                    AgentStore.databasePath store
+                    |> Path.GetDirectoryName
+                    |> Option.ofObj
+                    |> Option.defaultWith (fun () -> invalidOp "agent store path has no parent directory")
+
+                Path.Combine(databaseDirectory, "shell-sessions")
 
             let backend =
                 ShellWorker.Backend(

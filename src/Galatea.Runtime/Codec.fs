@@ -18,7 +18,9 @@ module internal Codec =
 
     let decode<'value> (bytes: byte[]) =
         try
-            Ok(JsonSerializer.Deserialize<'value>(bytes, options))
+            match JsonSerializer.Deserialize(bytes, typeof<'value>, options) with
+            | null -> Error "JSON payload is null"
+            | value -> Ok(unbox<'value> value)
         with
         | :? JsonException as failure -> Error failure.Message
         | :? NotSupportedException as failure -> Error failure.Message

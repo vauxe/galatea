@@ -16,7 +16,10 @@ open Galatea.App.ProviderProtocol
 
 module ChatGptTransport =
 
-    open ModelCommon
+    // WebSocket state is controlled by provider frames; reject malformed sequences as provider data.
+    let private invalidOp message = ProviderFailure.invalidResponse message
+
+    open ProviderHttp
     open OpenAiResponsesCodec
     open OpenAiResponsesStream
 
@@ -223,7 +226,7 @@ module ChatGptTransport =
           recordCredentialRejection = recordCredentialRejection }
 
     let internal canReuseWebSocket (state: ChatGptSessionState) (connection: ChatGptWebSocketConnection) =
-        let mutable pending = Unchecked.defaultof<WebSocketInbound>
+        let mutable pending = WebSocketClosed
 
         connection.socket.State = WebSocketState.Open
         && not connection.pump.IsCompleted
@@ -459,8 +462,7 @@ module ChatGptTransport =
                     body
                     compress
                     (fun headers ->
-                        let mutable values =
-                            Unchecked.defaultof<System.Collections.Generic.IEnumerable<string>>
+                        let mutable values: System.Collections.Generic.IEnumerable<string> = Seq.empty
 
                         if headers.TryGetValues(codexTurnStateHeader, &values) then
                             values |> Seq.tryHead |> Option.iter onTurnState)

@@ -49,19 +49,23 @@ module internal McpJsonRpcClient =
             raise (InvalidDataException "mcp message must be a JSON object")
 
         match root.TryGetProperty "jsonrpc" with
-        | true, version when version.ValueKind = JsonValueKind.String && version.GetString() = "2.0" -> ()
+        | true, version when JsonValue.tryString version = Some "2.0" -> ()
         | _ -> raise (InvalidDataException "mcp message must declare jsonrpc 2.0")
 
         match root.TryGetProperty "method" with
         | true, methodElement when methodElement.ValueKind = JsonValueKind.String ->
+            let method =
+                JsonValue.stringOr
+                    (fun () -> raise (InvalidDataException "mcp request method must not be null"))
+                    methodElement
+
             if root.TryGetProperty("result") |> fst || root.TryGetProperty("error") |> fst then
                 raise (InvalidDataException "mcp request or notification cannot contain result or error")
 
             match root.TryGetProperty "id" with
             | false, _ -> RpcUnrelated
-            | true, id when id.ValueKind = JsonValueKind.String ->
-                RpcServerRequest(id.Clone(), methodElement.GetString())
-            | true, id when isIntegerRequestId id -> RpcServerRequest(id.Clone(), methodElement.GetString())
+            | true, id when id.ValueKind = JsonValueKind.String -> RpcServerRequest(id.Clone(), method)
+            | true, id when isIntegerRequestId id -> RpcServerRequest(id.Clone(), method)
             | true, _ -> raise (InvalidDataException "mcp request id must be a string or integer")
         | true, _ -> raise (InvalidDataException "mcp request or notification method must be a string")
         | false, _ ->
@@ -75,8 +79,8 @@ module internal McpJsonRpcClient =
                         let raw = error.GetRawText()
 
                         let raw =
-                            if Format.scalarCount raw > 2000 then
-                                Format.prefixScalars 2000 raw + "… (truncated)"
+                            if UnicodeText.scalarCount raw > 2000 then
+                                UnicodeText.prefixScalars 2000 raw + "… (truncated)"
                             else
                                 raw
 
@@ -98,7 +102,7 @@ module internal McpJsonRpcClient =
 
         let pending = ConcurrentDictionary<int, TaskCompletionSource<JsonElement>>()
         let mutable nextId = 0
-        let mutable closeReason: exn = null // null while open; published atomically when the reader stops
+        let mutable closeReason: exn option = None
 
         let closeCompleted =
             TaskCompletionSource<exn> TaskCreationOptions.RunContinuationsAsynchronously
@@ -114,7 +118,7 @@ module internal McpJsonRpcClient =
         // `dispose` is the transport's synchronous cleanup boundary. Publish pending-call failure only after it returns,
         // and make concurrent close paths join the same cleanup rather than racing to report an earlier state.
         let close (reason: exn) =
-            if isNull (Interlocked.CompareExchange(&closeReason, reason, null)) then
+            if Interlocked.CompareExchange(&closeReason, Some reason, None) |> Option.isNone then
                 let settled =
                     try
                         t.dispose ()
@@ -122,7 +126,7 @@ module internal McpJsonRpcClient =
                     with cleanup ->
                         AggregateException("mcp transport cleanup failed", reason, cleanup) :> exn
 
-                Volatile.Write(&closeReason, settled)
+                Volatile.Write(&closeReason, Some settled)
                 failAllPending settled
                 closeCompleted.TrySetResult settled |> ignore
                 settled
@@ -230,12 +234,11 @@ module internal McpJsonRpcClient =
                 // re-check AFTER inserting: if the reader closed the transport in the window between our check and
                 // the insert, fail this call now (failAllPending may have already passed our id) rather than awaiting
                 // a response that will never come.
-                let stopped = Volatile.Read(&closeReason)
-
-                if not (isNull stopped) then
+                match Volatile.Read(&closeReason) with
+                | Some stopped ->
                     pending.TryRemove id |> ignore
                     tcs.TrySetException(close stopped) |> ignore
-                else
+                | None ->
                     // The stdio write and response are independent: await the response waiter while a send failure is
                     // wired back to the same call. This preserves correlation without serializing independent calls.
                     let sendTask =
@@ -249,13 +252,13 @@ module internal McpJsonRpcClient =
 
                     sendTask.ContinueWith(
                         (fun (st: Task) ->
-                            close (
-                                if isNull st.Exception then
-                                    Exception "mcp send failed"
-                                else
-                                    st.Exception.GetBaseException()
-                            )
-                            |> ignore),
+                            let reason =
+                                st.Exception
+                                |> Option.ofObj
+                                |> Option.map _.GetBaseException()
+                                |> Option.defaultWith (fun () -> Exception "mcp send failed")
+
+                            close reason |> ignore),
                         TaskContinuationOptions.OnlyOnFaulted
                     )
                     |> ignore
@@ -266,17 +269,15 @@ module internal McpJsonRpcClient =
             }
 
         let notify (method: string) (params': obj) : Task<unit> =
-            let stopped = Volatile.Read(&closeReason)
-
-            if isNull stopped then
+            match Volatile.Read(&closeReason) with
+            | None ->
                 t.send (
                     JsonSerializer.Serialize
                         {| jsonrpc = "2.0"
                            method = method
                            ``params`` = params' |}
                 )
-            else
-                Task.FromException<unit>(close stopped)
+            | Some stopped -> Task.FromException<unit>(close stopped)
 
         { call = call
           notify = notify

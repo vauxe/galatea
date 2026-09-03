@@ -92,6 +92,12 @@ let ``decision size has one bound`` () =
         (Decision.tryCreate { maxActions = 0 } [] [] (Some(content "continue")))
         "a continuation consumes the decision action bound"
 
+let ``tool publication reports missing text as missing`` () =
+    Expect.equal
+        (ToolPublication.tryCreate 64L 64L null "description" "{}")
+        (Error(ToolPublicationError.Missing ToolPublicationField.Name))
+        "a missing name is not a size failure"
+
 let tests =
     testList
         "Galatea.Core.DecisionTests"
@@ -104,4 +110,7 @@ let tests =
                 testCase
                     "one decision cannot race two calls for the same reminder key"
                     ``one decision cannot race two calls for the same reminder key``
-                testCase "decision size has one bound" ``decision size has one bound`` ] ]
+                testCase "decision size has one bound" ``decision size has one bound``
+                testCase
+                    "tool publication reports missing text as missing"
+                    ``tool publication reports missing text as missing`` ] ]

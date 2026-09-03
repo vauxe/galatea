@@ -6,6 +6,22 @@ open System.Text.Json
 open System.Text.Json.Serialization
 open Galatea.Core
 
+module internal JsonValue =
+
+    let tryString (value: JsonElement) =
+        if value.ValueKind = JsonValueKind.String then
+            value.GetString() |> Option.ofObj
+        else
+            None
+
+    let stringOr failure value =
+        tryString value |> Option.defaultWith failure
+
+    let toResult error value =
+        match tryString value with
+        | Some text -> Ok text
+        | None -> Error error
+
 module MachineJson =
 
     let rec private duplicateMember (value: JsonElement) =
@@ -35,10 +51,10 @@ module MachineJson =
             duplicate
         | _ -> None
 
-    let parseObject (kind: string) (raw: string) =
-        if isNull raw then
-            Error(kind + " must be valid JSON")
-        else
+    let parseObject (kind: string) (raw: string | null) =
+        match Option.ofObj raw with
+        | None -> Error(kind + " must be valid JSON")
+        | Some raw ->
             try
                 use document = JsonDocument.Parse raw
                 let root = document.RootElement

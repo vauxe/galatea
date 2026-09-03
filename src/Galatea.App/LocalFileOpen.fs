@@ -15,7 +15,12 @@ module internal LocalFileOpen =
         match text with
         | Some _ -> "text/plain; charset=utf-8"
         | None ->
-            match Path.GetExtension(path).ToLowerInvariant() with
+            match
+                Path.GetExtension(path)
+                |> Option.ofObj
+                |> Option.defaultValue ""
+                |> _.ToLowerInvariant()
+            with
             | ".png" -> "image/png"
             | ".jpg"
             | ".jpeg" -> "image/jpeg"
