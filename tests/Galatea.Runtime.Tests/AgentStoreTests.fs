@@ -366,18 +366,20 @@ let ``operator confirmation creates the capability result Event atomically`` () 
         |> requireOk "confirm capability"
         |> Option.defaultWith (fun () -> failtest "result Event is missing")
 
-    Expect.equal resultEvent.kind EventKind.CapabilityResult "confirmation creates a capability result"
-    Expect.equal resultEvent.threadId operation.threadId "the result returns to the owning thread"
-
-    let storedEvent = StoredPayload.event resultEvent |> requireOk "stored result Event"
+    Expect.equal (AgentEvent.kind resultEvent) EventKind.CapabilityResult "confirmation creates a capability result"
 
     Expect.equal
-        (storedEvent |> AgentEvent.content)
+        (resultEvent |> AgentEvent.thread |> ThreadId.toText)
+        operation.threadId
+        "the result returns to the owning thread"
+
+    Expect.equal
+        (resultEvent |> AgentEvent.content)
         (confirmed |> AgentContent.content)
         "the operator-confirmed content is exact"
 
     let resultModelOperation =
-        OperationId.derive [ resultEvent.id; "model" ]
+        OperationId.derive [ resultEvent |> AgentEvent.id |> EventId.toText; "model" ]
         |> requireOk "result model identity"
         |> OperationId.toText
         |> AgentStore.readOperation store

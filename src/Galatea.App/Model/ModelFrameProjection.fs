@@ -1,25 +1,18 @@
 namespace Galatea.App
 
-open System
 open System.Globalization
 open System.Text.Json
-open System.Text.Json.Serialization
 open Galatea.Core
-open Galatea.Runtime
 open Galatea.App.ProviderProtocol
 
-[<RequireQualifiedAccess>]
-type ProviderBridgeFailure =
-    | InvalidEnvelopeLimit
-    | ReservedToolName
+type internal ModelFrameProjection =
+    { frame: ModelFrame
+      offeredTools: ToolPublication list
+      allowedChanges: Set<StateChangeKind>
+      allowReminders: bool
+      allowContinuation: bool }
 
-module ProviderBridge =
-
-    let private serializerOptions =
-        let options = JsonSerializerOptions()
-        options.UnmappedMemberHandling <- JsonUnmappedMemberHandling.Disallow
-        options.Converters.Add(JsonFSharpConverter())
-        options
+module internal ModelFrameProjection =
 
     let private quoted value = JsonSerializer.Serialize value
 
@@ -185,7 +178,7 @@ module ProviderBridge =
         function
         | Galatea.Core.ContentPart.Text text -> ProviderProtocol.ContentPart.Text(ExactText.value text)
         | Galatea.Core.ContentPart.Media reference when
-            reference |> ExactContentRef.mediaType |> Format.isImageMediaType
+            reference |> ExactContentRef.mediaType |> ProviderFormat.isImageMediaType
             ->
             ProviderProtocol.ContentPart.Image(blobRef reference)
         | Galatea.Core.ContentPart.Media reference ->
@@ -213,7 +206,7 @@ module ProviderBridge =
                 (goal |> Goal.id |> GoalId.toText)
                 (goal |> Goal.status |> goalStatusText |> quoted)
 
-        message (User(Principal "galatea-context")) (Text label :: (goal |> Goal.content |> contentParts))
+        message (User(Principal.create "galatea-context")) (Text label :: (goal |> Goal.content |> contentParts))
 
     let private memoryMessage memory =
         let body = Memory.body memory
@@ -226,7 +219,7 @@ module ProviderBridge =
                 (memory |> Memory.pin |> memoryPinText |> quoted)
                 (body |> MemoryBody.evidence |> evidenceText |> quoted)
 
-        message (User(Principal "galatea-context")) (Text label :: (body |> MemoryBody.content |> contentParts))
+        message (User(Principal.create "galatea-context")) (Text label :: (body |> MemoryBody.content |> contentParts))
 
     let private historyMessage history =
         let kind = HistoryCandidate.kind history
@@ -234,7 +227,7 @@ module ProviderBridge =
         let role =
             match kind with
             | HistoryCandidateKind.Reply -> Agent
-            | _ -> User(Principal "galatea-context")
+            | _ -> User(Principal.create "galatea-context")
 
         let label =
             sprintf
@@ -261,7 +254,9 @@ module ProviderBridge =
                 (event |> AgentEvent.kind |> eventKindText)
                 (event |> AgentEvent.source |> sourceText)
 
-        message (User(Principal "galatea-event")) (Text label :: (event |> AgentEvent.content |> List.map contentPart))
+        message
+            (User(Principal.create "galatea-event"))
+            (Text label :: (event |> AgentEvent.content |> List.map contentPart))
 
     let private offeredTools publications context =
         let capabilities =
@@ -275,7 +270,7 @@ module ProviderBridge =
             |> DecisionPermission.Call
             |> fun tool -> Set.contains tool capabilities)
 
-    let private frameFor identity publications context =
+    let create identity publications context =
         let offered = offeredTools publications context
 
         let allowedChanges =
@@ -300,87 +295,16 @@ module ProviderBridge =
         let tools =
             DecisionProjection.targetDefinitions allowedChanges allowReminders allowContinuation offered
 
-        { system = [ Text(systemText context) ]
-          recent =
-            ((context |> ModelContext.goals |> List.map goalMessage)
-             @ (context |> ModelContext.history |> List.map historyMessage)
-             @ (context |> ModelContext.memories |> List.map memoryMessage))
-            @ [ eventMessage (ModelContext.event context) ]
-          tools = tools
-          turn = identity |> ModelTurnId.fromIdentity |> Some },
-        offered,
-        allowedChanges,
-        allowReminders,
-        allowContinuation
-
-    let tryCreate contentLimits decisionLimits maximumEnvelopeBytes publications (client: ModelClient) =
-        let content value =
-            match ExactText.tryCreate contentLimits.maxInlineUtf8Bytes value with
-            | Error error -> Error(sprintf "%A" error)
-            | Ok text ->
-                AgentContent.tryCreate contentLimits [ Galatea.Core.ContentPart.Text text ]
-                |> Result.mapError (sprintf "%A")
-
-        let problem value =
-            content value
-            |> Result.defaultWith (fun _ ->
-                content "model adapter failed to retain its diagnostic"
-                |> Result.defaultWith (fun error -> invalidOp (sprintf "%A" error)))
-
-        let evidenceContent (bytes: byte[]) =
-            try
-                bytes |> Utf8.decode |> content |> Result.mapError (sprintf "%A")
-            with failure ->
-                Error failure.Message
-
-        if maximumEnvelopeBytes <= 0L || maximumEnvelopeBytes > int64 Array.MaxLength then
-            Error ProviderBridgeFailure.InvalidEnvelopeLimit
-        elif
-            publications
-            |> List.exists (fun publication ->
-                publication
-                |> ToolPublication.contract
-                |> ToolContractKey.name
-                |> NonBlankText.text
-                |> ExactText.value
-                |> DecisionProjection.isReservedToolName)
-        then
-            Error ProviderBridgeFailure.ReservedToolName
-        else
-            let decide attempt context cancellation =
-                task {
-                    let identity = AttemptId.toText attempt.attemptId
-
-                    let modelFrame, offered, allowedChanges, allowReminders, allowContinuation =
-                        frameFor identity publications context
-
-                    let! response = client.respond modelFrame cancellation
-                    let evidenceBytes = JsonSerializer.SerializeToUtf8Bytes(response, serializerOptions)
-
-                    if evidenceBytes.LongLength > maximumEnvelopeBytes then
-                        return CallOutcome.Failed(problem "provider response exceeded its limit")
-                    else
-                        match evidenceContent evidenceBytes with
-                        | Error reason -> return CallOutcome.Failed(problem reason)
-                        | Ok recordedEvidence ->
-                            match
-                                DecisionProjection.decodeTarget
-                                    contentLimits
-                                    decisionLimits
-                                    allowedChanges
-                                    allowReminders
-                                    allowContinuation
-                                    offered
-                                    response
-                            with
-                            | Ok decision ->
-                                return
-                                    CallOutcome.Returned
-                                        { decision = decision
-                                          evidence = recordedEvidence }
-                            | Error reason -> return CallOutcome.Refused(problem reason)
-                }
-
-            Ok
-                { adapter = client.adapter
-                  decide = decide }
+        { frame =
+            { system = [ Text(systemText context) ]
+              recent =
+                ((context |> ModelContext.goals |> List.map goalMessage)
+                 @ (context |> ModelContext.history |> List.map historyMessage)
+                 @ (context |> ModelContext.memories |> List.map memoryMessage))
+                @ [ eventMessage (ModelContext.event context) ]
+              tools = tools
+              turn = identity |> ModelTurnId.fromIdentity |> Some }
+          offeredTools = offered
+          allowedChanges = allowedChanges
+          allowReminders = allowReminders
+          allowContinuation = allowContinuation }

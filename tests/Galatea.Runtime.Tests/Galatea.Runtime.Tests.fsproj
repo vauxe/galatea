@@ -9,7 +9,7 @@
     <Compile Include="..\TestSupport.fs">
       <Link>TestSupport.fs</Link>
     </Compile>
-    <Compile Include="TypedSchemaTests.fs" />
+    <Compile Include="AgentStoreSchemaTests.fs" />
     <Compile Include="AgentStoreTests.fs" />
     <Compile Include="AgentContentStoreTests.fs" />
     <Compile Include="AgentRetentionTests.fs" />

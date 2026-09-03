@@ -71,7 +71,7 @@ module Skills =
         mapping.Children
         |> Seq.choose (fun pair ->
             match pair.Key with
-            | :? YamlScalarNode as key when not (isNull key.Value) -> Some(key.Value, pair.Value)
+            | :? YamlScalarNode as key -> key.Value |> Option.ofObj |> Option.map (fun value -> value, pair.Value)
             | _ -> None)
         |> Seq.toList
 
@@ -80,7 +80,10 @@ module Skills =
         |> List.choose (fun (key, value) ->
             if key = name then
                 match value with
-                | :? YamlScalarNode as scalar when not (isNull scalar.Value) -> Some(Ok scalar.Value)
+                | :? YamlScalarNode as scalar ->
+                    match scalar.Value |> Option.ofObj with
+                    | Some text -> Some(Ok text)
+                    | None -> Some(Error(sprintf "%s must be a string" name))
                 | _ -> Some(Error(sprintf "%s must be a string" name))
             else
                 None)
@@ -112,7 +115,8 @@ module Skills =
                     |> Seq.forall (fun pair ->
                         match pair.Key, pair.Value with
                         | (:? YamlScalarNode as key), (:? YamlScalarNode as value) ->
-                            not (isNull key.Value) && not (isNull value.Value)
+                            Option.isSome (Option.ofObj key.Value)
+                            && Option.isSome (Option.ofObj value.Value)
                         | _ -> false)
                 then
                     Ok()
@@ -222,7 +226,10 @@ module Skills =
                                 match metadata source body with
                                 | Error failure -> collect activated (notice source failure :: notices) tail
                                 | Ok(name, description) ->
-                                    if Path.GetFileName skillDirectory <> name then
+                                    let directoryName =
+                                        skillDirectory |> Path.GetFileName |> Option.ofObj |> Option.defaultValue ""
+
+                                    if directoryName <> name then
                                         collect
                                             activated
                                             ({ source = source
@@ -260,6 +267,7 @@ module Skills =
         |> Result.defaultWith (fun _ ->
             content limits "{\"status\":\"refused\"}"
             |> Result.defaultWith (fun failure -> invalidOp ("invalid skill diagnostic: " + failure)))
+        |> Problem.create
 
     let private unknown allowed (root: JsonElement) =
         root.EnumerateObject()
@@ -268,8 +276,7 @@ module Skills =
 
     let private requiredString (name: string) (root: JsonElement) =
         match root.TryGetProperty name with
-        | true, value when value.ValueKind = JsonValueKind.String && not (isNull (value.GetString())) ->
-            Ok(value.GetString())
+        | true, value -> JsonValue.toResult (sprintf "skill input requires string field '%s'" name) value
         | _ -> Error(sprintf "skill input requires string field '%s'" name)
 
     let private optionalInt (name: string) minimum maximum fallback (root: JsonElement) =
@@ -363,7 +370,12 @@ module Skills =
                 resolve skill.directory 0
 
     let private mediaType (path: string) =
-        match Path.GetExtension(path).ToLowerInvariant() with
+        match
+            Path.GetExtension(path)
+            |> Option.ofObj
+            |> Option.defaultValue ""
+            |> fun extension -> extension.ToLowerInvariant()
+        with
         | ".png" -> "image/png"
         | ".jpg"
         | ".jpeg" -> "image/jpeg"

@@ -31,7 +31,7 @@ module internal ContentAddress =
     let digestBytes (bytes: byte[]) =
         SHA256.HashData bytes |> Convert.ToHexString |> _.ToLowerInvariant()
 
-    let isDigestText (value: string) =
-        not (isNull value)
-        && value.Length = 64
-        && not (value.AsSpan().ContainsAnyExcept("0123456789abcdef"))
+    let isDigestText (value: string | null) =
+        match value with
+        | null -> false
+        | value -> value.Length = 64 && not (value.AsSpan().ContainsAnyExcept("0123456789abcdef"))

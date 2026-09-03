@@ -65,13 +65,13 @@ let attemptContext identity =
       deadline = Instant Int64.MaxValue }
 
 // --- FsCheck ---
-// Domain strings are never the CLR null (they come from JSON or a person), so exclude null from the default string
-// generator: a counterexample then always means a real defect rather than null noise.
+// FsCheck is a .NET boundary and may emit a CLR null despite the non-null F# annotation. Keep those values out of
+// properties whose inputs represent already validated domain strings.
 type Generators =
     static member String() =
         ArbMap.defaults
         |> ArbMap.arbitrary<string>
-        |> Arb.filter (fun s -> not (isNull s))
+        |> Arb.filter (fun value -> not (obj.ReferenceEquals(value, null)))
 
 let fsConfig =
     { FsCheckConfig.defaultConfig with

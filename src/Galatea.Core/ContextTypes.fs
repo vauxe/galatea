@@ -131,4 +131,5 @@ module ModelContext =
 [<RequireQualifiedAccess>]
 type ContextBuildError =
     | InvalidLimit
+    | EventThreadMismatch
     | RequiredContentTooLarge

@@ -65,18 +65,18 @@ let ``backup restores one validated snapshot with unfinished work and exact cont
         let source = EventSource.tryCreate "test" "backup" None |> requireOk "source"
         let eventId = EventId.derive [ "backup-event" ] |> requireOk "event id"
 
-        let event =
-            AgentInbox.admit
-                contentLimits
-                workLimits
-                store
-                eventId
-                thread
-                source
-                EventKind.Input
-                [ ContentPart.Reference reference ]
-                3L
-            |> requireOk "event admission"
+        AgentInbox.admit
+            contentLimits
+            workLimits
+            store
+            eventId
+            thread
+            source
+            EventKind.Input
+            [ ContentPart.Reference reference ]
+            3L
+        |> requireOk "event admission"
+        |> ignore
 
         let operationId =
             OperationId.derive [ EventId.toText eventId; "model" ]

@@ -17,7 +17,18 @@ module ProviderProtocol =
 
             ModelTurnId("identity:" + value)
 
-    type Principal = Principal of string
+    [<Struct>]
+    type Principal = private Principal of string
+
+    module Principal =
+        let create value =
+            if String.IsNullOrWhiteSpace value then
+                invalidArg (nameof value) "provider principal must not be blank"
+
+            Principal value
+
+        let value (Principal value) = value
+
     type ToolName = ToolName of string
     type ToolArgs = ToolArgs of string
 
@@ -112,6 +123,20 @@ module ProviderProtocol =
 
         let withUsage usage response = { response with usage = Some usage }
 
+    [<RequireQualifiedAccess>]
+    type ModelCallOutcome =
+        | Returned of ModelResponse
+        | Refused of detail: string
+        | Failed of detail: string
+        | RetryAfter of delay: TimeSpan * detail: string
+        | Indeterminate of detail: string
+
     type ModelClient =
         { adapter: string
-          respond: ModelFrame -> CancellationToken -> Task<ModelResponse> }
+          respond: ModelFrame -> CancellationToken -> Task<ModelCallOutcome> }
+
+    module internal ProviderFailure =
+
+        exception InvalidResponse of string
+
+        let invalidResponse detail = raise (InvalidResponse detail)

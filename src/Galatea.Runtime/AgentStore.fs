@@ -66,10 +66,10 @@ type AgentStore =
     interface IDisposable with
         member store.Dispose() = store.ownerLock.Dispose()
 
-type EventAdmission = { event: EventRow; created: bool }
+type internal EventAdmission = { event: EventRow; created: bool }
 
 [<RequireQualifiedAccess>]
-type ThreadAdmission =
+type internal ThreadAdmission =
     | Created of ThreadRow
     | Existing of ThreadRow
 
@@ -132,10 +132,11 @@ module internal AgentStore =
     let private error path reason =
         Error { databasePath = path; reason = reason }
 
-    let private paths (directory: string) =
-        if String.IsNullOrWhiteSpace directory then
-            Error AgentStoreFailure.InvalidPath
-        else
+    let private paths (directory: string | null) =
+        match Option.ofObj directory with
+        | None -> Error AgentStoreFailure.InvalidPath
+        | Some directory when String.IsNullOrWhiteSpace directory -> Error AgentStoreFailure.InvalidPath
+        | Some directory ->
             try
                 let root = Path.GetFullPath directory
                 Ok(root, Path.Combine(root, databaseFile), Path.Combine(root, lockFile))
@@ -143,6 +144,9 @@ module internal AgentStore =
             | :? ArgumentException
             | :? NotSupportedException
             | :? PathTooLongException -> Error AgentStoreFailure.InvalidPath
+
+    let private pathOrEmpty (directory: string | null) =
+        directory |> Option.ofObj |> Option.defaultValue ""
 
     let private acquire path =
         try
@@ -195,9 +199,9 @@ module internal AgentStore =
 
         command.ExecuteScalar() |> Convert.ToInt64
 
-    let private tryReadById<'row> table (connection: SqliteConnection) (transaction: SqliteTransaction) id =
+    let private tryReadById<'row> table (connection: SqliteConnection) (transaction: SqliteTransaction option) id =
         use command = connection.CreateCommand()
-        command.Transaction <- transaction
+        transaction |> Option.iter (fun value -> command.Transaction <- value)
         command.CommandText <- RowCodec.selectSql<'row> table + " WHERE id = @id;"
         command.Parameters.AddWithValue("@id", id) |> ignore
         use reader = command.ExecuteReader()
@@ -311,7 +315,7 @@ module internal AgentStore =
 
     let private createStore directory payload threads updatedAt =
         match paths directory with
-        | Error reason -> error (if isNull directory then "" else directory) reason
+        | Error reason -> error (pathOrEmpty directory) reason
         | Ok(root, databasePath, lockPath) ->
             try
                 Directory.CreateDirectory root |> ignore
@@ -324,7 +328,7 @@ module internal AgentStore =
                 | Ok ownerLock ->
                     try
                         use connection = openConnection SqliteOpenMode.ReadWriteCreate databasePath
-                        TypedSchema.create connection
+                        AgentStoreSchema.create connection
                         createState connection payload threads updatedAt
 
                         Ok
@@ -354,7 +358,7 @@ module internal AgentStore =
 
     let openExisting directory =
         match paths directory with
-        | Error reason -> error (if isNull directory then "" else directory) reason
+        | Error reason -> error (pathOrEmpty directory) reason
         | Ok(_, databasePath, _) when not (File.Exists databasePath) -> error databasePath AgentStoreFailure.Missing
         | Ok(_, databasePath, lockPath) ->
             match acquire lockPath with
@@ -363,7 +367,7 @@ module internal AgentStore =
                 try
                     use connection = openConnection SqliteOpenMode.ReadWrite databasePath
 
-                    match TypedSchema.validate connection with
+                    match AgentStoreSchema.validate connection with
                     | Error reason ->
                         ownerLock.Dispose()
                         error databasePath (AgentStoreFailure.InvalidSchema reason)
@@ -387,10 +391,12 @@ module internal AgentStore =
     let withContentLock store work = lock store.contentGate work
 
     let readState store =
-        readSnapshot store (fun connection transaction -> readById<StateRow> "state" connection transaction "current")
+        readSnapshot store (fun connection transaction ->
+            readById<StateRow> "state" connection (Some transaction) "current")
 
     let readThread store id =
-        readSnapshot store (fun connection transaction -> tryReadById<ThreadRow> "threads" connection transaction id)
+        readSnapshot store (fun connection transaction ->
+            tryReadById<ThreadRow> "threads" connection (Some transaction) id)
 
     let readThreads maximumItems store =
         if maximumItems < 0 then
@@ -415,7 +421,7 @@ module internal AgentStore =
             if thread.revision <> 0L then
                 Error AgentStoreFailure.Conflict
             else
-                match tryReadById<ThreadRow> "threads" connection transaction thread.id with
+                match tryReadById<ThreadRow> "threads" connection (Some transaction) thread.id with
                 | Some row -> Ok(ThreadAdmission.Existing row)
                 | None ->
                     insert<ThreadRow> "threads" connection transaction thread
@@ -600,11 +606,11 @@ module internal AgentStore =
     let private admitEventIn limits id threadId kind source payload references createdAt connection transaction =
         let digest = PayloadDigest.compute payload
 
-        match tryReadById<EventRow> "events" connection transaction id with
+        match tryReadById<EventRow> "events" connection (Some transaction) id with
         | Some row when sameEvent threadId kind source digest row -> Ok { event = row; created = false }
         | Some _ -> Error AgentStoreFailure.Conflict
         | None when
-            tryReadById<ThreadRow> "threads" connection transaction threadId
+            tryReadById<ThreadRow> "threads" connection (Some transaction) threadId
             |> Option.isNone
             ->
             Error AgentStoreFailure.InvalidReference
@@ -643,13 +649,13 @@ module internal AgentStore =
 
     let admitExternalEvent limits directory id threadId kind source payload references createdAt =
         match paths directory with
-        | Error reason -> error (if isNull directory then "" else directory) reason
+        | Error reason -> error (pathOrEmpty directory) reason
         | Ok(_, databasePath, _) when not (File.Exists databasePath) -> error databasePath AgentStoreFailure.Missing
         | Ok(_, databasePath, _) ->
             try
                 use connection = openConnection SqliteOpenMode.ReadWrite databasePath
 
-                match TypedSchema.validate connection with
+                match AgentStoreSchema.validate connection with
                 | Error reason -> error databasePath (AgentStoreFailure.InvalidSchema reason)
                 | Ok() ->
                     use transaction = connection.BeginTransaction()
@@ -671,15 +677,15 @@ module internal AgentStore =
 
     let readExternalState directory =
         match paths directory with
-        | Error reason -> error (if isNull directory then "" else directory) reason
+        | Error reason -> error (pathOrEmpty directory) reason
         | Ok(_, databasePath, _) when not (File.Exists databasePath) -> error databasePath AgentStoreFailure.Missing
         | Ok(_, databasePath, _) ->
             try
                 use connection = openConnection SqliteOpenMode.ReadOnly databasePath
 
-                match TypedSchema.validate connection with
+                match AgentStoreSchema.validate connection with
                 | Error reason -> error databasePath (AgentStoreFailure.InvalidSchema reason)
-                | Ok() -> Ok(readById<StateRow> "state" connection null "current")
+                | Ok() -> Ok(readById<StateRow> "state" connection None "current")
             with
             | :? SqliteException as failure -> error databasePath (AgentStoreFailure.Storage failure.Message)
             | :? IOException as failure -> error databasePath (AgentStoreFailure.Storage failure.Message)
@@ -692,23 +698,26 @@ module internal AgentStore =
             |> Result.map (fun () -> insert<OperationRow> "operations" connection transaction operation))
 
     let readEvent store id =
-        readSnapshot store (fun connection transaction -> tryReadById<EventRow> "events" connection transaction id)
+        readSnapshot store (fun connection transaction ->
+            tryReadById<EventRow> "events" connection (Some transaction) id)
         |> Result.bind (function
             | Some row -> Ok row
             | None -> error store.databasePathValue AgentStoreFailure.Missing)
 
     let tryReadEvent store id =
-        readSnapshot store (fun connection transaction -> tryReadById<EventRow> "events" connection transaction id)
+        readSnapshot store (fun connection transaction ->
+            tryReadById<EventRow> "events" connection (Some transaction) id)
 
     let readOperation store id =
         readSnapshot store (fun connection transaction ->
-            tryReadById<OperationRow> "operations" connection transaction id)
+            tryReadById<OperationRow> "operations" connection (Some transaction) id)
         |> Result.bind (function
             | Some row -> Ok row
             | None -> error store.databasePathValue AgentStoreFailure.Missing)
 
     let readAttempt store id =
-        readSnapshot store (fun connection transaction -> tryReadById<AttemptRow> "attempts" connection transaction id)
+        readSnapshot store (fun connection transaction ->
+            tryReadById<AttemptRow> "attempts" connection (Some transaction) id)
         |> Result.bind (function
             | Some row -> Ok row
             | None -> error store.databasePathValue AgentStoreFailure.Missing)
@@ -791,7 +800,7 @@ module internal AgentStore =
 
         RowCodec.selectSql<OperationRow> "operations"
         + " o INDEXED BY "
-        + TypedSchema.operationsReadyIndex
+        + AgentStoreSchema.operationsReadyIndex
         + " WHERE "
         + String.concat " AND " filters
         + " ORDER BY o.ready_at, o.position LIMIT 1;"
@@ -906,7 +915,7 @@ module internal AgentStore =
             error store.databasePathValue AgentStoreFailure.Conflict
         else
             protect store (fun connection transaction ->
-                match tryReadById<OperationRow> "operations" connection transaction operationId with
+                match tryReadById<OperationRow> "operations" connection (Some transaction) operationId with
                 | None -> Error AgentStoreFailure.Missing
                 | Some operation when operation.state <> OperationState.Open || operation.readyAt > startedAt ->
                     Error AgentStoreFailure.Conflict
@@ -950,7 +959,7 @@ module internal AgentStore =
         decisionOutcome
         completion
         =
-        match tryReadById<AttemptRow> "attempts" connection transaction attemptId with
+        match tryReadById<AttemptRow> "attempts" connection (Some transaction) attemptId with
         | None -> Error AgentStoreFailure.Missing
         | Some row when Option.isSome row.completedAt -> Error AgentStoreFailure.Conflict
         | Some row ->
@@ -1020,7 +1029,7 @@ module internal AgentStore =
             | Error failure -> error store.databasePathValue failure
             | Ok(state, readyAt) ->
                 protect store (fun connection transaction ->
-                    match tryReadById<OperationRow> "operations" connection transaction operationId with
+                    match tryReadById<OperationRow> "operations" connection (Some transaction) operationId with
                     | None -> Error AgentStoreFailure.Missing
                     | Some operation when operation.state <> OperationState.Blocked -> Error AgentStoreFailure.Conflict
                     | Some operation ->
@@ -1122,18 +1131,20 @@ module internal AgentStore =
         prepare
         =
         protect store (fun connection transaction ->
-            match tryReadById<AttemptRow> "attempts" connection transaction attemptId with
+            match tryReadById<AttemptRow> "attempts" connection (Some transaction) attemptId with
             | None -> Error AgentStoreFailure.Missing
             | Some attempt when Option.isSome attempt.completedAt -> Error AgentStoreFailure.Conflict
             | Some attempt ->
                 let operation =
-                    readById<OperationRow> "operations" connection transaction attempt.operationId
+                    readById<OperationRow> "operations" connection (Some transaction) attempt.operationId
 
                 if operation.kind <> OperationKind.Model || operation.state <> OperationState.Open then
                     Error AgentStoreFailure.Conflict
                 else
-                    let state = readById<StateRow> "state" connection transaction "current"
-                    let thread = readById<ThreadRow> "threads" connection transaction operation.threadId
+                    let state = readById<StateRow> "state" connection (Some transaction) "current"
+
+                    let thread =
+                        readById<ThreadRow> "threads" connection (Some transaction) operation.threadId
 
                     match prepare state thread with
                     | Error rejection ->
@@ -1276,22 +1287,24 @@ module internal AgentStore =
 
     let private readHistoryFact connection transaction (category, id, _) =
         match category with
-        | "event" -> readById<EventRow> "events" connection transaction id |> HistoryFact.Event
+        | "event" ->
+            readById<EventRow> "events" connection (Some transaction) id
+            |> HistoryFact.Event
         | "operation" ->
-            readById<OperationRow> "operations" connection transaction id
+            readById<OperationRow> "operations" connection (Some transaction) id
             |> HistoryFact.Operation
         | "attempt" ->
-            let attempt = readById<AttemptRow> "attempts" connection transaction id
+            let attempt = readById<AttemptRow> "attempts" connection (Some transaction) id
 
             let operation =
-                readById<OperationRow> "operations" connection transaction attempt.operationId
+                readById<OperationRow> "operations" connection (Some transaction) attempt.operationId
 
             HistoryFact.Attempt(attempt, operation)
         | value -> invalidOp ("unknown history fact " + value)
 
     let recallSnapshot store =
         readSnapshot store (fun connection transaction ->
-            let state = readById<StateRow> "state" connection transaction "current"
+            let state = readById<StateRow> "state" connection (Some transaction) "current"
 
             { state = state
               history = { position = state.nextPosition - 1L } })
@@ -1301,7 +1314,7 @@ module internal AgentStore =
             error store.databasePathValue AgentStoreFailure.Conflict
         else
             readSnapshot store (fun connection transaction ->
-                let state = readById<StateRow> "state" connection transaction "current"
+                let state = readById<StateRow> "state" connection (Some transaction) "current"
                 let through = state.nextPosition - 1L
 
                 let count =
@@ -1442,7 +1455,7 @@ module internal AgentStore =
 
     let capabilityWorkInThreadSql =
         "SELECT EXISTS(SELECT 1 FROM operations INDEXED BY "
-        + TypedSchema.operationsReadyIndex
+        + AgentStoreSchema.operationsReadyIndex
         + " WHERE thread_id = @thread AND kind = 'capability' AND state = 'open' AND ready_at <= @now);"
 
     let hasCapabilityWorkInThread store threadId now =

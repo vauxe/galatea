@@ -16,8 +16,12 @@ open Galatea.App.ProviderProtocol
 
 module OpenAiResponsesStream =
 
-    open ModelCommon
+    open ProviderJson
+    open ProviderHttp
     open OpenAiResponsesCodec
+
+    // Stream state is controlled by provider events, so deliberate state rejection is a failed provider response.
+    let private invalidOp message = ProviderFailure.invalidResponse message
 
     type internal ResponsesTerminal =
         { termination: ModelTermination
@@ -25,31 +29,36 @@ module OpenAiResponsesStream =
           usage: ModelUsage option }
 
     let internal responseData (root: JsonElement) =
-        match tryProp root "response" with
+        match tryProperty root "response" with
         | Some response when response.ValueKind = JsonValueKind.Object ->
-            match tryProp response "id" with
-            | Some id when
-                id.ValueKind = JsonValueKind.String
-                && not (System.String.IsNullOrWhiteSpace(id.GetString()))
-                ->
-                response, id.GetString()
+            match tryProperty response "id" with
+            | Some id ->
+                let responseId =
+                    JsonValue.tryString id
+                    |> Option.filter (System.String.IsNullOrWhiteSpace >> not)
+                    |> Option.defaultWith (fun () -> invalidOp "Responses event was missing response id")
+
+                response, responseId
             | _ -> invalidOp "Responses event was missing response id"
         | _ -> invalidOp "Responses event was missing response"
 
     let internal responseUsage (response: JsonElement) =
-        match tryProp response "usage" with
+        match tryProperty response "usage" with
         | Some usage when usage.ValueKind = JsonValueKind.Object ->
             let cache =
-                match tryProp usage "input_tokens_details" with
+                match tryProperty usage "input_tokens_details" with
                 | None -> Some(0L, 0L)
                 | Some details when details.ValueKind = JsonValueKind.Null -> Some(0L, 0L)
                 | Some details when details.ValueKind = JsonValueKind.Object ->
-                    match optionalTokenProp details "cached_tokens", optionalTokenProp details "cache_write_tokens" with
+                    match
+                        tryOptionalTokenCount details "cached_tokens",
+                        tryOptionalTokenCount details "cache_write_tokens"
+                    with
                     | Some read, Some write -> Some(read, write)
                     | _ -> None
                 | Some _ -> None
 
-            match tryTokenProp usage "input_tokens", tryTokenProp usage "output_tokens", cache with
+            match tryTokenCount usage "input_tokens", tryTokenCount usage "output_tokens", cache with
             | Some input, Some output, Some(cacheRead, cacheWrite) ->
                 Some
                     { totalInputTokens = input
@@ -64,21 +73,17 @@ module OpenAiResponsesStream =
     let internal streamErrorMessage (root: JsonElement) =
         let stringAt (path: string list) =
             (Some root, path)
-            ||> List.fold (fun element field -> element |> Option.bind (fun value -> tryProp value field))
-            |> Option.bind (fun value ->
-                if value.ValueKind = JsonValueKind.String then
-                    Some(value.GetString())
-                else
-                    None)
+            ||> List.fold (fun element field -> element |> Option.bind (fun value -> tryProperty value field))
+            |> Option.bind JsonValue.tryString
 
         [ [ "message" ]; [ "error"; "message" ]; [ "response"; "error"; "message" ] ]
         |> List.tryPick stringAt
-        |> Option.defaultValue (strProp root "type" "stream failed")
+        |> Option.defaultValue (stringPropertyOr root "type" "stream failed")
 
     let internal wrappedErrorStatus (root: JsonElement) =
         [ "status"; "status_code" ]
         |> List.tryPick (fun field ->
-            match tryProp root field with
+            match tryProperty root field with
             | Some value when value.ValueKind = JsonValueKind.Number ->
                 match value.TryGetInt32() with
                 | true, status when status >= 100 && status <= 599 -> Some(enum<HttpStatusCode> status)
@@ -88,7 +93,7 @@ module OpenAiResponsesStream =
     let internal validateTerminalStatuses (termination: ModelTermination) (output: JsonElement) =
         for item in output.EnumerateArray() do
             let status =
-                match strProp item "type" "" with
+                match stringPropertyOr item "type" "" with
                 | "message" -> outputStatus true "message" item
                 | "function_call" -> outputStatus false "function_call" item
                 | "reasoning" -> outputStatus false "reasoning" item
@@ -129,12 +134,12 @@ module OpenAiResponsesStream =
                 | Some current when current <> id -> invalidOp "Responses stream mixed response ids"
                 | Some _ -> ()
 
-                match tryProp response "status" with
-                | Some value when value.ValueKind = JsonValueKind.String && value.GetString() = expectedStatus -> ()
+                match tryProperty response "status" with
+                | Some value when JsonValue.tryString value = Some expectedStatus -> ()
                 | _ -> invalidOp "terminal response status contradicted its event type"
 
                 let absentOrNull field =
-                    match tryProp response field with
+                    match tryProperty response field with
                     | None -> true
                     | Some value -> value.ValueKind = JsonValueKind.Null
 
@@ -146,7 +151,7 @@ module OpenAiResponsesStream =
                     invalidOp "terminal response carried contradictory error or incomplete details"
 
                 let output =
-                    match tryProp response "output" with
+                    match tryProperty response "output" with
                     | Some value when value.ValueKind = JsonValueKind.Array -> value
                     | _ -> invalidOp "terminal response was missing output"
 
@@ -160,19 +165,15 @@ module OpenAiResponsesStream =
                           usage = responseUsage response }
 
             let incompleteReason (root: JsonElement) =
-                tryProp root "response"
-                |> Option.bind (fun response -> tryProp response "incomplete_details")
-                |> Option.bind (fun details -> tryProp details "reason")
-                |> Option.bind (fun reason ->
-                    if reason.ValueKind = JsonValueKind.String then
-                        Some(reason.GetString())
-                    else
-                        None)
+                tryProperty root "response"
+                |> Option.bind (fun response -> tryProperty response "incomplete_details")
+                |> Option.bind (fun details -> tryProperty details "reason")
+                |> Option.bind JsonValue.tryString
 
             let onData (payload: string) =
                 use document = JsonDocument.Parse payload
                 let root = document.RootElement
-                let eventType = strProp root "type" ""
+                let eventType = stringPropertyOr root "type" ""
 
                 match eventType with
                 | "response.created" -> startResponse root
@@ -200,7 +201,7 @@ module OpenAiResponsesStream =
                     ct
 
             match terminal with
-            | None -> return failwith "Responses stream ended before a terminal response event"
+            | None -> return invalidOp "Responses stream ended before a terminal response event"
             | Some completed ->
                 let response =
                     extractResponses (sprintf "{\"output\":%s}" completed.outputJson)
@@ -250,9 +251,9 @@ module OpenAiResponsesStream =
             use document = JsonDocument.Parse payload
             let root = document.RootElement
 
-            match strProp root "type" "" with
+            match stringPropertyOr root "type" "" with
             | "response.metadata" ->
-                (tryProp root "headers" |> Option.bind (tryJsonHeader codexTurnStateHeader))
+                (tryProperty root "headers" |> Option.bind (tryJsonHeader codexTurnStateHeader))
                 |> Option.iter onTurnState
             | "response.created" ->
                 let _, id = responseData root
@@ -261,7 +262,7 @@ module OpenAiResponsesStream =
                 | None -> responseId <- Some id
                 | Some _ -> invalidOp "Codex Responses stream started more than one response"
             | "response.output_item.done" ->
-                match tryProp root "item" with
+                match tryProperty root "item" with
                 | Some item when item.ValueKind = JsonValueKind.Object ->
                     codexOutputParts [ item ] |> ignore
                     completedItems.Add(item.GetRawText())
@@ -273,7 +274,7 @@ module OpenAiResponsesStream =
                 | Some current when current <> id -> invalidOp "Codex Responses stream mixed response ids"
                 | _ -> ()
 
-                match tryProp response "end_turn" with
+                match tryProperty response "end_turn" with
                 | None -> ()
                 | Some value when value.ValueKind = JsonValueKind.Null || value.ValueKind = JsonValueKind.True -> ()
                 | Some value when value.ValueKind = JsonValueKind.False ->
@@ -289,7 +290,7 @@ module OpenAiResponsesStream =
 
         member _.Finish() =
             match terminalId with
-            | None -> failwith "Codex Responses stream ended before response.completed"
+            | None -> invalidOp "Codex Responses stream ended before response.completed"
             | Some id ->
                 let outputItems = List.ofSeq completedItems
                 let outputJson = outputItems |> String.concat "," |> sprintf "[%s]"

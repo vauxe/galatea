@@ -19,8 +19,8 @@ let private run options =
     Console.CancelKeyPress.AddHandler cancel
 
     try
-        SimpleApp.run
-            (SimpleApp.services ())
+        AgentHost.run
+            (AgentHost.services ())
             (Directory.GetCurrentDirectory())
             options
             input

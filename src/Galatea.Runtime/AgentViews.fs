@@ -25,6 +25,17 @@ module AgentViews =
     let private header =
         "<!-- Generated from agent.sqlite. The agent store is authoritative. -->\n"
 
+    let private pathPart label getter path =
+        getter path
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> invalidOp (sprintf "path has no %s: %s" label path))
+
+    let private parentDirectory path =
+        pathPart "parent directory" Path.GetDirectoryName path
+
+    let private fileName path =
+        pathPart "file name" Path.GetFileName path
+
     let private json (value: string) = JsonSerializer.Serialize value
 
     let private appendContent (builder: StringBuilder) content =
@@ -182,11 +193,11 @@ module AgentViews =
         builder.ToString()
 
     let private writeAtomic (path: string) (value: string) =
-        let directory = Path.GetDirectoryName path
+        let directory = parentDirectory path
         Directory.CreateDirectory directory |> ignore
 
         let staging =
-            Path.Combine(directory, "." + Path.GetFileName(path) + "." + Guid.NewGuid().ToString("N") + ".tmp")
+            Path.Combine(directory, "." + fileName path + "." + Guid.NewGuid().ToString("N") + ".tmp")
 
         try
             do
@@ -212,7 +223,7 @@ module AgentViews =
         |> Result.bind (fun state ->
             try
                 let directory =
-                    Path.Combine(Path.GetDirectoryName(AgentStore.databasePath store), "views")
+                    Path.Combine(parentDirectory (AgentStore.databasePath store), "views")
 
                 let result =
                     { profilePath = Path.Combine(directory, "profile.md")

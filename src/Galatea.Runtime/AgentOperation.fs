@@ -75,7 +75,7 @@ module AgentOperation =
                     EventKind.CapabilityResult
                     (content |> Option.map AgentContent.content |> Option.defaultValue [])
                 |> Result.mapError (sprintf "%A" >> AgentOperationFailure.InvalidOperation)
-                |> Result.map (AgentInbox.encodedEventRow source createdAt >> fst)))
+                |> Result.map (fun event -> event, event |> AgentInbox.encodedEventRow source createdAt |> fst)))
 
     let resolve contentLimits store operationId source resolvedAt resolution =
         AgentStore.readOperation store operationId
@@ -120,7 +120,7 @@ module AgentOperation =
                             Ok None
 
                     result
-                    |> Result.bind (fun event ->
+                    |> Result.bind (fun resultEvent ->
                         let references =
                             evidence
                             |> Option.toList
@@ -135,5 +135,6 @@ module AgentOperation =
                             (Codec.encode outcome)
                             completion
                             references
-                            event
-                        |> Result.mapError AgentOperationFailure.Store)))
+                            (resultEvent |> Option.map snd)
+                        |> Result.mapError AgentOperationFailure.Store
+                        |> Result.map (fun _ -> resultEvent |> Option.map fst))))

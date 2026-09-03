@@ -16,7 +16,14 @@ open Galatea.App.ProviderProtocol
 
 module OpenAiResponsesCodec =
 
-    open ModelCommon
+    open ProviderJson
+    open ProviderContent
+
+    // Deliberate protocol rejection is data. Internal request-construction invariants are called out separately.
+    let private invalidOp message = ProviderFailure.invalidResponse message
+
+    let private internalError message =
+        Microsoft.FSharp.Core.Operators.invalidOp message
 
     [<Literal>]
     let chatGptBaseUrl = "https://chatgpt.com/backend-api/codex"
@@ -25,7 +32,7 @@ module OpenAiResponsesCodec =
         task {
             let! chunks =
                 content
-                |> List.map (partContent nativeInputText (responsesImg blobs))
+                |> List.map (encodeContentPart inputTextPart (responsesImagePart blobs))
                 |> List.toArray
                 |> Task.WhenAll
 
@@ -41,8 +48,8 @@ module OpenAiResponsesCodec =
         | ProgramCaller of callerId: string
 
     let internal requiredString kind field (item: JsonElement) =
-        match tryProp item field with
-        | Some value when value.ValueKind = JsonValueKind.String -> value.GetString()
+        match tryProperty item field with
+        | Some value -> JsonValue.stringOr (fun () -> invalidOp (sprintf "Responses %s missing %s" kind field)) value
         | _ -> invalidOp (sprintf "Responses %s missing %s" kind field)
 
     let internal requiredCallString field item =
@@ -54,16 +61,13 @@ module OpenAiResponsesCodec =
             value
 
     let internal outputStatus required kind (item: JsonElement) =
-        match tryProp item "status" with
-        | Some status when
-            status.ValueKind = JsonValueKind.String
-            && (status.GetString() = "in_progress"
-                || status.GetString() = "completed"
-                || status.GetString() = "incomplete")
-            ->
-            Some(status.GetString())
+        match tryProperty item "status" with
+        | Some status ->
+            match JsonValue.tryString status with
+            | Some("in_progress" | "completed" | "incomplete" as value) -> Some value
+            | _ when not required && status.ValueKind = JsonValueKind.Null -> None
+            | _ -> invalidOp (sprintf "Responses %s status was malformed" kind)
         | None when not required -> None
-        | Some status when not required && status.ValueKind = JsonValueKind.Null -> None
         | _ -> invalidOp (sprintf "Responses %s status was malformed" kind)
 
     let internal requiredOutputId kind (item: JsonElement) =
@@ -75,34 +79,32 @@ module OpenAiResponsesCodec =
         id
 
     let internal optionalOutputId kind (item: JsonElement) =
-        match tryProp item "id" with
+        match tryProperty item "id" with
         | None -> None
         | Some itemId when itemId.ValueKind = JsonValueKind.Null -> None
-        | Some itemId when
-            itemId.ValueKind = JsonValueKind.String
-            && not (System.String.IsNullOrWhiteSpace(itemId.GetString()))
-            ->
-            Some(itemId.GetString())
-        | Some _ -> invalidOp (sprintf "Responses %s id was malformed" kind)
+        | Some itemId ->
+            JsonValue.tryString itemId
+            |> Option.filter (System.String.IsNullOrWhiteSpace >> not)
+            |> Option.defaultWith (fun () -> invalidOp (sprintf "Responses %s id was malformed" kind))
+            |> Some
 
     let internal functionAttribution (item: JsonElement) =
         let optionalNonblank field =
-            match tryProp item field with
+            match tryProperty item field with
             | None -> None
             | Some value when value.ValueKind = JsonValueKind.Null -> None
-            | Some value when
-                value.ValueKind = JsonValueKind.String
-                && not (System.String.IsNullOrWhiteSpace(value.GetString()))
-                ->
-                Some(value.GetString())
-            | Some _ -> invalidOp ("Responses function_call " + field + " was malformed")
+            | Some value ->
+                JsonValue.tryString value
+                |> Option.filter (System.String.IsNullOrWhiteSpace >> not)
+                |> Option.defaultWith (fun () -> invalidOp ("Responses function_call " + field + " was malformed"))
+                |> Some
 
         let caller =
-            match tryProp item "caller" with
+            match tryProperty item "caller" with
             | None -> None
             | Some value when value.ValueKind = JsonValueKind.Null -> None
             | Some value when value.ValueKind = JsonValueKind.Object ->
-                match strProp value "type" "" with
+                match stringPropertyOr value "type" "" with
                 | "direct" -> Some DirectCaller
                 | "program" ->
                     let callerId = requiredString "function_call caller" "caller_id" value
@@ -117,15 +119,13 @@ module OpenAiResponsesCodec =
         optionalNonblank "namespace", caller
 
     let internal optionalMessagePhase (item: JsonElement) =
-        match tryProp item "phase" with
+        match tryProperty item "phase" with
         | None -> None
         | Some phase when phase.ValueKind = JsonValueKind.Null -> None
-        | Some phase when
-            phase.ValueKind = JsonValueKind.String
-            && (phase.GetString() = "commentary" || phase.GetString() = "final_answer")
-            ->
-            Some(phase.GetString())
-        | Some _ -> invalidOp "Responses assistant message phase was malformed"
+        | Some phase ->
+            match JsonValue.tryString phase with
+            | Some("commentary" | "final_answer" as value) -> Some value
+            | _ -> invalidOp "Responses assistant message phase was malformed"
 
     let internal dispatchableFunctionAttribution item =
         match functionAttribution item with
@@ -136,11 +136,11 @@ module OpenAiResponsesCodec =
     let internal validateOutputTextPart (part: JsonElement) =
         requiredString "output_text" "text" part |> ignore
 
-        match tryProp part "annotations" with
+        match tryProperty part "annotations" with
         | Some annotations when annotations.ValueKind = JsonValueKind.Array -> ()
         | _ -> invalidOp "Responses output_text missing annotations"
 
-        match tryProp part "logprobs" with
+        match tryProperty part "logprobs" with
         | None -> ()
         | Some logprobs when logprobs.ValueKind = JsonValueKind.Null -> ()
         | Some logprobs when logprobs.ValueKind = JsonValueKind.Array -> ()
@@ -150,24 +150,27 @@ module OpenAiResponsesCodec =
         if part.ValueKind <> JsonValueKind.Object then
             invalidOp "Responses output content part was malformed"
 
-        match strProp part "type" "" with
+        match stringPropertyOr part "type" "" with
         | "output_text" -> validateOutputTextPart part
         | "refusal" -> requiredString "refusal" "refusal" part |> ignore
         | kind -> invalidOp ("unsupported Responses output content type: " + kind)
 
     let internal validateReasoningItem (item: JsonElement) =
         let validateTextPart expectedType kind (part: JsonElement) =
-            if part.ValueKind <> JsonValueKind.Object || strProp part "type" "" <> expectedType then
+            if
+                part.ValueKind <> JsonValueKind.Object
+                || stringPropertyOr part "type" "" <> expectedType
+            then
                 invalidOp (sprintf "Responses reasoning %s was malformed" kind)
 
             requiredString ("reasoning " + kind) "text" part |> ignore
 
-        match tryProp item "summary" with
+        match tryProperty item "summary" with
         | Some summary when summary.ValueKind = JsonValueKind.Array ->
             summary.EnumerateArray() |> Seq.iter (validateTextPart "summary_text" "summary")
         | _ -> invalidOp "Responses reasoning item missing summary"
 
-        match tryProp item "content" with
+        match tryProperty item "content" with
         | None -> ()
         | Some content when content.ValueKind = JsonValueKind.Null -> ()
         | Some content when content.ValueKind = JsonValueKind.Array ->
@@ -175,7 +178,7 @@ module OpenAiResponsesCodec =
             |> Seq.iter (validateTextPart "reasoning_text" "content")
         | Some _ -> invalidOp "Responses reasoning content was malformed"
 
-        match tryProp item "encrypted_content" with
+        match tryProperty item "encrypted_content" with
         | None -> ()
         | Some encrypted when encrypted.ValueKind = JsonValueKind.Null -> ()
         | Some encrypted when encrypted.ValueKind = JsonValueKind.String -> ()
@@ -186,10 +189,10 @@ module OpenAiResponsesCodec =
     let internal requireReasoningContinuation (item: JsonElement) =
         validateReasoningItem item
 
-        match tryProp item "encrypted_content" with
+        match tryProperty item "encrypted_content" with
         | Some encrypted when
-            encrypted.ValueKind = JsonValueKind.String
-            && not (System.String.IsNullOrWhiteSpace(encrypted.GetString()))
+            JsonValue.tryString encrypted
+            |> Option.exists (System.String.IsNullOrWhiteSpace >> not)
             ->
             ()
         | _ -> invalidOp "stateless Responses reasoning item missing encrypted_content"
@@ -199,7 +202,7 @@ module OpenAiResponsesCodec =
 
         let itemIds =
             [ for item in items do
-                  match strProp item "type" "" with
+                  match stringPropertyOr item "type" "" with
                   | "message" -> yield requiredOutputId "message" item
                   | "reasoning" -> yield requiredOutputId "reasoning" item
                   | "function_call" ->
@@ -213,7 +216,7 @@ module OpenAiResponsesCodec =
 
         let parts =
             [ for item in items do
-                  match strProp item "type" "" with
+                  match stringPropertyOr item "type" "" with
                   | "message" ->
                       outputStatus true "message" item |> ignore
 
@@ -223,7 +226,7 @@ module OpenAiResponsesCodec =
                       optionalMessagePhase item |> ignore
 
                       let content =
-                          match tryProp item "content" with
+                          match tryProperty item "content" with
                           | Some value when value.ValueKind = JsonValueKind.Array -> value.EnumerateArray()
                           | _ -> invalidOp "Responses message missing content"
 
@@ -232,7 +235,7 @@ module OpenAiResponsesCodec =
                           |> Seq.map (fun part ->
                               validateOutputContentPart part
 
-                              match strProp part "type" "" with
+                              match stringPropertyOr part "type" "" with
                               | "output_text" -> requiredString "output_text" "text" part
                               | "refusal" -> requiredString "refusal" "refusal" part
                               | kind -> invalidOp ("unsupported Responses message content type: " + kind))
@@ -272,7 +275,7 @@ module OpenAiResponsesCodec =
 
         let itemIds =
             [ for item in items do
-                  let kind = strProp item "type" ""
+                  let kind = stringPropertyOr item "type" ""
 
                   match kind with
                   | "message"
@@ -288,7 +291,7 @@ module OpenAiResponsesCodec =
 
         let parts =
             [ for item in items do
-                  match strProp item "type" "" with
+                  match stringPropertyOr item "type" "" with
                   | "message" ->
                       outputStatus false "message" item |> ignore
 
@@ -298,7 +301,7 @@ module OpenAiResponsesCodec =
                       optionalMessagePhase item |> ignore
 
                       let content =
-                          match tryProp item "content" with
+                          match tryProperty item "content" with
                           | Some value when value.ValueKind = JsonValueKind.Array -> value.EnumerateArray()
                           | _ -> invalidOp "Codex Responses message missing content"
 
@@ -308,7 +311,7 @@ module OpenAiResponsesCodec =
                               if part.ValueKind <> JsonValueKind.Object then
                                   invalidOp "Codex Responses output content part was malformed"
 
-                              match strProp part "type" "" with
+                              match stringPropertyOr part "type" "" with
                               | "output_text" -> requiredString "output_text" "text" part
                               | "refusal" -> requiredString "refusal" "refusal" part
                               | kind -> invalidOp ("unsupported Codex Responses message content type: " + kind))
@@ -344,7 +347,7 @@ module OpenAiResponsesCodec =
         task {
             let out = System.Collections.Generic.List<obj>()
 
-            for t in prepare recent do
+            for t in prepareMessages recent do
                 match t.role with
                 | Agent ->
                     if
@@ -353,13 +356,14 @@ module OpenAiResponsesCodec =
                             | Image _ -> true
                             | _ -> false)
                     then
-                        invalidOp "OpenAI Responses cannot represent an assistant-authored image"
+                        internalError "OpenAI Responses cannot represent an assistant-authored image"
 
                     out.Add(
                         box
                             {| ``type`` = "message"
                                role = "assistant"
-                               content = textOf t.content |}
+                               content = renderContent t.content |}
+                        |> nonNull
                     )
                 | User _ ->
                     let! parts = responsesContent blobs t.content
@@ -369,6 +373,7 @@ module OpenAiResponsesCodec =
                             {| ``type`` = "message"
                                role = "user"
                                content = parts |}
+                        |> nonNull
                     )
 
             return List.ofSeq out
@@ -383,8 +388,9 @@ module OpenAiResponsesCodec =
                 {| ``type`` = "function"
                    name = n
                    description = s.description
-                   parameters = schemaObj s
-                   strict = false |})
+                   parameters = toolSchema s
+                   strict = false |}
+            |> nonNull)
         |> List.toArray
 
     type internal ResponsesDialect =
@@ -469,18 +475,18 @@ module OpenAiResponsesCodec =
         (maxTokens: int option)
         (reasoningEffort: string option)
         : string =
-        responsesBodyWith PublicApi (cacheKeyOf instructions) model instructions input tools maxTokens reasoningEffort
+        responsesBodyWith PublicApi (cacheKey instructions) model instructions input tools maxTokens reasoningEffort
 
     [<Literal>]
     let internal codexTurnStateHeader = "x-codex-turn-state"
 
-    let internal parseWebSocketRequest (body: string) =
+    let internal parseWebSocketRequest (body: string) : JsonObject * (JsonNode | null) array =
         match JsonNode.Parse body with
         | :? JsonObject as request ->
             match request["input"] with
             | :? JsonArray as input -> request, input |> Seq.toArray
-            | _ -> invalidOp "Responses WebSocket request missing input"
-        | _ -> invalidOp "Responses WebSocket request must be an object"
+            | _ -> internalError "Responses WebSocket request missing input"
+        | _ -> internalError "Responses WebSocket request must be an object"
 
     let internal websocketRequestPropertiesMatch (previous: JsonObject) (current: JsonObject) =
         let isModelProperty name =
@@ -510,7 +516,7 @@ module OpenAiResponsesCodec =
             // ChatGPT continuation requests omit provider item ids on store=false, matching Codex.
             item.Remove "id" |> ignore
             item :> JsonNode
-        | _ -> invalidOp "Codex Responses completed output item was malformed"
+        | _ -> internalError "Codex Responses completed output item was malformed"
 
     // Pure request preparation mirrors Codex's WebSocket v2 reuse rule. The saved body is always the full logical
     // request; previous_response_id is only a transport compression hint when the current input starts with the exact
@@ -557,13 +563,23 @@ module OpenAiResponsesCodec =
             let delta = JsonArray()
 
             for item in input do
-                delta.Add(if isNull item then null else item.DeepClone())
+                let clone: JsonNode | null =
+                    match item with
+                    | null -> null
+                    | value -> value.DeepClone()
+
+                delta.Add clone
 
             request["input"] <- delta
         | None -> ()
 
         let metadata = JsonObject()
-        let sessionId = request["prompt_cache_key"].GetValue<string>()
+
+        let sessionId =
+            match request["prompt_cache_key"] with
+            | null -> internalError "Responses WebSocket request missing prompt_cache_key"
+            | value -> value.GetValue<string>()
+
         metadata["session_id"] <- JsonValue.Create sessionId
         metadata["thread_id"] <- JsonValue.Create sessionId
 
@@ -582,9 +598,9 @@ module OpenAiResponsesCodec =
         use doc = JsonDocument.Parse txt
 
         let outputElement =
-            match tryProp doc.RootElement "output" with
+            match tryProperty doc.RootElement "output" with
             | Some output when output.ValueKind = JsonValueKind.Array -> output
-            | _ -> failwith "Responses response missing output"
+            | _ -> invalidOp "Responses response missing output"
 
         let parts =
             decodeOutput (outputElement.EnumerateArray())

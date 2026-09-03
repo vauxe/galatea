@@ -1,4 +1,4 @@
-module Galatea.App.SimpleAppTests
+module Galatea.App.AgentHostTests
 
 open System
 open System.Collections.Concurrent
@@ -28,7 +28,7 @@ let private invoke directory mode (input: string) =
     use errors = new StringWriter(CultureInfo.InvariantCulture)
 
     let result =
-        SimpleApp.run (SimpleApp.services ()) directory options source output errors CancellationToken.None
+        AgentHost.run (AgentHost.services ()) directory options source output errors CancellationToken.None
         |> fun pending -> pending.GetAwaiter().GetResult()
 
     result, output.ToString()
@@ -65,9 +65,9 @@ let private chatReply identity text =
         (JsonSerializer.Serialize identity)
         delta
 
-let ``minimal app create and open use the six-fact store`` () =
+let ``agent host create and open use the six-fact store`` () =
     let directory =
-        Path.Combine(Path.GetTempPath(), "galatea-simple-app-test-" + Guid.NewGuid().ToString("N"))
+        Path.Combine(Path.GetTempPath(), "galatea-agent-host-test-" + Guid.NewGuid().ToString("N"))
 
     Directory.CreateDirectory directory |> ignore
 
@@ -120,7 +120,7 @@ let ``serve keeps the scheduler alive after its console disconnects`` () =
         use cancellation = new CancellationTokenSource()
 
         let running =
-            SimpleApp.run (SimpleApp.services ()) directory options source output errors cancellation.Token
+            AgentHost.run (AgentHost.services ()) directory options source output errors cancellation.Token
 
         Task.Delay(100).GetAwaiter().GetResult()
         Expect.isFalse running.IsCompleted "console EOF is a client disconnect, not host shutdown"
@@ -357,12 +357,12 @@ let ``configured HTTP provider runs through the production loop`` () =
 
 let tests =
     testList
-        "Galatea.App.SimpleAppTests"
+        "Galatea.App.AgentHostTests"
         [ testList
               "e2e"
               [ testCase
-                    "minimal app create and open use the six-fact store"
-                    ``minimal app create and open use the six-fact store``
+                    "agent host create and open use the six-fact store"
+                    ``agent host create and open use the six-fact store``
                 testCase
                     "serve keeps the scheduler alive after its console disconnects"
                     ``serve keeps the scheduler alive after its console disconnects``

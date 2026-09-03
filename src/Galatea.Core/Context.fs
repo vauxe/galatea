@@ -15,7 +15,7 @@ module Context =
     let private text value =
         try
             int64 (Utf8.byteCount value) |> add 16L
-        with _ ->
+        with :? System.Text.EncoderFallbackException ->
             System.Int64.MaxValue
 
     let private exact value = value |> ExactText.value |> text
@@ -151,7 +151,7 @@ module Context =
         if maximumUtf8Bytes <= 0L || omittedHistory < 0L then
             Error ContextBuildError.InvalidLimit
         elif AgentEvent.thread eventValue <> ThreadContext.id thread then
-            Error ContextBuildError.RequiredContentTooLarge
+            Error ContextBuildError.EventThreadMismatch
         else
             let required =
                 [ stateContent instruction

@@ -112,9 +112,9 @@ let ``skills publish a stable catalog and reject changed instructions`` () =
         File.AppendAllText(Path.Combine(skillDirectory, "SKILL.md"), "changed\n")
 
         match invoke resolved.content registration "{\"operation\":\"load\",\"name\":\"review\"}" with
-        | CallOutcome.Refused content ->
+        | CallOutcome.Refused problem ->
             let reason =
-                match AgentContent.content content with
+                match problem |> Problem.detail |> AgentContent.content with
                 | [ ContentPart.Text text ] -> ExactText.value text
                 | _ -> ""
 

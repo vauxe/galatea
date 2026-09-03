@@ -17,6 +17,6 @@ let tests =
           PeerMessagingTests.tests
           SubagentTests.tests
           DecisionProjectionTests.tests
-          ProviderProtocolTests.tests
+          ProviderBoundaryTests.tests
           McpTests.tests
-          SimpleAppTests.tests ]
+          AgentHostTests.tests ]

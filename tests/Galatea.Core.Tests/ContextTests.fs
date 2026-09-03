@@ -111,7 +111,7 @@ let ``context rejects an event from another thread`` () =
             []
             0L
 
-    Expect.equal result (Error ContextBuildError.RequiredContentTooLarge) "one context belongs to one thread"
+    Expect.equal result (Error ContextBuildError.EventThreadMismatch) "one context belongs to one thread"
 
 let ``bounded history keeps the newest facts in chronological order`` () =
     let large = String.replicate 2048 "h"

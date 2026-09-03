@@ -122,7 +122,11 @@ module internal ShellWorkerProcess =
 
     let internal workerProcessStartInfo directory =
         let assembly = typeof<ShellWorkerLimits>.Assembly.Location
-        let assemblyDirectory = Path.GetDirectoryName assembly
+
+        let assemblyDirectory =
+            Path.GetDirectoryName assembly
+            |> Option.ofObj
+            |> Option.defaultWith (fun () -> invalidOp ("application assembly has no parent directory: " + assembly))
 
         let appHost =
             Path.Combine(

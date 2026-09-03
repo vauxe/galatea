@@ -26,14 +26,19 @@ module AgentContentStore =
     [<DllImport("libc", EntryPoint = "close", SetLastError = true)>]
     extern int private closeDirectory(int descriptor)
 
+    let private parentDirectory (path: string) =
+        Path.GetDirectoryName path
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> invalidOp ("path has no parent directory: " + path))
+
     let internal contentDirectory store =
-        Path.Combine(Path.GetDirectoryName(AgentStore.databasePath store), "content")
+        Path.Combine(parentDirectory (AgentStore.databasePath store), "content")
 
     let private relativePath digest =
         Path.Combine("content", ContentDigest.toText digest)
 
     let internal absolutePath store digest =
-        Path.Combine(Path.GetDirectoryName(AgentStore.databasePath store), relativePath digest)
+        Path.Combine(parentDirectory (AgentStore.databasePath store), relativePath digest)
 
     let private syncDirectory path =
         if not (OperatingSystem.IsWindows()) then
@@ -53,7 +58,7 @@ module AgentContentStore =
 
         if not (Directory.Exists path) then
             Directory.CreateDirectory path |> ignore
-            syncDirectory (Path.GetDirectoryName path)
+            syncDirectory (parentDirectory path)
 
         path
 
@@ -104,11 +109,13 @@ module AgentContentStore =
         | :? IOException as failure -> Error(AgentContentStoreFailure.Storage failure.Message)
         | :? UnauthorizedAccessException as failure -> Error(AgentContentStoreFailure.Storage failure.Message)
 
-    let publish maximumBytes now store mediaType (bytes: byte[]) =
+    let publish maximumBytes now store mediaType (bytes: byte array | null) =
         AgentStore.withContentLock store (fun () ->
-            if isNull bytes || maximumBytes < 0L || bytes.LongLength > maximumBytes then
+            match bytes with
+            | null -> Error AgentContentStoreFailure.LimitExceeded
+            | bytes when maximumBytes < 0L || bytes.LongLength > maximumBytes ->
                 Error AgentContentStoreFailure.LimitExceeded
-            else
+            | bytes ->
                 match ContentDigest.compute maximumBytes bytes with
                 | Error error -> Error(AgentContentStoreFailure.InvalidContent error)
                 | Ok digest ->

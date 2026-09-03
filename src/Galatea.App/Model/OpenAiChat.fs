@@ -8,7 +8,12 @@ open Galatea.App.ProviderProtocol
 
 module OpenAiChat =
 
-    open ModelCommon
+    open ProviderJson
+    open ProviderContent
+    open ProviderHttp
+
+    // Deliberate protocol rejection is data. Unrelated InvalidOperationException values remain programming errors.
+    let private invalidOp message = ProviderFailure.invalidResponse message
 
     type private ChatNativeTool =
         { providerId: string
@@ -16,14 +21,16 @@ module OpenAiChat =
           arguments: string }
 
     let private optionalChatString owner name (element: JsonElement) =
-        match tryProp element name with
+        match tryProperty element name with
         | None -> None
         | Some value when value.ValueKind = JsonValueKind.Null -> None
-        | Some value when value.ValueKind = JsonValueKind.String -> Some(value.GetString())
-        | Some _ -> invalidOp (sprintf "OpenAI Chat %s %s must be a string or null" owner name)
+        | Some value ->
+            match JsonValue.tryString value with
+            | Some text -> Some text
+            | None -> invalidOp (sprintf "OpenAI Chat %s %s must be a string or null" owner name)
 
     let private optionalChatArray owner name (element: JsonElement) =
-        match tryProp element name with
+        match tryProperty element name with
         | None -> []
         | Some value when value.ValueKind = JsonValueKind.Null -> []
         | Some value when value.ValueKind = JsonValueKind.Array -> value.EnumerateArray() |> List.ofSeq
@@ -33,7 +40,7 @@ module OpenAiChat =
         task {
             let out = System.Collections.Generic.List<obj>()
 
-            for t in prepare recent do
+            for t in prepareMessages recent do
                 match t.role with
                 | Agent ->
                     if
@@ -42,12 +49,14 @@ module OpenAiChat =
                             | Image _ -> true
                             | _ -> false)
                     then
-                        invalidOp "OpenAI Chat cannot represent an assistant-authored image"
+                        Microsoft.FSharp.Core.Operators.invalidOp
+                            "OpenAI Chat cannot represent an assistant-authored image"
 
                     out.Add(
                         box
                             {| role = "assistant"
-                               content = textOf t.content |}
+                               content = renderContent t.content |}
+                        |> nonNull
                     )
                 | User _ ->
                     let! content =
@@ -60,16 +69,16 @@ module OpenAiChat =
                             task {
                                 let! parts =
                                     t.content
-                                    |> List.map (partContent nativeText (openAiImg blobs))
+                                    |> List.map (encodeContentPart textPart (openAiImagePart blobs))
                                     |> List.toArray
                                     |> Task.WhenAll
 
-                                return box (Array.concat parts)
+                                return box (Array.concat parts) |> nonNull
                             }
                         else
-                            Task.FromResult(box (textOf t.content))
+                            Task.FromResult(box (renderContent t.content) |> nonNull)
 
-                    out.Add(box {| role = "user"; content = content |})
+                    out.Add(box {| role = "user"; content = content |} |> nonNull)
 
             return List.ofSeq out
         }
@@ -84,7 +93,8 @@ module OpenAiChat =
                    ``function`` =
                     {| name = n
                        description = s.description
-                       parameters = schemaObj s |} |})
+                       parameters = toolSchema s |} |}
+            |> nonNull)
         |> List.toArray
 
     let openAiBody
@@ -99,7 +109,7 @@ module OpenAiChat =
             (if system = "" then
                  msgs
              else
-                 box {| role = "system"; content = system |} :: msgs)
+                 (box {| role = "system"; content = system |} |> nonNull) :: msgs)
             |> List.toArray
 
         [ "model", box model; "messages", box messages; "stream", box true ]
@@ -137,12 +147,11 @@ module OpenAiChat =
 
     let private bindCompletion (root: JsonElement) stream =
         let completionId =
-            match tryProp root "id" with
-            | Some value when
-                value.ValueKind = JsonValueKind.String
-                && not (System.String.IsNullOrWhiteSpace(value.GetString()))
-                ->
-                value.GetString()
+            match tryProperty root "id" with
+            | Some value ->
+                JsonValue.tryString value
+                |> Option.filter (System.String.IsNullOrWhiteSpace >> not)
+                |> Option.defaultWith (fun () -> invalidOp "OpenAI Chat chunk is missing its completion id")
             | _ -> invalidOp "OpenAI Chat chunk is missing its completion id"
 
         match stream.completionId with
@@ -173,13 +182,13 @@ module OpenAiChat =
         if toolDelta.ValueKind <> JsonValueKind.Object then
             invalidOp "OpenAI Chat tool_call delta must be an object"
 
-        match tryProp toolDelta "type" with
+        match tryProperty toolDelta "type" with
         | None -> ()
-        | Some value when value.ValueKind = JsonValueKind.String && value.GetString() = "function" -> ()
+        | Some value when JsonValue.tryString value = Some "function" -> ()
         | Some _ -> invalidOp "OpenAI Chat tool_call type must be function"
 
         let index =
-            match tryProp toolDelta "index" with
+            match tryProperty toolDelta "index" with
             | Some value when value.ValueKind = JsonValueKind.Number ->
                 match value.TryGetInt32() with
                 | true, index when index >= 0 -> index
@@ -195,13 +204,13 @@ module OpenAiChat =
                   arguments = [] }
 
         let withId =
-            match tryProp toolDelta "id" with
+            match tryProperty toolDelta "id" with
             | None -> current
-            | Some value when
-                value.ValueKind = JsonValueKind.String
-                && not (System.String.IsNullOrWhiteSpace(value.GetString()))
-                ->
-                let providerId = value.GetString()
+            | Some value when value.ValueKind = JsonValueKind.String ->
+                let providerId =
+                    JsonValue.tryString value
+                    |> Option.filter (System.String.IsNullOrWhiteSpace >> not)
+                    |> Option.defaultWith (fun () -> invalidOp "OpenAI Chat tool_call id must be a non-empty string")
 
                 if
                     stream.tools
@@ -219,7 +228,7 @@ module OpenAiChat =
             | Some _ -> invalidOp "OpenAI Chat tool_call id must be a non-empty string"
 
         let next =
-            match tryProp toolDelta "function" with
+            match tryProperty toolDelta "function" with
             | None -> withId
             | Some fn when fn.ValueKind = JsonValueKind.Object ->
                 let name =
@@ -240,7 +249,7 @@ module OpenAiChat =
         if choice.ValueKind <> JsonValueKind.Object then
             invalidOp "OpenAI Chat choice must be an object"
 
-        match tryProp choice "index" with
+        match tryProperty choice "index" with
         | Some value when value.ValueKind = JsonValueKind.Number ->
             match value.TryGetInt32() with
             | true, 0 -> ()
@@ -251,15 +260,15 @@ module OpenAiChat =
             invalidOp "OpenAI Chat stream continued after finish_reason"
 
         let withDelta =
-            match tryProp choice "delta" with
+            match tryProperty choice "delta" with
             | None -> stream
             | Some delta when delta.ValueKind = JsonValueKind.Object ->
-                match tryProp delta "role" with
+                match tryProperty delta "role" with
                 | None -> ()
-                | Some role when role.ValueKind = JsonValueKind.String && role.GetString() = "assistant" -> ()
+                | Some role when JsonValue.tryString role = Some "assistant" -> ()
                 | Some _ -> invalidOp "OpenAI Chat choice delta role must be assistant"
 
-                match tryProp delta "function_call" with
+                match tryProperty delta "function_call" with
                 | None -> ()
                 | Some functionCall when functionCall.ValueKind = JsonValueKind.Null -> ()
                 | Some _ -> invalidOp "OpenAI Chat function_call deltas are unsupported"
@@ -282,10 +291,13 @@ module OpenAiChat =
                         refusal = refusal }
             | Some _ -> invalidOp "OpenAI Chat choice delta must be an object"
 
-        match tryProp choice "finish_reason" with
+        match tryProperty choice "finish_reason" with
         | None -> withDelta
         | Some reason when reason.ValueKind = JsonValueKind.Null -> withDelta
-        | Some reason when reason.ValueKind = JsonValueKind.String -> finishChat (reason.GetString()) withDelta
+        | Some reason when reason.ValueKind = JsonValueKind.String ->
+            finishChat
+                (JsonValue.stringOr (fun () -> invalidOp "OpenAI Chat finish_reason must not be null") reason)
+                withDelta
         | Some _ -> invalidOp "OpenAI Chat finish_reason must be a string or null"
 
     let openAiStreamReply
@@ -313,31 +325,31 @@ module OpenAiChat =
                 else
                     use d = JsonDocument.Parse payload
 
-                    match tryProp d.RootElement "error" with
+                    match tryProperty d.RootElement "error" with
                     | Some e when e.ValueKind = JsonValueKind.Object ->
                         stream <-
                             { stream with
-                                failure = Some(strProp e "message" "stream error") }
+                                failure = Some(stringPropertyOr e "message" "stream error") }
                     | Some _ -> invalidOp "OpenAI Chat error must be an object"
                     | None ->
                         stream <- bindCompletion d.RootElement stream
 
-                        match tryProp d.RootElement "usage" with
+                        match tryProperty d.RootElement "usage" with
                         | Some u when u.ValueKind = JsonValueKind.Object ->
                             let cache =
-                                match tryProp u "prompt_tokens_details" with
+                                match tryProperty u "prompt_tokens_details" with
                                 | None -> Some(0L, 0L)
                                 | Some details when details.ValueKind = JsonValueKind.Null -> Some(0L, 0L)
                                 | Some details when details.ValueKind = JsonValueKind.Object ->
                                     match
-                                        optionalTokenProp details "cached_tokens",
-                                        optionalTokenProp details "cache_write_tokens"
+                                        tryOptionalTokenCount details "cached_tokens",
+                                        tryOptionalTokenCount details "cache_write_tokens"
                                     with
                                     | Some read, Some write -> Some(read, write)
                                     | _ -> None
                                 | Some _ -> None
 
-                            match tryTokenProp u "prompt_tokens", tryTokenProp u "completion_tokens", cache with
+                            match tryTokenCount u "prompt_tokens", tryTokenCount u "completion_tokens", cache with
                             | Some input, Some output, Some(cacheRead, cacheWrite) ->
                                 usage <-
                                     Some
@@ -351,7 +363,7 @@ module OpenAiChat =
                         | None -> ()
 
                         let choices =
-                            match tryProp d.RootElement "choices" with
+                            match tryProperty d.RootElement "choices" with
                             | Some value when value.ValueKind = JsonValueKind.Array ->
                                 value.EnumerateArray() |> List.ofSeq
                             | _ -> invalidOp "OpenAI Chat choices must be an array"
@@ -377,14 +389,14 @@ module OpenAiChat =
                     ct
 
             match stream.failure with
-            | Some why -> return failwithf "openai stream failed: %s" why
-            | None when not stream.doneMarker -> return failwith "openai stream ended before [DONE]"
-            | None when stream.finish.IsNone -> return failwith "openai stream ended without a finish_reason"
+            | Some why -> return invalidOp ("openai stream failed: " + why)
+            | None when not stream.doneMarker -> return invalidOp "openai stream ended before [DONE]"
+            | None when stream.finish.IsNone -> return invalidOp "openai stream ended without a finish_reason"
             | None when
                 (stream.tools |> Map.toList |> List.map fst)
                 <> List.init (Map.count stream.tools) id
                 ->
-                return failwith "openai stream ended with non-contiguous tool_call indexes"
+                return invalidOp "openai stream ended with non-contiguous tool_call indexes"
             | None ->
                 let nativeTools =
                     stream.tools
@@ -430,10 +442,11 @@ module OpenAiChat =
                                        ``type`` = "function"
                                        ``function`` =
                                         {| name = tool.name
-                                           arguments = tool.arguments |} |})
+                                           arguments = tool.arguments |} |}
+                                |> nonNull)
                             |> List.toArray
 
-                        let nativeContent: obj = if content = "" then null else box content
+                        let nativeContent: objnull = if content = "" then null else box content
 
                         ([ "role", box "assistant" ]
                          @ [ "content", nativeContent ]
@@ -484,19 +497,20 @@ module OpenAiChat =
         { adapter = "openai-chat"
           respond =
             fun prompt ct ->
-                task {
-                    do! validateFrameBlobs blobs prompt
-                    let! msgs = openAiMessages blobs prompt.recent
+                captureOutcome ct (fun () ->
+                    task {
+                        do! validateFrameBlobs blobs prompt
+                        let! msgs = openAiMessages blobs prompt.recent
 
-                    let system = renderSystem prompt
-                    let tools = openAiTools prompt.tools
-                    let body = openAiBody model system msgs tools maxTokens reasoningEffort
+                        let system = renderSystem prompt
+                        let tools = openAiTools prompt.tools
+                        let body = openAiBody model system msgs tools maxTokens reasoningEffort
 
-                    return!
-                        openAiStreamReply
-                            maxResponseBytes
-                            (baseUrl.TrimEnd '/' + "/chat/completions")
-                            [ "Authorization", "Bearer " + key ]
-                            body
-                            ct
-                } }
+                        return!
+                            openAiStreamReply
+                                maxResponseBytes
+                                (baseUrl.TrimEnd '/' + "/chat/completions")
+                                [ "Authorization", "Bearer " + key ]
+                                body
+                                ct
+                    }) }

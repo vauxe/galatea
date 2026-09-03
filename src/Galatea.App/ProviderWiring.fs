@@ -39,11 +39,15 @@ module internal ProviderWiring =
         | ConfiguredProviderKind.OpenAiResponses
         | ConfiguredProviderKind.Anthropic ->
             let variable = model.keyEnvironment |> Option.defaultValue ""
-            let key = Environment.GetEnvironmentVariable variable
 
-            if String.IsNullOrWhiteSpace key then
-                Error(sprintf "model credential environment variable '%s' is unset" variable)
-            else
+            let key =
+                Environment.GetEnvironmentVariable variable
+                |> Option.ofObj
+                |> Option.filter (String.IsNullOrWhiteSpace >> not)
+
+            match key with
+            | None -> Error(sprintf "model credential environment variable '%s' is unset" variable)
+            | Some key ->
                 let baseUrl = model.baseUrl |> Option.defaultValue (defaultBaseUrl model.kind)
 
                 let client =
@@ -109,7 +113,7 @@ module internal ProviderWiring =
                 Ok(ProviderBase.Wire(client, close))
 
     let create (limits: ResolvedLimits) (model: ConfiguredModel) store =
-        BlobStore.createForStore limits.content.maxReferencedBytes store
+        AgentStoreBlobReader.create limits.content.maxReferencedBytes store
         |> createBase limits model
 
     let private eventText event =
@@ -140,7 +144,7 @@ module internal ProviderWiring =
         else
             ""
 
-    let activate (limits: ResolvedLimits) publications =
+    let activate clock (limits: ResolvedLimits) publications =
         function
         | ProviderBase.Stub ->
             Ok
@@ -174,12 +178,19 @@ module internal ProviderWiring =
                                 let problem =
                                     exactContent limits.content error
                                     |> Result.defaultWith (fun failure -> invalidOp failure)
+                                    |> Problem.create
 
                                 Threading.Tasks.Task.FromResult(CallOutcome.Failed problem) }
                   close = ignore }
         | ProviderBase.Wire(client, close) ->
             match
-                ProviderBridge.tryCreate limits.content limits.decision limits.modelEnvelopeBytes publications client
+                ProviderBridge.tryCreate
+                    clock
+                    limits.content
+                    limits.decision
+                    limits.modelEnvelopeBytes
+                    publications
+                    client
             with
             | Ok model -> Ok { model = model; close = close }
             | Error error ->

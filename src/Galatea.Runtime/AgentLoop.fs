@@ -502,7 +502,7 @@ module AgentLoop =
             (prepareDecision settings event attemptId response basis completedAt)
         |> store
 
-    let private finishModelOutcome settings storeHandle (attempt: AttemptRow) completedAt outcome =
+    let private finishModelOutcome storeHandle (attempt: AttemptRow) completedAt outcome =
         let recorded: CallOutcome<RecordedOutput> =
             match outcome with
             | CallOutcome.Refused value -> CallOutcome.Refused value
@@ -613,7 +613,7 @@ module AgentLoop =
                                             return Ok AgentLoopStep.OperationProcessed
                                         | Error failure -> return Error failure
                                     | _ ->
-                                        match finishModelOutcome settings storeHandle attempt completedAt outcome with
+                                        match finishModelOutcome storeHandle attempt completedAt outcome with
                                         | Ok() -> return Ok AgentLoopStep.OperationProcessed
                                         | Error failure -> return Error failure
         }
