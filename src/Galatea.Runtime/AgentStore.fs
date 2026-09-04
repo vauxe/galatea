@@ -774,29 +774,34 @@ module internal AgentStore =
 
             List.ofSeq rows)
 
-    let private excludedThreadParameters excluded =
+    let private bindExcludedThreadParameters (command: SqliteCommand) excluded =
         excluded
         |> List.mapi (fun index value ->
-            "@excluded_" + index.ToString(Globalization.CultureInfo.InvariantCulture), value)
+            let name = "@excluded_" + index.ToString(Globalization.CultureInfo.InvariantCulture)
+            command.Parameters.AddWithValue(name, value) |> ignore
+            name)
+
+    let private operationCandidateFilters (threadId: string option) capabilityOnly excludedParameterNames =
+        [ yield "o.state = 'open'"
+          yield
+              "NOT EXISTS (SELECT 1 FROM attempts running WHERE running.operation_id = o.id AND running.completed_at IS NULL)"
+          yield
+              "(o.exclusion_key IS NULL OR NOT EXISTS (SELECT 1 FROM operations prior WHERE prior.id <> o.id AND prior.exclusion_key = o.exclusion_key AND prior.state <> 'settled' AND prior.position < o.position))"
+
+          match threadId with
+          | Some _ -> yield "o.thread_id = @thread_id"
+          | None -> ()
+
+          if capabilityOnly then
+              yield "o.kind = 'capability'"
+
+          for name in excludedParameterNames do
+              yield "o.thread_id <> " + name ]
 
     let eligibleOperationSql (threadId: string option) capabilityOnly excludedParameterNames =
         let filters =
-            [ yield "o.state = 'open'"
-              yield "o.ready_at <= @now"
-              yield
-                  "NOT EXISTS (SELECT 1 FROM attempts running WHERE running.operation_id = o.id AND running.completed_at IS NULL)"
-              yield
-                  "(o.exclusion_key IS NULL OR NOT EXISTS (SELECT 1 FROM operations prior WHERE prior.id <> o.id AND prior.exclusion_key = o.exclusion_key AND prior.state <> 'settled' AND prior.position < o.position))"
-
-              match threadId with
-              | Some _ -> yield "o.thread_id = @thread_id"
-              | None -> ()
-
-              if capabilityOnly then
-                  yield "o.kind = 'capability'"
-
-              for name in excludedParameterNames do
-                  yield "o.thread_id <> " + name ]
+            "o.ready_at <= @now"
+            :: operationCandidateFilters threadId capabilityOnly excludedParameterNames
 
         RowCodec.selectSql<OperationRow> "operations"
         + " o INDEXED BY "
@@ -809,16 +814,13 @@ module internal AgentStore =
         readSnapshot store (fun connection transaction ->
             use command = connection.CreateCommand()
             command.Transaction <- transaction
-            let excludedParameters = excludedThreadParameters excluded
-            command.CommandText <- eligibleOperationSql threadId capabilityOnly (excludedParameters |> List.map fst)
+            let excludedParameterNames = bindExcludedThreadParameters command excluded
+            command.CommandText <- eligibleOperationSql threadId capabilityOnly excludedParameterNames
 
             command.Parameters.AddWithValue("@now", now) |> ignore
 
             threadId
             |> Option.iter (fun value -> command.Parameters.AddWithValue("@thread_id", value) |> ignore)
-
-            for name, value in excludedParameters do
-                command.Parameters.AddWithValue(name, value) |> ignore
 
             use reader = command.ExecuteReader()
 
@@ -842,17 +844,15 @@ module internal AgentStore =
         readSnapshot store (fun connection transaction ->
             use command = connection.CreateCommand()
             command.Transaction <- transaction
-            let excludedParameters = excludedThreadParameters excluded
+            let excludedParameterNames = bindExcludedThreadParameters command excluded
 
             command.CommandText <-
-                "SELECT MIN(ready_at) FROM operations WHERE state = 'open'"
-                + (excludedParameters
-                   |> List.map (fun (name, _) -> " AND thread_id <> " + name)
-                   |> String.concat "")
-                + ";"
-
-            for name, value in excludedParameters do
-                command.Parameters.AddWithValue(name, value) |> ignore
+                "SELECT o.ready_at FROM operations o INDEXED BY "
+                + AgentStoreSchema.operationsReadyIndex
+                + " WHERE "
+                + (operationCandidateFilters None false excludedParameterNames
+                   |> String.concat " AND ")
+                + " ORDER BY o.ready_at, o.position LIMIT 1;"
 
             let value = command.ExecuteScalar()
 
