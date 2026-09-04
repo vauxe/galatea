@@ -647,51 +647,6 @@ module internal AgentStore =
 
         protect store (admitEventIn unlimited id threadId kind source payload references createdAt)
 
-    let admitExternalEvent limits directory id threadId kind source payload references createdAt =
-        match paths directory with
-        | Error reason -> error (pathOrEmpty directory) reason
-        | Ok(_, databasePath, _) when not (File.Exists databasePath) -> error databasePath AgentStoreFailure.Missing
-        | Ok(_, databasePath, _) ->
-            try
-                use connection = openConnection SqliteOpenMode.ReadWrite databasePath
-
-                match AgentStoreSchema.validate connection with
-                | Error reason -> error databasePath (AgentStoreFailure.InvalidSchema reason)
-                | Ok() ->
-                    use transaction = connection.BeginTransaction()
-
-                    match
-                        admitEventIn limits id threadId kind source payload references createdAt connection transaction
-                    with
-                    | Error reason -> error databasePath reason
-                    | Ok admitted ->
-                        transaction.Commit()
-                        Ok admitted
-            with
-            | :? SqliteException as failure when failure.SqliteErrorCode = 19 ->
-                error databasePath AgentStoreFailure.Conflict
-            | :? SqliteException as failure -> error databasePath (AgentStoreFailure.Storage failure.Message)
-            | :? IOException as failure -> error databasePath (AgentStoreFailure.Storage failure.Message)
-            | :? UnauthorizedAccessException as failure ->
-                error databasePath (AgentStoreFailure.Storage failure.Message)
-
-    let readExternalState directory =
-        match paths directory with
-        | Error reason -> error (pathOrEmpty directory) reason
-        | Ok(_, databasePath, _) when not (File.Exists databasePath) -> error databasePath AgentStoreFailure.Missing
-        | Ok(_, databasePath, _) ->
-            try
-                use connection = openConnection SqliteOpenMode.ReadOnly databasePath
-
-                match AgentStoreSchema.validate connection with
-                | Error reason -> error databasePath (AgentStoreFailure.InvalidSchema reason)
-                | Ok() -> Ok(readById<StateRow> "state" connection None "current")
-            with
-            | :? SqliteException as failure -> error databasePath (AgentStoreFailure.Storage failure.Message)
-            | :? IOException as failure -> error databasePath (AgentStoreFailure.Storage failure.Message)
-            | :? UnauthorizedAccessException as failure ->
-                error databasePath (AgentStoreFailure.Storage failure.Message)
-
     let appendOperation store (operation: OperationRow) =
         protect store (fun connection transaction ->
             retainPosition connection transaction operation.position

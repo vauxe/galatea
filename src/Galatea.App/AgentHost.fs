@@ -5,6 +5,7 @@ open System.Globalization
 open System.IO
 open System.Text.Json
 open System.Threading
+open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
@@ -268,8 +269,9 @@ module internal AgentHost =
         (services: AgentHostServices)
         (store: AgentStore)
         excludedThreadIds
+        (notifications: ChannelReader<unit>)
         (read: Task<string option>)
-        cancellation
+        (cancellation: CancellationToken)
         =
         task {
             let now = services.clock ()
@@ -281,11 +283,15 @@ module internal AgentHost =
             let delay =
                 match due with
                 | Some value when value <= now -> 0
-                | Some value -> int (min 1000L (value - now))
-                | None -> 1000
+                | Some value -> int (min (int64 Int32.MaxValue) (value - now))
+                | None -> Timeout.Infinite
 
-            let wake = Task.Delay(delay, cancellation)
-            let! completed = Task.WhenAny(read :> Task, wake)
+            use waitCancellation = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            let due = Task.Delay(delay, waitCancellation.Token)
+            let notified = notifications.ReadAsync(waitCancellation.Token).AsTask()
+
+            let! completed = Task.WhenAny [| read :> Task; due; notified |]
+            waitCancellation.Cancel()
             cancellation.ThrowIfCancellationRequested()
 
             if Object.ReferenceEquals(completed, read :> Task) then
@@ -406,6 +412,10 @@ module internal AgentHost =
                 let mutable closeProvider = ignore
                 let mutable subagentHost: SubagentHost option = None
                 let mutable subagentHostClosed = false
+                let notifications = Channel.CreateBounded<unit> 1
+
+                let notify () =
+                    notifications.Writer.TryWrite() |> ignore
 
                 try
                     let skillDirectories =
@@ -480,11 +490,6 @@ module internal AgentHost =
                         mounts.Add mounted
                         registrations.AddRange mounted.registrations
 
-                    if not (List.isEmpty host.peers) then
-                        PeerMessaging.create limits.content services.clock (AgentState.agent state) host.peers
-                        |> require "peer messaging"
-                        |> registrations.Add
-
                     RecallTool.create
                         limits.content
                         limits.currentViews
@@ -531,6 +536,7 @@ module internal AgentHost =
                                 configured.tools
                                 available
                                 services.clock
+                                notify
                                 store
                             |> require "subagents"
 
@@ -640,7 +646,15 @@ module internal AgentHost =
 
                     try
                         while reading do
-                            match! waitForInputOrDue services store excludedThreadIds pending cancellation with
+                            match!
+                                waitForInputOrDue
+                                    services
+                                    store
+                                    excludedThreadIds
+                                    notifications.Reader
+                                    pending
+                                    cancellation
+                            with
                             | None ->
                                 do!
                                     drain

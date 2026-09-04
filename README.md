@@ -103,7 +103,6 @@ and the complete configuration reference are defined in
 | `sandbox` | bind a verified Docker Sandbox when shell is enabled |
 | `plugins` | select local Agent Plugin directories |
 | `tools` | enable Skills, local files, shell, subagents, and MCP |
-| `peers` | name persistent peer agents |
 | `limits` | bound content, context, incomplete work, and concurrency |
 
 The committed example selects `{ "kind": "stub" }`. Provider configuration
@@ -117,7 +116,7 @@ credentials.
 | durable loop | sourced Events, logical Operations, physical Attempts, ordered commits, recovery, and explicit replay policy |
 | agent state | shared profile, goals, and memories; thread-local context and history |
 | context | deterministic selection, omission reporting, status, recall, and optional retention |
-| tools | local file tools, Docker Sandbox shell, Skills, MCP, reminders, replies, subagents, and peer messages |
+| tools | local file tools, Docker Sandbox shell, Skills, MCP, reminders, replies, and subagents |
 | providers | stub, OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and ChatGPT/Codex transports |
 | storage | six generated SQLite tables, digest-addressed content, generated views, and validated backup and restore |
 
@@ -137,7 +136,7 @@ Choose a document by the question you need answered:
 | What does a model provider receive and return? | [Provider boundary](docs/providers.md) |
 | How are tools published, validated, and executed? | [Tool interface](docs/tool-interface.md) |
 | How does the durable shell behave? | [Durable shell](docs/shell.md) |
-| How do scratch subagents and persistent peers differ? | [Subagents and peers](docs/subagents.md) |
+| How do scratch subagents work? | [Subagents](docs/subagents.md) |
 | Which process and network permissions apply? | [Process and network boundary](docs/sandbox.md) |
 
 Contributor workflow is in [AGENTS.md](AGENTS.md). Contribution requirements

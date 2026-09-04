@@ -14,7 +14,6 @@ let tests =
           StateToolsTests.tests
           LocalFileToolTests.tests
           ShellTests.tests
-          PeerMessagingTests.tests
           SubagentTests.tests
           DecisionProjectionTests.tests
           ProviderBoundaryTests.tests

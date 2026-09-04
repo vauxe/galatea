@@ -39,6 +39,7 @@ type SubagentHost =
           allowed: Map<string, ToolPublication * CapabilityAdapter>
           store: AgentStore
           clock: unit -> int64
+          notify: unit -> unit
           syncRoot: obj
           children: Dictionary<string, string>
           running: Dictionary<string, CancellationTokenSource * Task>
@@ -267,7 +268,9 @@ module Subagents =
                     (AgentContent.content content)
                     (host.clock ())
             with
-            | Ok(_, created) -> Ok created
+            | Ok(_, created) ->
+                host.notify ()
+                Ok created
             | Error failure ->
                 terminalExists host handle
                 |> Result.bind (fun exists -> if exists then Ok false else Error(sprintf "%A" failure))
@@ -751,6 +754,7 @@ module Subagents =
         allowedNames
         (available: ToolRegistry)
         clock
+        notify
         store
         =
         if contentLimits.maxParts < 1 || contentLimits.maxInlineUtf8Bytes < 512L then
@@ -824,6 +828,7 @@ module Subagents =
                                 |> Map.ofList
                               store = store
                               clock = clock
+                              notify = notify
                               syncRoot = obj ()
                               children = children
                               running = Dictionary(StringComparer.Ordinal)
