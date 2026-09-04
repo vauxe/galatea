@@ -15,10 +15,8 @@ provider evidence, capability arguments and results, content objects, generated
 views, and shell-session records. Filesystem permissions protect this material
 at rest.
 
-`agent.lock` elects one process to run scheduling and recovery. A configured
-peer may use the restricted SQLite inbox to admit one bounded Event while that
-process runs. The inbox cannot select Operations for execution, run
-capabilities, or change state.
+`agent.lock` elects one process to own the store and run scheduling and
+recovery.
 
 Startup preserves this order:
 
@@ -61,7 +59,6 @@ Other adapters retain their own explicit authority:
 | Streamable HTTP MCP | configured URL under host TLS and egress policy |
 | Skills and plugins | selected instruction and resource files below the agent directory; no executable activation |
 | scratch subagent | shared model adapter and selected existing capability subset |
-| persistent peer | one configured receiver store and its restricted Event inbox |
 
 A local file patch can change only paths allowed by the configured file-tool
 boundary, but the host operating system still controls actual filesystem
@@ -79,8 +76,8 @@ Runtime records a capability Operation and running Attempt before external I/O.
 Replay policy reflects the adapter's real boundary:
 
 - repeatable reads may execute again after interruption;
-- stable peer and subagent identities make a retry find the existing admitted
-  Event or session instead of creating a duplicate;
+- stable subagent identities make a retry find the existing session instead of
+  creating a duplicate;
 - file patches, shell control, console replies, and general MCP calls use
   at-most-once behavior;
 - the shell adapter reconciles the same durable session and request;

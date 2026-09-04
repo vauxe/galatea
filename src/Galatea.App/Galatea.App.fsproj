@@ -34,7 +34,6 @@
     <Compile Include="LimitWiring.fs" />
     <Compile Include="AgentActivation.fs" />
     <Compile Include="ToolRegistry.fs" />
-    <Compile Include="PeerMessaging.fs" />
     <Compile Include="LocalTools.fs" />
     <Compile Include="Shell.fs" />
     <Compile Include="Skills.fs" />

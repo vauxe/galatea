@@ -32,10 +32,10 @@ The host account and configured adapters define Galatea's authority. The
 reach and which operating-system, Docker, or remote-service control enforces
 that boundary.
 
-Treat provider responses, user and peer input, Skill material, local files,
-process output, and MCP declarations and results as untrusted content. Type
-checks, source labels, and byte limits preserve shape and attribution; they do
-not establish truth or prevent prompt injection.
+Treat provider responses, user input, Skill material, local files, process
+output, and MCP declarations and results as untrusted content. Type checks,
+source labels, and byte limits preserve shape and attribution; they do not
+establish truth or prevent prompt injection.
 
 Runtime records capability work before external I/O. A timeout or interrupted
 client does not prove that the external action stopped. Runtime repeats an
@@ -76,17 +76,16 @@ Protect the agent directory and backups with filesystem and storage controls
 appropriate for this data. Generated views are readable exports, not a second
 source of truth.
 
-One file lock selects the process that runs scheduling and recovery. A
-configured peer can use only the restricted external inbox transaction.
-SQLite constraints and exact schema validation protect structural consistency;
-digest verification protects referenced-content identity.
+One file lock selects the process that owns the store and runs scheduling and
+recovery. SQLite constraints and exact schema validation protect structural
+consistency; digest verification protects referenced-content identity.
 
 ## Deployment checklist
 
 - Run Galatea under an operating-system account with only the required rights.
 - Protect the agent directory, backups, and authentication files.
 - Pass only credentials needed by the selected provider.
-- Choose local roots, exclusions, peers, packages, MCP servers, and child tool
+- Choose local roots, exclusions, packages, MCP servers, and child tool
   lists deliberately.
 - Set Docker Sandbox filesystem and network policy for model-selected commands.
 - Apply host limits for CPU, memory, disk, processes, and network access.

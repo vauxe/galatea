@@ -16,7 +16,7 @@ flowchart LR
     clients["Clients and input sources"]
     galatea["Galatea"]
     providers["Model providers"]
-    capabilities["Files, Docker Sandbox, MCP servers, and peer agents"]
+    capabilities["Files, Docker Sandbox, and MCP servers"]
 
     clients -->|"Events and control"| galatea
     galatea -->|"Replies and status"| clients
@@ -83,7 +83,7 @@ record input Event -> obtain Decision -> commit Decision
 |---|---|
 | `Galatea.Core` | bounded semantic types, context construction, Decision validation, and pure state transitions |
 | `Galatea.Runtime` | persistence, durable order, admission, scheduling, Attempts, recovery, capacity, history, retention, and backup |
-| `Galatea.App` | configuration, credentials, providers, tools, packages, processes, networks, peers, and clients |
+| `Galatea.App` | configuration, credentials, providers, tools, packages, processes, networks, and clients |
 
 Dependencies point inward:
 
@@ -246,7 +246,7 @@ New behavior enters through one of four existing directions:
 | direction | contract | examples |
 |---|---|---|
 | environment to agent | sourced, bounded, deduplicated Event admission | console input, speech recognition, webhooks |
-| agent to environment | `CapabilityAdapter` | tools, replies, speech output, notifications, peers |
+| agent to environment | `CapabilityAdapter` | tools, replies, speech output, notifications |
 | client to and from agent | Event admission and bounded projections | CLI; possible terminal, web, desktop, or voice clients |
 | agent to model | `ModelAdapter` | hosted APIs and local model services |
 
@@ -257,8 +257,14 @@ authorized it.
 
 Selected Skills and Agent Plugins contribute bounded instructions and
 resources. They do not grant tool, credential, filesystem, network, or process
-authority. Scratch subagents reuse an explicit tool subset; persistent peers
-connect separate stores through deduplicated Event admission.
+authority. Scratch subagents reuse an explicit tool subset.
+
+Galatea defines no Agent-to-Agent protocol. A system that coordinates
+independent agents is an external integration: inbound work enters through
+Event admission, and outbound work through a `CapabilityAdapter`. Its protocol
+and lifecycle belong to the App boundary, not Core or another agent's store. A
+future executable Agent Plugin may supply such adapters without changing these
+boundaries.
 
 SQLite remains the durable authority regardless of whether an adapter runs in
 process or communicates through MCP, HTTP, WebSocket, a subprocess, or a
@@ -294,4 +300,4 @@ The following rules must remain true:
 | capability adapters, built-in tools, MCP client | [Tool interface](docs/tool-interface.md) |
 | process and network authority | [Process and network boundary](docs/sandbox.md) |
 | shell sessions and reconciliation | [Durable shell](docs/shell.md) |
-| subagents and peers | [Subagents and peers](docs/subagents.md) |
+| scratch subagents | [Subagents](docs/subagents.md) |

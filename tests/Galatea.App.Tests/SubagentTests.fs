@@ -57,6 +57,7 @@ let ``scratch context is isolated and reports through its stable start operation
 
     let mutable host: SubagentHost option = None
     let mutable now = 10L
+    let mutable wakeCount = 0
 
     let clock () =
         now <- now + 1L
@@ -92,6 +93,7 @@ let ``scratch context is isolated and reports through its stable start operation
                 []
                 available
                 clock
+                (fun () -> Interlocked.Increment(&wakeCount) |> ignore)
                 store
             |> requireOk "subagents"
 
@@ -248,6 +250,11 @@ let ``scratch context is isolated and reports through its stable start operation
         terminal
         |> Option.defaultWith (fun () -> failtest "the child did not report")
         |> ignore
+
+        Expect.isGreaterThan
+            (Volatile.Read(&wakeCount))
+            0
+            "a terminal event wakes the parent scheduler without database polling"
 
         Expect.isEmpty
             (Subagents.protectedOperationIds childHost |> requireOk "completed handles")
@@ -420,6 +427,7 @@ let ``cancellation closes model work and drains previously committed tools`` () 
                 [ "probe" ]
                 available
                 clock
+                ignore
                 store
             |> requireOk "subagents"
 

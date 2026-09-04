@@ -5,7 +5,6 @@ open Galatea.Core
 [<RequireQualifiedAccess>]
 type AgentInboxFailure =
     | InvalidEvent of ContentValidationError
-    | InvalidPayload of string
     | Store of AgentStoreError
 
 module AgentInbox =
@@ -50,29 +49,3 @@ module AgentInbox =
 
     let admitDerivedWithDisposition limits store id thread source kind content createdAt =
         admitUsing (AgentStore.admitDerivedEvent store) limits id thread source kind content createdAt
-
-    let admitExternal limits workLimits directory id thread source kind content createdAt =
-        AgentEvent.tryAdmit limits id thread source kind content
-        |> Result.mapError AgentInboxFailure.InvalidEvent
-        |> Result.bind (fun event ->
-            let row, payload = encodedEventRow source createdAt event
-
-            AgentStore.admitExternalEvent
-                workLimits
-                directory
-                row.id
-                row.threadId
-                row.kind
-                row.source
-                payload
-                (references content)
-                row.createdAt
-            |> Result.mapError AgentInboxFailure.Store
-            |> Result.map (fun admitted -> event, admitted.created))
-
-    let inspectExternalState directory =
-        AgentStore.readExternalState directory
-        |> Result.mapError AgentInboxFailure.Store
-        |> Result.bind (fun row ->
-            Codec.decode<AgentState> row.payload
-            |> Result.mapError AgentInboxFailure.InvalidPayload)
