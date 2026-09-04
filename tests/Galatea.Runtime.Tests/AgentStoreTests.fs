@@ -280,6 +280,10 @@ let ``operator resolution settles blocked work and releases its exclusion key`` 
         (AgentStore.nextEligible store 12L |> requireOk "blocked queue")
         "the blocked predecessor keeps the shared exclusion key"
 
+    Expect.isNone
+        (AgentStore.nextDueAt store |> requireOk "blocked due time")
+        "blocked work does not keep the scheduler immediately due"
+
     let resultEvent =
         AgentOperation.resolve
             contentLimits
@@ -305,6 +309,11 @@ let ``operator resolution settles blocked work and releases its exclusion key`` 
          |> Option.map _.id)
         (Some second.id)
         "settlement releases the exclusion key"
+
+    Expect.equal
+        (AgentStore.nextDueAt store |> requireOk "released due time")
+        (Some second.readyAt)
+        "released work becomes due at its recorded time"
 
     let resolutionAttempt =
         AgentStore.attemptsByOperation store first.id
