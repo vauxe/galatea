@@ -45,7 +45,6 @@ let ``committed example uses the complete default host`` () =
     Expect.equal host.model.kind ConfiguredProviderKind.Stub "the example is offline"
     Expect.isTrue host.tools.skills "skills are part of the default host"
     Expect.isEmpty host.tools.mcp "the example starts without external tools"
-    Expect.isEmpty host.peers "the example starts without peer bindings"
     Expect.equal host.limits HostConfig.defaults "all omitted limits have one default source"
 
 let ``configuration rejects unknown fields and invalid limits`` () =
@@ -188,30 +187,16 @@ let ``plugins select bounded names from the agent plugin directory`` () =
         (parse """{"model":{"kind":"stub"},"plugins":["research","research"]}""")
         "one package cannot be selected twice"
 
-let ``peer aliases bind exact agent directories`` () =
+let ``agent stores are not capability endpoints`` () =
     let directory = Path.GetTempPath() |> Path.GetFullPath
-
-    let host =
-        parse (
-            "{\"model\":{\"kind\":\"stub\"},\"peers\":{\"reviewer\":{\"agent\":"
-            + JsonSerializer.Serialize directory
-            + "}}}"
-        )
-        |> requireOk "peer configuration"
-
-    Expect.equal
-        host.peers
-        [ { name = "reviewer"
-            agentDirectory = directory } ]
-        "the alias cannot select a path at call time"
 
     Expect.isError
         (parse (
-            "{\"model\":{\"kind\":\"stub\"},\"peers\":{\"bad peer\":{\"agent\":"
+            "{\"model\":{\"kind\":\"stub\"},\"peers\":{\"reviewer\":{\"agent\":"
             + JsonSerializer.Serialize directory
             + "}}}"
         ))
-        "peer names must be safe model-facing identifiers"
+        "one agent cannot gain authority over another agent's store"
 
 let tests =
     testList
@@ -233,4 +218,4 @@ let tests =
                 testCase
                     "plugins select bounded names from the agent plugin directory"
                     ``plugins select bounded names from the agent plugin directory``
-                testCase "peer aliases bind exact agent directories" ``peer aliases bind exact agent directories`` ] ]
+                testCase "agent stores are not capability endpoints" ``agent stores are not capability endpoints`` ] ]

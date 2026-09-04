@@ -18,7 +18,7 @@ specification.
 | model adapters and Decision decoding | [Provider boundary](docs/providers.md) |
 | tools, Skills, local files, MCP client | [Tool interface](docs/tool-interface.md) |
 | Docker Sandbox shell | [Durable shell](docs/shell.md) |
-| scratch subagents and persistent peers | [Subagents and peers](docs/subagents.md) |
+| scratch subagents | [Subagents](docs/subagents.md) |
 | process, network, and deployment authority | [Process and network boundary](docs/sandbox.md) |
 
 ## Code ownership
@@ -27,7 +27,7 @@ specification.
 |---|---|
 | `src/Galatea.Core` | semantic types, Decision validation, pure transitions, and model-context construction |
 | `src/Galatea.Runtime` | persistence, admission, capacity, scheduling, Attempts, recovery, history, retention, and backup |
-| `src/Galatea.App` | configuration, providers, tools, packages, processes, networks, peers, and user interfaces |
+| `src/Galatea.App` | configuration, providers, tools, packages, processes, networks, and user interfaces |
 | `seed/` | agent seed material; not developer documentation |
 | `docs/` | detailed subsystem contracts |
 

@@ -1,15 +1,9 @@
-# Subagents and peers
+# Subagents
 
-Galatea supports two kinds of collaboration:
-
-- a scratch subagent is an isolated child thread in the same store;
-- a persistent peer is another configured agent store.
-
-Both use the same Event, Operation, Attempt, outcome, scheduling, and
-persistence contracts as ordinary work. A scratch subagent runs a child loop
-in the current agent's process and store. A peer is an ordinary agent with its
-own store; a separate `open` or `serve` process schedules that store. Galatea
-defines no separate persistence format or scheduling rules for either.
+Galatea's scratch subagent is an isolated child thread in the same process and
+store. It uses the same Event, Operation, Attempt, outcome, scheduling, and
+persistence contracts as ordinary work. Galatea defines no separate
+persistence format or scheduling rules for it.
 
 ## Scratch subagent
 
@@ -69,6 +63,9 @@ Each `steer` call derives one child Event from its Operation. Cancellation uses
 the same terminal Event identity as completion. On retry, these identities find
 the existing record or admit it exactly once.
 
+Committing the terminal Event signals the parent host. The host waits on that
+signal or the next due Operation instead of polling SQLite.
+
 ## Scratch recovery
 
 The start Operation stores its terminal Event as `subject_id`. Startup scans
@@ -82,50 +79,10 @@ child or terminal report for the same logical call. Retention protects the
 required start Operation and ancestry while a child remains active or needs
 terminal cleanup.
 
-## Persistent peer
-
-`peers` maps a short alias to one created agent directory. Sender activation
-resolves and fingerprints:
-
-- the receiver store path and agent identity;
-- the receiver default thread;
-- the effective content limits;
-- pending-Event-slot, active-Operation, and reminder limits.
-
-One receiver identity may have one alias, and an agent cannot configure itself
-as a peer. Before every delivery, Galatea rereads and verifies the same
-behavior-relevant values. JSON formatting and unrelated configuration fields do
-not change peer identity.
-
-The `message` tool accepts one configured alias and bounded nonblank text. The
-sending Operation identity derives the receiver Event identity. Its source
-contains the authenticated sender agent identity and the
-`configured-local-agent-store` assurance label.
-
-## External inbox
-
-The receiver's restricted inbox transaction can:
-
-1. open and validate the existing store;
-2. verify the receiver Event identity and content;
-3. deduplicate before capacity accounting;
-4. admit one input Event and its model Operation;
-5. advance the global position and commit.
-
-It cannot change shared state, select work for execution, run tools, or access
-credentials. SQLite serializes this transaction with the receiver's scheduling
-and recovery loop.
-
-An exact retry returns the existing receiver Event. Different content under the
-same identity is refused. A capacity or identity failure commits nothing. A
-storage failure whose commit cannot be observed becomes `Indeterminate`; retry
-uses the same identity and either finds the committed Event or performs the one
-missing admission.
-
 ## Related documents
 
 | subject | document |
 |---|---|
-| subagent and peer configuration | [Layout and configuration](layout-and-config.md) |
+| subagent configuration | [Layout and configuration](layout-and-config.md) |
 | common capability contract | [Tool interface](tool-interface.md) |
 | process and store authority | [Process and network boundary](sandbox.md) |

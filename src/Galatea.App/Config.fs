@@ -55,9 +55,6 @@ type ConfiguredTools =
       subagents: ConfiguredSubagents option
       mcp: ConfiguredMcp list }
 
-type ConfiguredPeer =
-    { name: string; agentDirectory: string }
-
 type LimitSettings =
     { maximumInlineUtf8Bytes: int64
       maximumReferencedBytes: int64
@@ -85,7 +82,6 @@ type HostConfig =
       sandbox: ConfiguredSandbox option
       plugins: string list
       tools: ConfiguredTools
-      peers: ConfiguredPeer list
       limits: LimitSettings }
 
 module HostConfig =
@@ -435,45 +431,6 @@ module HostConfig =
                     mounts.EnumerateArray() |> Seq.mapi parseMcp |> Seq.toList
                 | true, _ -> invalid (path + ".mcp") "an array" }
 
-    let private validPeerName path (value: string) =
-        if
-            value.Length < 1
-            || value.Length > 64
-            || (value
-                |> Seq.exists (fun character ->
-                    not (
-                        character >= 'a' && character <= 'z'
-                        || character >= 'A' && character <= 'Z'
-                        || character >= '0' && character <= '9'
-                        || character = '_'
-                        || character = '-'
-                    )))
-        then
-            invalid path "a 1-64 character name using letters, digits, underscore, or hyphen"
-
-        value
-
-    let private parsePeers (root: JsonElement) =
-        match root.TryGetProperty "peers" with
-        | false, _ -> []
-        | true, raw ->
-            let path = "peers"
-            let value = objectValue path raw
-            let peers = value.EnumerateObject() |> Seq.toList
-
-            if peers.Length > 64 then
-                invalid path "an object with at most 64 peers"
-
-            peers
-            |> List.map (fun property ->
-                let peerPath = path + "." + property.Name
-                let peer = objectValue peerPath property.Value
-                known peerPath (set [ "agent" ]) peer
-
-                { name = validPeerName peerPath property.Name
-                  agentDirectory = required peerPath "agent" peer |> absolutePath (peerPath + ".agent") })
-            |> List.sortBy _.name
-
     let private validPluginName path (value: string) =
         if
             value.Length < 1
@@ -603,14 +560,13 @@ module HostConfig =
     let parse config =
         try
             let root = AgentConfig.json config
-            known "$" (set [ "model"; "sandbox"; "plugins"; "tools"; "peers"; "limits" ]) root
+            known "$" (set [ "model"; "sandbox"; "plugins"; "tools"; "limits" ]) root
 
             let parsed =
                 { model = parseModel root
                   sandbox = parseSandbox root
                   plugins = parsePlugins root
                   tools = parseTools root
-                  peers = parsePeers root
                   limits = parseLimits root }
 
             if parsed.limits.maximumInlineUtf8Bytes > int64 Array.MaxLength then

@@ -176,7 +176,6 @@ The host composes one registry:
 | `apply_patch` | preconditioned file create, update, and delete | at most once |
 | `shell` | run, interact with, or terminate a durable sandbox command session | at most once with reconciliation |
 | `subagent` | start, steer, or cancel a scratch context | repeatable with stable identities |
-| `message` | deliver bounded text to a configured peer | repeatable with Event deduplication |
 | `<prefix>_<name>` | invoke one discovered MCP tool | at most once |
 
 `status` and `recall` are always published. Other entries follow host
@@ -240,6 +239,9 @@ Each configured MCP mount activates atomically:
 Discovery accepts at most 256 pages and 4,096 declarations. Repeated cursors,
 invalid shapes, duplicate names, or incomplete discovery reject the mount.
 For prefix `remote`, server tool `echo` becomes `remote_echo`.
+This client consumes server-published tools as model-facing capabilities. MCP
+does not provide Galatea with agent identity, delegation, mailboxes, or an
+Agent-to-Agent lifecycle.
 
 MCP calls use `AtMostOnce` because the protocol declaration does not establish
 idempotence. Galatea sends the original server name and exact JSON object as
@@ -273,11 +275,11 @@ before returning content-free success. For example:
 
 ## Trust boundary
 
-Tool arguments, declarations, results, files, process output, package content,
-and peer messages are untrusted input. Their owning adapters use strict bounded
-decoders, preserve source identity, and expose only explicitly configured
-authority. Runtime supplies durable request and outcome records; the App
-adapter and its execution environment supply external authority.
+Tool arguments, declarations, results, files, process output, and package
+content are untrusted input. Their owning adapters use strict bounded decoders,
+preserve source identity, and expose only explicitly configured authority.
+Runtime supplies durable request and outcome records; the App adapter and its
+execution environment supply external authority.
 
 ## Related documents
 

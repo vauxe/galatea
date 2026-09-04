@@ -20,7 +20,6 @@
     <Compile Include="StateToolsTests.fs" />
     <Compile Include="LocalFileToolTests.fs" />
     <Compile Include="ShellTests.fs" />
-    <Compile Include="PeerMessagingTests.fs" />
     <Compile Include="SubagentTests.fs" />
     <Compile Include="DecisionProjectionTests.fs" />
     <Compile Include="ProviderBoundaryTests.fs" />

@@ -30,8 +30,8 @@ it to an absolute path. This is the agent-owned layout:
 ```
 
 Configuration may explicitly authorize resources outside this directory:
-credential files, a local workspace and sandbox, MCP commands or URLs, and peer
-agent directories. Their owning sections below define those boundaries.
+credential files, a local workspace and sandbox, and MCP commands or URLs.
+Their owning sections below define those boundaries.
 
 `config.json` is strict UTF-8 JSON, at most 1 MiB, with unique recognized
 fields. `seed.md` is strict UTF-8 and initializes the profile during `create`.
@@ -84,7 +84,6 @@ The recognized top-level fields are:
 | `sandbox` | when Docker shell is enabled | verified Docker Sandbox binding |
 | `plugins` | no | selected package directory names |
 | `tools` | no | Skills, local tools, subagents, and MCP mounts |
-| `peers` | no | persistent-agent aliases |
 | `limits` | no | limits on content, context, incomplete work, and concurrency |
 
 The committed example uses the deterministic provider:
@@ -232,7 +231,8 @@ package identity, so the two values may differ.
 
 Galatea currently activates only the plugin's fixed `skills/` component. A
 plugin `mcp.json` is not mounted; its presence produces a startup notice.
-Configure MCP servers explicitly under `tools.mcp`.
+Configure MCP tool servers explicitly under `tools.mcp`; this setting does not
+configure Agent-to-Agent communication.
 
 `tools.skills` defaults to `true`. It controls direct packages under
 `<agent>/skills/`; selected plugin Skills remain active when it is `false`. A
@@ -267,24 +267,6 @@ an optional unique list of at most 128 tool names that must be available during
 activation. It defines the largest set available to a child; each start request
 selects a subset. Reply and continuation capabilities are supplied by the
 subagent host.
-
-## Persistent peers
-
-```json
-{
-  "peers": {
-    "reviewer": {
-      "agent": "/absolute/agents/reviewer"
-    }
-  }
-}
-```
-
-Each alias is 1 through 64 ASCII letters, digits, underscores, or hyphens. Up
-to 64 peers may be configured. Each `agent` value is an absolute path to a
-created agent directory. Sender activation binds the receiver identity, default
-thread, and effective delivery limits into the `message` capability
-fingerprint.
 
 ## MCP mounts
 
