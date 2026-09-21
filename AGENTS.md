@@ -84,6 +84,7 @@ dotnet run --project tests/Galatea.App.Tests --no-build
 dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
 dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
 dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
+dotnet fsi --warnaserror+ eval/tests.fsx
 dotnet run --project src/Galatea.App
 dotnet run --project src/Galatea.App -- serve
 dotnet run --project src/Galatea.App -- --thread <thread-id>
@@ -117,8 +118,8 @@ rerun those tests outside that sandbox.
 - CI audits packages with
   `dotnet list galatea.slnx package --vulnerable --include-transitive --no-restore`.
 - Fantomas is pinned in `.config/dotnet-tools.json`. Run `dotnet tool restore`
-  once, then use `dotnet fantomas src tests` or
-  `dotnet fantomas --check src tests`.
+  once, then use `dotnet fantomas src tests eval` or
+  `dotnet fantomas --check src tests eval`.
 - G-Research F# analyzers run through the pinned `fsharp-analyzers` CLI.
   Production projects include analyzers-only package references. Point
   `--analyzers-path` to

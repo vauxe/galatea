@@ -1,0 +1,45 @@
+{
+  "description": "Pre-refactor stub harness baseline; not a model-capability measurement.",
+  "run": {
+    "budgetEnforcedByRunner": false,
+    "executorDigest": "06742af8678efcd174f65e864334b46b0fe2608e7ddfc735ead78c830332e1e0",
+    "measurement": "harness",
+    "model": "stub",
+    "platform": "linux",
+    "reasoning": "none",
+    "revision": "d94cb85979810221e5f7cfebd8604b431e73ba25",
+    "runnerDigest": "97a0e681f74fdf7421b79f34e5500c707c63d8a711367ae4a88917c157f4943b",
+    "sourceDigest": "c3ad8294a6abe6c5854c9a46622c5b285b58bbf1838353d11cbf0b72b3bcabc4",
+    "startedAt": "2026-09-21T18:55:23.3319628+00:00",
+    "trials": 5
+  },
+  "tasks": [
+    {
+      "id": "csv-to-json",
+      "definitionDigest": "d67aa6478e3f30fb0f8666d4bb5488f9d5a8077f71a468e35ac0b4ea8a0597dd",
+      "outcomes": {
+        "failed": 5
+      }
+    },
+    {
+      "id": "independent-totals",
+      "definitionDigest": "a936dee877200cb73a16b09b3b765e6aa78e761dee71bff98858d1b63668a1f5",
+      "outcomes": {
+        "failed": 5
+      }
+    },
+    {
+      "id": "repository-fix",
+      "definitionDigest": "493b08bd66b93ce74a3e90c62b5eccccbd7ad303ed7067e08a0229b4d6da3c03",
+      "outcomes": {
+        "failed": 5
+      }
+    }
+  ],
+  "limitations": [
+    "The stub echoes input and cannot produce the required artifacts.",
+    "Token usage and cost were not reported; the runner did not enforce token budgets.",
+    "No live provider was invoked."
+  ],
+  "reproduce": "dotnet fsi eval/run.fsx -- --executor eval/executors/stub.json --output artifacts/eval/stub --trials 5"
+}

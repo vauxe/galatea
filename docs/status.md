@@ -24,6 +24,7 @@ new design.
 | packages | Agent Skills packages and the `skills/` component of Agent Plugins 1.0.0 |
 | storage | six SQLite tables, history with results ordered by completion commit, digest-addressed content, generated views, retention, backup and restore |
 | clients | console JSONL over stdin and stdout; default `open` and `serve`; automatic data initialization; new conversations use the invocation directory |
+| evaluation | F# process runner, isolated trial copies, three artifact-graded tasks, bounded logs, deadlines, and versioned result records; no live capability measurements yet |
 
 The terminal UI is not implemented and its framework is undecided. Candidates
 include Hex1b, XenoAtom.Terminal.UI, Terminal.Gui, and the F# libraries SageTUI
@@ -34,33 +35,26 @@ been added.
 
 ## Order
 
-Build and test each slice of the new design independently of the legacy data
-model. Keep this page current and evaluate model-facing changes through the
-[evaluation gate](evaluation.md#gate).
+Follow the [refactoring plan](refactoring-plan.md) for phase dependencies,
+replacement boundaries, and acceptance criteria. Update progress here rather
+than maintaining another completion checklist in the plan.
 
-1. **Evaluation baseline.** Establish task fixtures, graders, and repeated runs
-   under [Evaluation](evaluation.md). A stub tests the runner; real-provider
-   runs measure task capability.
-2. **Native loop and durable execution.** Build Session, Input, Call, and Attempt
-   on a fresh schema. Connect a model and tools end to end, including streaming,
-   parallel tools, user input during execution, cancellation, retries, budgets,
-   and recovery. Use [Architecture](../ARCHITECTURE.md),
-   [Providers](providers.md), and [Tool interface](tool-interface.md).
-3. **Context and memory.** Add compaction, file notes, recall, retention, and
-   backup under [Context and memory](memory.md). Exercise restart and cleanup
-   while results are still pending.
-4. **Goals and collaboration.** Add ordinary delegation, timers, goal continuation,
-   concrete checks, and reviews under [Goals](../ARCHITECTURE.md#goals),
-   [Delegation](subagents.md), and [Checks](tool-interface.md#checks).
-   Cancellation, deadlines, and child budget accounting must work before
-   unattended continuation is enabled.
-5. **Clients and integrations.** Build the protocol and terminal interface under
-   [Client](client.md). Add further input channels and adapters as tasks need
-   them. Load extensions at startup; extra plugin formats and a generic hook
-   framework are outside this implementation.
+The pre-refactor baseline is `d94cb85`. Its local verification passed the
+solution build, 144 tests, formatting, static analysis, dependency audit, and
+documentation link checks. These checks validate the existing code; they are
+not a task-capability evaluation of the new design.
 
-A missing required check is refused at admission, never treated as passed.
-Wider integration support does not block evaluation of the core loop.
+Phase 0 has a working runner and deterministic baseline. The
+[recorded stub run](../eval/baselines/d94cb85-stub.json) covers three tasks with
+five trials each: all 15 artifact checks fail as expected for an echo model,
+with successful executor exits and no infrastructure errors. Runner tests
+verify correct and incorrect artifacts, unsupported execution, process failure,
+output limits, deadlines, and evidence preservation. They are included in CI.
+Token usage and cost are unmeasured; no live capability baseline is claimed.
+
+The next step is phase 1: replace the records, store, and minimal loop together.
+TUI prototyping can begin after the minimal protocol exists, without delaying
+core execution work.
 
 ## Configuration changes
 

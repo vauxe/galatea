@@ -1,0 +1,8 @@
+{
+  "id": "csv-to-json",
+  "objective": "Convert people.csv to people.json: a JSON array in input order with name as a string and age as an integer. Preserve Chinese names and leave people.csv unchanged.",
+  "timeoutSeconds": 120,
+  "budgetTokens": 16000,
+  "requires": [],
+  "grader": ["dotnet", "fsi", "{task}/grade.fsx", "--", "{workspace}"]
+}
