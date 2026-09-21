@@ -199,6 +199,12 @@ module internal AgentHost =
                         { context = config.context
                           contentLimits = limits
                           model = model
+                          compactionModel =
+                            config.compactionModel
+                            |> Option.map (fun selected ->
+                                { model = selected.model
+                                  windowTokens = selected.contextWindow
+                                  adapter = ProviderFactory.create limits selected })
                           tools = tools
                           prefix = prefix
                           presentation = AgentContext.presentation limits store notes

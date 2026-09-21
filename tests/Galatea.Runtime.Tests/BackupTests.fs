@@ -71,6 +71,7 @@ let private temporary action =
 let private settings notifications =
     { context = ContextPolicy.defaults
       contentLimits = limits
+      compactionModel = None
       model =
         { adapter = "model"
           turn =

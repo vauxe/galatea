@@ -121,6 +121,7 @@ let private settings model =
             keepRecentTurns = 1 }
       contentLimits = limits
       model = model
+      compactionModel = None
       tools = []
       prefix = fun _ -> body "instructions"
       presentation = fun _ -> None
@@ -438,6 +439,146 @@ let tests =
                             "retry retains its logical Call identity"
 
                         Expect.isEmpty (store.PendingInputs first.session |> ok) "input eventually consumed")
+                testCase "compaction uses its selected model without rebinding ordinary turns"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = seed store root
+                        admit store root "main" "next" "continue" |> ignore
+                        let mutable compacted = false
+                        let mutable answered = false
+
+                        let ordinary =
+                            { adapter = "ordinary"
+                              turn =
+                                fun _ request _ ->
+                                    Expect.equal
+                                        request.purpose
+                                        ModelPurpose.Respond
+                                        "ordinary adapter only receives task turns"
+
+                                    Expect.equal request.binding.model "test" "Session binding stays intact"
+                                    answered <- true
+                                    Task.FromResult(CallOutcome.Returned(response "done")) }
+
+                        let summarizer =
+                            { adapter = "summarizer"
+                              turn =
+                                fun _ request _ ->
+                                    Expect.equal
+                                        request.binding.model
+                                        "summary-model"
+                                        "selected model is recorded in the request"
+
+                                    Expect.isEmpty request.tools "summary has no actions"
+                                    compacted <- true
+                                    Task.FromResult(CallOutcome.Returned(response "Earlier work completed.")) }
+
+                        let execution =
+                            Execution(
+                                store,
+                                { settings ordinary with
+                                    compactionModel =
+                                        Some
+                                            { model = "summary-model"
+                                              windowTokens = 30000L
+                                              adapter = summarizer } }
+                            )
+
+                        execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.isTrue compacted "summary adapter was used"
+                        Expect.isTrue answered "ordinary work resumed"
+
+                        Expect.equal
+                            (store.Session session |> ok |> Option.get).binding.model
+                            "test"
+                            "compaction never changes the Session model"
+
+                        let summaryCall =
+                            store.Calls()
+                            |> ok
+                            |> List.map fst
+                            |> List.find (fun call -> call.adapterFingerprint = "summarizer")
+
+                        Expect.equal summaryCall.binding.model "summary-model" "recovery retains the selected model")
+                testCase "oversized message is refused durably without pausing later guidance"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let large = admit store root "main" "large" (String.replicate 40000 "x")
+                        let small = admit store root "main" "small" "continue with this instead"
+                        let requests = ResizeArray<TurnRequest>()
+                        let replies = ResizeArray<string>()
+
+                        let model =
+                            { adapter = "model"
+                              turn =
+                                fun _ request _ ->
+                                    requests.Add request
+                                    Task.FromResult(CallOutcome.Returned(response "done")) }
+
+                        let execution =
+                            Execution(
+                                store,
+                                { settings model with
+                                    reply =
+                                        fun _ _ content _ ->
+                                            replies.Add(Content.preview content)
+                                            Task.FromResult(CallOutcome.Returned None) }
+                            )
+
+                        execution.RunUntilIdle(large.session, CancellationToken.None).GetAwaiter().GetResult()
+
+                        Expect.isFalse
+                            (store.Controls large.session |> ok).paused
+                            "one invalid message does not pause the conversation"
+
+                        Expect.equal requests.Count 1 "only the fitting message reaches the model"
+                        Expect.equal requests[0].inputs [ small.input ] "oversized input was not silently truncated"
+
+                        Expect.isTrue
+                            (replies
+                             |> Seq.exists (fun text ->
+                                 text.Contains(InputId.toText large.input) && text.Contains("refused")))
+                            "source receives a durable refusal"
+
+                        Expect.isNone
+                            (store.RefuseContextInput(limits, large.input) |> ok)
+                            "refusal cannot duplicate delivery"
+
+                        Expect.isEmpty (store.PendingInputs large.session |> ok) "no refused input blocks future turns")
+                testCase "a batch that exceeds context is consumed across turns without refusing fitting messages"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let first = admit store root "main" "first" (String.replicate 11000 "a")
+                        let second = admit store root "main" "second" (String.replicate 11000 "b")
+                        let handled = ResizeArray<InputId>()
+
+                        let model =
+                            { adapter = "model"
+                              turn =
+                                fun _ request _ ->
+                                    match request.purpose with
+                                    | ModelPurpose.Compact _ ->
+                                        Task.FromResult(CallOutcome.Returned(response "Earlier message was handled."))
+                                    | ModelPurpose.Respond ->
+                                        handled.AddRange request.inputs
+                                        Task.FromResult(CallOutcome.Returned(response "done")) }
+
+                        let execution = Execution(store, settings model)
+                        execution.RunUntilIdle(first.session, CancellationToken.None).GetAwaiter().GetResult()
+
+                        Expect.equal
+                            (List.ofSeq handled)
+                            [ first.input; second.input ]
+                            "messages remain ordered and each is consumed once"
+
+                        Expect.isFalse
+                            (store.Controls first.session |> ok).paused
+                            "batching fits the configured window"
+
+                        Expect.isEmpty (store.PendingInputs first.session |> ok) "no messages were abandoned")
                 testCase "instruction read failure pauses only its Session"
                 <| fun () ->
                     temporary (fun root ->
