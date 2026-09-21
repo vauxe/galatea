@@ -439,6 +439,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
     member _.Step(sessionId, cancellation: CancellationToken) =
         task {
             cancellation.ThrowIfCancellationRequested()
+            store.DeliverDueTimers(sessionId, settings.clock ()) |> require |> ignore
 
             for pair in running.ToArray() do
                 let _, cancel, work = pair.Value

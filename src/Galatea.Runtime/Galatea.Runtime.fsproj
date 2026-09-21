@@ -19,6 +19,7 @@
     <Compile Include="RecallStore.fs" />
     <Compile Include="PresentationStore.fs" />
     <Compile Include="RetentionStore.fs" />
+    <Compile Include="DeferredStore.fs" />
     <Compile Include="Execution.fs" />
     <Compile Include="Backup.fs" />
   </ItemGroup>
