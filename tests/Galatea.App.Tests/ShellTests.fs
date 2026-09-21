@@ -112,7 +112,8 @@ let tests =
                         let execution =
                             Execution(
                                 store,
-                                { contentLimits = limits
+                                { context = ContextPolicy.defaults
+                                  contentLimits = limits
                                   model = model
                                   tools = [ adapter ]
                                   prefix = (fun _ -> body "test")

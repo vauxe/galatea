@@ -85,7 +85,8 @@ module Transcript =
         | InputKind.Completion
         | InputKind.Control
         | InputKind.Message
-        | InputKind.Continuation -> TranscriptItem.UserInput(input.source, input.content)
+        | InputKind.Continuation
+        | InputKind.Summary _ -> TranscriptItem.UserInput(input.source, input.content)
 
     let response (items: ItemAdmission list) =
         items

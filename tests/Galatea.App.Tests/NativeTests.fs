@@ -53,6 +53,23 @@ let tests =
                     Expect.isError (read () |> Option.get) "invalid UTF-8 is rejected"
                     Expect.equal (read ()) (Some(Ok "last")) "EOF completes a final frame"
                     Expect.isNone (read ()) "EOF is stable"
+                testCase "compaction settings validate bounds and allow retaining zero recent turns"
+                <| fun () ->
+                    let config =
+                        Config.parse
+                            """{"model":{"kind":"stub","context_window":20000,"max_tokens":1000},"compaction":{"threshold_tokens":12000,"keep_recent_turns":0,"max_summary_bytes":1024}}"""
+                        |> ok
+
+                    Expect.equal config.context.keepRecentTurns 0 "zero permits full compaction"
+                    Expect.equal config.context.windowTokens 20000L "context window is consumed by Runtime"
+
+                    Expect.isError
+                        (Config.parse """{"model":{"kind":"stub"},"compaction":{"threshold_tokens":128000}}""")
+                        "threshold must leave space"
+
+                    Expect.isError
+                        (Config.parse """{"model":{"kind":"stub"},"compaction":{"keep_recent_turns":-1}}""")
+                        "negative retention is rejected"
                 testCase "protocol validates identity and fields"
                 <| fun () ->
                     Expect.isError

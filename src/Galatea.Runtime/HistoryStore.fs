@@ -61,12 +61,24 @@ module HistoryStore =
                 let latest =
                     query
                         transaction
-                        "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.kind = 'model' AND a.completed = 1 AND c.state = 'settled' AND a.has_request = 1 ORDER BY a.position DESC LIMIT 1;"
+                        "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.kind = 'model' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
                         [ "@session", box (SessionId.toText session) ]
                         (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
                     |> List.tryFind (fun attempt -> attempt.request.IsSome)
 
                 match latest with
+                | Some { request = Some { purpose = ModelPurpose.Compact cut }
+                         call = call } ->
+                    let summary =
+                        query
+                            transaction
+                            "SELECT payload FROM inputs WHERE consumed_by = @call ORDER BY position DESC LIMIT 1;"
+                            [ "@call", box (CallId.toText call) ]
+                            (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
+                        |> List.tryHead
+                        |> Option.defaultWith (fun () -> invalidOp "Compaction summary is missing.")
+
+                    Transcript.input summary :: cut.retained, []
                 | Some({ request = Some request
                          outcome = Some(CallOutcome.Returned(AttemptOutput.Model response)) } as attempt) ->
                     let controls = controlsIn transaction session

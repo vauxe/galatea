@@ -58,6 +58,7 @@ module internal ClientControl =
 
                 let value =
                     match control with
+                    | "compact" -> SessionControl.Compact
                     | "pause" -> SessionControl.Pause
                     | "resume" -> SessionControl.Resume
                     | "cancel" -> SessionControl.Cancel

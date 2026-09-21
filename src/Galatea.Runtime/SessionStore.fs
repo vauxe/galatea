@@ -127,6 +127,28 @@ module SessionStore =
                 let controls = controlsIn transaction session
                 saveControls transaction session { controls with budgetPaused = true })
 
+        member this.PauseContext(limits, session, detail) =
+            this.Transact(fun transaction ->
+                let controls = controlsIn transaction session
+                saveControls transaction session { controls with paused = true }
+                let position = nextPosition transaction
+                let body = content limits detail
+
+                let input =
+                    { id =
+                        InputId.derive [ "context-problem"; SessionId.toText session; string position ]
+                        |> Database.require
+                      session = session
+                      position = position
+                      source =
+                        { principal = "runtime"
+                          channel = "context"
+                          origin = InputOrigin.Runtime "context" }
+                      kind = InputKind.Control
+                      content = body }
+
+                appendInput transaction input "runtime")
+
         member this.Controls(session) =
             this.Transact(fun transaction -> controlsIn transaction session)
 
@@ -157,7 +179,10 @@ module SessionStore =
                             [ "@session", box (SessionId.toText session) ]
                         |> unbox<int64>
 
-                    if pending > 0L then "runnable" else "idle")
+                    if pending > 0L || controls.compactRequested then
+                        "runnable"
+                    else
+                        "idle")
 
         member this.PendingInputs(session) =
             this.Transact(fun transaction ->
@@ -221,6 +246,9 @@ module SessionStore =
 
                     let updated =
                         match control with
+                        | SessionControl.Compact ->
+                            { controls with
+                                compactRequested = true }
                         | SessionControl.Pause -> { controls with paused = true }
                         | SessionControl.Resume ->
                             { controls with
@@ -228,11 +256,13 @@ module SessionStore =
                                 outputRepairs = 0 }
                         | SessionControl.Cancel ->
                             { controls with
-                                cancelPosition = position }
+                                cancelPosition = position
+                                compactRequested = false }
                         | SessionControl.Close ->
                             { controls with
                                 cancelPosition = position
-                                ended = true }
+                                ended = true
+                                compactRequested = false }
                         | SessionControl.Budget amount ->
                             if amount < 0L || controls.budget |> Option.exists (fun prior -> amount < prior) then
                                 invalidOp "Budget must be nonnegative and cannot decrease."

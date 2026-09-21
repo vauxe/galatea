@@ -116,20 +116,31 @@ module internal FileTools =
 
             let preview = text |> Option.map (ContentPreview.text 8192L)
 
-            returned
-                {| digest = ContentDigest.toText digest
-                   byte_length = bytes.LongLength
-                   media_type = mediaType
-                   offset = rangeStart
-                   end_offset = rangeStart + bytes.LongLength
-                   file_byte_length = fileLength
-                   text = preview
-                   text_truncated = text |> Option.exists (fun value -> int64 (Utf8.byteCount value) > 8192L)
-                   available = Result.isOk retained
-                   problem =
-                    match retained with
-                    | Ok _ -> None
-                    | Error _ -> Some "The read returned, but its content could not be retained." |}
+            let metadata =
+                json
+                    {| digest = ContentDigest.toText digest
+                       byte_length = bytes.LongLength
+                       media_type = mediaType
+                       offset = rangeStart
+                       end_offset = rangeStart + bytes.LongLength
+                       file_byte_length = fileLength
+                       text = preview
+                       text_truncated = text |> Option.exists (fun value -> int64 (Utf8.byteCount value) > 8192L)
+                       available = Result.isOk retained
+                       problem =
+                        match retained with
+                        | Ok _ -> None
+                        | Error _ -> Some "The read returned, but its content could not be retained." |}
+
+            let reference =
+                match retained with
+                | Ok reference -> reference
+                | Error _ -> store.CaptureContent(contentLimits, mediaType, bytes)
+
+            AgentContent.tryCreate contentLimits (AgentContent.content metadata @ [ ContentPart.Reference reference ])
+            |> require
+            |> Some
+            |> CallOutcome.Returned
 
         let adapter name description schema policy execute =
             let declaration = BuiltinTools.declaration name description schema
@@ -201,6 +212,11 @@ module internal FileTools =
                             (LocalOpen.mediaType value)
                             (LocalOpen.bytes value)
                     | None, Some digest ->
+                        let parsedDigest = ContentDigest.tryParse digest |> require
+
+                        if not (store.CanReadContent(context.session, parsedDigest) |> require) then
+                            invalidOp "Content is not part of this Session's retained evidence."
+
                         let reference =
                             store.ContentReference(ContentDigest.tryParse digest |> require)
                             |> require

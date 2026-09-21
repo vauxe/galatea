@@ -47,7 +47,7 @@ optional absolute `workdir` applies when creating that Session. See the
 
 `config.json` is a UTF-8 JSON object, at most 1 MiB. Duplicate and unknown
 fields are rejected. `model` is required; `limits`, `tools`, `sandbox`, `mcp`,
-and `plugins` are optional. Restart after changing configuration.
+`plugins`, and `compaction` are optional. Restart after changing configuration.
 
 ```json
 {"model":{"kind":"stub"}}
@@ -93,6 +93,25 @@ Chat Completions defaults to conservative capabilities; its reasoning replay
 requires a field name. Other native adapters enable parallel tools and strict
 schemas by default, with reasoning replay restricted to the same model.
 Strict mode is used only when it preserves the tool's original schema.
+
+## Context and compaction
+
+`model.context_window` bounds the request and reserved output. Runtime uses a
+conservative UTF-8 estimate that includes tool schemas and preserved envelopes.
+The optional `compaction` object accepts:
+
+| field | default | accepted values |
+|---|---|---|
+| `threshold_tokens` | three quarters of `context_window` | positive and below the window |
+| `keep_recent_turns` | 2 | nonnegative integer |
+| `max_summary_bytes` | 4,096 | 1–65,024 |
+
+A request above the threshold triggers compaction when a complete earlier
+round can be summarized. Runtime reduces the retained turn count when needed.
+A request that still cannot fit pauses its Session with a recorded problem;
+change the input or settings before resuming. `compact` also requests
+compaction. The same model, budget, and Attempt limit apply.
+See [Context and memory](memory.md#compaction) for the lifecycle.
 
 ## Docker Sandbox and local tools
 

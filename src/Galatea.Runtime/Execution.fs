@@ -27,7 +27,8 @@ type RuntimeEvent =
     | Problem of SessionId * string
 
 type ExecutionSettings =
-    { contentLimits: ContentLimits
+    { context: ContextPolicy
+      contentLimits: ContentLimits
       model: ModelAdapter
       tools: ToolAdapter list
       prefix: Session -> AgentContent
@@ -89,6 +90,15 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
         if tools.Count <> settings.tools.Length then
             invalidArg "settings" "Duplicate tool names."
+
+        if
+            settings.context.windowTokens <= settings.limits.maxOutputTokens
+            || settings.context.thresholdTokens <= 0L
+            || settings.context.thresholdTokens >= settings.context.windowTokens
+            || settings.context.keepRecentTurns < 0
+            || settings.context.summaryBytes <= 0L
+        then
+            invalidArg "settings" "Context limits are invalid."
 
         if settings.attemptTimeout <= TimeSpan.Zero then
             invalidArg "settings" "Attempt timeout must be positive."
@@ -256,6 +266,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
         { session = session.id
           binding = session.binding
           prefix = prefix
+          purpose = ModelPurpose.Respond
           prefixDigest = prefixDigest
           tools = declarations
           conversation = Transcript.appendInputs history inputs
@@ -282,8 +293,30 @@ type Execution(store: Store, settings: ExecutionSettings) =
                 let! outcome = executeModel call attempt request cancellation
 
                 lock transitionGate (fun () ->
-                    match outcome with
-                    | CallOutcome.Returned response ->
+                    match request.purpose, outcome with
+                    | ModelPurpose.Compact _, _ ->
+                        let completed =
+                            store.CompleteCompaction(
+                                settings.contentLimits,
+                                min
+                                    settings.context.summaryBytes
+                                    (max 1L (settings.contentLimits.maxInlineUtf8Bytes - 512L)),
+                                attempt.id,
+                                outcome,
+                                settings.clock ()
+                            )
+                            |> require
+
+                        notify (RuntimeEvent.CallChanged(call, Some completed, state call))
+
+                        if state call = CallState.Blocked then
+                            notify (
+                                RuntimeEvent.Problem(
+                                    call.session,
+                                    "Compaction could not reduce the context. Change the input or context settings before resuming."
+                                )
+                            )
+                    | ModelPurpose.Respond, CallOutcome.Returned response ->
                         let completed, admitted =
                             store.CommitTurn(
                                 settings.contentLimits,
@@ -447,27 +480,60 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                 && physical.Count < settings.limits.maxRunningCalls
                                 && physicallyEligible call
                             then
-                                let retryRequest =
-                                    if call.target = CallTarget.Model then
-                                        let session = store.Session call.session |> require |> Option.get
-                                        Some(makeRequest session (store.PendingInputs call.session |> require))
-                                    else
+                                let prepared =
+                                    try
+                                        if call.target = CallTarget.Model then
+                                            match store.LatestRequest call.id |> require with
+                                            | Some { purpose = ModelPurpose.Compact _ } -> Some None
+                                            | _ ->
+                                                let session = store.Session call.session |> require |> Option.get
+
+                                                let request =
+                                                    makeRequest session (store.PendingInputs call.session |> require)
+
+                                                if
+                                                    Context.estimate request + settings.limits.maxOutputTokens > settings.context.windowTokens
+                                                then
+                                                    store.WaitForContext call.id |> require
+                                                    None
+                                                else
+                                                    Some(Some request)
+                                        else
+                                            Some None
+                                    with failure ->
+                                        store.PauseContext(settings.contentLimits, sessionId, failure.Message)
+                                        |> require
+
+                                        reportDispatch sessionId failure.Message
                                         None
 
-                                match store.ClaimCall(call.id, settings.clock (), ?retryRequest = retryRequest) with
-                                | Ok(call, attempt) ->
-                                    start call attempt cancellation
-                                    started <- true
-                                | Error reason -> reportDispatch sessionId reason
+                                match prepared with
+                                | None -> ()
+                                | Some retryRequest ->
+                                    match
+                                        store.ClaimCall(call.id, settings.clock (), ?retryRequest = retryRequest)
+                                    with
+                                    | Ok(call, attempt) ->
+                                        start call attempt cancellation
+                                        started <- true
+                                    | Error reason -> reportDispatch sessionId reason
+
+                        let waitingForContext = store.WaitingForContext sessionId |> require
 
                         let activeModel =
                             store.ActiveCalls()
                             |> require
                             |> List.exists (fun (call, state) ->
-                                call.session = sessionId && call.target = CallTarget.Model && state <> "settled")
+                                call.session = sessionId
+                                && call.target = CallTarget.Model
+                                && state <> "settled"
+                                && Some call.id <> waitingForContext)
 
                         if
                             not activeModel
+                            && (physical.Values
+                                |> Seq.forall (fun (call, work) ->
+                                    call.session <> sessionId || call.target <> CallTarget.Model || work.IsCompleted))
                             && running.Count < settings.limits.maxRunningCalls
                             && physical.Count < settings.limits.maxRunningCalls
                         then
@@ -489,20 +555,69 @@ type Execution(store: Store, settings: ExecutionSettings) =
                             if useful || windowExpired then
                                 store.PendingResults(settings.contentLimits, sessionId) |> require
 
-                            if useful then
+                            if useful || controls.compactRequested then
                                 let session =
                                     store.Session sessionId
                                     |> require
                                     |> Option.defaultWith (fun () -> invalidOp "Session not found.")
 
-                                let request = makeRequest session (store.PendingInputs sessionId |> require)
+                                let prepared =
+                                    try
+                                        let inputs = store.PendingInputs sessionId |> require
+                                        let request = makeRequest session inputs
+                                        let estimated = Context.estimate request
+                                        let rejected = waitingForContext.IsSome
 
-                                match store.ClaimTurn(request, settings.model.adapter, settings.clock ()) with
-                                | Ok(call, attempt) ->
-                                    dispatchProblems.TryRemove sessionId |> ignore
-                                    start call attempt cancellation
-                                    started <- true
-                                | Error reason -> reportDispatch sessionId reason
+                                        if
+                                            controls.compactRequested
+                                            || rejected
+                                            || estimated > settings.context.thresholdTokens
+                                            || estimated + settings.limits.maxOutputTokens > settings.context.windowTokens
+                                        then
+                                            match
+                                                store.CompactionRequest(
+                                                    request,
+                                                    request.conversation.Length - inputs.Length,
+                                                    settings.context.windowTokens,
+                                                    settings.context.keepRecentTurns,
+                                                    settings.contentLimits
+                                                )
+                                                |> require
+                                            with
+                                            | Some compact -> Ok compact
+                                            | None when
+                                                not rejected
+                                                && not controls.compactRequested
+                                                && estimated + settings.limits.maxOutputTokens
+                                                   <= settings.context.windowTokens
+                                                ->
+                                                Ok request
+                                            | None ->
+                                                Error
+                                                    "The request cannot fit the context window without dropping input or splitting a tool round. Reduce the input or increase the configured context window."
+                                        else
+                                            Ok request
+                                    with failure ->
+                                        Error failure.Message
+
+                                match prepared with
+                                | Error reason ->
+                                    store.PauseContext(settings.contentLimits, sessionId, reason) |> require
+                                    reportDispatch sessionId reason
+                                | Ok request ->
+                                    let claimed =
+                                        match request.purpose with
+                                        | ModelPurpose.Respond ->
+                                            store.ClaimTurn(request, settings.model.adapter, settings.clock ())
+                                        | ModelPurpose.Compact _ ->
+                                            store.ClaimCompaction(request, settings.model.adapter, settings.clock ())
+
+                                    match claimed with
+                                    | Ok(call, attempt) ->
+                                        dispatchProblems.TryRemove sessionId |> ignore
+                                        start call attempt cancellation
+                                        started <- true
+                                    | Error reason -> reportDispatch sessionId reason
 
                     started)
 

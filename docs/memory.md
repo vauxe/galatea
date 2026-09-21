@@ -91,8 +91,8 @@ Compaction must advance the cut or reduce the estimated request size. If no
 content fits or the request cannot be made smaller, Runtime blocks the Call
 and notifies the origin. A provider-rejected request must shrink before retry.
 
-A valid summary is non-empty text within `max_inline_bytes`. Failure or an
-invalid summary retries up to `limits.max_turn_attempts`. Runtime then writes
+A valid summary is non-empty text within `compaction.max_summary_bytes`. Failure or an
+invalid summary retries up to `limits.max_attempts`. Runtime then writes
 a bounded fallback: references to covered records, open Calls, pending Inputs,
 and a notice that the model summary is unavailable. It invents no decisions
 or reasons. The Session continues only if the rebuilt request fits; otherwise
