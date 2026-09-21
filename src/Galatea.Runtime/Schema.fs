@@ -117,6 +117,19 @@ module internal Schema =
           ) STRICT;
           """
           "CREATE INDEX record_content_digest ON record_content(digest);"
+          """
+          CREATE TABLE deferred_results (
+              call_id TEXT PRIMARY KEY NOT NULL REFERENCES calls(id),
+              session_id TEXT NOT NULL REFERENCES sessions(id),
+              kind TEXT NOT NULL CHECK (kind IN ('timer', 'child')),
+              meaning_digest TEXT NOT NULL,
+              due_at INTEGER,
+              state TEXT NOT NULL CHECK (state IN ('pending', 'delivered', 'cancelled')),
+              payload BLOB,
+              completion_id TEXT REFERENCES inputs(id)
+          ) STRICT;
+          """
+          "CREATE INDEX deferred_results_due ON deferred_results(session_id, due_at) WHERE state = 'pending';"
           "CREATE INDEX inputs_kind ON inputs(session_id, kind, position DESC);"
           "CREATE INDEX inputs_ready ON inputs(session_id, position) WHERE consumed_by IS NULL AND retired = 0;"
           "CREATE INDEX calls_session ON calls(session_id, position);"

@@ -367,6 +367,18 @@ module SessionStore =
                     if updated.cancelPosition = position then
                         execute
                             transaction
+                            "UPDATE deferred_results SET state = 'cancelled', payload = NULL WHERE session_id = @session AND state = 'pending';"
+                            [ "@session", box (SessionId.toText sessionId) ]
+                        |> ignore
+
+                        execute
+                            transaction
+                            "DELETE FROM record_content WHERE record_kind = 'deferred' AND record_id IN (SELECT call_id FROM deferred_results WHERE session_id = @session AND state = 'cancelled');"
+                            [ "@session", box (SessionId.toText sessionId) ]
+                        |> ignore
+
+                        execute
+                            transaction
                             "UPDATE inputs SET retired = 1 WHERE session_id = @session AND consumed_by IS NULL;"
                             [ "@session", box (SessionId.toText sessionId) ]
                         |> ignore

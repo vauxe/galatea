@@ -13,7 +13,8 @@ let main argv =
             argv
             (testList
                 "Galatea.App"
-                [ MaintenanceTests.tests
+                [ TimerTests.tests
+                  MaintenanceTests.tests
                   AgentContextTests.tests
                   NativeTests.tests
                   LocalFileToolTests.tests

@@ -1,0 +1,133 @@
+module Galatea.App.TimerTests
+
+open System
+open System.IO
+open System.Threading
+open System.Threading.Tasks
+open Expecto
+open Galatea.Core
+open Galatea.Runtime
+
+let private ok =
+    function
+    | Ok value -> value
+    | Error detail -> failtestf "%A" detail
+
+let tests =
+    testList
+        "timer"
+        [ testList
+              "e2e"
+              [ testCase "native timer tool releases execution capacity and wakes the model only when due"
+                <| fun () ->
+                    let directory =
+                        Path.Combine(Path.GetTempPath(), "galatea-timer-" + Guid.NewGuid().ToString("N"))
+
+                    try
+                        use store = Store.openDirectory directory |> ok
+
+                        let limits =
+                            { maxParts = 16
+                              maxInlineUtf8Bytes = 65536L
+                              maxReferencedBytes = 1048576L
+                              maxPreviewUtf8Bytes = 1024L }
+
+                        let body text = Content.text limits text |> ok
+                        let timer = TimerTool.create limits store
+
+                        let receipt =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = "request"
+                                  selector = "main"
+                                  requestedWorkdir = None
+                                  source =
+                                    { principal = "owner"
+                                      channel = "local"
+                                      origin = InputOrigin.Principal }
+                                  binding =
+                                    { model = "test"
+                                      dialect = "test"
+                                      workingDirectory = directory
+                                      tools = set [ "timer" ]
+                                      readScope = []
+                                      writeScope = [] }
+                                  content = body "remind me" }
+                            )
+                            |> ok
+
+                        let mutable time = 1000L
+                        let mutable turns = 0
+
+                        let model =
+                            { adapter = "model"
+                              turn =
+                                fun _ request _ ->
+                                    turns <- turns + 1
+
+                                    let items =
+                                        if turns = 1 then
+                                            [ ModelItem.ToolCall
+                                                  { providerCallId = "reminder"
+                                                    name = "timer"
+                                                    arguments =
+                                                      ExactText.tryCreate
+                                                          4096L
+                                                          """{"operation":"schedule","due":"1970-01-01T00:00:02Z","text":"check now"}"""
+                                                      |> ok } ]
+                                        else
+                                            Expect.isTrue
+                                                (request.conversation
+                                                 |> List.exists (function
+                                                     | TranscriptItem.UserInput(_, content) ->
+                                                         Content.preview content
+                                                         |> fun text ->
+                                                             text.Contains("check now") && text.Contains("is due")
+                                                     | _ -> false))
+                                                "due notice reaches the model"
+
+                                            [ ModelItem.Text(body "checked") ]
+
+                                    Task.FromResult(
+                                        CallOutcome.Returned
+                                            { items = items
+                                              envelope = None
+                                              stopReason = if turns = 1 then StopReason.ToolUse else StopReason.Natural
+                                              usage = ModelUsage.unknown }
+                                    ) }
+
+                        let execution =
+                            Execution(
+                                store,
+                                { context = ContextPolicy.defaults
+                                  contentLimits = limits
+                                  model = model
+                                  compactionModel = None
+                                  tools = [ timer ]
+                                  prefix = fun _ -> body "instructions"
+                                  presentation = fun _ -> None
+                                  reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
+                                  notify = ignore
+                                  clock = fun () -> Instant time
+                                  attemptTimeout = TimeSpan.FromSeconds 3.
+                                  inlineResultBytes = 4096L
+                                  resultWindow = TimeSpan.Zero
+                                  limits = ExecutionLimits.defaults }
+                            )
+
+                        execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.equal turns 1 "pending reminder does not spin the model"
+                        Expect.isEmpty (store.ActiveCalls() |> ok) "waiting occupies no execution slot"
+
+                        Expect.equal
+                            (store.DeferredResults receipt.session |> ok).Length
+                            1
+                            "future delivery remains owed"
+
+                        time <- 2000L
+                        execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.equal turns 2 "due event wakes one turn"
+                        Expect.isEmpty (store.DeferredResults receipt.session |> ok) "delivery settled"
+                    finally
+                        if Directory.Exists directory then
+                            Directory.Delete(directory, true) ] ]
