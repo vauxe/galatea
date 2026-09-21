@@ -63,7 +63,9 @@ Session's budget.
 
 - `steer` admits a sourced message on the child. An optional revised brief
   updates the assignment and any active goal, preserving inherited requirements
-  and authority. Compatible work continues; irrelevant results do not invalidate
+  and authority. Runtime records a revision and presents the updated brief on
+  the next request; retrying the same steer cannot overwrite a later revision.
+  Compatible work continues; irrelevant results do not invalidate
   an outstanding assessment.
 - Child replies deliver progress, questions, findings, or blockers to the
   parent as message Inputs. They do not finish the assignment or replace its

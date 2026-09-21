@@ -29,7 +29,59 @@ module internal ProviderFactory =
         |> require
         |> ContentDigest.toText
 
-    let private createAdapter limits (configuration: ProviderConfiguration) =
+    let private createAuthorizer (configuration: ProviderConfiguration) : ProviderHttp.RequestAuthorizer =
+        if
+            configuration.kind = "openai-chatgpt"
+            || configuration.kind = "openai-chatgpt-lite"
+        then
+            let source =
+                CodexAuth.createSource
+                    configuration.maxResponseBytes
+                    (configuration.authFile |> Option.defaultWith CodexAuth.defaultAuthPath)
+                    "galatea"
+                |> Option.defaultWith (fun () -> invalidOp "The selected Codex authentication file is unavailable.")
+
+            fun cancellation ->
+                task {
+                    let! authorization = source.authorize cancellation
+
+                    return
+                        if configuration.kind = "openai-chatgpt-lite" then
+                            { authorization with
+                                headers = ("x-openai-internal-codex-responses-lite", "true") :: authorization.headers }
+                        else
+                            authorization
+                }
+        else
+            fun _ ->
+                task {
+                    let name =
+                        configuration.keyEnvironment
+                        |> Option.defaultWith (fun () -> invalidOp "Missing credential binding.")
+
+                    let key =
+                        Environment.GetEnvironmentVariable name
+                        |> Option.ofObj
+                        |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                        |> Option.defaultWith (fun () ->
+                            raise (
+                                ProviderHttp.ProviderUnauthorized(
+                                    "Credential environment variable is not set: " + name
+                                )
+                            ))
+
+                    let headers =
+                        if configuration.kind = "anthropic" then
+                            [ "x-api-key", key; "anthropic-version", "2023-06-01" ]
+                        else
+                            [ "Authorization", "Bearer " + key ]
+
+                    return
+                        { headers = headers
+                          onUnauthorized = None }
+                }
+
+    let private createAdapter limits (configuration: ProviderConfiguration) authorize =
         if configuration.kind = "stub" then
             { adapter = fingerprint configuration
               turn =
@@ -64,56 +116,6 @@ module internal ProviderFactory =
                 configuration.kind = "openai-chatgpt"
                 || configuration.kind = "openai-chatgpt-lite"
 
-            let authorize: ProviderHttp.RequestAuthorizer =
-                if subscription then
-                    let source =
-                        CodexAuth.createSource
-                            configuration.maxResponseBytes
-                            (configuration.authFile |> Option.defaultWith CodexAuth.defaultAuthPath)
-                            "galatea"
-                        |> Option.defaultWith (fun () ->
-                            invalidOp "The selected Codex authentication file is unavailable.")
-
-                    fun cancellation ->
-                        task {
-                            let! authorization = source.authorize cancellation
-
-                            return
-                                if configuration.kind = "openai-chatgpt-lite" then
-                                    { authorization with
-                                        headers =
-                                            ("x-openai-internal-codex-responses-lite", "true") :: authorization.headers }
-                                else
-                                    authorization
-                        }
-                else
-                    fun _ ->
-                        task {
-                            let name =
-                                configuration.keyEnvironment
-                                |> Option.defaultWith (fun () -> invalidOp "Missing credential binding.")
-
-                            let key =
-                                Environment.GetEnvironmentVariable name
-                                |> Option.ofObj
-                                |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                                |> Option.defaultWith (fun () ->
-                                    raise (
-                                        ProviderHttp.ProviderUnauthorized(
-                                            "Credential environment variable is not set: " + name
-                                        )
-                                    ))
-
-                            let headers =
-                                if configuration.kind = "anthropic" then
-                                    [ "x-api-key", key; "anthropic-version", "2023-06-01" ]
-                                else
-                                    [ "Authorization", "Bearer " + key ]
-
-                            return
-                                { headers = headers
-                                  onUnauthorized = None }
-                        }
 
             { adapter = fingerprint configuration
               turn =
@@ -184,8 +186,8 @@ module internal ProviderFactory =
                             return complete |> Option.defaultWith finish
                         }) }
 
-    let create limits configuration =
-        let adapter = createAdapter limits configuration
+    let private bind limits configuration authorize =
+        let adapter = createAdapter limits configuration authorize
 
         { adapter with
             turn =
@@ -205,3 +207,11 @@ module internal ProviderFactory =
                         )
                     else
                         adapter.turn context request cancellation }
+
+    let create limits configuration =
+        bind limits configuration (createAuthorizer configuration)
+
+    let family limits configuration =
+        let authorize = createAuthorizer configuration
+
+        fun (name: string) -> bind limits { configuration with model = name } authorize

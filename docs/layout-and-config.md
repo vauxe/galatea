@@ -52,7 +52,7 @@ inside the configured workspace root when workspace access is enabled. See the
 
 `config.json` is a UTF-8 JSON object, at most 1 MiB. Duplicate and unknown
 fields are rejected. `model` is required; `limits`, `tools`, `sandbox`, `mcp`,
-`plugins`, and `compaction` are optional. Restart after changing configuration.
+`plugins`, `presets`, and `compaction` are optional. Restart after changing configuration.
 
 ```json
 {"model":{"kind":"stub"}}
@@ -162,9 +162,23 @@ for tool results before allowing a useful Input to continue the model loop.
 Optional `inputs` is text or an object with `text` and `references` (content
 SHA-256 digests already readable by the parent). `tools`, `workdir`, `read_scope`,
 `write_scope`, and a UTC `deadline` can narrow the parent's assignment. Empty
-`write_scope` also removes tools marked as writing. Children inherit the model
-and share the root's token budget. `limits.max_subagents` bounds active children;
+`write_scope` also disables tools marked as writing. Children inherit the model
+unless a preset selects another one, and share the root's token budget. `limits.max_subagents` bounds active children;
 root Session capacity does not count them.
+
+An optional `presets` object supplies named defaults for `delegate.start`:
+
+```json
+{"presets":{"review":{"model":"review-model-id","write_scope":[]}}}
+```
+
+Each preset accepts `model`, `tools`, `workdir`, `read_scope`, and `write_scope`.
+Models use the configured provider endpoint, credentials, output cap, and context
+window; choose a window supported by every selected model. Paths are absolute.
+Explicit brief fields override defaults, but cannot exceed parent authority.
+Presets use the activated execution environment. Choosing a workdir does not
+create an isolated copy or change the sandbox boundary. Changing defaults
+applies to new children; existing assignments retain their recorded binding.
 
 Start returns a Call `handle` and child Session identity immediately. Use that
 handle with `steer` and `message`, or with `cancel`. Child replies become sourced
@@ -172,6 +186,12 @@ messages on the parent. The final report arrives separately and refers to
 already delivered replies. A natural final response ends an ordinary child
 when no guidance or work remains. Deadlines and cancellation produce terminal
 reports; neither claims verified success.
+
+`steer` may include a `brief` object with updated `objective`, `inputs`, `tools`,
+`workdir`, `read_scope`, `write_scope`, or `deadline`. Omitted fields stay as
+recorded. Scope can only narrow and a deadline can only shorten. The message and
+revision commit together; the next request presents the revised assignment.
+A retried Call neither creates another child nor reapplies an old revision.
 
 Pausing a parent pauses descendants. Resuming it preserves independent child
 pauses. Parent access changes also narrow descendant access. A full parent

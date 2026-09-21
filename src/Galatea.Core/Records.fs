@@ -26,9 +26,19 @@ type DelegationBrief =
       binding: SessionBinding
       deadline: Instant option }
 
+type DelegationRevision =
+    { objective: ExactText option
+      inputs: AgentContent option
+      tools: Set<string> option
+      workingDirectory: string option
+      readScope: string list option
+      writeScope: string list option
+      deadline: Instant option }
+
 type ChildAssignment =
     { call: CallId
       parent: SessionId
+      revision: int64
       brief: DelegationBrief }
 
 type Session =

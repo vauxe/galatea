@@ -137,12 +137,205 @@ let private start (store: Store) (call: Call) =
 
     child, brief
 
+let private noRevision: DelegationRevision =
+    { objective = None
+      inputs = None
+      tools = None
+      workingDirectory = None
+      readScope = None
+      writeScope = None
+      deadline = None }
+
 let tests =
     testList
         "delegation"
         [ testList
               "integration"
-              [ testCase "child identity report and exact brief survive restart without finish"
+              [ testCase "brief revisions are atomic durable and deduplicated across later revisions"
+                <| fun () ->
+                    temporary (fun root ->
+                        let child, finalEpoch =
+                            use store = Store.openDirectory root |> ok
+                            let _, calls = prepare store root 3
+                            let _, startAttempt = store.ClaimCall(calls[0].id, Instant 3L) |> ok
+
+                            let original: DelegationBrief =
+                                { objective = exact "Original"
+                                  inputs = body "Original context"
+                                  binding = calls[0].binding
+                                  deadline = None }
+
+                            let child = store.StartChild(limits, calls[0].id, original) |> ok
+                            let originalEpoch = store.PresentationEpoch child |> ok |> Option.get
+                            store.RecordPresentation(limits, child, originalEpoch, None) |> ok
+                            let _, first = store.ClaimCall(calls[1].id, Instant 4L) |> ok
+
+                            let firstRevision =
+                                Some
+                                    { noRevision with
+                                        objective = Some(exact "Revised")
+                                        inputs = Some(body "New evidence")
+                                        writeScope = Some []
+                                        deadline = Some(Instant 100L) }
+
+                            store.SteerChild(limits, calls[1].id, calls[0].id, body "Please revise.", firstRevision)
+                            |> ok
+
+                            let secondEpoch = store.PresentationEpoch child |> ok |> Option.get
+
+                            Expect.notEqual
+                                secondEpoch
+                                originalEpoch
+                                "brief revision refreshes the presentation without compaction"
+
+                            store.RecordPresentation(limits, child, secondEpoch, None) |> ok
+                            let _, second = store.ClaimCall(calls[2].id, Instant 5L) |> ok
+
+                            store.SteerChild(
+                                limits,
+                                calls[2].id,
+                                calls[0].id,
+                                body "Final direction.",
+                                Some
+                                    { noRevision with
+                                        objective = Some(exact "Final objective")
+                                        deadline = Some(Instant 50L) }
+                            )
+                            |> ok
+
+                            store.SteerChild(limits, calls[1].id, calls[0].id, body "Please revise.", firstRevision)
+                            |> ok
+
+                            Expect.equal
+                                (store.StartChild(limits, calls[0].id, original) |> ok)
+                                child
+                                "start retry compares its original brief rather than the revised assignment"
+
+                            let current = store.Session child |> ok |> Option.get
+
+                            Expect.equal
+                                current.assignment.Value.revision
+                                3L
+                                "retry does not increment the revision or restore obsolete work"
+
+                            Expect.equal
+                                current.assignment.Value.brief.objective
+                                (exact "Final objective")
+                                "latest objective survives an old retry"
+
+                            Expect.isEmpty current.binding.writeScope "access is narrowed"
+
+                            for attempt in [ startAttempt; first; second ] do
+                                store.CompleteCall(limits, attempt.id, CallOutcome.Returned None, Instant 6L)
+                                |> ok
+                                |> ignore
+
+                            child, store.PresentationEpoch child |> ok |> Option.get
+
+                        use restored = Store.openDirectory root |> ok
+
+                        Expect.equal
+                            (restored.PresentationEpoch child |> ok)
+                            (Some finalEpoch)
+                            "unpresented revision survives restart"
+
+                        let request = request restored child
+
+                        Expect.isTrue
+                            (request.conversation
+                             |> List.exists (function
+                                 | TranscriptItem.UserInput(_, value) ->
+                                     (Content.preview value).Contains("Final objective")
+                                     && (Content.preview value).Contains("New evidence")
+                                 | _ -> false))
+                            "next request includes the latest assignment and retained context"
+
+                        Expect.isNone (restored.PresentationEpoch child |> ok) "presentation records once")
+                testCase "invalid brief revisions and full child queues leave no partial update"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let _, calls = prepare store root 3
+                        let child, original = start store calls[0]
+                        let _, _ = store.ClaimCall(calls[1].id, Instant 5L) |> ok
+
+                        for revision in
+                            [ { noRevision with
+                                  tools = Some(set [ "forbidden" ]) }
+                              { noRevision with
+                                  readScope = Some [ Path.GetPathRoot root |> Option.ofObj |> Option.get ] }
+                              { noRevision with
+                                  objective = Some(exact "") } ] do
+                            Expect.isError
+                                (store.SteerChild(limits, calls[1].id, calls[0].id, body "change", Some revision))
+                                "invalid update refused"
+
+                            Expect.equal
+                                (store.Session child |> ok |> Option.get).assignment.Value.brief
+                                original
+                                "brief unchanged"
+
+                        store.Configure
+                            { ExecutionLimits.defaults with
+                                maxPendingInputs = 1 }
+
+                        Expect.isError
+                            (store.SteerChild(
+                                limits,
+                                calls[1].id,
+                                calls[0].id,
+                                body "change",
+                                Some
+                                    { noRevision with
+                                        objective = Some(exact "Changed") }
+                            ))
+                            "full queue rolls back both changes"
+
+                        Expect.equal
+                            (store.Session child |> ok |> Option.get).assignment.Value.revision
+                            1L
+                            "no partial revision"
+
+                        store.Configure ExecutionLimits.defaults
+
+                        let accepted =
+                            Some
+                                { noRevision with
+                                    deadline = Some(Instant 20L) }
+
+                        store.SteerChild(limits, calls[1].id, calls[0].id, body "change", accepted)
+                        |> ok
+
+                        Expect.isError
+                            (store.SteerChild(limits, calls[1].id, calls[0].id, body "different", accepted))
+                            "same identity cannot change meaning"
+
+                        store.ClaimCall(calls[2].id, Instant 6L) |> ok |> ignore
+
+                        Expect.isError
+                            (store.SteerChild(
+                                limits,
+                                calls[2].id,
+                                calls[0].id,
+                                body "Extend",
+                                Some
+                                    { noRevision with
+                                        deadline = Some(Instant 21L) }
+                            ))
+                            "revision cannot extend the admitted deadline"
+
+                        store.ApplyControl(limits, child, "cancel-child", owner, SessionControl.Cancel, Instant 7L)
+                        |> ok
+                        |> ignore
+
+                        store.SteerChild(limits, calls[1].id, calls[0].id, body "change", accepted)
+                        |> ok
+
+                        Expect.equal
+                            (store.Session child |> ok |> Option.get).assignment.Value.revision
+                            2L
+                            "redelivery remains acknowledged after the child ends")
+                testCase "child identity report and exact brief survive restart without finish"
                 <| fun () ->
                     temporary (fun root ->
                         let parent, child, handle =
@@ -473,6 +666,64 @@ let tests =
                             "root resume lifts the inherited restore pause"
 
                         Expect.equal (restored.SessionState completed |> ok) "ended" "completed child stays ended")
+                testCase "restored child briefs follow notes paths and remain revisable"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory (Path.Combine(root, "source", "store")) |> ok
+                        let parent, calls = prepare store root 2
+                        let notes = Path.Combine(root, "source", "notes")
+                        Directory.CreateDirectory notes |> ignore
+                        let _, startAttempt = store.ClaimCall(calls[0].id, Instant 3L) |> ok
+
+                        let original: DelegationBrief =
+                            { objective = exact "Review notes"
+                              inputs = body "context"
+                              deadline = None
+                              binding =
+                                { calls[0].binding with
+                                    workingDirectory = notes
+                                    readScope = [ notes ]
+                                    writeScope = [ notes ] } }
+
+                        let child = store.StartChild(limits, calls[0].id, original) |> ok
+
+                        store.CompleteCall(limits, startAttempt.id, CallOutcome.Returned None, Instant 4L)
+                        |> ok
+                        |> ignore
+
+                        let archive = Path.Combine(root, "archive")
+                        Backup.create store notes archive |> ok
+                        let destination = Path.Combine(root, "restored")
+                        Backup.restore limits archive destination |> ok
+                        use restored = Store.openDirectory (Path.Combine(destination, "store")) |> ok
+                        let current = restored.Session child |> ok |> Option.get
+
+                        Expect.equal
+                            current.assignment.Value.brief.binding.workingDirectory
+                            (Path.Combine(destination, "notes"))
+                            "live brief follows restored notes"
+
+                        restored.ApplyControl(limits, parent, "resume", owner, SessionControl.Resume, Instant 5L)
+                        |> ok
+                        |> ignore
+
+                        restored.ClaimCall(calls[1].id, Instant 6L) |> ok |> ignore
+
+                        restored.SteerChild(
+                            limits,
+                            calls[1].id,
+                            calls[0].id,
+                            body "Update",
+                            Some
+                                { noRevision with
+                                    objective = Some(exact "Review revised notes") }
+                        )
+                        |> ok
+
+                        Expect.equal
+                            (restored.Session child |> ok |> Option.get).assignment.Value.revision
+                            2L
+                            "restored assignment still accepts updates")
                 testCase "a brief cannot expand its parent's tool paths or selected content"
                 <| fun () ->
                     temporary (fun root ->

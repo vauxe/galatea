@@ -7,20 +7,87 @@ open Galatea.Core
 open Galatea.Runtime
 
 module internal DelegateTool =
-    let create limits (store: Store) (tools: ToolAdapter list) =
+    let create limits (store: Store) (tools: ToolAdapter list) (presets: Map<string, DelegationPreset>) =
         let declaration =
             BuiltinTools.declaration
                 "delegate"
-                "Start a child task, steer it, or cancel it. Give a clear objective and selected context. The handle identifies the start Call; progress and a final report arrive later. Children share the root budget and can only narrow inherited access."
-                """{"type":"object","properties":{"operation":{"type":"string","enum":["start","steer","cancel"]},"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"deadline":{"type":"string"},"handle":{"type":"string"},"message":{"type":"string"}},"required":["operation"],"additionalProperties":false}"""
+                ("Start a child task, steer it, or cancel it. Give a clear objective and selected context. The handle identifies the start Call; progress and a final report arrive later. Children share the root budget and can only narrow inherited access. Configured presets: "
+                 + (presets |> Map.toList |> List.map fst |> String.concat ", "))
+                """{"type":"object","properties":{"operation":{"type":"string","enum":["start","steer","cancel"]},"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"preset":{"type":"string"},"deadline":{"type":"string"},"handle":{"type":"string"},"message":{"type":"string"},"brief":{"type":"object","properties":{"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"deadline":{"type":"string"}},"additionalProperties":false}},"required":["operation"],"additionalProperties":false}"""
 
         let require =
             function
             | Ok value -> value
             | Error detail -> invalidOp (sprintf "%A" detail)
 
+        let inputs session (value: JsonElement) =
+            match value.ValueKind with
+            | JsonValueKind.String -> Content.text limits (ProviderJson.asString value) |> require
+            | JsonValueKind.Object ->
+                for field in value.EnumerateObject() do
+                    if field.Name <> "text" && field.Name <> "references" then
+                        invalidOp "Unknown brief input field."
+
+                let text =
+                    ProviderJson.optionalString value "text"
+                    |> Option.defaultValue ""
+                    |> Content.text limits
+                    |> require
+
+                let references =
+                    ProviderJson.field value "references"
+                    |> Option.map ProviderJson.items
+                    |> Option.defaultValue []
+                    |> List.map (fun item ->
+                        let digest = ProviderJson.asString item |> ContentDigest.tryParse |> require
+
+                        if not (store.CanReadContent(session, digest) |> require) then
+                            invalidOp "The parent cannot read this content reference."
+
+                        store.ContentReference digest
+                        |> require
+                        |> Option.defaultWith (fun () -> invalidOp "Content reference is unavailable.")
+                        |> ContentPart.Reference)
+
+                AgentContent.tryCreate limits (AgentContent.content text @ references)
+                |> require
+            | _ -> invalidOp "inputs must be text or an object containing text and references."
+
+
+        let deadline (raw: string) =
+            match
+                DateTimeOffset.TryParseExact(
+                    raw,
+                    [| "yyyy-MM-dd'T'HH:mm:ss'Z'"; "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'" |],
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal ||| DateTimeStyles.AdjustToUniversal
+                )
+            with
+            | true, value -> Instant(value.ToUnixTimeMilliseconds())
+            | _ -> invalidOp "deadline must be an ISO 8601 UTC instant ending in Z."
+
+        let fingerprint =
+            [ declaration.contractKey
+              presets
+              |> Map.toList
+              |> List.map (fun (name, preset) ->
+                  Canonical.fields
+                      [ name
+                        Canonical.optional preset.model
+                        Canonical.optional (preset.tools |> Option.map Canonical.fields)
+                        Canonical.optional preset.workingDirectory
+                        Canonical.optional (preset.readScope |> Option.map Canonical.fields)
+                        Canonical.optional (preset.writeScope |> Option.map Canonical.fields) ])
+              |> Canonical.fields
+              tools
+              |> List.filter _.requiresWrite
+              |> List.map _.declaration.name
+              |> List.sort
+              |> Canonical.fields ]
+            |> BuiltinTools.fingerprint
+
         { declaration = declaration
-          fingerprint = declaration.contractKey
+          fingerprint = fingerprint
           requiresWrite = false
           replayPolicy = ReplayPolicy.Repeatable
           exclusionKey = fun _ _ -> Ok None
@@ -55,8 +122,9 @@ module internal DelegateTool =
                                   "workdir"
                                   "read_scope"
                                   "write_scope"
-                                  "deadline" ]
-                            | "steer" -> [ "operation"; "handle"; "message" ]
+                                  "deadline"
+                                  "preset" ]
+                            | "steer" -> [ "operation"; "handle"; "message"; "brief" ]
                             | "cancel" -> [ "operation"; "handle" ]
                             | _ -> invalidOp "Unknown delegation operation."
 
@@ -67,90 +135,75 @@ module internal DelegateTool =
                         let result =
                             match operation with
                             | "start" ->
-                                let parent = store.Session context.session |> require |> Option.get
-                                let write = strings "write_scope" parent.binding.writeScope
-                                let offered = strings "tools" (Set.toList parent.binding.tools) |> Set.ofList
+                                let child =
+                                    match store.StartedChild context.callId |> require with
+                                    | Some child -> child
+                                    | None ->
+                                        let parent = store.Session context.session |> require |> Option.get
 
-                                let offered =
-                                    if write.IsEmpty then
-                                        offered
-                                        |> Set.filter (fun name ->
-                                            tools
-                                            |> List.tryFind (fun tool -> tool.declaration.name = name)
-                                            |> Option.forall (fun tool -> not tool.requiresWrite))
-                                    else
-                                        offered
+                                        let preset =
+                                            optional "preset"
+                                            |> Option.map (fun name ->
+                                                presets
+                                                |> Map.tryFind name
+                                                |> Option.defaultWith (fun () -> invalidOp ("Unknown preset: " + name)))
 
-                                let binding =
-                                    { parent.binding with
-                                        workingDirectory =
-                                            optional "workdir" |> Option.defaultValue parent.binding.workingDirectory
-                                        tools = offered
-                                        readScope = strings "read_scope" parent.binding.readScope
-                                        writeScope = write }
+                                        let defaults select fallback =
+                                            preset |> Option.bind select |> Option.defaultValue fallback
 
-                                let inputs =
-                                    match ProviderJson.field arguments "inputs" with
-                                    | None -> Content.text limits "" |> require
-                                    | Some value when value.ValueKind = JsonValueKind.String ->
-                                        Content.text limits (ProviderJson.asString value) |> require
-                                    | Some value when value.ValueKind = JsonValueKind.Object ->
-                                        for field in value.EnumerateObject() do
-                                            if field.Name <> "text" && field.Name <> "references" then
-                                                invalidOp "Unknown brief input field."
+                                        let write =
+                                            strings "write_scope" (defaults _.writeScope parent.binding.writeScope)
 
-                                        let text =
-                                            ProviderJson.optionalString value "text"
-                                            |> Option.defaultValue ""
-                                            |> Content.text limits
-                                            |> require
+                                        let offered =
+                                            strings "tools" (defaults _.tools (Set.toList parent.binding.tools))
+                                            |> Set.ofList
 
-                                        let references =
-                                            ProviderJson.field value "references"
-                                            |> Option.map ProviderJson.items
-                                            |> Option.defaultValue []
-                                            |> List.map (fun item ->
-                                                let digest =
-                                                    ProviderJson.asString item |> ContentDigest.tryParse |> require
+                                        let offered =
+                                            if write.IsEmpty then
+                                                offered
+                                                |> Set.filter (fun name ->
+                                                    tools
+                                                    |> List.tryFind (fun tool -> tool.declaration.name = name)
+                                                    |> Option.forall (fun tool -> not tool.requiresWrite))
+                                            else
+                                                offered
 
-                                                if not (store.CanReadContent(parent.id, digest) |> require) then
-                                                    invalidOp "The parent cannot read this content reference."
+                                        let binding =
+                                            { parent.binding with
+                                                model = defaults _.model parent.binding.model
+                                                workingDirectory =
+                                                    optional "workdir"
+                                                    |> Option.defaultValue (
+                                                        defaults _.workingDirectory parent.binding.workingDirectory
+                                                    )
+                                                tools = offered
+                                                readScope =
+                                                    strings "read_scope" (defaults _.readScope parent.binding.readScope)
+                                                writeScope = write }
 
-                                                store.ContentReference digest
-                                                |> require
-                                                |> Option.defaultWith (fun () ->
-                                                    invalidOp "Content reference is unavailable.")
-                                                |> ContentPart.Reference)
+                                        let inputs =
+                                            ProviderJson.field arguments "inputs"
+                                            |> Option.map (inputs parent.id)
+                                            |> Option.defaultWith (fun () -> Content.text limits "" |> require)
 
-                                        AgentContent.tryCreate limits (AgentContent.content text @ references)
-                                        |> require
-                                    | _ -> invalidOp "inputs must be text or an object containing text and references."
-
-                                let deadline =
-                                    optional "deadline"
-                                    |> Option.map (fun raw ->
-                                        match
-                                            DateTimeOffset.TryParseExact(
-                                                raw,
-                                                [| "yyyy-MM-dd'T'HH:mm:ss'Z'"; "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'" |],
-                                                CultureInfo.InvariantCulture,
-                                                DateTimeStyles.AssumeUniversal ||| DateTimeStyles.AdjustToUniversal
+                                        let deadline =
+                                            optional "deadline"
+                                            |> Option.map deadline
+                                            |> Option.orElse (
+                                                parent.assignment
+                                                |> Option.bind (fun assignment -> assignment.brief.deadline)
                                             )
-                                        with
-                                        | true, value -> Instant(value.ToUnixTimeMilliseconds())
-                                        | _ -> invalidOp "deadline must be an ISO 8601 UTC instant ending in Z.")
-                                    |> Option.orElse (
-                                        parent.assignment |> Option.bind (fun assignment -> assignment.brief.deadline)
-                                    )
 
-                                let brief =
-                                    { objective =
-                                        ExactText.tryCreate limits.maxInlineUtf8Bytes (text "objective") |> require
-                                      inputs = inputs
-                                      binding = binding
-                                      deadline = deadline }
+                                        let brief =
+                                            { objective =
+                                                ExactText.tryCreate limits.maxInlineUtf8Bytes (text "objective")
+                                                |> require
+                                              inputs = inputs
+                                              binding = binding
+                                              deadline = deadline }
 
-                                let child = store.StartChild(limits, context.callId, brief) |> require
+                                        store.StartChild(limits, context.callId, brief) |> require
+
 
                                 JsonSerializer.Serialize
                                     {| status = "pending"
@@ -159,13 +212,60 @@ module internal DelegateTool =
                             | "steer" ->
                                 let handle = text "handle" |> CallId.tryParse |> require
 
-                                store.SteerChild(
-                                    limits,
-                                    context.callId,
-                                    handle,
-                                    Content.text limits (text "message") |> require
-                                )
-                                |> require
+                                if not (store.HasSteeredChild(context.callId, handle) |> require) then
+                                    let revision =
+                                        ProviderJson.field arguments "brief"
+                                        |> Option.map (fun value ->
+                                            if value.ValueKind <> JsonValueKind.Object then
+                                                invalidOp "brief must be an object."
+
+                                            for field in value.EnumerateObject() do
+                                                if
+                                                    not (
+                                                        List.contains
+                                                            field.Name
+                                                            [ "objective"
+                                                              "inputs"
+                                                              "tools"
+                                                              "workdir"
+                                                              "read_scope"
+                                                              "write_scope"
+                                                              "deadline" ]
+                                                    )
+                                                then
+                                                    invalidOp ("Unsupported brief revision field: " + field.Name)
+
+                                            let strings name =
+                                                ProviderJson.field value name
+                                                |> Option.map (fun array ->
+                                                    ProviderJson.items array |> List.map ProviderJson.asString)
+
+                                            let write = strings "write_scope"
+                                            let offered = strings "tools" |> Option.map Set.ofList
+
+                                            { objective =
+                                                ProviderJson.optionalString value "objective"
+                                                |> Option.map (fun text ->
+                                                    ExactText.tryCreate limits.maxInlineUtf8Bytes text |> require)
+                                              inputs =
+                                                ProviderJson.field value "inputs"
+                                                |> Option.map (inputs context.session)
+                                              tools = offered
+                                              workingDirectory = ProviderJson.optionalString value "workdir"
+                                              readScope = strings "read_scope"
+                                              writeScope = write
+                                              deadline =
+                                                ProviderJson.optionalString value "deadline" |> Option.map deadline })
+
+                                    store.SteerChild(
+                                        limits,
+                                        context.callId,
+                                        handle,
+                                        Content.text limits (text "message") |> require,
+                                        revision
+                                    )
+                                    |> require
+
 
                                 JsonSerializer.Serialize
                                     {| status = "accepted"
