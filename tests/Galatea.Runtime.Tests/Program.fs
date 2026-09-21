@@ -18,4 +18,5 @@ let main argv =
                   ContentTests.tests
                   RecallTests.tests
                   CompactionTests.tests
-                  RetentionTests.tests ])
+                  RetentionTests.tests
+                  BackupTests.tests ])

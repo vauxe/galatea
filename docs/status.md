@@ -13,7 +13,7 @@ removed. An incompatible store fails without migration or reset.
 | area | current implementation |
 |---|---|
 | model loop | native text and tool items, per-item admission, original tool identities, result pairing, and separate reply delivery |
-| persistence | fresh SQLite schema, exclusive ownership, durable receipts, transactional commits, ordered outcomes, and bounded history/content cleanup |
+| persistence | fresh SQLite schema, exclusive ownership, durable receipts, transactional commits, ordered outcomes, and bounded history/content cleanup, verified portable backup, and paused restore |
 | scheduling | concurrent tools, exclusion keys, result windows, pending acknowledgements, and input admission while work runs |
 | controls and recovery | pause, resume, cancel, close, budget, and evidence-based resolution; recorded cancellation boundary, bounded retries, matching fingerprints, and adapter reconciliation |
 | budgets | atomic per-Session reservations and observed usage; unknown usage retains its reservation |
@@ -31,13 +31,13 @@ remaining integrations are connected.
 
 - Complete media presentation and provider conformance, including native context-limit error classification.
 - Materialize selected Skills for sandbox use and exercise integrations through artifact regressions.
-- Complete per-Input oversized-context refusal, optional compaction-model selection, and portable backup.
+- Complete per-Input oversized-context refusal, and optional compaction-model selection.
 - Add child Sessions, deferred reports, timers, shared root budgets, and verified goals.
 - Complete protocol snapshots and queries, the socket server, HTTP input, and TUI.
 - Run the integrated recovery and artifact regressions, then qualify real
   terminals and separately authorized provider deployments.
 
-Only `open` mode is currently wired through the application. The previous
+`open`, `backup`, and `restore` are currently wired through the application. The previous
 `serve`, `--thread`, and configuration formats are not supported. Configuration
 and operations describe the new activation and tools. Subsystem contracts
 remain the reference for the remaining work.
@@ -67,10 +67,11 @@ the affected Session. Notes survive restart as recorded presentations and
 refresh after compaction; patches across workspace and notes validate every
 target before writing. Retention tests cover protected Call ancestry, durable
 receipts and outcomes after payload removal, bounded passes, and rollback
-before file deletion.
+before file deletion. Backup tests cover notes and content round trips, paused
+restore with unknown effects, corruption and path refusal, and fresh profiles.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-9 tests, Runtime 31, and App 38. Evaluation-runner checks passed; the package
+9 tests, Runtime 36, and App 41. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.

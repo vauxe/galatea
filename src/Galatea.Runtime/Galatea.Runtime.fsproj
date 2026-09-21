@@ -20,6 +20,7 @@
     <Compile Include="PresentationStore.fs" />
     <Compile Include="RetentionStore.fs" />
     <Compile Include="Execution.fs" />
+    <Compile Include="Backup.fs" />
   </ItemGroup>
 
   <ItemGroup>
