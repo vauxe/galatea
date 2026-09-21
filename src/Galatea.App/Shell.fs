@@ -409,7 +409,7 @@ module Shell =
 
             let root = LocalAuthority.root (ShellAuthority.local authority)
 
-            let fullScope binding =
+            let fullScope (binding: SessionBinding) =
                 binding.readScope |> List.exists (fun scope -> LocalFilePath.within scope root)
                 && binding.writeScope |> List.exists (fun scope -> LocalFilePath.within scope root)
 

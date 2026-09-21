@@ -97,7 +97,7 @@ module internal FileTools =
                 |> require
                 |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
-            let scopes binding =
+            let scopes (binding: SessionBinding) =
                 if writing then binding.writeScope else binding.readScope
 
             let grants binding =

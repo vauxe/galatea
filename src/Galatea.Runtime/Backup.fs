@@ -411,18 +411,28 @@ module Backup =
                         query transaction "SELECT payload FROM sessions;" [] (fun reader ->
                             Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0))
 
+                    let remapBinding (binding: SessionBinding) =
+                        { binding with
+                            workingDirectory = remap binding.workingDirectory
+                            readScope = List.map remap binding.readScope
+                            writeScope = List.map remap binding.writeScope }
+
                     for session in sessions do
-                        let binding =
-                            { session.binding with
-                                workingDirectory = remap session.binding.workingDirectory
-                                readScope = List.map remap session.binding.readScope
-                                writeScope = List.map remap session.binding.writeScope }
+                        let updated =
+                            { session with
+                                binding = remapBinding session.binding
+                                assignment =
+                                    session.assignment
+                                    |> Option.map (fun assignment ->
+                                        { assignment with
+                                            brief =
+                                                { assignment.brief with
+                                                    binding = remapBinding assignment.brief.binding } }) }
 
                         execute
                             transaction
                             "UPDATE sessions SET payload = @payload, presentation_epoch = NULL WHERE id = @id;"
-                            [ "@id", box (SessionId.toText session.id)
-                              "@payload", Database.blob { session with binding = binding } ]
+                            [ "@id", box (SessionId.toText session.id); "@payload", Database.blob updated ]
                         |> ignore
 
                         let controls = controlsIn transaction session.id
