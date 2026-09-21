@@ -190,7 +190,7 @@ module CompactionStore =
 
                 let summary =
                     match outcome with
-                    | CallOutcome.Returned response when response.stopReason <> StopReason.OutputLimit ->
+                    | CallOutcome.Returned response when response.stopReason = StopReason.Natural ->
                         let texts =
                             response.items
                             |> List.choose (function

@@ -140,7 +140,65 @@ let tests =
         "compaction"
         [ testList
               "integration"
-              [ testCase "summary and exact retained tail survive reopening without replaying envelopes"
+              [ testCase "context-limit stop preserves partial work and forces compaction before continuing"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let mutable turns = 0
+                        let mutable compacted = false
+
+                        let model =
+                            { adapter = "model"
+                              turn =
+                                fun _ request _ ->
+                                    match request.purpose with
+                                    | ModelPurpose.Compact _ ->
+                                        compacted <- true
+                                        Task.FromResult(CallOutcome.Returned(response "Earlier work."))
+                                    | ModelPurpose.Respond ->
+                                        turns <- turns + 1
+
+                                        let answer =
+                                            match turns with
+                                            | 1 -> response (String.replicate 3000 "a")
+                                            | 2 ->
+                                                { response "Partial result before context filled." with
+                                                    stopReason = StopReason.ContextLimit }
+                                            | _ ->
+                                                Expect.isTrue
+                                                    compacted
+                                                    "context stop forces compaction despite a low local estimate"
+
+                                                Expect.isTrue
+                                                    (request.conversation
+                                                     |> List.exists (function
+                                                         | TranscriptItem.AssistantText body ->
+                                                             (Content.preview body).Contains("Partial result")
+                                                         | _ -> false))
+                                                    "the exact recent partial response survives"
+
+                                                response "Finished."
+
+                                        Task.FromResult(CallOutcome.Returned answer) }
+
+                        let execution =
+                            Execution(
+                                store,
+                                { settings model with
+                                    context = ContextPolicy.defaults }
+                            )
+
+                        let first = admit store root "main" "first" (String.replicate 4000 "b")
+                        execution.RunUntilIdle(first.session, CancellationToken.None).GetAwaiter().GetResult()
+                        admit store root "main" "second" "continue" |> ignore
+                        execution.RunUntilIdle(first.session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.equal turns 3 "one partial turn and one continuation"
+                        Expect.isTrue compacted "summary ran"
+
+                        Expect.isFalse
+                            (store.Controls first.session |> ok).compactRequested
+                            "compaction request was fulfilled")
+                testCase "summary and exact retained tail survive reopening without replaying envelopes"
                 <| fun () ->
                     temporary (fun root ->
                         let session, expected =

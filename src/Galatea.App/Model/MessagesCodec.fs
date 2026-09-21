@@ -126,6 +126,7 @@ module internal MessagesCodec =
               cacheWriteTokens = created }
 
     let decode limits configuration request (root: JsonElement) =
+        ProviderHttp.checkResponseError root
         let result = ResizeArray<ModelItem>()
         let continuity = JsonArray()
 
@@ -162,6 +163,7 @@ module internal MessagesCodec =
             | "stop_sequence"
             | "refusal" -> StopReason.Natural
             | "tool_use" -> StopReason.ToolUse
+            | "model_context_window_exceeded" -> StopReason.ContextLimit
             | "max_tokens"
             | "pause_turn" -> StopReason.OutputLimit
             | _ -> raise (InvalidResponse "Unsupported Messages stop reason.")
@@ -208,6 +210,7 @@ module internal MessagesCodec =
 
         member _.Receive raw =
             let event = parse raw
+            ProviderHttp.checkResponseError event
 
             match stringField event "type" with
             | "message_start" ->

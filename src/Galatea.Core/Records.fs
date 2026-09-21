@@ -127,6 +127,7 @@ type StopReason =
     | Natural
     | ToolUse
     | OutputLimit
+    | ContextLimit
 
 type ModelUsage =
     { inputTokens: int64 option

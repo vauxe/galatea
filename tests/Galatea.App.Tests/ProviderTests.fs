@@ -307,6 +307,31 @@ let tests =
                         (rendered.GetRawText())
                         "reasoning_content"
                         "declared reasoning field is replayed"
+                testCase "Messages context-limit stops retain completed work and usage"
+                <| fun () ->
+                    let config = configuration "anthropic"
+
+                    let result =
+                        MessagesCodec.decode
+                            limits
+                            config
+                            (request "messages")
+                            (json (
+                                messageJson.Replace(
+                                    "\"stop_reason\":\"tool_use\"",
+                                    "\"stop_reason\":\"model_context_window_exceeded\""
+                                )
+                            ))
+
+                    Expect.equal result.stopReason StopReason.ContextLimit "generation reached context capacity"
+                    Expect.equal result.usage.outputTokens (Some 8L) "work was generated and charged"
+
+                    Expect.isTrue
+                        (result.items
+                         |> List.exists (function
+                             | ModelItem.ToolCall _ -> true
+                             | _ -> false))
+                        "complete native calls remain admissible"
                 testCase "incomplete items do not discard complete siblings"
                 <| fun () ->
                     let configuration = configuration "openai-responses"
@@ -456,6 +481,88 @@ let tests =
                         match outcome with
                         | CallOutcome.Returned _ -> ()
                         | other -> failtestf "Unexpected outcome %A" other
+                    finally
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                testCase "native context-limit HTTP errors are distinct from other invalid requests"
+                <| fun () ->
+                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                    try
+                        for kind, payload, tooLarge in
+                            [ "openai-responses",
+                              """{"error":{"code":"context_length_exceeded","message":"Input exceeds the window."}}""",
+                              true
+                              "anthropic",
+                              """{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}""",
+                              true
+                              "openai-chat",
+                              """{"error":{"code":"invalid_argument","message":"Tool description says context_length_exceeded."}}""",
+                              false
+                              "anthropic",
+                              """{"error":{"type":"invalid_request_error","message":"tool name is too long"}}""",
+                              false
+                              "openai-chat", "not JSON", false ] do
+                            let outcome, _ =
+                                serve 400 [] "application/json" payload (fun endpoint token ->
+                                    let config =
+                                        { configuration kind with
+                                            baseUrl = endpoint }
+
+                                    let model = ProviderFactory.create limits config
+
+                                    model.turn (context ignore ignore) (request (ProviderJson.dialect config)) token
+                                    |> fun work -> work.GetAwaiter().GetResult())
+
+                            match outcome with
+                            | CallOutcome.Refused problem ->
+                                Expect.equal
+                                    (Problem.kind problem = ProblemKind.TooLarge)
+                                    tooLarge
+                                    "only native context errors ask Runtime to compact"
+                            | other -> failtestf "Unexpected outcome %A" other
+                    finally
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                testCase "native error frames and failed response bodies trigger context recovery"
+                <| fun () ->
+                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                    try
+                        for kind, media, payload in
+                            [ "openai-responses",
+                              "text/event-stream",
+                              """data: {"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"Exceeded the window."}}}"""
+                              + "\n\n"
+                              "anthropic",
+                              "text/event-stream",
+                              """data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 10 > 9"}}"""
+                              + "\n\n"
+                              "openai-chat",
+                              "text/event-stream",
+                              """data: {"error":{"code":"context_length_exceeded","message":"Exceeded the window."}}"""
+                              + "\n\n"
+                              "openai-responses",
+                              "application/json",
+                              """{"status":"failed","output":[],"error":{"code":"context_length_exceeded","message":"Exceeded the window."}}""" ] do
+                            let outcome, _ =
+                                serve 200 [] media payload (fun endpoint token ->
+                                    let config =
+                                        { configuration kind with
+                                            baseUrl = endpoint }
+
+                                    let model = ProviderFactory.create limits config
+
+                                    model.turn (context ignore ignore) (request (ProviderJson.dialect config)) token
+                                    |> fun work -> work.GetAwaiter().GetResult())
+
+                            match outcome with
+                            | CallOutcome.Refused problem ->
+                                Expect.equal
+                                    (Problem.kind problem)
+                                    ProblemKind.TooLarge
+                                    "transport preserves typed context pressure"
+                            | other -> failtestf "Unexpected outcome %A" other
                     finally
                         Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
                 testCase "HTTP status controls retries and malformed success is a failure"
