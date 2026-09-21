@@ -264,6 +264,15 @@ module SessionStore =
                     [ "@session", box (SessionId.toText session) ]
                     (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0)))
 
+        member this.HasUsefulInput(session) =
+            this.Transact(fun transaction ->
+                scalar
+                    transaction
+                    "SELECT EXISTS(SELECT 1 FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1);"
+                    [ "@session", box (SessionId.toText session) ]
+                |> unbox<int64>
+                <> 0L)
+
         member this.ApplyControl
             (contentLimits, sessionId, requestId, source: InputSource, control, now, ?isOperator: bool)
             =

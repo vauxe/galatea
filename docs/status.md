@@ -72,10 +72,12 @@ Timer tests cover native pending results, restart, cancellation, Session access,
 retention, backup, and due delivery without occupying execution capacity.
 Delegation tests cover concurrent children, exact briefs, report deduplication,
 shared reservations, inherited controls and authority, deadlines, queue
-backpressure, and backup with both active children and owed reports.
+backpressure, atomic local reply receipts, and backup with both active children
+and owed reports. Cancellation tests preserve native tool pairs for later
+guidance without waking cancelled work.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-9 tests, Runtime 52, and App 45. Evaluation-runner checks passed; the package
+9 tests, Runtime 55, and App 45. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.

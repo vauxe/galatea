@@ -272,7 +272,7 @@ module RecoveryStore =
                                 for input in request.inputs do
                                     execute
                                         transaction
-                                        "UPDATE inputs SET consumed_by = @call WHERE id = @id AND consumed_by IS NULL;"
+                                        "UPDATE inputs SET consumed_by = CASE WHEN kind IN ('result', 'pending', 'presentation') THEN NULL ELSE @call END, useful = 0 WHERE id = @id AND consumed_by IS NULL;"
                                         [ "@call", box (CallId.toText id); "@id", box (InputId.toText input) ]
                                     |> ignore
 

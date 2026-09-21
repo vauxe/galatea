@@ -185,11 +185,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
             try
                 let pending =
                     match call.target with
-                    | CallTarget.Reply body ->
-                        match store.DeliverChildReply(settings.contentLimits, call.id, body) with
-                        | Ok true -> Task.FromResult(CallOutcome.Returned None)
-                        | Ok false -> settings.reply call attempt body timeout.Token
-                        | Error detail -> Task.FromResult(CallOutcome.RetryAt(settings.clock (), problem detail))
+                    | CallTarget.Reply body -> settings.reply call attempt body timeout.Token
                     | CallTarget.Tool tool ->
                         match Map.tryFind tool.name tools with
                         | Some adapter when adapter.fingerprint = call.adapterFingerprint ->
@@ -392,6 +388,26 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
                         let completed = store.FailTurn(attempt.id, recorded, settings.clock ()) |> require
                         notify (RuntimeEvent.CallChanged(call, Some completed, state call)))
+            | CallTarget.Reply body when (store.Session call.session |> require |> Option.bind _.assignment).IsSome ->
+                lock transitionGate (fun () ->
+                    let completed =
+                        match
+                            store.CompleteChildReply(settings.contentLimits, attempt.id, body, settings.clock ())
+                        with
+                        | Ok completed -> completed
+                        | Error detail ->
+                            let (Instant now) = settings.clock ()
+
+                            store.CompleteCall(
+                                settings.contentLimits,
+                                attempt.id,
+                                CallOutcome.RetryAt(Instant(now + 1000L), problem detail),
+                                settings.clock ()
+                            )
+                            |> require
+                            |> fst
+
+                    notify (RuntimeEvent.CallChanged(call, Some completed, state call)))
             | _ ->
                 let! outcome = executeTool call attempt cancellation
 
@@ -596,16 +612,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                             && running.Count < settings.limits.maxRunningCalls
                             && physical.Count < settings.limits.maxRunningCalls
                         then
-                            let inputs = store.PendingInputs sessionId |> require
-
-                            let useful =
-                                inputs
-                                |> List.exists (fun input ->
-                                    match input.kind with
-                                    | InputKind.Control
-                                    | InputKind.Presentation
-                                    | InputKind.PendingResult _ -> false
-                                    | _ -> true)
+                            let useful = store.HasUsefulInput sessionId |> require
 
                             let windowExpired =
                                 match windowEnds.TryGetValue sessionId with
