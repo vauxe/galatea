@@ -191,6 +191,7 @@ module internal AgentHost =
                     @ Option.toList skills.registration
                     @ (mounted |> Seq.collect _.registrations |> Seq.toList)
 
+                let tools = tools @ [ DelegateTool.create limits store tools ]
                 let tools = tools @ [ ToolDiscovery.create limits store tools ]
 
                 let execution =

@@ -18,7 +18,7 @@ module RecoveryStore =
 
                 for attempt in attempts do
                     let call, _ = callIn transaction attempt.call
-                    let controls = controlsIn transaction call.session
+                    let controls = dispatchControlsIn transaction call.session
                     let cancelled = call.position < controls.cancelPosition || controls.ended
 
                     let state =
@@ -316,7 +316,7 @@ module RecoveryStore =
             this.Transact(fun transaction ->
                 let call, state = callIn transaction id
 
-                let controls = controlsIn transaction call.session
+                let controls = dispatchControlsIn transaction call.session
 
                 if
                     not controls.ended

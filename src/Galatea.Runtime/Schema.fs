@@ -15,6 +15,8 @@ module internal Schema =
           """
           CREATE TABLE sessions (
               id TEXT PRIMARY KEY NOT NULL,
+              root_id TEXT NOT NULL REFERENCES sessions(id),
+              assignment_call TEXT UNIQUE REFERENCES calls(id),
               principal TEXT NOT NULL,
               channel TEXT NOT NULL,
               selector TEXT NOT NULL,
@@ -131,6 +133,7 @@ module internal Schema =
           """
           "CREATE INDEX deferred_results_due ON deferred_results(session_id, due_at) WHERE state = 'pending';"
           "CREATE INDEX inputs_kind ON inputs(session_id, kind, position DESC);"
+          "CREATE INDEX sessions_root ON sessions(root_id);"
           "CREATE INDEX inputs_ready ON inputs(session_id, position) WHERE consumed_by IS NULL AND retired = 0;"
           "CREATE INDEX calls_session ON calls(session_id, position);"
           "CREATE INDEX calls_ready ON calls(session_id, position) WHERE state = 'admitted';"

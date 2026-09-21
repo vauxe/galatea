@@ -211,6 +211,7 @@ module Config =
                   "max_attempts"
                   "max_pending_inputs"
                   "max_root_sessions"
+                  "max_subagents"
                   "max_output_repairs"
                   "attempt_timeout_ms"
                   "max_provider_response_bytes"
@@ -238,6 +239,7 @@ module Config =
                     maxAttempts = integer limits "max_attempts" execution.maxAttempts
                     maxPendingInputs = integer limits "max_pending_inputs" execution.maxPendingInputs
                     maxRootSessions = integer limits "max_root_sessions" execution.maxRootSessions
+                    maxSubagents = integer limits "max_subagents" execution.maxSubagents
                     maxOutputRepairs = integer limits "max_output_repairs" execution.maxOutputRepairs
                     maxOutputTokens = outputTokens }
 

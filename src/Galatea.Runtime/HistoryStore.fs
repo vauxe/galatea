@@ -77,7 +77,7 @@ module HistoryStore =
                     Transcript.input summary :: cut.retained, []
                 | Some({ request = Some request
                          outcome = Some(CallOutcome.Returned(AttemptOutput.Model response)) } as attempt) ->
-                    let controls = controlsIn transaction session
+                    let controls = dispatchControlsIn transaction session
                     let call, _ = callIn transaction attempt.call
 
                     let response =
@@ -104,8 +104,8 @@ module HistoryStore =
             this.Transact(fun transaction ->
                 scalar
                     transaction
-                    "SELECT COALESCE(SUM(a.charge), 0) FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session;"
-                    [ "@session", box (SessionId.toText session) ]
+                    "SELECT COALESCE(SUM(a.charge), 0) FROM attempts a JOIN calls c ON c.id = a.call_id JOIN sessions s ON s.id = c.session_id WHERE s.root_id = @session;"
+                    [ "@session", box (SessionId.toText (rootSessionIn transaction session)) ]
                 |> unbox<int64>)
 
         member this.Attempts() =
