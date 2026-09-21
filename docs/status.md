@@ -64,7 +64,7 @@ separation, native pairs across compaction, exact retained turns after restart,
 invalid-summary fallback, cancellation, interrupted compaction, and smaller
 requests retried on the original Call. Instruction-read failure pauses only
 the affected Session. Notes survive restart as recorded presentations and
-refresh after compaction; patches across workspace and notes validate every
+refresh after compaction or backup restore; patches across workspace and notes validate every
 target before writing. Retention tests cover protected Call ancestry, durable
 receipts and outcomes after payload removal, bounded passes, and rollback
 before file deletion. Backup tests cover notes and content round trips, paused

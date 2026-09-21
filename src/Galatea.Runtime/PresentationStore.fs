@@ -15,9 +15,22 @@ module private Presentation =
             |> List.tryHead
             |> Option.defaultValue "initial"
 
+        let restored =
+            query
+                transaction
+                "SELECT id FROM inputs WHERE session_id = @session AND kind = 'control' AND meaning_digest = 'restore' ORDER BY position DESC LIMIT 1;"
+                [ "@session", box (SessionId.toText session) ]
+                (fun reader -> reader.GetString 0)
+            |> List.tryHead
+
+        let epoch =
+            restored
+            |> Option.map (fun id -> summary + ":restore:" + id)
+            |> Option.defaultValue summary
+
         match sessionIn transaction session |> Option.bind _.assignment with
-        | None -> summary
-        | Some assignment -> summary + ":brief:" + string assignment.revision
+        | None -> epoch
+        | Some assignment -> epoch + ":brief:" + string (assignment.revision: int64)
 
 [<AutoOpen>]
 module PresentationStore =
