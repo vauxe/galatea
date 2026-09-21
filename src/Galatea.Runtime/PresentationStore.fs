@@ -6,13 +6,18 @@ open StoreRecords
 
 module private Presentation =
     let epoch transaction session =
-        query
-            transaction
-            "SELECT id FROM inputs WHERE session_id = @session AND kind = 'summary' AND retired = 0 ORDER BY position DESC LIMIT 1;"
-            [ "@session", box (SessionId.toText session) ]
-            (fun reader -> reader.GetString 0)
-        |> List.tryHead
-        |> Option.defaultValue "initial"
+        let summary =
+            query
+                transaction
+                "SELECT id FROM inputs WHERE session_id = @session AND kind = 'summary' AND retired = 0 ORDER BY position DESC LIMIT 1;"
+                [ "@session", box (SessionId.toText session) ]
+                (fun reader -> reader.GetString 0)
+            |> List.tryHead
+            |> Option.defaultValue "initial"
+
+        match sessionIn transaction session |> Option.bind _.assignment with
+        | None -> summary
+        | Some assignment -> summary + ":brief:" + string assignment.revision
 
 [<AutoOpen>]
 module PresentationStore =

@@ -3,7 +3,7 @@ namespace Galatea.Runtime
 open Microsoft.Data.Sqlite
 
 module internal Schema =
-    let version = 1L
+    let version = 2L
 
     let statements =
         [ """

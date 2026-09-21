@@ -38,7 +38,7 @@ module internal AgentHost =
                 store.AbandonRunning(limits, Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
                 |> require
 
-                let model = ProviderFactory.create limits config.model
+                let model = ProviderFactory.family limits config.model
 
                 let notify =
                     function
@@ -191,7 +191,7 @@ module internal AgentHost =
                     @ Option.toList skills.registration
                     @ (mounted |> Seq.collect _.registrations |> Seq.toList)
 
-                let tools = tools @ [ DelegateTool.create limits store tools ]
+                let tools = tools @ [ DelegateTool.create limits store tools config.presets ]
                 let tools = tools @ [ ToolDiscovery.create limits store tools ]
 
                 let execution =
@@ -199,13 +199,13 @@ module internal AgentHost =
                         store,
                         { context = config.context
                           contentLimits = limits
-                          model = model
+                          model = fun binding -> model binding.model
                           compactionModel =
                             config.compactionModel
                             |> Option.map (fun selected ->
                                 { model = selected.model
                                   windowTokens = selected.contextWindow
-                                  adapter = ProviderFactory.create limits selected })
+                                  adapter = model selected.model })
                           tools = tools
                           prefix = prefix
                           presentation = AgentContext.presentation limits store notes

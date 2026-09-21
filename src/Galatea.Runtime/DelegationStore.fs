@@ -20,6 +20,31 @@ module internal Delegation =
         AgentContent.tryCreate limits (AgentContent.content heading @ AgentContent.content assignment.brief.inputs)
         |> Database.require
 
+    let meaning value =
+        Serialization.encode value
+        |> ContentDigest.compute Int64.MaxValue
+        |> Database.require
+        |> ContentDigest.toText
+
+    let validateDeadline parent child =
+        match parent, child with
+        | Some(Instant bound), Some(Instant due) when due <= bound -> ()
+        | Some _, _ -> invalidOp "A child must retain or shorten its inherited deadline."
+        | _ -> ()
+
+    let validateReferences transaction parent body =
+        for reference in AgentContent.references body do
+            let granted =
+                scalar
+                    transaction
+                    "SELECT COUNT(*) FROM content_access WHERE session_id = @session AND digest = @digest;"
+                    [ "@session", box (SessionId.toText parent)
+                      "@digest", box (ContentDigest.toText (ExactContentRef.digest reference)) ]
+                |> unbox<int64>
+
+            if granted = 0L then
+                invalidOp "The parent cannot grant content it cannot read."
+
     let admittedSource transaction callId =
         let call, state = callIn transaction callId
         let controls = dispatchControlsIn transaction call.session
@@ -306,12 +331,14 @@ module DelegationStore =
                 let id = Delegation.childId sourceCall
 
                 match sessionIn transaction id with
-                | Some existing ->
-                    if
-                        existing.assignment
-                        |> Option.exists (fun assignment -> assignment.brief = brief)
-                        |> not
-                    then
+                | Some _ ->
+                    let saved =
+                        scalar
+                            transaction
+                            "SELECT meaning_digest FROM deferred_results WHERE call_id = @call;"
+                            [ "@call", box (CallId.toText sourceCall) ]
+
+                    if saved <> box (Delegation.meaning brief) then
                         invalidOp "This Call already created a different assignment."
 
                     id
@@ -326,10 +353,7 @@ module DelegationStore =
                     let parentDeadline =
                         parent.assignment |> Option.bind (fun assignment -> assignment.brief.deadline)
 
-                    match parentDeadline, brief.deadline with
-                    | Some(Instant bound), Some(Instant child) when child <= bound -> ()
-                    | Some _, _ -> invalidOp "A child must retain or shorten its inherited deadline."
-                    | _ -> ()
+                    Delegation.validateDeadline parentDeadline brief.deadline
 
                     let count =
                         scalar transaction "SELECT COUNT(*) FROM sessions WHERE root_id <> id AND ended = 0;" []
@@ -338,21 +362,12 @@ module DelegationStore =
                     if count >= int64 transaction.limits.maxSubagents then
                         invalidOp "Child Session capacity is full."
 
-                    for reference in AgentContent.references brief.inputs do
-                        let granted =
-                            scalar
-                                transaction
-                                "SELECT COUNT(*) FROM content_access WHERE session_id = @session AND digest = @digest;"
-                                [ "@session", box (SessionId.toText parent.id)
-                                  "@digest", box (ContentDigest.toText (ExactContentRef.digest reference)) ]
-                            |> unbox<int64>
-
-                        if granted = 0L then
-                            invalidOp "The parent cannot grant content it cannot read."
+                    Delegation.validateReferences transaction parent.id brief.inputs
 
                     let assignment =
                         { call = sourceCall
                           parent = parent.id
+                          revision = 1L
                           brief = brief }
 
                     let presentation = Delegation.presentation limits assignment
@@ -392,11 +407,7 @@ module DelegationStore =
                     appendInput transaction input "assignment"
                     rememberContent transaction "assignment" (SessionId.toText id) [ presentation ]
 
-                    let meaning =
-                        Serialization.encode brief
-                        |> ContentDigest.compute Int64.MaxValue
-                        |> Database.require
-                        |> ContentDigest.toText
+                    let meaning = Delegation.meaning brief
 
                     execute
                         transaction
@@ -412,25 +423,35 @@ module DelegationStore =
 
                     id)
 
+        member this.StartedChild(sourceCall) =
+            this.Transact(fun transaction ->
+                Delegation.admittedSource transaction sourceCall |> ignore
+                sessionIn transaction (Delegation.childId sourceCall) |> Option.map _.id)
+
+        member this.HasSteeredChild(sourceCall, handle) =
+            this.Transact(fun transaction ->
+                let child = Delegation.target transaction sourceCall handle
+                let id = InputId.derive [ CallId.toText sourceCall; "steer" ] |> Database.require
+
+                scalar
+                    transaction
+                    "SELECT COUNT(*) FROM inputs WHERE id = @id AND session_id = @session;"
+                    [ "@id", box (InputId.toText id); "@session", box (SessionId.toText child.id) ]
+                |> unbox<int64>
+                |> fun count -> count > 0L)
+
         member this.ChildForCall(sourceCall, handle) =
             this.Transact(fun transaction -> Delegation.target transaction sourceCall handle)
 
-        member this.SteerChild(limits, sourceCall, handle, body: AgentContent) =
+        member this.SteerChild(limits, sourceCall, handle, body: AgentContent, revision: DelegationRevision option) =
             this.Transact(fun transaction ->
                 let child = Delegation.target transaction sourceCall handle
-
-                if (dispatchControlsIn transaction child.id).ended then
-                    invalidOp "The child has ended."
 
                 ContentPart.validate limits (AgentContent.content body) |> Database.require
                 let parent = child.assignment.Value.parent
                 let id = InputId.derive [ CallId.toText sourceCall; "steer" ] |> Database.require
 
-                let meaning =
-                    Serialization.encode (child.id, body)
-                    |> ContentDigest.compute Int64.MaxValue
-                    |> Database.require
-                    |> ContentDigest.toText
+                let meaning = Delegation.meaning (child.id, body, revision)
 
                 let existing =
                     query
@@ -444,6 +465,79 @@ module DelegationStore =
                 | Some saved when saved <> meaning -> invalidOp "This Call already sent different guidance."
                 | Some _ -> ()
                 | None ->
+                    if (dispatchControlsIn transaction child.id).ended then
+                        invalidOp "The child has ended."
+
+                    Delegation.validateReferences transaction parent body
+
+                    revision
+                    |> Option.iter (fun revision ->
+                        let assignment = child.assignment.Value
+                        let previous = assignment.brief
+                        let inherited = (effectiveSessionIn transaction child.id |> Option.get).binding
+
+                        let binding =
+                            { inherited with
+                                tools = revision.tools |> Option.defaultValue inherited.tools
+                                workingDirectory =
+                                    revision.workingDirectory |> Option.defaultValue inherited.workingDirectory
+                                readScope = revision.readScope |> Option.defaultValue inherited.readScope
+                                writeScope = revision.writeScope |> Option.defaultValue inherited.writeScope }
+
+                        let brief =
+                            { previous with
+                                objective = revision.objective |> Option.defaultValue previous.objective
+                                inputs = revision.inputs |> Option.defaultValue previous.inputs
+                                binding = binding
+                                deadline = revision.deadline |> Option.orElse previous.deadline }
+
+                        if String.IsNullOrWhiteSpace(ExactText.value brief.objective) then
+                            invalidOp "A child requires an objective."
+
+                        let caller = Delegation.admittedSource transaction sourceCall
+                        Authority.validateChild previous.binding binding
+                        Authority.validateChild caller.binding binding
+                        Authority.validateChild (effectiveSessionIn transaction parent |> Option.get).binding binding
+                        Delegation.validateDeadline previous.deadline brief.deadline
+                        Delegation.validateReferences transaction parent brief.inputs
+
+                        let assignment =
+                            { assignment with
+                                brief = brief
+                                revision = assignment.revision + 1L }
+
+                        let presentation = Delegation.presentation limits assignment
+
+                        let updated =
+                            { child with
+                                binding = binding
+                                assignment = Some assignment }
+
+                        execute
+                            transaction
+                            "UPDATE sessions SET payload = @payload WHERE id = @session;"
+                            [ "@payload", Database.blob updated
+                              "@session", box (SessionId.toText child.id) ]
+                        |> ignore
+
+                        execute
+                            transaction
+                            "UPDATE deferred_results SET due_at = @due WHERE call_id = @call;"
+                            [ "@call", box (CallId.toText handle)
+                              "@due",
+                              brief.deadline
+                              |> Option.map (fun (Instant due) -> box due)
+                              |> Option.defaultValue (box DBNull.Value) ]
+                        |> ignore
+
+                        execute
+                            transaction
+                            "DELETE FROM record_content WHERE record_kind = 'assignment' AND record_id = @session;"
+                            [ "@session", box (SessionId.toText child.id) ]
+                        |> ignore
+
+                        rememberContent transaction "assignment" (SessionId.toText child.id) [ presentation ])
+
                     let pending =
                         scalar
                             transaction

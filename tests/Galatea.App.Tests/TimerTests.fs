@@ -101,7 +101,7 @@ let tests =
                                 store,
                                 { context = ContextPolicy.defaults
                                   contentLimits = limits
-                                  model = model
+                                  model = fun _ -> model
                                   compactionModel = None
                                   tools = [ timer ]
                                   prefix = fun _ -> body "instructions"

@@ -417,6 +417,47 @@ let tests =
                         | _ -> failtestf "SSE failed: %A" outcome
                     finally
                         Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                testCase "model family renders the selected model while retaining provider authority"
+                <| fun () ->
+                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                    try
+                        let outcome, (sent, _) =
+                            serve 200 [] "application/json" responseJson (fun endpoint token ->
+                                let family =
+                                    ProviderFactory.family
+                                        limits
+                                        { configuration "openai-responses" with
+                                            baseUrl = endpoint }
+
+                                let selected = family "review-model"
+                                let original = request "responses"
+
+                                Expect.notEqual
+                                    selected.adapter
+                                    (family "fixture-model").adapter
+                                    "model changes the durable fingerprint"
+
+                                selected.turn
+                                    (context ignore ignore)
+                                    { original with
+                                        binding =
+                                            { original.binding with
+                                                model = "review-model" } }
+                                    token
+                                |> fun work -> work.GetAwaiter().GetResult())
+
+                        Expect.equal
+                            ((json sent).GetProperty("model").GetString())
+                            "review-model"
+                            "actual wire model matches the Session"
+
+                        match outcome with
+                        | CallOutcome.Returned _ -> ()
+                        | other -> failtestf "Unexpected outcome %A" other
+                    finally
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
                 testCase "HTTP status controls retries and malformed success is a failure"
                 <| fun () ->
                     let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"

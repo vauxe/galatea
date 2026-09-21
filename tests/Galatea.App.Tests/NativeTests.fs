@@ -70,6 +70,24 @@ let tests =
                     Expect.isError
                         (Config.parse """{"model":{"kind":"stub"},"compaction":{"keep_recent_turns":-1}}""")
                         "negative retention is rejected"
+                testCase "delegation presets accept named defaults and reject invalid authority configuration"
+                <| fun () ->
+                    let config =
+                        Config.parse
+                            """{"model":{"kind":"openai-responses","model":"main","key_env":"TEST_KEY"},"presets":{"review":{"model":"review","tools":["open"],"write_scope":[]}}}"""
+                        |> ok
+
+                    Expect.equal config.presets["review"].model (Some "review") "model default"
+                    Expect.equal config.presets["review"].writeScope (Some []) "empty is explicitly read only"
+
+                    for preset in
+                        [ """{"workdir":"relative"}"""
+                          """{"read_scope":["relative"]}"""
+                          """{"model":""}"""
+                          """{"provider":"another"}""" ] do
+                        Expect.isError
+                            (Config.parse ("{\"model\":{\"kind\":\"stub\"},\"presets\":{\"review\":" + preset + "}}"))
+                            "bad preset refused"
                 testCase "compaction can select another model on the configured provider"
                 <| fun () ->
                     let config =

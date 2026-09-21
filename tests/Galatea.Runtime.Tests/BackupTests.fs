@@ -73,18 +73,19 @@ let private settings notifications =
       contentLimits = limits
       compactionModel = None
       model =
-        { adapter = "model"
-          turn =
-            fun _ _ _ ->
-                notifications ()
+        fun _ ->
+            { adapter = "model"
+              turn =
+                fun _ _ _ ->
+                    notifications ()
 
-                Task.FromResult(
-                    CallOutcome.Returned
-                        { items = []
-                          envelope = None
-                          stopReason = StopReason.Natural
-                          usage = ModelUsage.unknown }
-                ) }
+                    Task.FromResult(
+                        CallOutcome.Returned
+                            { items = []
+                              envelope = None
+                              stopReason = StopReason.Natural
+                              usage = ModelUsage.unknown }
+                    ) }
       tools = []
       prefix = fun _ -> body "instructions"
       presentation = fun _ -> None

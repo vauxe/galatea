@@ -34,7 +34,7 @@ type RuntimeEvent =
 type ExecutionSettings =
     { context: ContextPolicy
       contentLimits: ContentLimits
-      model: ModelAdapter
+      model: SessionBinding -> ModelAdapter
       compactionModel: CompactionModel option
       tools: ToolAdapter list
       prefix: Session -> AgentContent
@@ -92,10 +92,10 @@ type Execution(store: Store, settings: ExecutionSettings) =
         |> List.map (fun tool -> tool.declaration.name, tool)
         |> Map.ofList
 
-    let modelFor purpose =
-        match purpose, settings.compactionModel with
+    let modelFor (request: TurnRequest) =
+        match request.purpose, settings.compactionModel with
         | ModelPurpose.Compact _, Some selected -> selected.adapter
-        | _ -> settings.model
+        | _ -> settings.model request.binding
 
     do
         store.Configure settings.limits
@@ -245,7 +245,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
             try
                 try
-                    let pending = (modelFor request.purpose).turn context request timeout.Token
+                    let pending = (modelFor request).turn context request timeout.Token
                     physical[call.id] <- call, pending
                     return! pending.WaitAsync timeout.Token
                 with failure ->
@@ -437,7 +437,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
         | CallTarget.Model ->
             store.LatestRequest call.id
             |> require
-            |> Option.exists (fun request -> call.adapterFingerprint = (modelFor request.purpose).adapter)
+            |> Option.exists (fun request -> call.adapterFingerprint = (modelFor request).adapter)
         | CallTarget.Reply _ -> call.adapterFingerprint = "reply:v1"
         | CallTarget.Tool tool ->
             tools
@@ -715,11 +715,11 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                     let claimed =
                                         match request.purpose with
                                         | ModelPurpose.Respond ->
-                                            store.ClaimTurn(request, settings.model.adapter, settings.clock ())
+                                            store.ClaimTurn(request, (modelFor request).adapter, settings.clock ())
                                         | ModelPurpose.Compact _ ->
                                             store.ClaimCompaction(
                                                 request,
-                                                (modelFor request.purpose).adapter,
+                                                (modelFor request).adapter,
                                                 settings.clock ()
                                             )
 

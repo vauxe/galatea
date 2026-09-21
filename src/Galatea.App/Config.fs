@@ -6,10 +6,18 @@ open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
 
+type DelegationPreset =
+    { model: string option
+      tools: string list option
+      workingDirectory: string option
+      readScope: string list option
+      writeScope: string list option }
+
 type HostConfiguration =
     { context: ContextPolicy
       model: ProviderConfiguration
       compactionModel: ProviderConfiguration option
+      presets: Map<string, DelegationPreset>
       limits: ExecutionLimits
       historyBytes: int64 option
       attemptTimeout: TimeSpan
@@ -66,7 +74,18 @@ module Config =
     let parse raw =
         try
             let root = MachineJson.parseObject "configuration" raw |> require
-            fields [ "model"; "limits"; "tools"; "mcp"; "sandbox"; "plugins"; "compaction" ] root
+
+            fields
+                [ "model"
+                  "limits"
+                  "tools"
+                  "mcp"
+                  "sandbox"
+                  "plugins"
+                  "compaction"
+                  "presets" ]
+                root
+
             let model = root.GetProperty("model")
 
             fields
@@ -409,6 +428,55 @@ module Config =
             if provider.maxOutputTokens >= provider.contextWindow then
                 invalidOp "max_tokens must leave room for input within context_window."
 
+            let presets =
+                optional root "presets"
+                |> Option.map (fun value ->
+                    if value.ValueKind <> JsonValueKind.Object then
+                        invalidOp "presets must be an object of named defaults."
+
+                    value.EnumerateObject()
+                    |> Seq.map (fun entry ->
+                        if String.IsNullOrWhiteSpace entry.Name then
+                            invalidOp "Preset names cannot be empty."
+
+                        fields [ "model"; "tools"; "workdir"; "read_scope"; "write_scope" ] entry.Value
+                        let model = text entry.Value "model"
+
+                        model
+                        |> Option.iter (fun name ->
+                            if String.IsNullOrWhiteSpace name || (stub && name <> "stub") then
+                                invalidOp "A preset must select a model on the configured provider.")
+
+                        let strings name =
+                            optional entry.Value name
+                            |> Option.map (fun values -> ProviderJson.items values |> List.map ProviderJson.asString)
+
+                        let paths name =
+                            strings name
+                            |> Option.map (
+                                List.map (fun path ->
+                                    if not (Path.IsPathFullyQualified path) then
+                                        invalidOp "Preset paths must be absolute."
+
+                                    Path.GetFullPath path)
+                            )
+
+                        let workdir = text entry.Value "workdir"
+
+                        workdir
+                        |> Option.iter (fun path ->
+                            if not (Path.IsPathFullyQualified path) then
+                                invalidOp "Preset workdir must be absolute.")
+
+                        entry.Name,
+                        { model = model
+                          tools = strings "tools"
+                          workingDirectory = workdir
+                          readScope = paths "read_scope"
+                          writeScope = paths "write_scope" })
+                    |> Map.ofSeq)
+                |> Option.defaultValue Map.empty
+
             let compaction =
                 optional root "compaction" |> Option.defaultValue emptyDocument.RootElement
 
@@ -468,6 +536,7 @@ module Config =
                 { context = context
                   model = provider
                   compactionModel = compactionModel
+                  presets = presets
                   limits = execution
                   plugins = plugins
                   sandbox = sandbox

@@ -49,5 +49,5 @@ module internal Authority =
         then
             invalidOp "The child working directory is outside inherited authority."
 
-        if child.model <> parent.model || child.dialect <> parent.dialect then
+        if String.IsNullOrWhiteSpace child.model || child.dialect <> parent.dialect then
             invalidOp "This delegation requires a model binding available to the parent."

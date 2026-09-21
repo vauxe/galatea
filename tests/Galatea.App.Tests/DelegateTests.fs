@@ -33,7 +33,17 @@ let tests =
                               maxPreviewUtf8Bytes = 1024L }
 
                         let body value = Content.text limits value |> ok
-                        let delegateTool = DelegateTool.create limits store []
+
+                        let presets =
+                            Map.ofList
+                                [ "review",
+                                  { model = Some "review-model"
+                                    tools = None
+                                    workingDirectory = None
+                                    readScope = None
+                                    writeScope = Some [] } ]
+
+                        let delegateTool = DelegateTool.create limits store [] presets
 
                         let receipt =
                             store.AdmitMessage(
@@ -106,7 +116,7 @@ let tests =
                                                                               4096L
                                                                               ("{\"operation\":\"start\",\"objective\":\""
                                                                                + name
-                                                                               + "\",\"inputs\":\"Selected evidence\",\"write_scope\":[]}")
+                                                                               + "\",\"preset\":\"review\",\"inputs\":\"Selected evidence\",\"write_scope\":[]}")
                                                                           |> ok } ]
                                                 | None ->
                                                     for item in request.conversation do
@@ -143,7 +153,18 @@ let tests =
                                 store,
                                 { context = ContextPolicy.defaults
                                   contentLimits = limits
-                                  model = model
+                                  model =
+                                    fun binding ->
+                                        { model with
+                                            adapter = binding.model
+                                            turn =
+                                                fun context request cancellation ->
+                                                    Expect.equal
+                                                        request.binding.model
+                                                        binding.model
+                                                        "dispatch follows the frozen binding"
+
+                                                    model.turn context request cancellation }
                                   compactionModel = None
                                   tools = [ delegateTool ]
                                   prefix = fun _ -> body "instructions"
@@ -169,6 +190,12 @@ let tests =
                                 Thread.Sleep 10
 
                             Expect.equal children.Count 2 "both child model requests overlapped"
+
+                            for child in children do
+                                Expect.equal
+                                    (store.Session child |> ok |> Option.get).binding.model
+                                    "review-model"
+                                    "configured preset selected the child model"
 
                             Expect.equal
                                 (progress |> Seq.distinct |> Seq.length)
