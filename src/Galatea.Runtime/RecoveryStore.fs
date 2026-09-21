@@ -98,13 +98,16 @@ module RecoveryStore =
 
                 execute
                     transaction
-                    "INSERT INTO attempts(id, call_id, number, position, completed, payload) VALUES (@id, @call, @number, @position, 0, @payload);"
+                    "INSERT INTO attempts(id, call_id, number, position, completed, metadata, payload) VALUES (@id, @call, @number, @position, 0, @metadata, @payload);"
                     [ "@id", box (AttemptId.toText attempt.id)
                       "@call", box (CallId.toText id)
                       "@number", box number
                       "@position", box attempt.position
+                      "@metadata", attemptMetadata transaction attempt
                       "@payload", Database.blob attempt ]
                 |> ignore
+
+                rememberAttemptContent transaction attempt
 
                 execute
                     transaction
@@ -116,10 +119,17 @@ module RecoveryStore =
 
         member this.Resolve(contentLimits, id, requestId, source: InputSource, resolution, now, ?isOperator: bool) =
             this.Transact(fun transaction ->
-                let call, state = callIn transaction id
+                let sessionId =
+                    query
+                        transaction
+                        "SELECT session_id FROM calls WHERE id = @id;"
+                        [ "@id", box (CallId.toText id) ]
+                        (fun reader -> SessionId.tryParse (reader.GetString 0) |> Database.require)
+                    |> List.tryHead
+                    |> Option.defaultWith (fun () -> invalidOp "Call not found.")
 
                 let session =
-                    sessionIn transaction call.session
+                    sessionIn transaction sessionId
                     |> Option.defaultWith (fun () -> invalidOp "Session not found.")
 
                 Admission.source source |> Database.require |> ignore
@@ -143,10 +153,13 @@ module RecoveryStore =
                 let existing =
                     query
                         transaction
-                        "SELECT payload, meaning_digest FROM inputs WHERE id = @id;"
+                        "SELECT id, session_id, position, meaning_digest FROM inputs WHERE id = @id;"
                         [ "@id", box (InputId.toText inputId) ]
                         (fun reader ->
-                            Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
+                            {| id = InputId.tryParse (reader.GetString 0) |> Database.require
+                               session = SessionId.tryParse (reader.GetString 1) |> Database.require
+                               position = reader.GetInt64 2 |},
+                            reader.GetString 3)
                     |> List.tryHead
 
                 match existing with
@@ -159,6 +172,8 @@ module RecoveryStore =
                       position = input.position
                       duplicate = true }
                 | None ->
+                    let call, state = callIn transaction id
+
                     if state <> "blocked" then
                         invalidOp "Only a blocked Call accepts resolution."
 
@@ -233,13 +248,16 @@ module RecoveryStore =
 
                     execute
                         transaction
-                        "INSERT INTO attempts(id, call_id, number, position, completed, payload) VALUES (@id, @call, @number, @position, 1, @payload);"
+                        "INSERT INTO attempts(id, call_id, number, position, completed, metadata, payload) VALUES (@id, @call, @number, @position, 1, @metadata, @payload);"
                         [ "@id", box (AttemptId.toText attempt.id)
                           "@call", box (CallId.toText id)
                           "@number", box number
                           "@position", box attempt.position
+                          "@metadata", attemptMetadata transaction attempt
                           "@payload", Database.blob attempt ]
                     |> ignore
+
+                    rememberAttemptContent transaction attempt
 
                     execute
                         transaction

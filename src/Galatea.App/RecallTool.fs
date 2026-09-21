@@ -88,8 +88,11 @@ module internal RecallTool =
                        position = entry.position
                        recorded_at_ms = entry.recordedAt
                        principal = entry.principal
+                       metadata = entry.metadata
                        availability =
-                        if entry.offset = 0L && entry.bytes.LongLength = entry.byteLength then
+                        if not entry.available then
+                            "unavailable"
+                        elif entry.offset = 0L && entry.bytes.LongLength = entry.byteLength then
                             "exact"
                         else
                             "reference"
