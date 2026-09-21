@@ -250,5 +250,28 @@ sqlite3 /absolute/data/galatea/store/agent.sqlite '.schema'
 ```
 
 The live database uses WAL; copying `agent.sqlite` alone is not a consistent
-backup. Follow the implementation status for the portable backup API as it is
-connected during this refactor.
+backup. Stop the host, finish shell commands, and collect their output before
+creating a portable snapshot:
+
+```sh
+dotnet run --project src/Galatea.App --no-build -- backup /absolute/backup
+```
+
+`backup` takes a SQLite snapshot and copies retained content and notes with a
+SHA-256 manifest. It refuses running or unresolved shell workers, unread shell
+output, changed note files, links, and an existing destination. Avoid editing
+notes during the snapshot. It excludes workspace files, shell workers,
+configuration, credentials, packages, and the seed profile; preserve those
+separately when needed.
+
+`restore /absolute/backup` verifies the manifest and database before publishing
+them in the default application data directory, which must not already exist.
+It installs the bundled credential-free configuration and seed profile. Configure
+the intended providers and tools before resuming work. Every restored Session
+starts paused; its notes paths follow the restored directory. Existing Calls
+keep their recorded bindings and unknown effects are never blindly retried.
+Pausing still permits adapter reconciliation of existing effects.
+
+Runtime callers can use `Backup.create` and `Backup.restore` directly. The App
+command additionally enforces the shell preconditions. Neither backup path
+replaces a filesystem backup of the workspace.

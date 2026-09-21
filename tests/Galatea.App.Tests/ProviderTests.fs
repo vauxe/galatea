@@ -135,7 +135,25 @@ let tests =
         "providers"
         [ testList
               "unit"
-              [ testCase "Responses preserves native tool pairs and encrypted reasoning"
+              [ testCase "local context capacity changes do not invalidate the provider binding"
+                <| fun () ->
+                    let config = configuration "openai-responses"
+
+                    let fingerprint value =
+                        (ProviderFactory.create limits value).adapter
+
+                    Expect.equal
+                        (fingerprint
+                            { config with
+                                contextWindow = config.contextWindow * 2L })
+                        (fingerprint config)
+                        "context fit is Runtime policy"
+
+                    Expect.notEqual
+                        (fingerprint { config with model = "another-model" })
+                        (fingerprint config)
+                        "changing the actual model changes the binding"
+                testCase "Responses preserves native tool pairs and encrypted reasoning"
                 <| fun () ->
                     let configuration = configuration "openai-responses"
                     let request = request "responses"

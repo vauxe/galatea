@@ -28,6 +28,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
         None
 
     member internal _.WithContentLock(action) = lock contentGate action
+    member internal _.WithConnection(action) = lock gate (fun () -> action connection)
 
     member internal _.Directory =
         Path.GetDirectoryName(connection.DataSource)

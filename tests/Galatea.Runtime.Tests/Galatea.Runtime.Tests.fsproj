@@ -13,6 +13,7 @@
     <Compile Include="RecallTests.fs" />
     <Compile Include="CompactionTests.fs" />
     <Compile Include="RetentionTests.fs" />
+    <Compile Include="BackupTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
