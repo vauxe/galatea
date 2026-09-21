@@ -1,0 +1,189 @@
+namespace Galatea.Runtime
+
+open System
+open Galatea.Core
+open StoreRecords
+
+type RecallFilter =
+    { scope: string
+      query: string option
+      kind: string option
+      principal: string option
+      identity: string option
+      fromTime: int64 option
+      untilTime: int64 option }
+
+type RecallEntry =
+    { kind: string
+      id: string
+      position: int64
+      recordedAt: int64
+      principal: string
+      byteLength: int64
+      offset: int64
+      bytes: byte[] }
+
+type RecallPage =
+    { snapshot: int64
+      entries: RecallEntry list
+      continuation: string option }
+
+type private RecallCursor =
+    { filter: string
+      snapshot: int64
+      after: int64 }
+
+[<AutoOpen>]
+module RecallStore =
+    type Store with
+        member this.Recall
+            (session, filter: RecallFilter, cursor: string option, pageSize: int, offset: int64, maximumBytes: int)
+            =
+            this.Transact(fun transaction ->
+                if
+                    pageSize < 1
+                    || pageSize > 32
+                    || maximumBytes < 1
+                    || maximumBytes > 16_384
+                    || offset < 0L
+                then
+                    invalidOp "Recall bounds are invalid."
+
+                if offset <> 0L && filter.identity.IsNone then
+                    invalidOp "A byte offset requires one record identity."
+
+                if filter.scope <> "history" && filter.scope <> "content" then
+                    invalidOp "Recall scope must be history or content."
+
+                if
+                    filter.fromTime.IsSome
+                    && filter.untilTime.IsSome
+                    && filter.fromTime.Value > filter.untilTime.Value
+                then
+                    invalidOp "Recall time bounds are reversed."
+
+                let identity =
+                    Serialization.encode (session, filter, offset, maximumBytes)
+                    |> ContentDigest.compute Int64.MaxValue
+                    |> Database.require
+                    |> ContentDigest.toText
+
+                let maximum =
+                    scalar transaction "SELECT next_position - 1 FROM metadata WHERE id = 1;" []
+                    |> unbox<int64>
+
+                let cursor =
+                    match cursor with
+                    | Some value ->
+                        if value.Length > 2048 then
+                            invalidOp "Recall cursor is too large."
+
+                        let parsed =
+                            try
+                                Convert.FromBase64String value |> Serialization.decode<RecallCursor>
+                            with :? FormatException ->
+                                invalidOp "Recall cursor is malformed."
+
+                        if
+                            parsed.filter <> identity
+                            || parsed.snapshot < 0L
+                            || parsed.snapshot > maximum
+                            || parsed.after < 0L
+                            || parsed.after > parsed.snapshot
+                        then
+                            invalidOp "Recall cursor does not match this query."
+
+                        parsed
+                    | None ->
+                        { filter = identity
+                          snapshot = maximum
+                          after = 0L }
+
+                let source =
+                    if filter.scope = "history" then
+                        """
+                        SELECT 'input' AS kind, i.id, i.position, i.recorded_at, json_extract(i.payload, '$.source.principal') AS principal, i.payload
+                        FROM inputs i WHERE i.session_id = @session
+                        UNION ALL
+                        SELECT 'call', c.id, c.position, c.recorded_at, s.principal, c.payload
+                        FROM calls c JOIN sessions s ON s.id = c.session_id WHERE c.session_id = @session
+                        UNION ALL
+                        SELECT 'attempt', a.id, a.position, a.recorded_at, s.principal, a.payload
+                        FROM attempts a JOIN calls c ON c.id = a.call_id JOIN sessions s ON s.id = c.session_id
+                        WHERE c.session_id = @session AND a.completed = 1
+                        """
+                    else
+                        """
+                        SELECT 'content' AS kind, o.digest AS id, o.position, o.recorded_at, '' AS principal,
+                        CAST(json_object('digest', o.digest, 'byte_length', o.byte_length, 'media_type', o.media_type, 'available', o.available) AS BLOB) AS payload
+                        FROM content_objects o JOIN content_access access ON access.digest = o.digest
+                        WHERE access.session_id = @session AND access.position <= @snapshot
+                        """
+
+                let sql =
+                    "WITH records AS ("
+                    + source
+                    + """), page AS (
+                        SELECT * FROM records WHERE position > @after AND position <= @snapshot
+                        AND (@id IS NULL OR id = @id) ORDER BY position LIMIT 129
+                    )
+                    SELECT kind, id, position, recorded_at, principal, length(payload), substr(payload, @offset + 1, @bytes),
+                        (@kind IS NULL OR kind = @kind) AND (@principal IS NULL OR principal = @principal)
+                        AND (@from IS NULL OR recorded_at >= @from) AND (@until IS NULL OR recorded_at <= @until)
+                        AND (@query IS NULL OR instr(CAST(payload AS TEXT), @query) > 0)
+                    FROM page ORDER BY position;
+                    """
+
+                let optionalNumber value =
+                    value |> Option.map box |> Option.defaultValue (box DBNull.Value)
+
+                let rows =
+                    query
+                        transaction
+                        sql
+                        [ "@session", box (SessionId.toText session)
+                          "@after", box cursor.after
+                          "@snapshot", box cursor.snapshot
+                          "@kind", Database.optionalText filter.kind
+                          "@id", Database.optionalText filter.identity
+                          "@principal", Database.optionalText filter.principal
+                          "@query", Database.optionalText filter.query
+                          "@from", optionalNumber filter.fromTime
+                          "@until", optionalNumber filter.untilTime
+                          "@offset", box offset
+                          "@bytes", box maximumBytes ]
+                        (fun reader ->
+                            reader.GetBoolean 7,
+                            { kind = reader.GetString 0
+                              id = reader.GetString 1
+                              position = reader.GetInt64 2
+                              recordedAt = reader.GetInt64 3
+                              principal = reader.GetString 4
+                              byteLength = reader.GetInt64 5
+                              offset = offset
+                              bytes = reader.GetFieldValue<byte[]> 6 })
+
+                let mutable processed = 0
+                let mutable after = cursor.after
+                let entries = ResizeArray<RecallEntry>()
+
+                while processed < min 128 rows.Length && entries.Count < pageSize do
+                    let matches, entry = rows[processed]
+                    after <- entry.position
+                    processed <- processed + 1
+
+                    if matches then
+                        if offset > entry.byteLength then
+                            invalidOp "Byte offset is beyond this record."
+
+                        entries.Add entry
+
+                let continuation =
+                    if processed >= rows.Length then
+                        None
+                    else
+                        Some(Serialization.encode { cursor with after = after } |> Convert.ToBase64String)
+
+                { snapshot = cursor.snapshot
+                  entries = List.ofSeq entries
+                  continuation = continuation })

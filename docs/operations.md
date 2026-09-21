@@ -47,6 +47,20 @@ records a boundary and prevents later task actions; it does not assert that an
 external process stopped. Use `shell` termination and its observed result to
 assess a command process.
 
+## Inspect history and compact a conversation
+
+`recall` searches the Session's history or retained content metadata. A cursor
+continues the same snapshot; start a new query to see later commits. Empty
+pages can have a cursor because each scan is bounded. Use a record identity,
+`offset`, and `max_bytes` to read the rest of a large record. `open` reads content
+digests that the Session has received.
+
+Send a `compact` control to summarize older conversation while retaining
+complete recent turns. This records a model Call and consumes budget. Existing
+records remain searchable; a summary does not replace the original evidence.
+[Context settings](layout-and-config.md#context-and-compaction) govern automatic
+compaction.
+
 ## Back up or restore a store
 
 The database and referenced content belong together. Do not copy a live WAL

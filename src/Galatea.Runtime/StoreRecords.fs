@@ -118,7 +118,19 @@ module internal StoreRecords =
         |> List.takeWhile (fun attempt -> attempt.kind <> AttemptKind.Reconcile)
         |> List.length
 
+    let grantContent transaction session position content =
+        for reference in AgentContent.references content do
+            execute
+                transaction
+                "INSERT OR IGNORE INTO content_access(session_id, digest, position) VALUES (@session, @digest, @position);"
+                [ "@session", box (SessionId.toText session)
+                  "@position", box position
+                  "@digest", box (ContentDigest.toText (ExactContentRef.digest reference)) ]
+            |> ignore
+
     let appendInput transaction (input: Input) meaning =
+        grantContent transaction input.session input.position input.content
+
         execute
             transaction
             "INSERT INTO inputs(id, session_id, position, meaning_digest, payload, useful) VALUES (@id, @session, @position, @meaning, @payload, @useful);"
@@ -137,6 +149,10 @@ module internal StoreRecords =
         |> ignore
 
     let appendCall transaction (call: Call) =
+        match call.target with
+        | CallTarget.Reply content -> grantContent transaction call.session call.position content
+        | _ -> ()
+
         let kind =
             match call.target with
             | CallTarget.Model -> "model"
@@ -155,11 +171,46 @@ module internal StoreRecords =
               "@payload", Database.blob call ]
         |> ignore
 
+    let validateTurnInputs transaction (request: TurnRequest) =
+        if
+            request.inputs.IsEmpty
+            || (request.inputs |> List.distinct).Length <> request.inputs.Length
+        then
+            invalidOp "A turn requires distinct ready Inputs."
+
+        let inputs =
+            request.inputs
+            |> List.map (fun id ->
+                query
+                    transaction
+                    "SELECT payload FROM inputs WHERE id = @id AND session_id = @session AND consumed_by IS NULL AND retired = 0;"
+                    [ "@id", box (InputId.toText id)
+                      "@session", box (SessionId.toText request.session) ]
+                    (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
+                |> List.tryHead
+                |> Option.defaultWith (fun () -> invalidOp "Turn input is no longer ready."))
+
+        let expected = Transcript.appendInputs [] inputs
+
+        if
+            request.conversation.Length < expected.Length
+            || List.skip (request.conversation.Length - expected.Length) request.conversation
+               <> expected
+        then
+            invalidOp "Request must end with its exact ready Inputs, with native results first."
+
     let claimIn transaction (call: Call) request now =
         let controls = controlsIn transaction call.session
 
         if controls.ended || controls.paused || call.position < controls.cancelPosition then
             invalidOp "Session does not permit dispatch."
+
+        if
+            scalar transaction "SELECT context_wait FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
+            |> unbox<int64>
+            <> 0L
+        then
+            invalidOp "Call is waiting for a smaller context."
 
         let (Instant instant) = now
 
@@ -182,7 +233,7 @@ module internal StoreRecords =
             let preceding =
                 scalar
                     transaction
-                    "SELECT COUNT(*) FROM calls WHERE exclusion_key = @key AND id <> @id AND (state = 'running' OR (state IN ('admitted', 'blocked') AND position < @position));"
+                    "SELECT COUNT(*) FROM calls WHERE exclusion_key = @key AND id <> @id AND (state = 'running' OR (state IN ('admitted', 'blocked') AND context_wait = 0 AND position < @position));"
                     [ "@key", box key
                       "@id", box (CallId.toText call.id)
                       "@position", box call.position ]
@@ -203,9 +254,7 @@ module internal StoreRecords =
                 if providerRunning >= int64 transaction.limits.maxProviderTurns then
                     invalidOp "Provider capacity is full."
                 // Conservative UTF-8 estimate, including declarations and the actual conversation.
-                let estimate =
-                    int64 (Serialization.encode (request.prefix, request.tools, request.conversation)).LongLength
-                    + transaction.limits.maxOutputTokens
+                let estimate = Context.estimate request + transaction.limits.maxOutputTokens
 
                 let charged =
                     scalar
@@ -290,7 +339,7 @@ module internal StoreRecords =
         let changed =
             execute
                 transaction
-                "UPDATE attempts SET position = @position, completed = 1, payload = @payload WHERE id = @id AND completed = 0;"
+                "UPDATE attempts SET position = @position, completed = 1, recorded_at = CAST(unixepoch('subsec') * 1000 AS INTEGER), payload = @payload WHERE id = @id AND completed = 0;"
                 [ "@position", box completed.position
                   "@payload", Database.blob completed
                   "@id", box (AttemptId.toText completed.id) ]

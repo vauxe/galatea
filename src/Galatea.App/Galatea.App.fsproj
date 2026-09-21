@@ -44,6 +44,7 @@
     <Compile Include="AgentPlugins.fs" />
     <Compile Include="Skills.fs" />
     <Compile Include="McpTools.fs" />
+    <Compile Include="RecallTool.fs" />
     <Compile Include="ToolDiscovery.fs" />
     <Compile Include="ClientControl.fs" />
     <Compile Include="AgentHost.fs" />

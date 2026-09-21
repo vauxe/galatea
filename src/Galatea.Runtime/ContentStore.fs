@@ -203,6 +203,16 @@ module ContentStore =
                 ExactContentRef.tryCreate digest mediaType bytes.LongLength preview
                 |> Database.require
 
+        member this.CanReadContent(session, digest) =
+            this.Transact(fun transaction ->
+                scalar
+                    transaction
+                    "SELECT COUNT(*) FROM content_access WHERE session_id = @session AND digest = @digest;"
+                    [ "@session", box (SessionId.toText session)
+                      "@digest", box (ContentDigest.toText digest) ]
+                |> unbox<int64>
+                |> (=) 1L)
+
         member this.ContentReference(digest: ContentDigest) =
             this.Transact(fun transaction ->
                 query

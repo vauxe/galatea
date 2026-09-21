@@ -61,13 +61,18 @@ let private response items =
             inputTokens = Some 10L
             outputTokens = Some 5L } }
 
-let private request directory (receipt: MessageReceipt) =
+let private request (store: Store) directory (receipt: MessageReceipt) =
     { session = receipt.session
       binding = binding directory
       prefix = body "instructions"
+      purpose = ModelPurpose.Respond
       prefixDigest = "prefix"
       tools = [ declaration ]
-      conversation = []
+      conversation =
+        store.PendingInputs receipt.session
+        |> ok
+        |> List.filter (fun input -> input.id = receipt.input)
+        |> Transcript.appendInputs []
       envelopes = []
       inputs = [ receipt.input ] }
 
@@ -101,7 +106,8 @@ let private pump (execution: Execution) session predicate =
     }
 
 let private settings tools model =
-    { contentLimits = contentLimits
+    { context = ContextPolicy.defaults
+      contentLimits = contentLimits
       model = model
       tools = tools
       prefix = fun _ -> body "instructions"
@@ -131,7 +137,7 @@ let private prepare (store: Store) directory items policy key =
         store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
 
     let _, attempt =
-        store.ClaimTurn(request directory receipt, "model-v1", now ()) |> ok
+        store.ClaimTurn(request store directory receipt, "model-v1", now ()) |> ok
 
     let _, calls =
         store.CommitTurn(contentLimits, attempt.id, response items, (fun _ _ -> Ok("work-v1", policy, key)), now ())
@@ -224,9 +230,12 @@ let tests =
                         let first = requests.ToArray().[0]
 
                         match first.conversation with
-                        | [ TranscriptItem.ToolCall call
+                        | [ TranscriptItem.UserInput(_, original)
+                            TranscriptItem.ToolCall call
                             TranscriptItem.ToolResult(id, pending)
                             TranscriptItem.UserInput(_, guidance) ] ->
+                            Expect.equal (Content.preview original) "work" "the original request remains in history"
+
                             Expect.equal
                                 id
                                 call.providerCallId
@@ -429,7 +438,7 @@ let tests =
                             store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
 
                         let call, attempt =
-                            store.ClaimTurn(request directory receipt, "model-v1", now ()) |> ok
+                            store.ClaimTurn(request store directory receipt, "model-v1", now ()) |> ok
 
                         let boundary =
                             store.ApplyControl(
@@ -502,7 +511,7 @@ let tests =
                         |> ignore
 
                         Expect.isError
-                            (store.ClaimTurn(request directory receipt, "model-v1", now ()))
+                            (store.ClaimTurn(request store directory receipt, "model-v1", now ()))
                             "insufficient budget prevents provider IO"
 
                         Expect.isEmpty (store.Attempts() |> ok) "failed reservation leaves no running attempt"
@@ -519,7 +528,7 @@ let tests =
                         |> ignore
 
                         let call, attempt =
-                            store.ClaimTurn(request directory receipt, "model-v1", now ()) |> ok
+                            store.ClaimTurn(request store directory receipt, "model-v1", now ()) |> ok
 
                         let reserved = store.BudgetUsage receipt.session |> ok
                         Expect.isGreaterThan reserved 8192L "reservation includes prompt and output allowance"

@@ -11,4 +11,10 @@ let main argv =
         runTestsWithCLIArgs
             expectoDefaults
             argv
-            (testList "Galatea.Runtime" [ NativeTests.tests; SchedulingTests.tests; ContentTests.tests ])
+            (testList
+                "Galatea.Runtime"
+                [ NativeTests.tests
+                  SchedulingTests.tests
+                  ContentTests.tests
+                  RecallTests.tests
+                  CompactionTests.tests ])
