@@ -219,7 +219,7 @@ tools expose this directory alongside the workspace. Runtime creates needed
 plan directories; the agent creates the files only when useful.
 
 The plan is `sessions/<session-id>/plan.md`; `index.md` points to shared notes.
-On the first request and after compaction, Runtime records a bounded
+On the first request, after compaction, and after backup restore, Runtime records a bounded
 presentation of these files when present. Later file changes do not alter
 that recorded text. Each presentation retains exact content references and
 up to 8 KiB of preview per file. Files above 256 KiB receive an omission notice

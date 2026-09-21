@@ -105,6 +105,16 @@ let tests =
               [ testCase "snapshot round trip preserves content and notes and restores Sessions paused"
                 <| fun () ->
                     temporary (fun root notes store receipt reference ->
+                        let originalEpoch = store.PresentationEpoch receipt.session |> ok |> Option.get
+
+                        store.RecordPresentation(
+                            limits,
+                            receipt.session,
+                            originalEpoch,
+                            Some(body "Original notes presentation")
+                        )
+                        |> ok
+
                         let archive = Path.Combine(root, "backup")
                         Backup.create store notes archive |> ok
 
@@ -134,6 +144,37 @@ let tests =
                             session.binding.writeScope
                             [ Path.Combine(destination, "notes") ]
                             "notes authority follows the copied notes"
+
+                        let restoredEpoch = restored.PresentationEpoch receipt.session |> ok |> Option.get
+
+                        Expect.notEqual
+                            restoredEpoch
+                            originalEpoch
+                            "restore starts a new presentation even before another summary"
+
+                        restored.RecordPresentation(
+                            limits,
+                            receipt.session,
+                            restoredEpoch,
+                            Some(body "Restored notes presentation")
+                        )
+                        |> ok
+
+                        Expect.isNone
+                            (restored.PresentationEpoch receipt.session |> ok)
+                            "restored presentation is recorded once"
+
+                        let ready =
+                            restored.PendingInputs receipt.session
+                            |> ok
+                            |> List.filter (fun input -> input.kind = InputKind.Presentation)
+
+                        Expect.equal ready.Length 1 "old unconsumed presentation is retired"
+
+                        Expect.equal
+                            (Content.preview ready.Head.content)
+                            "Restored notes presentation"
+                            "new location can be presented"
 
                         let mutable invoked = false
                         let execution = Execution(restored, settings (fun () -> invoked <- true))
