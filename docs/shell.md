@@ -1,9 +1,8 @@
 # Durable shell
 
-The `shell` capability—a model-requested external action—runs a command through
-one verified Docker Sandbox. It keeps the command identity, pipe state, and
-captured output on disk so an ordinary host-loop restart can resume the same
-session.
+The `shell` tool runs commands in a configured Docker Sandbox. It saves command
+identities, pipe state, and output to disk. If the Galatea host loop restarts,
+it can reconnect to the same command session.
 
 ## Activation
 
@@ -66,12 +65,12 @@ Every result reports one command state:
 | state | meaning |
 |---|---|
 | `running` | the attached command may still run |
-| `exited` | the attached process exited normally and its owned host process set closed |
+| `exited` | the attached process exited normally and all host processes managed by the worker have ended |
 | `terminated` | termination was conclusive at the configured execution boundary |
-| `lost` | the worker cannot prove the command outcome or ownership completion |
+| `lost` | the worker cannot confirm the command result or that all processes and pipes it manages have closed |
 
 `exit_code` is included when observed. `ownership_complete` records whether the
-worker proved closure of its owned host process set and pipes.
+worker confirmed that all host processes and pipes it manages have closed.
 
 Output capture separately reports:
 
@@ -94,7 +93,7 @@ The worker bounds command bytes, input bytes, unread captured output, one result
 slice, one call's wait, and active sessions. Current host values are:
 
 | resource | bound |
-|---|---:|
+|---|---|
 | command | 65,536 UTF-8 bytes |
 | one input | 65,536 UTF-8 bytes |
 | unread output | up to 64 MiB and at most the referenced-content limit |
@@ -116,22 +115,14 @@ The adapter uses `ReplayPolicy.AtMostOnce` with reconciliation. On recovery:
 - an absent request is enqueued once;
 - missing or conflicting ownership evidence returns `Indeterminate`.
 
-The worker can conclusively own and terminate the local `sbx exec`
-process tree. Docker Sandbox may continue the sandboxed command after that
-client is killed, so a requested termination of the production binding is
-reported as lost and becomes an indeterminate capability outcome. Natural
-attached-process completion remains observable through its exit status.
+The worker can terminate the local `sbx exec` process tree and confirm it has
+stopped. The command inside Docker Sandbox may keep running after that client
+is killed. This termination path therefore reports `lost`, which the adapter
+returns as `Indeterminate`. When the attached process exits on its own, the
+worker can still observe its exit status.
 
 A Runtime Attempt deadline ends the current wait without claiming that the
 worker or sandboxed command stopped. Reconciliation later observes the same
 session and control identity.
 
 The portable Runtime backup excludes `store/shell-sessions/`.
-
-## Related documents
-
-| subject | document |
-|---|---|
-| backup preconditions | [Layout and configuration](layout-and-config.md#store-and-backup) |
-| common capability lifecycle | [Tool interface](tool-interface.md) |
-| process and network authority | [Process and network boundary](sandbox.md) |

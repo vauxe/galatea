@@ -1,8 +1,8 @@
 # Contributing
 
-Use this guide when proposing an issue or pull request. Follow
-[AGENTS.md](AGENTS.md) for required reading, repository commands, documentation
-rules, and verification. Start with [README.md](README.md) for product context.
+Start with [README.md](README.md) to understand the project. This guide explains
+how to propose changes and submit pull requests. [AGENTS.md](AGENTS.md) lists
+the required reading, build commands, and checks.
 
 Report security vulnerabilities through the private process in
 [SECURITY.md](SECURITY.md), not through a public issue.
@@ -10,11 +10,11 @@ Report security vulnerabilities through the private process in
 ## Propose a change
 
 - Describe the concrete trigger, user impact, and expected behavior.
-- Identify the document or layer that owns the affected contract.
+- Identify which component and documentation need to change.
 - For a broad semantic, persistence, security, or compatibility change, agree
   on the direction before preparing a large implementation.
 
-A small, well-bounded correction can go directly to a pull request.
+A small fix can go directly to a pull request.
 
 ## Open a pull request
 

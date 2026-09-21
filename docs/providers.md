@@ -1,157 +1,249 @@
 # Provider boundary
 
-The model provider receives a bounded view of the agent and proposes one
-structured `Decision`. It never writes agent state or starts tools directly.
-The [Architecture](../ARCHITECTURE.md#core-concepts) defines this lifecycle.
-Provider configuration fields are defined in
+The model adapter sends a request and returns a response. Runtime records that
+exchange as a turn and admits any requested actions. This document defines
+the adapter and conversation formats. Configuration is in
 [Layout and configuration](layout-and-config.md#model-providers).
 
-## Runtime contract
+## Adapter contract
 
 Runtime depends on one provider-independent adapter:
 
 ```fsharp
 type ModelAdapter =
     { adapter: string
-      decide:
+      capabilities: ModelCapabilities
+      turn:
         AttemptContext
-          -> ModelContext
+          -> TurnRequest
           -> CancellationToken
-          -> Task<CallOutcome<Galatea.Core.ModelResponse>> }
+          -> Task<CallOutcome<TurnResponse>> }
 ```
 
-`AttemptContext` supplies stable Operation and Attempt identities, the Attempt
-kind, and the deadline.
+`AttemptContext` supplies the turn Call and Attempt identities, the deadline,
+and a sink for streamed text. `TurnRequest` carries the request parts defined
+under [Request](memory.md#request), with the native envelopes the adapter
+accepts under [Envelope validity](#envelope-validity). `TurnResponse` carries
+the neutral items, the native envelope, the stop reason, and usage.
 
-`ModelContext` is the complete typed semantic input. A returned response
-contains one structurally decoded `Decision` and exact bounded provider
-evidence. Core performs semantic transition validation after the provider
-returns.
+The adapter assembles complete response items and streams deltas when the
+provider supports them. Streaming improves responsiveness for long turns; a
+complete-response transport follows the same commit contract. Text and available
+reasoning summaries go to the sink as they arrive. They remain provisional
+until the turn commits.
 
-App keeps protocol-specific request and response types outside this contract.
-`ProviderBridge` converts the Core context to a `ModelFrame`, a neutral form
-shared by all providers. Each adapter renders that frame as its native request,
-then converts the native response back to ordered neutral content and tool-call
-parts.
+The adapter maps provider responses to a common outcome:
 
-The protocol client returns a typed `ModelCallOutcome`. A native response is
-`Returned`; a conclusive rejection is `Refused`; an invalid successful response
-is `Failed`; a provider-directed delay is `RetryAfter`; and an uncertain
-transport result is `Indeterminate`. The bridge is the only place that converts
-the relative delay to Runtime's absolute `RetryAt`. Caller cancellation still
-propagates through the cancellation token instead of becoming a provider
-outcome.
-
-## Request projection
-
-One frame contains:
-
-- system content with the instruction, Decision format, thread, profile,
-  permissions, available capability descriptions, and omission counts;
-- goals, selected history, memories, and the triggering Event;
-- tool declarations in deterministic order;
-- a model-turn identity derived from the current Attempt.
-
-Content remains typed until the provider adapter renders it. Text is copied
-exactly. Images use retained digest-addressed blobs. References carry their
-digest, media type, byte length, and preview. History keeps its identity,
-position, timestamp, kind, and source.
-
-`max_provider_response_bytes` bounds provider bytes. The neutral evidence
-stored for one response is bounded by `max_model_envelope_bytes`.
-
-## Response decoding
-
-State permissions publish these semantic functions when allowed:
-
-- `galatea_replace_profile`;
-- `galatea_create_goal`;
-- `galatea_revise_goal`;
-- `galatea_change_goal_status`;
-- `galatea_create_memory`;
-- `galatea_revise_memory`;
-- `galatea_set_memory_pin`;
-- `galatea_retire_memory`.
-
-Reminder permission adds `galatea_schedule_reminder` and
-`galatea_cancel_reminder`. Continuation permission adds `galatea_continue`.
-Names beginning with `galatea_` are reserved for semantic functions.
-
-External tools use their exact publication name, description, and JSON object
-schema. Their `ToolContractKey` is derived from those fields. A response can
-therefore call only the exact contract placed in that `ModelContext`.
-
-The decoder processes response parts in order:
-
-- assistant text parts form one `CapabilityCall.Reply` at the first text
-  position;
-- semantic function calls become typed `StateChange`, reminder, or
-  continuation values;
-- published tool calls become `CapabilityCall.Tool` with exact JSON input.
-
-Semantic functions reject unknown fields. Tool arguments must be strict JSON
-objects. Decision construction enforces `max_actions`, one reply, one
-continuation, unique reminder keys, and one mutation for each existing state
-target. A provider response stopped at its output limit is refused as an
-incomplete Decision.
-
-## Durable model lifecycle
-
-Runtime creates the running model Attempt before invoking the provider. The
-Attempt stores the `ModelContext` passed to the provider and the
-`DecisionBasis` built beside it. The provider call runs outside SQLite and
-receives the Attempt deadline and cancellation token.
-
-Outcome handling follows the common lifecycle:
-
-| outcome | Operation transition |
+| response | outcome |
 |---|---|
-| returned Decision, applied | mark the model Operation `Settled` and atomically commit state and child work |
-| returned Decision, stale or rejected | record `DecisionOutcome`; retry the same model Operation with a fresh Attempt |
-| `RetryAt` | reopen at the supplied `ready_at` |
-| `Indeterminate` | record the terminal Attempt and retry the repeatable model Operation |
-| `Refused` or `Failed` | mark the Operation `Blocked` with the bounded problem |
+| valid native response | `Returned` |
+| HTTP 413 or a dialect's context-limit error | `Refused` with `TooLarge` |
+| HTTP 408, 425, 429, 5xx, or a provider-directed delay | `RetryAt`; a valid `Retry-After` sets the delay |
+| other non-success status, including 401 after request-scoped credential recovery | `Refused` with a typed reason |
+| invalid response with a successful status | `Failed` |
+| uncertain transport result | `Indeterminate` |
 
-HTTP 408, 425, 429, and 5xx responses become `RetryAfter`; a valid
-`Retry-After` header controls the delay. Other non-success statuses, including
-401 after request-scoped credential recovery, are conclusive `Refused`
-outcomes. Provider response decoding never infers retryability from exception
-text.
+Decoding never infers retryability from exception text. Caller cancellation
+propagates through the token. Runtime records the observed outcome separately
+from the [cancellation decision](../ARCHITECTURE.md#session-state); an already
+started request is not `Refused` merely because it was cancelled.
 
-The provider response cannot mutate state directly. Only the later conditional
-Decision transaction can apply it. A late provider return changes state only
-while its exact Attempt is still running.
+## Turn
 
-Startup recovery marks an abandoned running model Attempt indeterminate and
-makes the same model Operation ready. A retry builds a fresh context; the
-stored Attempt remains historical evidence.
+One turn can return text, several tool calls, or both. Tool execution happens
+after the response commits; results enter a later request. Core reads:
 
-## Supported providers
-
-| `model.kind` | protocol |
+| output | Core meaning |
 |---|---|
-| `stub` | deterministic local adapter |
-| `openai-chat` | OpenAI Chat Completions |
-| `openai-responses` | OpenAI Responses |
-| `anthropic` | Anthropic Messages |
-| `openai-chatgpt` | authenticated ChatGPT/Codex Responses transport |
-| `openai-chatgpt-lite` | Lite authenticated ChatGPT/Codex Responses transport |
+| assistant text | a reply Call |
+| complete tool call | a Call for [per-call admission](tool-interface.md#per-call-admission) |
+| protocol items | opaque continuity data that Runtime retains and resends |
+| stop reason and usage | the turn outcome and the budget charge |
 
-Each adapter owns one external protocol and bounded decoder. It maps roles,
-content parts, tools, termination reasons, and usage data without changing Core
-semantics. HTTP bodies and streamed events stay within the configured response
-bound.
+Rules:
+
+- Complete items before an output-limit stop are admitted. An incomplete
+  trailing item is discarded and reported to the model as a result item. The
+  whole response is not refused.
+- A malformed call is never admitted. Two calls in one turn with the same
+  provider identity and different arguments are malformed. Runtime records the
+  problem, and the model sees it as a result item on the next turn.
+- Usage is recorded per Attempt, including retries and interrupted requests
+  when usage is available. Turn and root totals sum those charges; missing
+  usage remains unknown and retains its reservation.
+- Diagnostics for items without a valid, unique provider call identity render
+  as sourced user input, not fabricated native tool results.
+- A natural stop is a candidate stopping point, not proof of goal completion.
+  Text follows [Replies](tool-interface.md#replies); Runtime separately applies
+  [goal policy](../ARCHITECTURE.md#goals) when a goal is active. An ordinary
+  child returns through [Report](subagents.md#report). Tool-use and output-limit
+  stops are not final responses; bounded continuation repairs interrupted
+  output, whether or not the Session has a goal.
+
+For a Call that has not been cancelled, outcomes determine the next step:
+
+| outcome | turn Call |
+|---|---|
+| `Returned` | commit the turn: items, envelope, admitted Calls, consumed Inputs, usage |
+| `RetryAt` | reopen at the supplied time |
+| `Indeterminate` | record the Attempt and retry the turn with a fresh request |
+| `Refused` with `TooLarge` | record the Attempt, run a compaction Call, then reclaim the same turn; the Attempt counts toward `limits.max_turn_attempts` |
+| other `Refused` or `Failed` | mark the turn blocked with the bounded problem and notify the origin |
+
+`RetryAt` and `Indeterminate` retries are bounded by `limits.max_turn_attempts`;
+the turn is blocked after that. `model.max_concurrent_turns` bounds turns in
+flight per provider, so one rate-limit storm does not exhaust every Session's
+retries at once. Late returns follow the
+[adapter contract](tool-interface.md#adapter-contract). Startup recovery marks
+an abandoned turn Attempt indeterminate. It retries only if Session controls
+still permit that work; cancelled Calls remain settled. The stored request
+remains evidence.
+
+## Two representations
+
+Runtime stores two representations of every turn.
+
+The **neutral transcript** is what Core understands. It has five item kinds:
+assistant text, tool call, tool result, user input, and summary. Each item
+carries a neutral call identity where relevant, its `position`, and its
+principal. `recall`, `status`, compaction, and binding changes use only this
+layer. Every dialect can produce it.
+
+The **native envelope** stores provider-specific response data needed for the
+next request. Runtime keeps it with the neutral transcript and passes it back
+unchanged to the adapter that produced it:
+
+| dialect | envelope content |
+|---|---|
+| Responses | reasoning items with encrypted content, item identities, provider call identities |
+| Messages | `thinking` and `redacted_thinking` blocks with signatures, `tool_use` identities |
+| Chat Completions | `tool_calls` identities; a reasoning field when the endpoint returns one |
+
+Each envelope records the dialect, model, and prefix digest that produced it.
+Text and tool items always render from the neutral transcript.
+
+## Envelope validity
+
+A Session's binding is its dialect, model, reasoning effort, working
+directory, and access scope. It may change at any turn boundary: through
+configuration at restart, a preset for a child, or a `bind` control from the
+principal or an operator. Credential rotation leaves conversation continuity
+unchanged; admission checks the credential source on every turn.
+
+When building the next request, the adapter reuses only envelope data allowed
+by its declared replay rule:
+
+- a piece from another dialect is never merged;
+- a piece from another model is merged only under `reasoning_replay: always`;
+- a piece bound to the request prefix or to earlier items, such as a Messages
+  thinking block, is dropped when the prefix digest differs or when a
+  compaction cut removed items before it.
+
+Dropping a piece loses only continuity data; text and tools remain in the
+neutral transcript. Prefix changes may reduce cache reuse but do not require
+compaction. Old envelopes remain recorded.
+
+## Dialects
+
+A **dialect** is the request and response format a provider uses. The built-in
+adapters support the formats below; additional adapters implement the same
+turn contract.
+
+| `model.kind` | dialect | credential | intended use |
+|---|---|---|---|
+| `openai-responses` | OpenAI Responses | API key | OpenAI models and Responses-compatible endpoints |
+| `openai-chatgpt`, `openai-chatgpt-lite` | OpenAI Responses | Codex `auth.json` | ChatGPT and Codex subscriptions |
+| `anthropic` | Anthropic Messages | API key | Anthropic models and Messages-compatible endpoints |
+| `openai-chat` | OpenAI Chat Completions | API key | third-party endpoints that offer only Chat Completions |
+| `stub` | none | none | deterministic tests |
+
+`base_url` selects a compatible endpoint. Responses is the default OpenAI
+adapter for reasoning continuity; an explicitly selected compatible dialect
+is also valid.
+
+Each adapter declares its capabilities. Runtime branches on the declaration,
+never on `model.kind`:
+
+| capability | Responses | Responses over Codex | Messages | Chat Completions |
+|---|---|---|---|---|
+| reasoning replay | `store=false`, `include: reasoning.encrypted_content`, items resent under the replay rule | same, item identities omitted on resend | thinking blocks resent unmodified; dropped after a prefix change or a cut that removed items before them | `none`, or the endpoint's field under the declared replay rule |
+| reasoning summary | `reasoning.summary` requested; summary deltas streamed to the sink | same | `thinking.display: summarized`; thinking deltas streamed to the sink | the endpoint's field when it streams one, else `none` |
+| prompt caching | automatic; `prompt_cache_key` is the Session identity | automatic | explicit `cache_control` breakpoints after the system content and after the last conversation item | automatic where the endpoint offers it |
+| parallel tool calls | yes | yes | yes | per endpoint |
+| strict tool schema | yes, deterministic transform | yes | yes, `strict: true` with the same transform | per endpoint, default off |
+
+Provider-managed state and compaction may be adapter optimizations when the
+ledger retains the inputs, outputs, and continuity data needed for recovery.
+They cannot become the sole copy of the conversation or silently discard
+source history.
+
+`model.capabilities` overrides the per-endpoint values for third-party
+endpoints: `parallel_tool_calls`, `strict_schema`, `reasoning_replay` with
+the field name and one of `none`, `same_model`, or `always`, and
+`reasoning_summary` with a field name or `none`. Defaults are conservative.
+
+The adapter renders the request parts into its dialect:
+
+| part | Responses | Messages | Chat Completions |
+|---|---|---|---|
+| prefix | `instructions` and `tools` | `tools`, then `system` with a cache breakpoint | system message and `tools` |
+| conversation | items in order with envelopes merged back | messages in order with envelopes merged back | messages in order |
+| results and other Inputs | call output items, then user items | one trailing user message, `tool_result` blocks first | tool messages, then one user message |
+
+Rules:
+
+- Tool declarations are serialized deterministically from the neutral
+  publication. A strict-schema transform is deterministic and part of the
+  adapter fingerprint. The contract key is computed on the neutral declaration
+  and does not change per dialect.
+- Each model-issued tool call receives one native result before continuation.
+  The [result window](tool-interface.md#result-window) supplies its initial
+  result, pending or settled. Reply receipts and Calls requested by Runtime have no provider
+  tool-call identity and are not rendered as native tool results.
+- Provider call identities are kept in the envelope and reused on resend. All
+  three dialects require the result identity to match the call identity.
+- Portable compaction uses the neutral transcript without envelopes or tools.
+  Dialect-specific compaction preserves the same source-retention and fit
+  guarantees under [Context and memory](memory.md#compaction).
+- Usage maps to one neutral record: input, output, cache read, and cache write
+  tokens. A dialect that omits a field reports it as unknown.
+- `max_provider_response_bytes` bounds provider bytes. The envelope stored for
+  one turn is bounded by `max_model_envelope_bytes`.
+
+## Operating instruction
+
+App owns the operating instruction: guidance on how to work. Its digest is
+part of the prefix digest recorded with every turn.
+
+The instruction teaches a few working habits:
+
+- Gather the context needed for the next action, then verify its result.
+  Plan and keep notes when they help the work survive steps or context changes.
+- Report results, evidence, and blockers honestly. A failed action is
+  information; change the approach rather than repeat it unchanged.
+- Delegate bounded work when the expected benefit justifies coordination.
+  Share useful findings, respect write ownership, and integrate results.
+- Read detailed context and tool descriptions on demand. Use `status` and
+  `recall` instead of guessing facts the runtime already records.
+- Ask the principal when an irreversible external action needs confirmation,
+  or a precondition refuses it for lack of confirmation; wait for the answer.
+
+Wording and work strategies are replaceable and evaluated through
+[Strategy comparisons](evaluation.md#strategy-comparisons). Guidance does not
+implement authority, recovery, goal continuation, or required-check enforcement.
+The instruction leaves team structure and planning effort to the task.
 
 ## Stub
 
-The stub returns an empty Decision for startup. For another Event with text and
-reply permission, it returns that text as one reply. It supports the committed
+The stub returns an empty turn for a Session with no message Inputs. For a
+message Input it returns the text as one reply. It supports the committed
 example and deterministic end-to-end tests without credentials.
 
-## Related documents
+## Conformance
 
-| subject | document |
-|---|---|
-| context selection and revision checks | [State, history, and context](memory.md) |
-| tool publication and capability execution | [Tool interface](tool-interface.md) |
-| credentials and endpoint trust | [Security](../SECURITY.md#credentials-and-provider-data) |
+Every adapter passes one shared conformance suite against a local fake server:
+prefix stability across turns, envelope round trip, batched results, results
+first in the trailing message, malformed and truncated items, duplicate call
+identities, usage mapping, compaction cut, and prefix change. Each capability
+value has at least one fake that exercises it. Recorded exchanges with real
+endpoints are separately authorized `live` fixtures and never run in CI.

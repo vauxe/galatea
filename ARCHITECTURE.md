@@ -1,303 +1,460 @@
 # Architecture
 
-This document explains the durable facts Galatea stores, how one Event becomes
-model and capability work, and why Core, Runtime, and App are separate.
+This document explains how Galatea runs tasks, saves progress, and recovers
+after interruption. Each subsystem document defines its detailed behavior.
+[Implementation status](docs/status.md) records the gap between design and code.
 
-Use [README.md](README.md) to run Galatea. Use the subsystem documents for
-configuration fields, limits, and adapter-specific behavior.
+Use [README.md](README.md) to run Galatea.
 
 ## System context
 
-At the system boundary, Galatea is one system with three groups of external
-relationships:
-
 ```mermaid
 flowchart LR
-    clients["Clients and input sources"]
+    users["Users and external systems"]
     galatea["Galatea"]
     providers["Model providers"]
-    capabilities["Files, Docker Sandbox, and MCP servers"]
+    tools["Tools and execution environments"]
 
-    clients -->|"Events and control"| galatea
-    galatea -->|"Replies and status"| clients
-    galatea -->|"ModelContext"| providers
-    providers -->|"Provider response"| galatea
-    galatea -->|"Recorded requests"| capabilities
-    capabilities -->|"Observed results"| galatea
+    users -->|"messages and controls"| galatea
+    galatea -->|"replies and status"| users
+    galatea -->|"model request"| providers
+    providers -->|"model response"| galatea
+    galatea -->|"action request"| tools
+    tools -->|"execution result"| galatea
 ```
 
-Clients submit sourced Events. Galatea sends selected context to a model
-provider and receives a proposed response. It invokes external capabilities
-only through configured adapters. Galatea owns its durable state and storage;
-the internal App, Runtime, and Core split is described under
-[Layer responsibilities](#layer-responsibilities), and the stored records are
-described under [Persistence and scheduling](#persistence-and-scheduling).
+Galatea receives messages, asks a model what to do, executes tools, and returns
+their results to the model until it can reply or needs more input. It records
+work so the loop can resume after interruption. A goal can keep the loop
+working toward an objective across model calls and restarts.
 
-## Core concepts
+## Design principles
 
-| term | meaning |
+- **Let the model choose actions.** The model reasons and requests tools using
+  the provider's native format. Runtime enforces permissions and budgets;
+  adapters enforce their action preconditions.
+  Tool results, files, and packages cannot grant authority or change requirements.
+- **Check what happened before retrying.** A database transaction cannot cover
+  an external action. Record the request before execution and keep each attempt.
+  If interruption leaves the result unknown, keep it unknown until evidence
+  resolves it.
+- **Keep one authoritative record of each fact.** SQLite stores requests,
+  attempts, results, and the context shown to the model. Workspace files hold
+  plans and notes. Provider-specific response data preserves conversation
+  continuity. Other runtime state is derived from these records.
+- **Keep work within resource limits.** Stable request prefixes support caching.
+  Summaries and references keep long conversations within the model's context
+  window. Limits on content, concurrency, and cost pause or refuse work when
+  exhausted; they never silently discard it or mark it complete.
+- **Verify success.** A model response ending does not prove the task is done.
+  Required checks must pass before a goal succeeds. They never prevent progress
+  updates or failure reports, and model reviews can still be wrong. Publishing
+  an artifact is a separate action that needs its own authorization.
+
+Use [Evaluation](docs/evaluation.md) to compare prompting and context strategies.
+Changing a strategy must preserve permissions, recovery, protocol correctness,
+and configured requirements.
+
+## Records
+
+Galatea saves four kinds of record to track work:
+
+| record | meaning |
 |---|---|
-| Event | a stored fact that gives the model a reason to make a Decision |
-| Decision | the model's structured proposal: state changes, capability calls, and an optional continuation |
-| Operation | the durable record of one logical request to a model or capability |
-| Attempt | the durable record of one execution or result reconciliation for an Operation |
-| capability | a kind of action the model may request through Runtime; each concrete request is a `CapabilityCall` |
-| `position` | a global increasing sequence number assigned when an ordered durable record is committed |
+| `Session` | a conversation, including its identity, permissions, and optional goal |
+| `Input` | a received message, result, control, summary, or instruction to continue, with its source |
+| `Call` | a record of one request to a model, tool, or reply destination |
+| `Attempt` | a record of one execution of that request, or a check of its external result |
 
-Retrying the same logical request creates another Attempt, not another
-Operation. A returned Decision is evidence on a model Attempt; it does not
-change state until Core validates it and Runtime commits it.
+Images, large tool results, and other referenced content are saved separately
+as **content objects**, identified by their content digest.
+
+`position` is a globally increasing history sequence number; gaps are allowed.
+An Attempt receives a new position when its outcome commits and enters history.
+Within that transaction, a model response precedes the tool Calls it requests;
+a tool outcome precedes the result Input delivered to the model.
+
+A retry keeps the original Call's identity and records the new execution in
+another Attempt. This keeps the request and all its execution results together.
+Whether a retry is safe depends on the [adapter contract](docs/tool-interface.md#adapter-contract).
+
+A **turn** is one model request and response, recorded through a Call and its
+Attempts. One user task may require many turns. After the turn commits,
+Runtime executes the requested tools and delivers replies.
+
+Session state, Call state, available capacity, and budget balance are calculated
+from committed records. Runtime may save these calculations in the same
+transaction, provided it can rebuild them from the records.
+
+A **principal** is the identity behind a request: a user, external system, or
+parent Session. The **operator** is the person running Galatea, authorized to
+issue every control. An operator can also be a request's principal. Runtime
+records its own actions, such as timer notifications, with their actual source;
+it does not attribute them to a user. Request text cannot establish identity
+or grant authority. Stored timestamps use UTC.
+
+The new implementation starts with a new store and does not preserve old data
+formats, APIs, or configuration. It has no migration or compatibility layer.
+Runtime records the schema version and opens only the matching schema;
+a mismatch fails without modifying the store. Restart and backup recovery
+operate within that format.
 
 ## From input to result
 
-An external input follows up to four phases. Derived Events return directly to
-model work:
-
 ```text
-record input Event -> obtain Decision -> commit Decision
-                         ^                   |        |
-                         |                   |        `-> run capabilities
-                         |                   |                     |
-                         +-- continuation Event <-----'             |
-                         `------------- result Event <--------------'
+receive input -> call model -> commit response -> execute actions
+                    ^                                  |
+                    +----------- tool results ---------+
 ```
 
-1. **Record the input.** An input adapter supplies a bounded Event with a stable
-   identity. Admission validates it and commits the Event with its model
-   Operation before acknowledging the input.
-2. **Ask the model.** Runtime builds `ModelContext` and `DecisionBasis` from one
-   state snapshot. A claim transaction stores both values with a running model
-   Attempt. Runtime then calls the provider outside the transaction.
-3. **Commit the Decision.** App decodes a bounded Decision, Core validates it,
-   and Runtime rechecks the recorded revisions and content references. One
-   transaction commits all accepted state changes, capability Operations, and
-   the optional continuation Event, or none of them. A continuation Event
-   returns directly to model work.
-4. **Run capabilities and feed results back.** Each capability Operation records
-   a running Attempt before external I/O. A terminal result may create another
-   Event, which returns to model work.
+1. **Admit.** An App input adapter converts an external request into an Input;
+   Runtime can also produce one. Each Input has bounded content, a
+   stable identity and a principal. Admission validates it, applies a control
+   kind to the Session's control state, and commits it before acknowledging
+   the source. Redelivery of the same Input finds its existing record.
+2. **Claim a turn.** When a Session is runnable, Runtime records a turn Call
+   and its running Attempt, then calls the provider outside any transaction.
+   The request is composed under [Context and memory](docs/memory.md#request).
+   Text the provider streams is shown to connected clients as it arrives and
+   is not saved until step 3.
+3. **Commit the turn.** One transaction stores the neutral items and the
+   native envelope, admits each complete tool call as a Call, records the
+   text as a reply Call, marks which Inputs the turn handled, and charges usage
+   to the budget.
+   A malformed or truncated item becomes a problem the model sees next turn.
+4. **Execute Calls.** Each Call records a running Attempt before I/O. Its
+   outcome is recorded. Model-issued tool calls return result Inputs; reply
+   receipts and Runtime work follow the notification rules in
+   [Tool interface](docs/tool-interface.md#result-window).
 
-## Layer responsibilities
+Derived Inputs return to step 2. A control Input changes what step 2 may do.
+A response interrupted by its output limit admits a continuation tied to that
+turn, even without a goal. Consecutive output-limit repairs are bounded and
+pause with a problem at the cap. Recovery deduplicates these continuations by
+source turn, just as it does other derived Inputs.
+
+## Sessions
+
+A Session keeps one conversation's identity and execution settings across turns
+and restarts. These are logical properties, not a prescribed database layout:
+
+- **Identity and access:** a stable identity, the principal authorized to control
+  the Session, and its binding: model, working directory, and access scope.
+- **Reply destination:** the first Input establishes the root Session's principal
+  and origin channel. Replies and goal updates return there.
+- **Optional work:** a goal enables continued work; a root token budget covers
+  the root and its children. Ordinary conversations need neither.
+
+Delegation creates a child Session using the same loop. Its identity derives
+from the `delegate` Call, it inherits the root principal, and it reports to its
+parent. [Delegation](docs/subagents.md) defines child access and coordination.
+
+`bind` changes execution settings between turns without changing Session
+identity; see [Provider boundary](docs/providers.md#envelope-validity).
+The default file scope is the working directory within configured roots.
+Working directory and allowed read/write paths remain separate. Removing write
+access also removes MCP mounts marked `writes`; separately granted
+[plan-file access](docs/memory.md#notes) remains available.
+
+### Goals
+
+A goal authorizes a Session to keep working across turns and restarts. Ordinary
+conversations and delegated tasks can perform multiple steps without one.
+The principal sets, revises, or clears a root goal through `goal`; a child brief
+can request continued work. Messages guide the task, but the model cannot
+weaken the objective or required checks. Plans and notes do not grant authority.
+
+At a natural model stop, one continuation policy chooses to continue, wait,
+complete, or fail. It first handles new guidance and missing required checks.
+If a decision still needs model judgment, it records an assessment using the
+objective, latest response, and relevant results. A continuation names the next
+action; waiting names the input or work needed. Relevant pending work delays
+completion; unrelated work does not. Success requires the
+[completion conditions](docs/tool-interface.md#completion-and-publication).
+Pausing or exhausting resources never counts as success.
+
+Goal states are `active`, `waiting`, `completed`, `failed`, and `cancelled`.
+A finished goal leaves the root Session open; a child returns its
+[report](docs/subagents.md#report). Ordinary children report without goal policy.
+
+#### Updates and recovery
+
+Each goal retains its objective, authorizing Input, revision, required checks,
+optional UTC deadline, and state with a reason and evidence. Runtime applies
+these rules:
+
+- Creation commits the goal and its first continuation together. Revision
+  replaces queued continuations with one for the new revision and preserves
+  compatible work. Each Call keeps its admitted revision; old results may
+  inform new work but cannot revive an old revision. The model or policy identifies
+  obsolete work; Runtime enforces cancellation and permission changes.
+- At most one continuation is ready per revision, naming the next action and
+  reason. A useful message or result is consumed with it, avoiding an extra turn.
+- The policy owns judgments about task progress and relevance; Runtime owns
+  scheduling, limits, and authority. Policy changes are tested through
+  [Evaluation](docs/evaluation.md). Ordinary turns retain their native format;
+  ordinary conversations need no assessment. Success without required checks
+  remains unverified.
+- An assessment records the revision, guidance, and evidence it used. A revision,
+  new guidance, or changed evidence invalidates it; unrelated results do not.
+  Its decision and continuation commit together, keyed by revision, evaluated
+  stop, and evidence versions.
+  Recovery resumes undecided stops without duplicating continuations.
+- The policy records whether work made progress and cites the result supporting
+  that judgment; activity alone is not progress. Runtime caps consecutive
+  goal continuations without recorded progress, then pauses with a reason.
+  Output-limit repairs have their own bounded retry count, including without
+  a goal. `resume` permits another bounded run. Assessment failures retry under
+  `limits.max_turn_attempts`, then block.
+
+Completion or clearing removes queued continuations. Clearing records
+`cancelled` but leaves admitted actions alone. Failure or explicit cancellation
+also stops queued work for that revision and requests cancellation of active
+work. Unknown effects still require reconciliation and appear in reports;
+waiting children can report blockers. Late results never reactivate an ended goal.
+
+### Sessions and channels
+
+An input adapter maps an external conversation to a root Session and records
+the mapping with the first Input. The key includes a conversation selector,
+so one console or webhook token can address several Sessions. Later Inputs
+with that key join the same Session; replies and goal updates return to its
+origin and identify it. Call controls may address descendants of that root,
+but cannot cross into another channel. Local selectors are defined in the
+[client protocol](docs/client.md#inbound-objects).
+
+### Session state
+
+Runtime determines Session state from its records. If several conditions apply,
+use the first matching row:
+
+| state | when |
+|---|---|
+| ended | a child delivered its report or was cancelled, or a root Session was closed |
+| blocked | its turn, compaction, or assessment Call is blocked |
+| paused | an explicit pause, insufficient token budget, or no-progress limit prevents dispatch |
+| running | a turn, compaction, or assessment Attempt is running |
+| runnable | a useful Input is ready |
+| idle | nothing useful is ready; pending completions may still arrive |
+
+A ready Input is useful when it is a message, a non-pending tool result, or a
+continuation. Pending acknowledgements and control notices are consumed
+with the next useful Input. Successful reply delivery does not wake the model; see
+[Result window](docs/tool-interface.md#result-window). Controls apply their
+own state changes immediately. Results of cancelled work follow the boundary
+below even when they would otherwise be useful.
+
+`pause` suspends new work; recording results and reconciling effects continue.
+`resume` lifts explicit and no-progress pauses, but cannot override an exhausted
+budget or deadline.
+
+`cancel` records a control boundary at its committed `position`. It refuses
+unstarted Calls, retires ready Inputs, cancels the goal, and signals running
+model, compaction, and assessment requests. Responses committed before the
+boundary remain history. After the boundary, a cancelled request cannot commit
+actions, summaries, or continuation decisions, even if its response has arrived.
+
+Cancellation is a scheduling decision, not an execution outcome. A running
+model Attempt retains any known outcome and usage; if its outcome cannot be
+confirmed, Runtime closes it as `Indeterminate`. Its Call is settled by the
+control and is neither retried nor blocked. Missing usage keeps its budget
+reservation. Only a request that never started may be `Refused` for cancellation.
+
+Running tools finish or reconcile under their adapter contract. Their results
+and older deferred completions remain recorded, but cannot wake the Session or
+schedule further task work. A later message may start new work and inspect
+those results through `status` and `recall`. Neither it nor `resume` revives
+the cancelled goal.
+
+`cancel` on a child ends it with a cancelled report. `close`
+performs a `cancel` on a root Session and then ends it; an ended root Session
+refuses new Inputs, and a new selector starts a new one. `limits.max_root_sessions`
+counts root Sessions that have not ended.
+
+## Inputs
+
+Runtime continues accepting Inputs while a model or tool runs. Ordinary
+messages wait for the next model request; they do not alter or cancel an
+in-flight request.
+Controls apply immediately under [Session state](#session-state). One turn
+can handle several Inputs; marking them handled keeps their history intact.
+
+| kind | source | consumer |
+|---|---|---|
+| message | a principal through an input adapter, a parent through `delegate` steer, or a child reporting progress | the model |
+| result | a Call: its settled outcome, a pending acknowledgement, or a deferred completion | the model |
+| summary | a compaction turn | context construction; replaces the covered history in model requests |
+| control | a principal, an operator, or a parent Session | the Session's control state, then the model as a notice |
+| continuation | goal admission, interrupted model output, or a committed continuation decision | the model |
+
+Control kinds fall in two classes. Lifecycle controls are `pause`, `resume`,
+`cancel`, `close`, and `compact`; a Session accepts them from its principal,
+an operator, or its parent Session. Resource and evidence controls are
+`goal`, `budget`, `bind`, and `resolve`; a Session accepts them only from its
+principal or an operator. The sole parent exception is revising its child's
+goal within the admitted delegation scope. Action confirmation follows
+[Tool authority](docs/tool-interface.md#authority). A `steer` message retains
+the parent Session as its principal. Control notices reach the model on its
+next turn.
+
+Admission validates bounds, source, identity, and capacity. It deduplicates by
+identity, Session, principal, kind, and content digest. A collision with
+different meaning is refused. An ended Session refuses every Input except
+derived ones. Derived Inputs, which are results and summaries of Calls already
+admitted, are exempt from pending-Input capacity. Continuations follow the
+[goal update rules](#updates-and-recovery).
+
+## Calls
+
+Model turns, compaction, assessments, tools, and replies use the same Call
+lifecycle. Runtime requests model work; the model requests tools and replies.
+Runtime can also request checks, review children, and goal notices. Their
+[adapters](docs/tool-interface.md) define the result each produces.
+
+Call state is derived from Attempts and controls:
+
+| state | meaning |
+|---|---|
+| admitted | recorded; runs when eligible |
+| running | an Attempt is running |
+| settled | execution has ended; a child report or timer notice may still be owed |
+| blocked | needs `resolve` with new evidence |
+
+Runtime checks each requested Call separately and commits accepted Calls with
+the turn. They execute independently; the database transaction does not cover
+external actions.
+
+A Session runs at most one turn, compaction, or assessment at a time.
+Independent tools and other Sessions can run concurrently within the
+[resource limits](#budgets-and-limits). Calls sharing an exclusion key run in
+`position` order. The [provider contract](docs/providers.md#turn) defines turn
+retries, and [Compaction](docs/memory.md#compaction) defines its fallback.
+
+## Attempts and recovery
+
+Recovery checks the recorded evidence. An interrupted attempt may already have
+changed external state, so interruption alone does not establish failure:
+
+- a confirmed result can finish a Call;
+- a Call may be safe to repeat even when its result is unknown;
+- reconciliation means checking the original external action without repeating it.
+
+When no adapter can prove an at-most-once result, the Call becomes blocked. A
+`resolve` control settles or reopens it only with new evidence; see
+[Operator resolution](docs/tool-interface.md#operator-resolution).
+
+An Attempt deadline ends Runtime's wait. It does not prove that physical work
+stopped. A late result commits only while its exact Attempt is still running.
+
+At startup, Runtime first records abandoned model Attempts as indeterminate
+without calling a provider. App then loads the configured adapters and tools.
+Runtime recovers Attempts only when the loaded adapter matches the recorded
+contract fingerprint. Cancelled model Calls remain settled. Pending results
+stay pending until completion or Attempt recovery. Runtime delivers due timers
+only while their completion is still owed. A store restored from a backup starts with
+every root Session paused until a `resume` control arrives, because the
+original store may still be running. This order prevents recovery from
+inventing a turn, running old work under new meaning, or racing a live copy.
+
+## Context and memory
+
+[Context and memory](docs/memory.md) defines request composition, compaction,
+notes, recall, and retention. Compaction changes the model's view by appending a
+summary, while the source records remain available under the retention policy.
+
+## Budgets and limits
+
+A root Session may carry a token budget. Before each model Attempt, Runtime
+atomically reserves its estimated input tokens and output limit against the
+root's remaining budget, including reservations held by children. If the
+reservation does not fit, that work pauses without calling the provider.
+Observed usage replaces that Attempt's reservation; missing usage keeps it.
+Estimates are not a provider-enforced spending cap: any observed excess remains
+charged and prevents further dispatch when the budget is insufficient.
+Tool Calls and executable checks consume tokens only through the turns that read
+their results, so they carry no reservation. Children, retries, compaction, and
+model assessments charge the root. A `budget` control raises the budget and
+work may resume when its reservation fits and no other pause reason remains.
+
+A goal or assignment deadline stops its new work and descendant work and
+requests cancellation of active work. Runtime records
+deadline exhaustion and reports partial results; it does not claim success or
+that external work has stopped. Uncertain effects still reconcile. Children may
+have an earlier deadline, never a later one than their parent's. Extending a
+root deadline requires a principal's `goal` control.
+
+Configuration limits concurrent turns per provider, running Calls and root
+Sessions per store, and pending Inputs per Session. Runtime counts work from
+its records and refuses or delays new work at the limit. These limits do not
+restrict how many tasks the agent can complete over its lifetime.
+
+## Clients
+
+Local clients use one JSON Lines protocol over `open` stdio or the `serve`
+socket and carry operator authority. Remote principals enter through the HTTP
+input adapter. [Client protocol and terminal client](docs/client.md) owns the
+wire objects, stream presentation, and terminal behavior.
+
+Monitoring tools can read the recorded history to produce metrics, logs, and
+alerts. Their configuration belongs to the deployment.
+
+## Layers
 
 | layer | owns |
 |---|---|
-| `Galatea.Core` | bounded semantic types, context construction, Decision validation, and pure state transitions |
-| `Galatea.Runtime` | persistence, durable order, admission, scheduling, Attempts, recovery, capacity, history, retention, and backup |
-| `Galatea.App` | configuration, credentials, providers, tools, packages, processes, networks, and clients |
+| `Galatea.Core` | record types, bounded content, admission rules, derived states, request composition, validation of neutral model items and requested Calls |
+| `Galatea.Runtime` | the SQLite ledger, durable order, goal continuation, scheduling, Attempts, recovery, budgets, retention, and backup |
+| `Galatea.App` | configuration, credentials, model adapters, call adapters, input adapters, packages, processes, networks, automatic initialization, and the `open` and `serve` process modes |
+| `Galatea.Protocol` | the client protocol: wire types, codec, and bounded line framing |
+| `Galatea.Tui` | the terminal client |
 
 Dependencies point inward:
 
 ```text
 Galatea.App -> Galatea.Runtime -> Galatea.Core
 Galatea.App ------------------> Galatea.Core
+Galatea.App -> Galatea.Protocol <- Galatea.Tui
 ```
 
 This split keeps meaning independent of transport:
 
 - Core has no database, provider, process, or network dependency.
-- Runtime uses one lifecycle for model calls and capability calls.
+- Runtime uses one lifecycle for turns and for every other Call.
 - App converts each external protocol at one boundary.
+- The terminal client depends on the protocol alone. It reaches the store, a
+  provider, or a tool only through objects the agent process admits.
 - Reading or transporting a value does not transfer authority to define or
   commit it.
 
-## Why Event, Operation, and Attempt are separate
-
-The records have different identities and lifecycles:
-
-- An Event is a durable reason to ask the model for a Decision. Its identity,
-  thread, source, kind, content digest, and causal role do not change;
-  retention may remove its stored payload.
-- One Event owns one model Operation.
-- One Decision may create several capability Operations.
-- One Operation may have several Attempts.
-- Current state may change without changing the causal records that led to it.
-
-An exact external retry finds the existing Event. Reusing an Event identity
-with different content, source, kind, or thread is a conflict. Capability
-Operation identities derive from the parent model Attempt and the call's
-position in its Decision.
-
-This separation preserves three facts that a single task row would conflate:
-what was requested, how many times it was tried, and what each try proved.
-
-## Persistence and scheduling
-
-Runtime stores six kinds of records:
-
-| table | stored fact |
-|---|---|
-| `state` | current shared state, revisions, and the global position allocator |
-| `threads` | current context and revision for each thread |
-| `events` | sourced facts with stable identities and optionally retained payloads |
-| `operations` | logical model and capability requests |
-| `attempts` | running and terminal executions or result checks |
-| `content_objects` | metadata for digest-addressed files |
-
-The F# row types generate the strict SQLite schema. Runtime validates the whole
-schema when it opens a store and does not migrate an incompatible schema.
-
-Every Operation is in one state:
-
-| state | meaning |
-|---|---|
-| `Open` | the Operation may run when it becomes eligible |
-| `Settled` | its lifecycle is complete |
-| `Blocked` | Runtime cannot continue safely without explicit resolution |
-
-`ready_at` is the earliest time an Open Operation may be selected; it is not a
-submission order. Among Operations that also satisfy the constraints below,
-the scheduler chooses the earliest `ready_at`; equal times use the lowest
-`position`.
-
-Claiming an Operation and inserting its running Attempt are one transaction.
-Operations that share an exclusion key run in `position` order. A later
-Operation cannot become eligible until every earlier Operation with that key is
-`Settled`, so a `Blocked` predecessor also blocks the queue. Claims allow at
-most one running Attempt per Operation, one running model Attempt per thread,
-and one running Attempt per exclusion key. Independent calls may overlap under
-`max_concurrent_calls`.
-
-Capacity is derived from Operations that are not `Settled`. Blocked work keeps
-its capacity until it is resolved. This avoids a second set of mutable counters
-that could drift from the durable records.
-
-## Decision validation
-
-A provider call runs outside a database transaction. Relevant state can change
-while Runtime waits. Runtime therefore creates two values from the same
-snapshot:
-
-| value | purpose |
-|---|---|
-| `ModelContext` | the instructions and selected facts sent to the model provider |
-| `DecisionBasis` | the permissions, limits, revisions, and digests used to validate the returned Decision |
-
-The provider receives `ModelContext`, not `DecisionBasis`. Runtime stores both
-on the model Attempt.
-
-Validation has two stages:
-
-1. Core rejects unpermitted calls and changes to existing state that was not
-   selected into `ModelContext`.
-2. Runtime checks the recorded revisions and every content reference in the
-   commit transaction.
-
-A changed selected revision makes the Decision stale. A change to unrelated
-state does not, because that state did not inform the model and the Decision
-cannot modify it. One valid Decision commits all of its changes and child work
-atomically.
-
-See [State, history, and context](docs/memory.md) for context selection and
-revision rules. See [Provider boundary](docs/providers.md) for request and
-response projection.
-
-## Outcomes and recovery
-
-Recovery follows evidence, not an assumption that an interrupted call failed.
-The exact adapter outcomes and replay rules are owned by
-[Tool interface](docs/tool-interface.md#adapter-contract). Architecturally,
-three distinctions matter:
-
-- a conclusive result can settle an Operation;
-- permission to repeat a call is separate from knowledge of its result;
-- reconciliation checks the original external action instead of performing a
-  new one.
-
-When no adapter can prove an at-most-once result, the Operation becomes
-`Blocked`. A host may resolve it only after establishing new evidence; see
-[Operator resolution](docs/tool-interface.md#operator-resolution).
-
-An Attempt deadline ends Runtime's wait. It does not prove that physical work
-stopped. A late result commits only while its exact Attempt is still running.
-
-At startup, Runtime first records abandoned model Attempts without calling a
-provider. App then activates one immutable capability registry. Only after that
-can Runtime recover capability Attempts under the exact adapter contract that
-authorized them. This ordering prevents recovery from inventing a model result
-or running old work under new meaning. The exact startup sequence is owned by
-[Process and network boundary](docs/sandbox.md#agent-activation).
-
-See [Durable shell](docs/shell.md) for a reconciliation-capable adapter.
-
-## State, history, and context
-
-Galatea separates current values from the records that explain them:
-
-- Current state contains the profile, current goals, current memories, and
-  thread state.
-- Events, Operations, and Attempts form durable history.
-- Model history is a bounded projection of those records, not another source of
-  truth.
-- `recall` searches facts omitted from the active model context.
-- Optional retention removes eligible old content while preserving stable
-  identities, positions, lifecycle, outcomes, and digests.
-
-Regular threads share profile, goals, and memories. A scratch subagent receives
-an isolated child context and cannot change shared state.
-
-Limits bound individual values, the number of incomplete Operations, one
-scheduler wave, model context, and retained history. They do not impose a
-lifetime turn or time quota on an agent or goal.
-
 ## Extension boundaries
 
-New behavior enters through one of four existing directions:
+App connects external systems through adapters and loads extensions from packages:
 
 | direction | contract | examples |
 |---|---|---|
-| environment to agent | sourced, bounded, deduplicated Event admission | console input, speech recognition, webhooks |
-| agent to environment | `CapabilityAdapter` | tools, replies, speech output, notifications |
-| client to and from agent | Event admission and bounded projections | CLI; possible terminal, web, desktop, or voice clients |
-| agent to model | `ModelAdapter` | hosted APIs and local model services |
+| principal to agent | input adapter: sourced, bounded, deduplicated Inputs with a return channel | client protocol over stdio or socket, HTTP webhook |
+| agent to world | call adapter: recorded Calls with typed outcomes and replay policy | files, shell, MCP, reply delivery |
+| agent to model | model adapter: one request and response, declared capabilities | Responses, Messages, Chat Completions |
+| packages | instruction and resource loading | Skills and selected plugin Skills |
 
-During activation, App builds one registry of capabilities and published tools.
-It does not change that registry while the store is open. A stored adapter
-contract binds each incomplete capability Operation to the meaning that
-authorized it.
+App loads configured adapters, tools, and packages at startup. The registry
+stays fixed until restart; there is no hot reload or registry version history.
+Calls retain their adapter fingerprint, and a mismatch blocks recovery.
+Session controls can still narrow permissions or change bindings among loaded
+capabilities between turns.
 
-Selected Skills and Agent Plugins contribute bounded instructions and
-resources. They do not grant tool, credential, filesystem, network, or process
-authority. Scratch subagents reuse an explicit tool subset.
-
-Galatea defines no Agent-to-Agent protocol. A system that coordinates
-independent agents is an external integration: inbound work enters through
-Event admission, and outbound work through a `CapabilityAdapter`. Its protocol
-and lifecycle belong to the App boundary, not Core or another agent's store. A
-future executable Agent Plugin may supply such adapters without changing these
-boundaries.
+Systems that coordinate independent agents integrate through adapters:
+inbound work enters through an
+input adapter, and outbound work through a call adapter. Its protocol and
+lifecycle belong to App, not to Core or another agent's store.
 
 SQLite remains the durable authority regardless of whether an adapter runs in
 process or communicates through MCP, HTTP, WebSocket, a subprocess, or a
 message broker.
 
-## Invariants
-
-The following rules must remain true:
-
-1. External I/O starts only after the Operation and running Attempt are durable.
-2. One logical request has one Operation; retries and result checks add
-   Attempts.
-3. One Decision commits all accepted changes and child work, or none.
-4. A provider can propose a Decision but cannot write state or start a tool
-   directly.
-5. Recovery never runs an incomplete capability Operation under a changed
-   adapter contract.
-6. An unprovable external result remains `Indeterminate`; Runtime does not
-   convert uncertainty into success or safe retry.
-7. SQLite records are the source of truth; history and generated files are
-   projections.
-8. Resource bounds limit host exposure without becoming a lifetime task quota.
-9. Invalid configuration, schema, durable data, or adapter identity stops the
-   owning activation or Operation instead of guessing.
-
-## Related documents
-
-| subject | document |
-|---|---|
-| configuration, limits, store, backup | [Layout and configuration](docs/layout-and-config.md) |
-| state, context, recall, retention | [State, history, and context](docs/memory.md) |
-| provider request and Decision decoding | [Provider boundary](docs/providers.md) |
-| capability adapters, built-in tools, MCP client | [Tool interface](docs/tool-interface.md) |
-| process and network authority | [Process and network boundary](docs/sandbox.md) |
-| shell sessions and reconciliation | [Durable shell](docs/shell.md) |
-| scratch subagents | [Subagents](docs/subagents.md) |
+One application's data directory is one trust domain: its Sessions share
+the content store and `recall`, and may access shared workspaces. Separate
+tenants use separate OS accounts or isolated deployments.
+Secrets in tool results enter the database; secrets in notes remain in files
+and may enter model requests. Restrict access through tool configuration and
+sandbox policy. Encryption at rest is a deployment responsibility.

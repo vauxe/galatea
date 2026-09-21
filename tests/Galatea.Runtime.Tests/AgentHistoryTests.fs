@@ -258,6 +258,60 @@ let ``missing result bytes change resolution but not the stored invocation outco
         (Some(CallOutcome.Returned recorded))
         "external deletion cannot rewrite what the invocation returned"
 
+let ``parallel results follow completion commits rather than attempt starts`` () =
+    let store, state, thread = createStore ()
+    use store = store
+    let event = EventId.derive [ "parallel-results" ] |> requireOk "event"
+
+    AgentInbox.admit limits workLimits store event thread source EventKind.Input [] 2L
+    |> requireOk "admit"
+    |> ignore
+
+    let parent = settleModel store event
+
+    let start name =
+        let position = AgentStore.nextPosition store |> requireOk "position"
+
+        let operation =
+            child parent.id event thread OperationKind.Capability (CapabilityCall.Reply(content name)) name position
+
+        AgentStore.appendOperation store operation |> requireOk "operation"
+
+        AgentStore.startAttempt store operation.id AttemptKind.Execute "test" 20L 40L None
+        |> requireOk "start"
+        |> snd
+
+    let first = start "first"
+    let second = start "second"
+
+    // Equal timestamps cannot establish completion order; the commits must do so.
+    for attempt in [ second; first ] do
+        AgentStore.completeAttempt
+            store
+            attempt.id
+            30L
+            (Codec.encode (CallOutcome.Returned RecordedOutput.NoContent))
+            None
+            None
+            OperationCompletion.Settle
+        |> requireOk "complete"
+
+    let history =
+        AgentHistory.read limits 16 (AgentState.agent state) thread store
+        |> requireOk "history"
+
+    let identity (attempt: AttemptRow) =
+        AttemptId.tryParse attempt.id |> requireOk "attempt id" |> HistoryId.ofAttempt
+
+    Expect.sequenceEqual
+        (history.items
+         |> List.rev
+         |> List.take 2
+         |> List.rev
+         |> List.map HistoryCandidate.id)
+        [ identity second; identity first ]
+        "results follow the order of their completion commits"
+
 let tests =
     testList
         "Galatea.Runtime.AgentHistoryTests"
@@ -268,4 +322,7 @@ let tests =
                     ``history is projected from events operations and terminal attempts``
                 testCase
                     "missing result bytes change resolution but not the stored invocation outcome"
-                    ``missing result bytes change resolution but not the stored invocation outcome`` ] ]
+                    ``missing result bytes change resolution but not the stored invocation outcome``
+                testCase
+                    "parallel results follow completion commits rather than attempt starts"
+                    ``parallel results follow completion commits rather than attempt starts`` ] ]

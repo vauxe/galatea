@@ -1,12 +1,8 @@
 # Common operations
 
-This guide starts with an operator goal and gives the shortest supported path.
-It does not redefine configuration fields or lifecycle rules. Follow the
-linked reference when you need exact values, limits, or failure behavior.
-
-Complete the [quick start](../README.md#quick-start) first. In the commands
-below, replace `<agent-directory>` with the directory that contains
-`config.json`. Keep real agent data outside the repository.
+After the [quick start](../README.md#quick-start), use this guide to connect a
+model, grant file access, add tools, or manage stored data. The examples edit
+`config.json` in the [application data directory](layout-and-config.md#application-data).
 
 ## Use a real model provider
 
@@ -29,20 +25,20 @@ below, replace `<agent-directory>` with the directory that contains
 4. Open the agent and enter a simple request:
 
    ```sh
-   dotnet run --project src/Galatea.App --no-build -- open --agent <agent-directory>
+   dotnet run --project src/Galatea.App --no-build
    ```
 
-Configuration and agent-directory validation happen before the store opens.
-Provider activation checks that the named credential source exists. The remote
-service tests the credential value only when a model Operation calls it. A
-JSONL reply confirms the provider, Decision, commit, and reply path; a clean
-activation by itself does not prove that the remote service accepts the
-credential. Other provider kinds and fields are defined in
+Configuration and data-directory validation happen before the store opens.
+Startup checks that the configured credential source exists. The remote
+service validates the credential on the first model request. Receiving a
+JSONL reply confirms that Galatea can call the model, save its response, and
+deliver the reply. Successful startup alone does not verify the credential.
+Other provider kinds and fields are defined in
 [Layout and configuration](layout-and-config.md#model-providers).
 
 ## Give the agent local file access
 
-1. Choose an existing absolute workspace outside the agent directory.
+1. Choose an existing absolute workspace outside the application data directory.
 2. Add a `tools.local` object. Start with file access only:
 
    ```json
@@ -63,8 +59,7 @@ credential. Other provider kinds and fields are defined in
 3. Open the agent with a working directory inside that root:
 
    ```sh
-   dotnet run --project src/Galatea.App --no-build -- open \
-     --agent <agent-directory> --cwd /absolute/workspace
+   dotnet run --project src/Galatea.App --no-build -- --cwd /absolute/workspace
    ```
 
 The stub verifies activation but does not request tools. With a tool-using
@@ -95,7 +90,8 @@ Transport fields and discovery limits are in
 The shipped CLI has no backup or restore command. A host application calls the
 `Galatea.Runtime.Backup` API.
 
-1. Stop scheduling and recovery. Complete all shell ownership and I/O first.
+1. Stop scheduling and recovery. Confirm that shell sessions and their host
+   processes have ended and no shell I/O remains in progress.
 2. Call `Backup.create` with an open store, explicit `BackupLimits`, and a new
    backup directory.
 3. Copy deployment-owned configuration, packages, and credentials separately.
@@ -108,23 +104,15 @@ The callable API, artifact contents, and shell preconditions are defined in
 
 ## Resolve blocked work
 
-The shipped CLI also has no blocked-operation command. A host resolves one in
-three steps:
+The shipped CLI also has no blocked-operation command. An application using
+Runtime resolves one in three steps:
 
-1. Inspect the stored Operation and independent evidence from the external
-   boundary.
+1. Inspect the stored Operation and check the file, process, or service it
+   acted on for evidence of what happened.
 2. Select `Retry`, `Returned`, or `Failed` using the exact rules in
    [Operator resolution](tool-interface.md#operator-resolution).
-3. Call `AgentOperation.resolve` with the selected value, resolver source, and
-   resolution time.
+3. Call [`AgentOperation.resolve`](../src/Galatea.Runtime/AgentOperation.fs) with
+   the selected value, resolver source, and resolution time.
 
-Do not select a resolution merely to clear capacity.
-
-## Related documents
-
-| subject | document |
-|---|---|
-| commands, configuration, limits, and backup | [Layout and configuration](layout-and-config.md) |
-| capability outcomes and operator resolution | [Tool interface](tool-interface.md) |
-| process, network, and deployment authority | [Process and network boundary](sandbox.md) |
-| credentials and stored-data policy | [Security](../SECURITY.md) |
+Choose a resolution only when the evidence supports it, even if the blocked
+operation is preventing new work from starting.

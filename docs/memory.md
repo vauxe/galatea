@@ -1,97 +1,156 @@
-# State, history, and context
+# Context and memory
 
-This document separates three questions: what current state the agent stores,
-which durable facts led there, and which subset of those facts a model sees on
-one call. Configuration fields and default limits are defined in
-[Layout and configuration](layout-and-config.md).
+This document explains what the model receives, how long conversations are
+summarized, and how the agent keeps notes and searches history.
+[Architecture](../ARCHITECTURE.md#records) defines the records;
+[Layout and configuration](layout-and-config.md) defines configuration.
 
-## Current state
+## Request
 
-Galatea stores one typed `AgentState` containing the agent identity, default
-thread identity, and `CurrentViews`:
+Each model request combines instructions, conversation history, and new input.
+The default layout has four parts, which adapters arrange for the provider's protocol:
 
-```fsharp
-type CurrentViews =
-    internal
-        { profileValue: Profile
-          goalValues: Map<GoalId, Goal>
-          memoryValues: Map<MemoryItemId, Memory> }
-```
+| part | content | changes |
+|---|---|---|
+| prefix | operating instruction, operator-controlled identity instructions (profile), workspace `AGENTS.md` when present, offered tool declarations, working directory | when a source changes; never between turns on its own |
+| conversation | every native item since the latest summary Input: the summary, goal and notes presentations, assistant turns, tool calls, tool results, and control notices | append only |
+| results | initial results of the last turn's model-issued tool calls, as native result items, one per tool call | each turn |
+| other Inputs | the remaining ready Inputs this turn consumes, in `position` order | each turn |
 
-The profile, goals, and memories are shared by regular threads. Each thread has
-its own identity, turn, working directory, revision, Events, and projected
-history. A scratch thread receives an isolated context with empty shared goal
-and memory views.
+Tool results precede other Inputs. The adapter renders them in the native
+shape of its [dialect](providers.md#dialects). Once sent, these items are
+part of the conversation and are never edited.
 
-The `state` row stores the current shared snapshot, revision, global position
-allocator, and update time. The `threads` table stores one current context and
-revision per thread. Opening a store validates both the typed state values and
-the configured view limits.
+Rules:
 
-## State changes
+- Runtime renders the prefix from its sources each turn and records its
+  digest. Source changes take effect on the next turn without forcing
+  compaction; envelope validity follows [Provider boundary](providers.md#envelope-validity).
+- The prefix contains nothing that depends on the turn number, the clock,
+  queue depth, or omission counts. Detailed snapshots come from `status`.
+  Changes that affect the next decision, such as goal revisions, deadline
+  exhaustion, or child blockers, arrive as sourced Inputs outside the prefix. Cache reuse follows
+  the provider's rules.
+- The current goal or delegation brief, requirements, deadline, and source
+  references are presented from records on the first turn, after compaction, and when they
+  change. That bounded presentation is retained with the request. A summary
+  or note cannot replace the authorized objective or strengthen its authority.
+- Tool calls and results are the provider's native call and result items,
+  never labeled text. Reasoning items are resent where the dialect keeps them;
+  see [Dialects](providers.md#dialects).
+- A completion of an earlier pending result cannot be a native result item,
+  because its Call already has one. It renders as a user item that names the
+  Call.
+- Content above `tools.inline_result_bytes` is a reference with digest, media
+  type, byte length, and preview. `open` reads the rest.
+- Runtime estimates the request's token count for the selected model, using its tokenizer
+  when available and a conservative ratio otherwise. When the request does not
+  fit, Runtime compacts. When the prefix, the latest summary, the goal and notes
+  presentations, and one Input still do not fit, Runtime refuses that Input
+  with a problem its source can act on. It never drops items silently.
+- A summary states which records it covers and what it is known to omit;
+  `recall` reaches every retained record.
 
-Core defines these current-state transitions:
+## Compaction
 
-- `ReplaceProfile` replaces the profile content;
-- `CreateGoal` creates an active goal with a derived identity;
-- `ReviseGoal` replaces one goal's content;
-- `ChangeGoalStatus` changes one goal's status;
-- `CreateMemory` creates a memory with a derived identity;
-- `ReviseMemory` replaces one memory body;
-- `SetMemoryPin` changes context priority;
-- `RetireMemory` removes one memory from the current view.
+Compaction replaces older conversation content with a summary Input. The
+original records remain available through `recall`; the summary may be wrong.
+Runtime compacts when the request exceeds `compaction.threshold_tokens`, the
+provider rejects it as too large, or a `compact` control arrives.
 
-`DecisionBasis` records the thread revision and the revision of the profile and
-each goal or memory selected into `ModelContext`. Core rejects a mutation of an
-existing value that was not selected. Runtime checks the recorded revisions and
-every referenced content object in the commit transaction. A change to an
-unselected value does not make the Decision stale because that value did not
-inform the model and the Decision cannot mutate it.
+### What the model keeps
 
-The Decision, revised current state, capability Operations, and optional
-continuation commit atomically. Causal Events, Operations, and Attempts remain
-in history after current values change. Current views show what is currently
-stored; history shows which committed facts led there.
+The cut falls between turns, after every model-issued tool call in the earlier
+turn has an initial result. Runtime retains the newest
+`compaction.keep_recent_turns` turns. If they prevent fit, it reduces that
+count and records the reduction with the summary. It never splits a tool round.
 
-## Goals and memories
+A compaction Call uses `compaction.model`, or the Session's model when unset.
+Its request contains the latest summary and the oldest items after it that
+fit the model's window. The portable request has no envelopes or tools;
+adapter-specific optimizations follow the same retention and fit rules.
+The summary preserves:
 
-A goal has a stable identity, content, and one status:
+- the task and accepted changes;
+- decisions and their reasons;
+- unresolved problems and failing checks;
+- changed artifacts, by path and digest, and known omissions.
 
-```fsharp
-type GoalStatus =
-    | Active
-    | Deferred of reason
-    | Completed of reason * evidence
-    | Retired of reason
-```
+Runtime adds open Calls and pending Inputs from its records and rebuilds the
+exact goal presentation separately. Neither depends on the model summary.
 
-Completion evidence contains unique references to Events, history records, or
-content digests. Active and deferred goals occupy current-goal capacity.
-The completion or retirement transition remains in history while releasing
-that capacity.
+The summary Input records the cut `position`. The next request uses the latest
+summary and every item after the cut. Retained turns keep their text and tool
+items; adapters drop envelope pieces tied to removed items under
+[Envelope validity](providers.md#envelope-validity). Another `compact` can
+replace the latest summary without editing the ledger.
 
-A memory has a stable identity, typed body, evidence, and pin:
+### Failure and cancellation
 
-```fsharp
-type MemoryKind =
-    | Note
-    | DirectStatement
-    | Observation
-    | Inference of confidence * uncertainty
-    | Summary of scope * knownOmissions
+Compaction must advance the cut or reduce the estimated request size. If no
+content fits or the request cannot be made smaller, Runtime blocks the Call
+and notifies the origin. A provider-rejected request must shrink before retry.
 
-type MemoryPin =
-    | Unpinned
-    | Pinned
-```
+A valid summary is non-empty text within `max_inline_bytes`. Failure or an
+invalid summary retries up to `limits.max_turn_attempts`. Runtime then writes
+a bounded fallback: references to covered records, open Calls, pending Inputs,
+and a notice that the model summary is unavailable. It invents no decisions
+or reasons. The Session continues only if the rebuilt request fits; otherwise
+the compaction Call blocks.
 
-An inference records confidence from 0 through 1 and explicit uncertainty. A
-summary records its scope and known omissions. Pinning changes deterministic
-context priority without replacing the body or its evidence.
+Compaction, turns, and goal assessments share one model slot per Session.
+Cancellation produces neither a summary nor a fallback and follows the
+[cancellation boundary](../ARCHITECTURE.md#session-state).
+
+## Notes
+
+`tools.local.notes` names the notes root, by default `notes/`, outside `store/`.
+Each Session has its own plan; root Sessions share the index and knowledge
+files. File tools expose authorized notes paths alongside `tools.local.root`.
+An ordinary Session may write its plan even when its workspace is read-only;
+a review brief determines whether the reviewer needs a plan. Paths below are
+relative to the notes root.
+
+| file | role |
+|---|---|
+| `sessions/<session>/plan.md` | the current task, its steps, which are done, what failed, and what is next |
+| `index.md` | one line per note the agent wants to find again |
+| other files | notes; read through `open` when the index points to them |
+
+By default, Runtime presents the plan file and notes index as one bounded
+user item on the first turn and after each summary, when either file exists.
+Context policy can select a smaller relevant set or refresh it when needed.
+Missing files require no creation and contribute no content.
+The model's edits already appear as tool calls in the conversation; avoid
+repeating unchanged content. A refresh appends a sourced presentation rather
+than rewriting history. Reviews omit producer notes by default; a brief may
+include them as attributed evidence. See [Checks](tool-interface.md#checks).
+
+Two root Sessions may edit a shared note at the same time. The
+[file adapter](tool-interface.md#local-file-tools) serializes version checks
+with overlapping writes, so a stale patch fails and rereads. This prevents
+lost updates between those patches, not conflicting conclusions. Writers
+retain sources and reconcile conflicting claims; notes never grant authority.
+
+Rules:
+
+- The model owns the content. The operating instruction teaches the
+  conventions. Runtime presents the files and does not interpret them.
+  Plans and notes are created as needed, not required for every task. They do
+  not replace the durable goal or cause the scheduler to continue work.
+- The ledger retains each bounded presentation with its source file digests
+  as part of the transcript. Resume reuses that presentation rather than
+  rereading changed files into old history. The files themselves remain the
+  model's working knowledge; Runtime does not version the notes directory.
+- Retention never touches the directory. The file limits bound its size.
+  The portable backup includes it.
+- Child note access follows its inherited scope and any narrowing in the
+  brief, like other file access.
 
 ## Content
 
-Semantic content is a bounded, non-empty `AgentContent` containing typed parts:
+`AgentContent` carries text, media, or references to stored content. It must
+be non-empty and stay within the configured size limits:
 
 ```fsharp
 [<RequireQualifiedAccess>]
@@ -106,172 +165,57 @@ reference carries a SHA-256 digest, media type, byte length, and optional
 bounded preview. Content limits bound part count, inline bytes, referenced
 bytes, and preview bytes.
 
-Referenced bytes live under `store/content/<digest>`. Publication stages and
-synchronizes the file, verifies its digest, then inserts matching
-`content_objects` metadata. Reads verify the requested reference, metadata,
-file length, and digest before returning bytes.
+A **content object** is a saved copy of referenced bytes, such as an image or
+text returned by a tool. Its SHA-256 digest identifies the bytes; it is not a
+text summary. A reference identifies the saved content rather than a workspace
+file that might later change. Reading only a range of a file can produce an
+object for that range; it need not contain the whole file.
 
-## Events and progress
-
-An Event is a durable reason for one model Decision and has one of these kinds:
-
-```fsharp
-[<RequireQualifiedAccess>]
-type EventKind =
-    | Input
-    | Startup
-    | Reminder
-    | CapabilityResult
-    | Continuation
-```
-
-Every Event carries a stable identity, thread, source, kind, content digest,
-and optionally retained content. The identity, thread, source, kind, and digest
-do not change. Retention may remove only the optional content. Input adapters
-supply named sources and optional authenticated principals. Derived Events use
-identities computed from their committed parent.
-
-Admission writes an Event and its model Operation together. The model
-Operation state derives the Event's view:
-
-| model Operation | Event progress |
-|---|---|
-| `Open` | pending |
-| `Blocked` | blocked |
-| `Settled` | handled |
-
-External admission deduplicates by Event identity, thread, source, kind, and
-content digest before checking pending capacity. An exact retry returns the
-existing Event; a collision with different meaning fails.
-
-## History projection
-
-History is projected directly from the three causal records:
-
-- every Event in the selected thread;
-- every committed capability Operation in that thread;
-- every terminal model or capability Attempt in that thread.
-
-Each `HistoryCandidate` has a typed identity, global position, timestamp,
-source, kind, and one detail state:
-
-- `Available` carries retained exact content;
-- `Empty` records a content-free fact;
-- `Unavailable` records a causal fact whose detail cannot be resolved.
-
-Reply Operations project as agent replies. Other capability Operations project
-as requests. Returned Attempts project as results; refused, failed, retry, and
-indeterminate Attempts project as failures with their bounded problem. A
-capability-result Event triggers the next Decision, while the causal Attempt is
-the corresponding result fact in model-visible history.
-
-Global positions give a deterministic order across record kinds without a
-separate history table.
-
-## Model context
-
-`AgentContext.build` combines one triggering Event with current state,
-permissions, capability fingerprints, and a bounded history window. Required
-`ModelContext` contains:
-
-- the runtime instruction and Decision format;
-- the selected thread and profile;
-- the triggering Event;
-- the exact Decision permissions.
-
-`ProviderBridge` joins the exact published tool declarations when it renders
-that context. `DecisionBasis` binds the corresponding capability fingerprints.
-
-The remaining byte budget is filled in this order:
-
-1. goals in stable identity order;
-2. the newest selected history facts, presented chronologically;
-3. memories, pinned before unpinned.
-
-`max_history_facts` limits candidate rows read from SQLite.
-`max_context_bytes` limits the estimated complete context. Omission descriptors
-report exact omitted counts. Recall uses its own filters and snapshot-bound
-pagination cursors.
-
-Event admission enforces Event validity and pending-Event-slot bounds. When the
-eligible model Operation runs, Runtime builds and validates the required
-context before it records a running model Attempt or calls the provider.
-
-The provider bridge renders the typed context into protocol-neutral messages.
-It preserves positions, references, thread metadata, tool contracts, sources,
-and omission counts.
+Content files live under `store/content/<digest>`. Runtime writes a temporary
+file and flushes it to disk, verifies its digest, then records matching
+`content_objects` metadata. Before returning the bytes, a read checks the
+reference, metadata, file length, and digest.
 
 ## Status and recall
 
-The always-published `status` tool returns a bounded snapshot with:
+`status` returns a bounded snapshot of the Session:
+its derived state, binding, current goal and waiting reason, deadline, budget
+balance, pending and blocked Calls, capacity, and offered tools. Important
+changes also arrive as Inputs; polling is not required to learn them.
 
-- agent identity, state revision, profile, goals, memory totals, and threads;
-- Event progress counts;
-- Operation and Attempt state counts;
-- bounded pages of Events and Operations that are not yet `Settled`;
-- pending-Event-slot, active-Operation, reminder, and content-object usage;
-- the offered tool names.
-
-Large results remove item detail and content while preserving state-count and
-capacity summaries.
-
-The always-published `recall` tool searches three scopes:
+`recall` searches two scopes:
 
 | scope | content |
 |---|---|
-| `history` | projected history for the selected thread |
-| `memory` | current memories |
+| `history` | Inputs, and Calls with their Attempts, usage, latency, and pending completions, of the Session and, for a parent, its children's progress and reports |
 | `content` | retained content metadata and exact references |
 
-Filters select text, source, kind, identity, and inclusive recorded-time bounds.
-Each result reports `exact`, `reference`, or `unavailable`. Pagination tokens
-bind the filter to a fixed history position, shared-state revision, and content
-position. New commits therefore appear in a later search instead of changing
-the current page sequence.
+Filters select text, principal, kind, identity, and inclusive recorded-time
+bounds. Each result reports `exact`, `reference`, or `unavailable`.
+Pagination tokens retain the filter and the highest `position` visible when
+the search starts. Later commits appear only in a new search.
 
 ## Retention
 
-Content attached to Events and capability Operations remains available by
-default. Setting `max_history_bytes` enables bounded cleanup passes. A pass
-counts retained content bytes and removes the oldest eligible detail until the
-configured budget is met or its scan and mutation bounds are reached.
+Payloads of Inputs and Call results remain available by default. Setting
+`max_history_bytes` enables bounded cleanup passes. A pass counts retained
+payload bytes and removes the oldest eligible payloads until the budget is met
+or its scan and mutation bounds are reached.
 
 The pass protects:
 
-- facts referenced by current memory evidence;
-- every Operation that is not yet `Settled` and its causal ancestry;
-- running Attempts and their Operation ancestry;
-- model context required by child Operations that are not yet `Settled`;
-- active scratch-subagent handles and their ancestry.
+- the latest summary Input of every Session and every record after it;
+- every Call that is not settled, and its ancestry;
+- settled Calls that still owe a delivery, including their destination, due
+  time, result data, and referenced content, until delivery or cancellation;
+- running Attempts and their Call ancestry;
+- the turn request needed to recover a running Attempt;
+- child Sessions that have not ended, and their ancestry;
+- the current nonterminal goal, its authorized revisions and steering Inputs,
+  required evidence, and pending assessment or continuation sources.
 
-Stable identities, positions, source metadata, lifecycle, outcomes, and content
-digests remain durable. History and recall expose retired detail as
-`unavailable`.
-
-After the database pass, Runtime removes unreferenced `content_objects`, their
-digest files, orphan digest files, and recognized staging files. Database
-mutations, ancestry expansion, content scanning, and file cleanup all have
-per-pass bounds. The host runs retention after recovery and before a clean
-close.
-
-## Generated views
-
-Runtime projects the current shared state to:
-
-```text
-store/views/profile.md
-store/views/goals.md
-store/views/memory.md
-```
-
-Each file identifies `agent.sqlite` as its source. A state commit or restore
-requests a rebuild. Each file is staged, synchronized, and replaced as one
-unit. The views are readable exports; the loop reads SQLite.
-
-## Related documents
-
-| subject | document |
-|---|---|
-| Decision validation and atomic commit | [Architecture](../ARCHITECTURE.md#decision-validation) |
-| provider projection | [Provider boundary](providers.md) |
-| `status` and `recall` publication | [Tool interface](tool-interface.md) |
+Identities, positions, principals, lifecycle, outcomes, and digests remain
+durable. `recall` exposes removed detail as `unavailable`. After the database
+pass, Runtime removes unreferenced content objects, their digest files, orphan
+digest files, and recognized staging files. Runtime runs retention after
+recovery and before a clean close.
