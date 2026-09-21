@@ -34,6 +34,7 @@
     <Compile Include="McpDiscovery.fs" />
     <Compile Include="BuiltinTools.fs" />
     <Compile Include="TimerTool.fs" />
+    <Compile Include="DelegateTool.fs" />
     <Compile Include="DockerSandbox.fs" />
     <Compile Include="ShellContracts.fs" />
     <Compile Include="ShellWorkerStore.fs" />

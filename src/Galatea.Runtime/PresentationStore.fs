@@ -41,7 +41,23 @@ module PresentationStore =
                         [ "@session", box (SessionId.toText session) ]
 
                 if presented <> box epoch then
-                    let controls = controlsIn transaction session
+                    let assignment = sessionIn transaction session |> Option.bind _.assignment
+
+                    let presentation =
+                        match assignment, presentation with
+                        | Some assignment, notes ->
+                            let brief = Delegation.presentation limits assignment
+
+                            Some(
+                                AgentContent.tryCreate
+                                    limits
+                                    (AgentContent.content brief
+                                     @ (notes |> Option.map AgentContent.content |> Option.defaultValue []))
+                                |> Database.require
+                            )
+                        | None, _ -> presentation
+
+                    let controls = dispatchControlsIn transaction session
 
                     if controls.ended then
                         invalidOp "Session has ended."
@@ -65,7 +81,7 @@ module PresentationStore =
                               source =
                                 { principal = "runtime"
                                   channel = "context"
-                                  origin = InputOrigin.Runtime "notes" }
+                                  origin = InputOrigin.Runtime "context" }
                               kind = InputKind.Presentation
                               content = body }
 

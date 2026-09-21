@@ -79,6 +79,17 @@ module internal StoreRecords =
         |> List.tryHead
         |> Option.defaultWith (fun () -> invalidOp "Session not found.")
 
+    let rec effectiveSessionIn transaction id =
+        sessionIn transaction id
+        |> Option.map (fun session ->
+            match session.assignment with
+            | None -> session
+            | Some assignment ->
+                let parent = effectiveSessionIn transaction assignment.parent |> Option.get
+
+                { session with
+                    binding = Authority.inheritScope parent.binding session.binding })
+
     let saveControls transaction id controls =
         execute
             transaction
@@ -87,6 +98,34 @@ module internal StoreRecords =
               "@controls", Database.blob controls
               "@ended", box (if controls.ended then 1 else 0) ]
         |> ignore
+
+    let rootSessionIn transaction id =
+        scalar transaction "SELECT root_id FROM sessions WHERE id = @id;" [ "@id", box (SessionId.toText id) ]
+        |> unbox<string>
+        |> SessionId.tryParse
+        |> Database.require
+
+    let rec dispatchControlsIn transaction id =
+        let own = controlsIn transaction id
+
+        match sessionIn transaction id |> Option.bind _.assignment with
+        | None -> own
+        | Some assignment ->
+            let parent = dispatchControlsIn transaction assignment.parent
+
+            let admitted =
+                scalar
+                    transaction
+                    "SELECT position FROM calls WHERE id = @id;"
+                    [ "@id", box (CallId.toText assignment.call) ]
+                |> unbox<int64>
+
+            { own with
+                paused = own.paused || parent.paused
+                budgetPaused = own.budgetPaused || parent.budgetPaused
+                budget = parent.budget
+                ended = own.ended || parent.ended || admitted < parent.cancelPosition
+                cancelPosition = max own.cancelPosition parent.cancelPosition }
 
     let callIn transaction id =
         query
@@ -361,7 +400,16 @@ module internal StoreRecords =
             invalidOp "Request must end with its exact ready Inputs, with native results first."
 
     let claimIn transaction (call: Call) request now =
-        let controls = controlsIn transaction call.session
+        let controls = dispatchControlsIn transaction call.session
+        let (Instant current) = now
+
+        if
+            sessionIn transaction call.session
+            |> Option.bind _.assignment
+            |> Option.bind (fun assignment -> assignment.brief.deadline)
+            |> Option.exists (fun (Instant deadline) -> current >= deadline)
+        then
+            invalidOp "The child assignment deadline has expired."
 
         if controls.ended || controls.paused || call.position < controls.cancelPosition then
             invalidOp "Session does not permit dispatch."
@@ -420,8 +468,8 @@ module internal StoreRecords =
                 let charged =
                     scalar
                         transaction
-                        "SELECT COALESCE(SUM(a.charge), 0) FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session;"
-                        [ "@session", box (SessionId.toText call.session) ]
+                        "SELECT COALESCE(SUM(a.charge), 0) FROM attempts a JOIN calls c ON c.id = a.call_id JOIN sessions s ON s.id = c.session_id WHERE s.root_id = @session;"
+                        [ "@session", box (SessionId.toText (rootSessionIn transaction call.session)) ]
                     |> unbox<int64>
 
                 if
@@ -569,7 +617,7 @@ module internal StoreRecords =
              |> Database.require
              |> ContentDigest.toText)
 
-        let controls = controlsIn transaction session
+        let controls = dispatchControlsIn transaction session
         let call, _ = callIn transaction sourceCall
 
         if call.position < controls.cancelPosition || controls.ended then
@@ -577,3 +625,73 @@ module internal StoreRecords =
             |> ignore
 
         input
+
+    let cancelSessionWork transaction contentLimits sessionId now =
+        execute
+            transaction
+            "UPDATE deferred_results SET state = 'cancelled', payload = NULL WHERE session_id = @session AND state = 'pending';"
+            [ "@session", box (SessionId.toText sessionId) ]
+        |> ignore
+
+        execute
+            transaction
+            "DELETE FROM record_content WHERE record_kind = 'deferred' AND record_id IN (SELECT call_id FROM deferred_results WHERE session_id = @session AND state = 'cancelled');"
+            [ "@session", box (SessionId.toText sessionId) ]
+        |> ignore
+
+        execute
+            transaction
+            "UPDATE inputs SET retired = 1 WHERE session_id = @session AND consumed_by IS NULL;"
+            [ "@session", box (SessionId.toText sessionId) ]
+        |> ignore
+
+        let unstarted =
+            query
+                transaction
+                "SELECT payload, state FROM calls WHERE session_id = @session AND state IN ('admitted', 'blocked');"
+                [ "@session", box (SessionId.toText sessionId) ]
+                (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
+
+        for call, state in unstarted do
+            if state = "admitted" then
+                let number =
+                    scalar
+                        transaction
+                        "SELECT COALESCE(MAX(number), 0) + 1 FROM attempts WHERE call_id = @id;"
+                        [ "@id", box (CallId.toText call.id) ]
+                    |> unbox<int64>
+
+                let attempt =
+                    { id =
+                        AttemptId.derive [ CallId.toText call.id; string (number: int64) ]
+                        |> Database.require
+                      call = call.id
+                      number = number
+                      position = nextPosition transaction
+                      kind = AttemptKind.Execute
+                      startedAt = now
+                      completedAt = Some now
+                      request = None
+                      usage = ModelUsage.unknown
+                      outcome =
+                        Some(CallOutcome.Refused(Problem.create (content contentLimits "Cancelled before dispatch."))) }
+
+                execute
+                    transaction
+                    "INSERT INTO attempts(id, call_id, number, position, completed, metadata, payload) VALUES (@id, @call, @number, @position, 1, @metadata, @payload);"
+                    [ "@id", box (AttemptId.toText attempt.id)
+                      "@call", box (CallId.toText call.id)
+                      "@number", box number
+                      "@position", box attempt.position
+                      "@metadata", attemptMetadata transaction attempt
+                      "@payload", Database.blob attempt ]
+                |> ignore
+
+                rememberAttemptContent transaction attempt
+
+            if state <> "blocked" || call.target = CallTarget.Model then
+                execute
+                    transaction
+                    "UPDATE calls SET state = 'settled' WHERE id = @id;"
+                    [ "@id", box (CallId.toText call.id) ]
+                |> ignore

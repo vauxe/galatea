@@ -185,7 +185,7 @@ module CompactionStore =
                     | _ -> invalidOp "Expected a compaction Attempt."
 
                 let call, _ = callIn transaction attempt.call
-                let controls = controlsIn transaction call.session
+                let controls = dispatchControlsIn transaction call.session
                 let cancelled = controls.ended || call.position < controls.cancelPosition
 
                 let summary =
@@ -255,7 +255,7 @@ module CompactionStore =
                     saveControls
                         transaction
                         call.session
-                        { controls with
+                        { controlsIn transaction call.session with
                             compactRequested = false }
 
                     let header =

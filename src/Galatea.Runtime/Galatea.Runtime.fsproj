@@ -8,6 +8,7 @@
     <Compile Include="Schema.fs" />
     <Compile Include="Serialization.fs" />
     <Compile Include="Context.fs" />
+    <Compile Include="Authority.fs" />
     <Compile Include="StoreRecords.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="SessionStore.fs" />
@@ -17,6 +18,7 @@
     <Compile Include="CompactionStore.fs" />
     <Compile Include="ContentStore.fs" />
     <Compile Include="RecallStore.fs" />
+    <Compile Include="DelegationStore.fs" />
     <Compile Include="PresentationStore.fs" />
     <Compile Include="RetentionStore.fs" />
     <Compile Include="DeferredStore.fs" />

@@ -63,7 +63,7 @@ module SessionStore =
                     let pending =
                         scalar
                             transaction
-                            "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0;"
+                            "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND kind = 'message' AND consumed_by IS NULL AND retired = 0;"
                             [ "@session", box (SessionId.toText sessionId) ]
                         |> unbox<int64>
 
@@ -77,7 +77,7 @@ module SessionStore =
                     | Some _ -> ()
                     | None ->
                         let active =
-                            query transaction "SELECT controls FROM sessions;" [] (fun reader ->
+                            query transaction "SELECT controls FROM sessions WHERE id = root_id;" [] (fun reader ->
                                 Serialization.decode<ControlState> (reader.GetFieldValue<byte[]> 0))
                             |> List.filter (fun control -> not control.ended)
 
@@ -89,11 +89,12 @@ module SessionStore =
                               principal = admission.source.principal
                               channel = admission.source.channel
                               selector = admission.selector
-                              binding = admission.binding }
+                              binding = admission.binding
+                              assignment = None }
 
                         execute
                             transaction
-                            "INSERT INTO sessions(id, principal, channel, selector, controls, payload) VALUES (@id, @principal, @channel, @selector, @controls, @payload);"
+                            "INSERT INTO sessions(id, root_id, principal, channel, selector, controls, payload) VALUES (@id, @id, @principal, @channel, @selector, @controls, @payload);"
                             [ "@id", box (SessionId.toText sessionId)
                               "@principal", box session.principal
                               "@channel", box session.channel
@@ -118,15 +119,17 @@ module SessionStore =
                       duplicate = false })
 
         member this.Session(id) =
-            this.Transact(fun transaction -> sessionIn transaction id)
+            this.Transact(fun transaction -> effectiveSessionIn transaction id)
 
         member this.Sessions() =
             this.Transact(fun transaction ->
-                query transaction "SELECT payload FROM sessions WHERE ended = 0 ORDER BY id;" [] (fun reader ->
-                    Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0)))
+                query transaction "SELECT id FROM sessions WHERE ended = 0 ORDER BY id;" [] (fun reader ->
+                    SessionId.tryParse (reader.GetString 0) |> Database.require)
+                |> List.choose (effectiveSessionIn transaction))
 
         member this.PauseBudget(session) =
             this.Transact(fun transaction ->
+                let session = rootSessionIn transaction session
                 let controls = controlsIn transaction session
                 saveControls transaction session { controls with budgetPaused = true })
 
@@ -219,11 +222,11 @@ module SessionStore =
                     Some detail)
 
         member this.Controls(session) =
-            this.Transact(fun transaction -> controlsIn transaction session)
+            this.Transact(fun transaction -> dispatchControlsIn transaction session)
 
         member this.SessionState(session) =
             this.Transact(fun transaction ->
-                let controls = controlsIn transaction session
+                let controls = dispatchControlsIn transaction session
 
                 let states =
                     query
@@ -271,8 +274,21 @@ module SessionStore =
 
                 Admission.source source |> Database.require |> ignore
 
+                let parentControl =
+                    match session.assignment, source.origin, control with
+                    | Some assignment,
+                      InputOrigin.Session parent,
+                      (SessionControl.Pause | SessionControl.Resume | SessionControl.Cancel | SessionControl.Compact) when
+                        assignment.parent = parent
+                        && source.principal = SessionId.toText parent
+                        && source.channel = session.channel
+                        ->
+                        true
+                    | _ -> false
+
                 if
                     not (defaultArg isOperator false)
+                    && not parentControl
                     && (source.channel <> session.channel || source.principal <> session.principal)
                 then
                     invalidOp "Control source does not own this Session."
@@ -329,6 +345,7 @@ module SessionStore =
                         | SessionControl.Cancel ->
                             { controls with
                                 cancelPosition = position
+                                ended = session.assignment.IsSome
                                 compactRequested = false }
                         | SessionControl.Close ->
                             { controls with
@@ -336,6 +353,9 @@ module SessionStore =
                                 ended = true
                                 compactRequested = false }
                         | SessionControl.Budget amount ->
+                            if session.assignment.IsSome then
+                                invalidOp "Set the token budget on the root Session."
+
                             if amount < 0L || controls.budget |> Option.exists (fun prior -> amount < prior) then
                                 invalidOp "Budget must be nonnegative and cannot decrease."
 
@@ -343,6 +363,15 @@ module SessionStore =
                                 budget = Some amount
                                 budgetPaused = false }
                         | SessionControl.Bind binding ->
+                            match session.assignment with
+                            | Some assignment ->
+                                Authority.validateChild assignment.brief.binding binding
+
+                                Authority.validateChild
+                                    (effectiveSessionIn transaction assignment.parent |> Option.get).binding
+                                    binding
+                            | None -> ()
+
                             let active =
                                 scalar
                                     transaction
@@ -365,78 +394,7 @@ module SessionStore =
                     saveControls transaction sessionId updated
 
                     if updated.cancelPosition = position then
-                        execute
-                            transaction
-                            "UPDATE deferred_results SET state = 'cancelled', payload = NULL WHERE session_id = @session AND state = 'pending';"
-                            [ "@session", box (SessionId.toText sessionId) ]
-                        |> ignore
-
-                        execute
-                            transaction
-                            "DELETE FROM record_content WHERE record_kind = 'deferred' AND record_id IN (SELECT call_id FROM deferred_results WHERE session_id = @session AND state = 'cancelled');"
-                            [ "@session", box (SessionId.toText sessionId) ]
-                        |> ignore
-
-                        execute
-                            transaction
-                            "UPDATE inputs SET retired = 1 WHERE session_id = @session AND consumed_by IS NULL;"
-                            [ "@session", box (SessionId.toText sessionId) ]
-                        |> ignore
-
-                        let unstarted =
-                            query
-                                transaction
-                                "SELECT payload, state FROM calls WHERE session_id = @session AND state IN ('admitted', 'blocked');"
-                                [ "@session", box (SessionId.toText sessionId) ]
-                                (fun reader ->
-                                    Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
-
-                        for call, state in unstarted do
-                            if state = "admitted" then
-                                let number =
-                                    scalar
-                                        transaction
-                                        "SELECT COALESCE(MAX(number), 0) + 1 FROM attempts WHERE call_id = @id;"
-                                        [ "@id", box (CallId.toText call.id) ]
-                                    |> unbox<int64>
-
-                                let attempt =
-                                    { id =
-                                        AttemptId.derive [ CallId.toText call.id; string (number: int64) ]
-                                        |> Database.require
-                                      call = call.id
-                                      number = number
-                                      position = nextPosition transaction
-                                      kind = AttemptKind.Execute
-                                      startedAt = now
-                                      completedAt = Some now
-                                      request = None
-                                      usage = ModelUsage.unknown
-                                      outcome =
-                                        Some(
-                                            CallOutcome.Refused(
-                                                Problem.create (content contentLimits "Cancelled before dispatch.")
-                                            )
-                                        ) }
-
-                                execute
-                                    transaction
-                                    "INSERT INTO attempts(id, call_id, number, position, completed, metadata, payload) VALUES (@id, @call, @number, @position, 1, @metadata, @payload);"
-                                    [ "@id", box (AttemptId.toText attempt.id)
-                                      "@call", box (CallId.toText call.id)
-                                      "@number", box number
-                                      "@position", box attempt.position
-                                      "@metadata", attemptMetadata transaction attempt
-                                      "@payload", Database.blob attempt ]
-                                |> ignore
-
-                                rememberAttemptContent transaction attempt
-
-                            execute
-                                transaction
-                                "UPDATE calls SET state = 'settled' WHERE id = @id;"
-                                [ "@id", box (CallId.toText call.id) ]
-                            |> ignore
+                        cancelSessionWork transaction contentLimits sessionId now
 
                     let input =
                         { id = id

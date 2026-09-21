@@ -81,6 +81,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
             || value.maxAttempts < 1
             || value.maxPendingInputs < 1
             || value.maxRootSessions < 1
+            || value.maxSubagents < 1
             || value.maxOutputRepairs < 1
             || value.maxOutputTokens < 1L
         then

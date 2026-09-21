@@ -1,0 +1,458 @@
+namespace Galatea.Runtime
+
+open System
+open Galatea.Core
+open StoreRecords
+
+module internal Delegation =
+    let childId call =
+        SessionId.derive [ "child"; CallId.toText call ] |> Database.require
+
+    let presentation limits (assignment: ChildAssignment) =
+        let heading =
+            content
+                limits
+                ("Assignment from Session "
+                 + SessionId.toText assignment.parent
+                 + ". Objective:\n"
+                 + ExactText.value assignment.brief.objective)
+
+        AgentContent.tryCreate limits (AgentContent.content heading @ AgentContent.content assignment.brief.inputs)
+        |> Database.require
+
+    let admittedSource transaction callId =
+        let call, state = callIn transaction callId
+        let controls = dispatchControlsIn transaction call.session
+
+        if state <> "running" || controls.ended || call.position < controls.cancelPosition then
+            invalidOp "This delegation Call can no longer change work."
+
+        match call.target with
+        | CallTarget.Tool tool when tool.name = "delegate" -> call
+        | _ -> invalidOp "Delegation requires an admitted delegate Call."
+
+    let target transaction source handle =
+        let caller = admittedSource transaction source
+
+        let child =
+            sessionIn transaction (childId handle)
+            |> Option.defaultWith (fun () -> invalidOp "Child is unavailable.")
+
+        if
+            child.assignment
+            |> Option.exists (fun assignment -> assignment.parent = caller.session && assignment.call = handle)
+            |> not
+        then
+            invalidOp "Only this child's parent can steer or cancel it."
+
+        child
+
+[<AutoOpen>]
+module DelegationStore =
+    type Store with
+        member this.CanDeliverReply(sessionId) =
+            this.Transact(fun transaction ->
+                match sessionIn transaction sessionId |> Option.bind _.assignment with
+                | None -> true
+                | Some assignment ->
+                    let pending =
+                        scalar
+                            transaction
+                            "SELECT COUNT(*) FROM inputs WHERE session_id = @parent AND kind = 'message' AND consumed_by IS NULL AND retired = 0;"
+                            [ "@parent", box (SessionId.toText assignment.parent) ]
+                        |> unbox<int64>
+
+                    pending < int64 transaction.limits.maxPendingInputs)
+
+        member this.DeliverChildReply(limits, sourceCall, body: AgentContent) =
+            this.Transact(fun transaction ->
+                let call, _ = callIn transaction sourceCall
+
+                if call.target <> CallTarget.Reply body then
+                    invalidOp "Reply content must match its recorded Call."
+
+                let child = sessionIn transaction call.session |> Option.get
+
+                match child.assignment with
+                | None -> false
+                | Some assignment ->
+                    let id = InputId.derive [ CallId.toText sourceCall; "progress" ] |> Database.require
+
+                    let exists =
+                        scalar
+                            transaction
+                            "SELECT COUNT(*) FROM inputs WHERE id = @id;"
+                            [ "@id", box (InputId.toText id) ]
+                        |> unbox<int64>
+
+                    if exists = 0L then
+                        ContentPart.validate limits (AgentContent.content body) |> Database.require
+
+                        let pending =
+                            scalar
+                                transaction
+                                "SELECT COUNT(*) FROM inputs WHERE session_id = @parent AND kind = 'message' AND consumed_by IS NULL AND retired = 0;"
+                                [ "@parent", box (SessionId.toText assignment.parent) ]
+                            |> unbox<int64>
+
+                        if pending >= int64 transaction.limits.maxPendingInputs then
+                            invalidOp "Parent input capacity is full."
+
+                        let input =
+                            { id = id
+                              session = assignment.parent
+                              position = nextPosition transaction
+                              source =
+                                { principal = SessionId.toText child.id
+                                  channel = child.channel
+                                  origin = InputOrigin.Session child.id }
+                              kind = InputKind.Message
+                              content = body }
+
+                        appendInput transaction input "child-progress"
+                        let parent = dispatchControlsIn transaction assignment.parent
+                        let childControls = dispatchControlsIn transaction child.id
+
+                        let admitted =
+                            scalar
+                                transaction
+                                "SELECT position FROM calls WHERE id = @call;"
+                                [ "@call", box (CallId.toText assignment.call) ]
+                            |> unbox<int64>
+
+                        if
+                            childControls.ended
+                            || call.position < childControls.cancelPosition
+                            || parent.ended
+                            || admitted < parent.cancelPosition
+                        then
+                            execute
+                                transaction
+                                "UPDATE inputs SET retired = 1 WHERE id = @id;"
+                                [ "@id", box (InputId.toText id) ]
+                            |> ignore
+
+                    true)
+
+        member this.AdvanceChildren(limits, (Instant now as instant)) =
+            this.Transact(fun transaction ->
+                let children =
+                    query
+                        transaction
+                        "SELECT s.payload, c.position, c.state, c.initial_result FROM sessions s JOIN deferred_results d ON d.call_id = s.assignment_call JOIN calls c ON c.id = d.call_id WHERE d.kind = 'child' AND d.completion_id IS NULL ORDER BY c.position LIMIT 128;"
+                        []
+                        (fun reader ->
+                            Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0),
+                            reader.GetInt64 1,
+                            reader.GetString 2,
+                            reader.GetInt64 3)
+
+                let mutable count = 0
+
+                for child, admitted, sourceState, initial in children do
+                    let assignment = child.assignment.Value
+                    let own = controlsIn transaction child.id
+                    let controls = dispatchControlsIn transaction child.id
+                    let parent = dispatchControlsIn transaction assignment.parent
+                    let cancelled = controls.ended || admitted < parent.cancelPosition
+
+                    let expired =
+                        assignment.brief.deadline |> Option.exists (fun (Instant due) -> now >= due)
+
+                    let active =
+                        query
+                            transaction
+                            "SELECT id, kind, state FROM calls WHERE session_id = @session AND state <> 'settled';"
+                            [ "@session", box (SessionId.toText child.id) ]
+                            (fun reader -> reader.GetString 0, reader.GetString 1, reader.GetString 2)
+
+                    let pending =
+                        scalar
+                            transaction
+                            "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1;"
+                            [ "@session", box (SessionId.toText child.id) ]
+                        |> unbox<int64>
+
+                    let owed =
+                        scalar
+                            transaction
+                            "SELECT COUNT(*) FROM deferred_results WHERE session_id = @session AND state = 'pending';"
+                            [ "@session", box (SessionId.toText child.id) ]
+                        |> unbox<int64>
+
+                    let latest =
+                        query
+                            transaction
+                            "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
+                            [ "@session", box (SessionId.toText child.id) ]
+                            (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                        |> List.tryHead
+
+                    let final =
+                        match latest with
+                        | Some { request = Some { purpose = ModelPurpose.Respond }
+                                 outcome = Some(CallOutcome.Returned(AttemptOutput.Model response)) } when
+                            response.stopReason = StopReason.Natural
+                            && (response.items
+                                |> List.exists (function
+                                    | ModelItem.ToolCall _ -> true
+                                    | _ -> false)
+                                |> not)
+                            ->
+                            true
+                        | _ -> false
+
+                    if
+                        (cancelled || expired || (final && active.IsEmpty && pending = 0L && owed = 0L))
+                        && (cancelled || (sourceState = "settled" && initial = 1L))
+                    then
+                        let status =
+                            if cancelled then "cancelled"
+                            elif expired then "failed"
+                            else "returned"
+
+                        let replies =
+                            match latest with
+                            | None -> []
+                            | Some attempt ->
+                                query
+                                    transaction
+                                    "SELECT id FROM calls WHERE parent_id = @call AND kind = 'reply' ORDER BY position;"
+                                    [ "@call", box (CallId.toText attempt.call) ]
+                                    (fun reader -> reader.GetString 0)
+
+                        let report =
+                            System.Text.Json.JsonSerializer.Serialize
+                                {| status = status
+                                   handle = CallId.toText assignment.call
+                                   child = SessionId.toText child.id
+                                   replies = replies
+                                   reason =
+                                    if expired && not cancelled then
+                                        Some "Assignment deadline expired."
+                                    else
+                                        None
+                                   unresolved =
+                                    active
+                                    |> List.choose (fun (id, kind, state) ->
+                                        if kind = "tool" && (state = "running" || state = "blocked") then
+                                            Some id
+                                        else
+                                            None) |}
+                            |> content limits
+
+                        let position = nextPosition transaction
+
+                        saveControls
+                            transaction
+                            child.id
+                            { own with
+                                ended = true
+                                cancelPosition = position
+                                compactRequested = false }
+
+                        cancelSessionWork transaction limits child.id instant
+
+                        let input =
+                            { id = InputId.derive [ CallId.toText assignment.call; "deferred" ] |> Database.require
+                              session = assignment.parent
+                              position = nextPosition transaction
+                              source =
+                                { principal = SessionId.toText child.id
+                                  channel = child.channel
+                                  origin = InputOrigin.Session child.id }
+                              kind = InputKind.Completion
+                              content = report }
+
+                        appendInput transaction input "child-report"
+
+                        if parent.ended || admitted < parent.cancelPosition then
+                            execute
+                                transaction
+                                "UPDATE inputs SET retired = 1 WHERE id = @id;"
+                                [ "@id", box (InputId.toText input.id) ]
+                            |> ignore
+
+                        execute
+                            transaction
+                            "UPDATE deferred_results SET state = CASE WHEN state = 'cancelled' THEN state ELSE 'delivered' END, completion_id = @input, payload = NULL WHERE call_id = @call;"
+                            [ "@input", box (InputId.toText input.id)
+                              "@call", box (CallId.toText assignment.call) ]
+                        |> ignore
+
+                        execute
+                            transaction
+                            "DELETE FROM record_content WHERE record_kind = 'assignment' AND record_id = @session;"
+                            [ "@session", box (SessionId.toText child.id) ]
+                        |> ignore
+
+                        count <- count + 1
+
+                count)
+
+        member this.StartChild(limits, sourceCall, brief: DelegationBrief) =
+            this.Transact(fun transaction ->
+                let source = Delegation.admittedSource transaction sourceCall
+                let id = Delegation.childId sourceCall
+
+                match sessionIn transaction id with
+                | Some existing ->
+                    if
+                        existing.assignment
+                        |> Option.exists (fun assignment -> assignment.brief = brief)
+                        |> not
+                    then
+                        invalidOp "This Call already created a different assignment."
+
+                    id
+                | None ->
+                    let parent = effectiveSessionIn transaction source.session |> Option.get
+                    Authority.validateChild source.binding brief.binding
+                    Authority.validateChild parent.binding brief.binding
+
+                    if String.IsNullOrWhiteSpace(ExactText.value brief.objective) then
+                        invalidOp "A child requires an objective."
+
+                    let parentDeadline =
+                        parent.assignment |> Option.bind (fun assignment -> assignment.brief.deadline)
+
+                    match parentDeadline, brief.deadline with
+                    | Some(Instant bound), Some(Instant child) when child <= bound -> ()
+                    | Some _, _ -> invalidOp "A child must retain or shorten its inherited deadline."
+                    | _ -> ()
+
+                    let count =
+                        scalar transaction "SELECT COUNT(*) FROM sessions WHERE root_id <> id AND ended = 0;" []
+                        |> unbox<int64>
+
+                    if count >= int64 transaction.limits.maxSubagents then
+                        invalidOp "Child Session capacity is full."
+
+                    for reference in AgentContent.references brief.inputs do
+                        let granted =
+                            scalar
+                                transaction
+                                "SELECT COUNT(*) FROM content_access WHERE session_id = @session AND digest = @digest;"
+                                [ "@session", box (SessionId.toText parent.id)
+                                  "@digest", box (ContentDigest.toText (ExactContentRef.digest reference)) ]
+                            |> unbox<int64>
+
+                        if granted = 0L then
+                            invalidOp "The parent cannot grant content it cannot read."
+
+                    let assignment =
+                        { call = sourceCall
+                          parent = parent.id
+                          brief = brief }
+
+                    let presentation = Delegation.presentation limits assignment
+
+                    let child =
+                        { id = id
+                          principal = parent.principal
+                          channel = parent.channel
+                          selector = "child:" + CallId.toText sourceCall
+                          binding = brief.binding
+                          assignment = Some assignment }
+
+                    execute
+                        transaction
+                        "INSERT INTO sessions(id, root_id, assignment_call, principal, channel, selector, controls, payload) VALUES (@id, @root, @call, @principal, @channel, @selector, @controls, @payload);"
+                        [ "@id", box (SessionId.toText id)
+                          "@root", box (SessionId.toText (rootSessionIn transaction parent.id))
+                          "@call", box (CallId.toText sourceCall)
+                          "@principal", box child.principal
+                          "@channel", box child.channel
+                          "@selector", box child.selector
+                          "@controls", Database.blob ControlState.initial
+                          "@payload", Database.blob child ]
+                    |> ignore
+
+                    let input =
+                        { id = InputId.derive [ CallId.toText sourceCall; "assignment" ] |> Database.require
+                          session = id
+                          position = nextPosition transaction
+                          source =
+                            { principal = SessionId.toText parent.id
+                              channel = parent.channel
+                              origin = InputOrigin.Session parent.id }
+                          kind = InputKind.Message
+                          content = content limits "Begin the recorded assignment." }
+
+                    appendInput transaction input "assignment"
+                    rememberContent transaction "assignment" (SessionId.toText id) [ presentation ]
+
+                    let meaning =
+                        Serialization.encode brief
+                        |> ContentDigest.compute Int64.MaxValue
+                        |> Database.require
+                        |> ContentDigest.toText
+
+                    execute
+                        transaction
+                        "INSERT INTO deferred_results(call_id, session_id, kind, meaning_digest, due_at, state) VALUES (@call, @parent, 'child', @meaning, @deadline, 'pending');"
+                        [ "@call", box (CallId.toText sourceCall)
+                          "@parent", box (SessionId.toText parent.id)
+                          "@meaning", box meaning
+                          "@deadline",
+                          (brief.deadline
+                           |> Option.map (fun (Instant value) -> box value)
+                           |> Option.defaultValue (box DBNull.Value)) ]
+                    |> ignore
+
+                    id)
+
+        member this.ChildForCall(sourceCall, handle) =
+            this.Transact(fun transaction -> Delegation.target transaction sourceCall handle)
+
+        member this.SteerChild(limits, sourceCall, handle, body: AgentContent) =
+            this.Transact(fun transaction ->
+                let child = Delegation.target transaction sourceCall handle
+
+                if (dispatchControlsIn transaction child.id).ended then
+                    invalidOp "The child has ended."
+
+                ContentPart.validate limits (AgentContent.content body) |> Database.require
+                let parent = child.assignment.Value.parent
+                let id = InputId.derive [ CallId.toText sourceCall; "steer" ] |> Database.require
+
+                let meaning =
+                    Serialization.encode (child.id, body)
+                    |> ContentDigest.compute Int64.MaxValue
+                    |> Database.require
+                    |> ContentDigest.toText
+
+                let existing =
+                    query
+                        transaction
+                        "SELECT meaning_digest FROM inputs WHERE id = @id;"
+                        [ "@id", box (InputId.toText id) ]
+                        (fun reader -> reader.GetString 0)
+                    |> List.tryHead
+
+                match existing with
+                | Some saved when saved <> meaning -> invalidOp "This Call already sent different guidance."
+                | Some _ -> ()
+                | None ->
+                    let pending =
+                        scalar
+                            transaction
+                            "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND kind = 'message' AND consumed_by IS NULL AND retired = 0;"
+                            [ "@session", box (SessionId.toText child.id) ]
+                        |> unbox<int64>
+
+                    if pending >= int64 transaction.limits.maxPendingInputs then
+                        invalidOp "Child input capacity is full."
+
+                    let input =
+                        { id = id
+                          session = child.id
+                          position = nextPosition transaction
+                          source =
+                            { principal = SessionId.toText parent
+                              channel = child.channel
+                              origin = InputOrigin.Session parent }
+                          kind = InputKind.Message
+                          content = body }
+
+                    appendInput transaction input meaning)
