@@ -10,6 +10,11 @@ type ModelAdapter =
     { adapter: string
       turn: AttemptContext -> TurnRequest -> CancellationToken -> Task<CallOutcome<TurnResponse>> }
 
+type CompactionModel =
+    { model: string
+      windowTokens: int64
+      adapter: ModelAdapter }
+
 type ToolAdapter =
     { declaration: ToolDeclaration
       fingerprint: string
@@ -30,6 +35,7 @@ type ExecutionSettings =
     { context: ContextPolicy
       contentLimits: ContentLimits
       model: ModelAdapter
+      compactionModel: CompactionModel option
       tools: ToolAdapter list
       prefix: Session -> AgentContent
       presentation: Session -> AgentContent option
@@ -86,6 +92,11 @@ type Execution(store: Store, settings: ExecutionSettings) =
         |> List.map (fun tool -> tool.declaration.name, tool)
         |> Map.ofList
 
+    let modelFor purpose =
+        match purpose, settings.compactionModel with
+        | ModelPurpose.Compact _, Some selected -> selected.adapter
+        | _ -> settings.model
+
     do
         store.Configure settings.limits
 
@@ -103,6 +114,14 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
         if settings.attemptTimeout <= TimeSpan.Zero then
             invalidArg "settings" "Attempt timeout must be positive."
+
+        if
+            settings.compactionModel
+            |> Option.exists (fun selected ->
+                String.IsNullOrWhiteSpace selected.model
+                || selected.windowTokens <= settings.limits.maxOutputTokens)
+        then
+            invalidArg "settings" "The compaction model requires a name and room for input."
 
     let problem value =
         let body =
@@ -212,7 +231,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
             try
                 try
-                    let pending = settings.model.turn context request timeout.Token
+                    let pending = (modelFor request.purpose).turn context request timeout.Token
                     physical[call.id] <- call, pending
                     return! pending.WaitAsync timeout.Token
                 with failure ->
@@ -381,7 +400,10 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
     let bindingMatches (call: Call) =
         match call.target with
-        | CallTarget.Model -> call.adapterFingerprint = settings.model.adapter
+        | CallTarget.Model ->
+            store.LatestRequest call.id
+            |> require
+            |> Option.exists (fun request -> call.adapterFingerprint = (modelFor request.purpose).adapter)
         | CallTarget.Reply _ -> call.adapterFingerprint = "reply:v1"
         | CallTarget.Tool tool ->
             tools
@@ -588,25 +610,65 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                                 store.CompactionRequest(
                                                     request,
                                                     request.conversation.Length - request.inputs.Length,
-                                                    settings.context.windowTokens,
+                                                    (settings.compactionModel
+                                                     |> Option.map _.windowTokens
+                                                     |> Option.defaultValue settings.context.windowTokens),
                                                     settings.context.keepRecentTurns,
                                                     settings.contentLimits
                                                 )
                                                 |> require
                                             with
-                                            | Some compact -> Ok compact
+                                            | Some compact ->
+                                                let compact =
+                                                    match settings.compactionModel with
+                                                    | Some selected ->
+                                                        { compact with
+                                                            binding =
+                                                                { compact.binding with
+                                                                    model = selected.model } }
+                                                    | None -> compact
+
+                                                Ok(Some compact)
                                             | None when
                                                 not rejected
                                                 && not controls.compactRequested
                                                 && estimated + settings.limits.maxOutputTokens
                                                    <= settings.context.windowTokens
                                                 ->
-                                                Ok request
+                                                Ok(Some request)
+                                            | None when not rejected && not controls.compactRequested ->
+                                                let included = Set.ofList request.inputs
+
+                                                let pending =
+                                                    store.PendingInputs sessionId
+                                                    |> require
+                                                    |> List.filter (fun input -> Set.contains input.id included)
+
+                                                match
+                                                    Context.fitPending
+                                                        settings.context.windowTokens
+                                                        settings.limits.maxOutputTokens
+                                                        request
+                                                        pending
+                                                with
+                                                | Error reason -> Error reason
+                                                | Ok(fitted, refused) ->
+                                                    for input in refused do
+                                                        store.RefuseContextInput(settings.contentLimits, input.id)
+                                                        |> require
+                                                        |> Option.iter (fun detail ->
+                                                            notify (RuntimeEvent.Problem(sessionId, detail)))
+                                                    // Schedule the durable refusal replies even if every input
+                                                    // was rejected and no model request remains.
+                                                    if not refused.IsEmpty then
+                                                        started <- true
+
+                                                    if fitted.inputs.IsEmpty then Ok None else Ok(Some fitted)
                                             | None ->
                                                 Error
                                                     "The request cannot fit the context window without dropping input or splitting a tool round. Reduce the input or increase the configured context window."
                                         else
-                                            Ok request
+                                            Ok(Some request)
                                     with failure ->
                                         Error failure.Message
 
@@ -614,13 +676,18 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                 | Error reason ->
                                     store.PauseContext(settings.contentLimits, sessionId, reason) |> require
                                     reportDispatch sessionId reason
-                                | Ok request ->
+                                | Ok None -> ()
+                                | Ok(Some request) ->
                                     let claimed =
                                         match request.purpose with
                                         | ModelPurpose.Respond ->
                                             store.ClaimTurn(request, settings.model.adapter, settings.clock ())
                                         | ModelPurpose.Compact _ ->
-                                            store.ClaimCompaction(request, settings.model.adapter, settings.clock ())
+                                            store.ClaimCompaction(
+                                                request,
+                                                (modelFor request.purpose).adapter,
+                                                settings.clock ()
+                                            )
 
                                     match claimed with
                                     | Ok(call, attempt) ->

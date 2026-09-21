@@ -19,7 +19,7 @@ removed. An incompatible store fails without migration or reset.
 | budgets | atomic per-Session reservations and observed usage; unknown usage retains its reservation |
 | providers | Responses, Messages, Chat Completions codecs; HTTP/SSE adapters; Codex credentials and WebSocket transport with local fixture qualification |
 | tools | status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
-| context | stable operating/profile/workspace instructions, recorded notes presentations, conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, and recovery on the original Call |
+| context | stable operating/profile/workspace instructions, recorded notes presentations, conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, recovery on the original Call, optional summary model, message batching, and durable oversized-input refusal |
 | clients | bounded JSONL stdio, receipts, Attempt-scoped streams, lifecycle controls, resolution, and Session listing |
 | evaluation | isolated process runner, three artifact-graded tasks, bounded logs, deadlines, and recorded baseline |
 
@@ -31,7 +31,6 @@ remaining integrations are connected.
 
 - Complete media presentation and provider conformance, including native context-limit error classification.
 - Materialize selected Skills for sandbox use and exercise integrations through artifact regressions.
-- Complete per-Input oversized-context refusal, and optional compaction-model selection.
 - Add child Sessions, deferred reports, timers, shared root budgets, and verified goals.
 - Complete protocol snapshots and queries, the socket server, HTTP input, and TUI.
 - Run the integrated recovery and artifact regressions, then qualify real
@@ -71,7 +70,7 @@ before file deletion. Backup tests cover notes and content round trips, paused
 restore with unknown effects, corruption and path refusal, and fresh profiles.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-9 tests, Runtime 36, and App 41. Evaluation-runner checks passed; the package
+9 tests, Runtime 39, and App 43. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.

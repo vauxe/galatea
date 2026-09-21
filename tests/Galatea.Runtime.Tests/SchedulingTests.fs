@@ -109,6 +109,7 @@ let private settings tools model =
     { context = ContextPolicy.defaults
       contentLimits = contentLimits
       model = model
+      compactionModel = None
       tools = tools
       prefix = fun _ -> body "instructions"
       presentation = fun _ -> None
