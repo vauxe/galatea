@@ -21,12 +21,39 @@ type MessageAdmission =
 
 type Store internal (connection: SqliteConnection, ownership: FileStream) =
     let gate = obj ()
+    let contentGate = obj ()
     let mutable executionLimits = ExecutionLimits.defaults
+
+    let mutable contentFiles: System.Collections.Generic.IEnumerator<string> option =
+        None
+
+    member internal _.WithContentLock(action) = lock contentGate action
 
     member internal _.Directory =
         Path.GetDirectoryName(connection.DataSource)
         |> Option.ofObj
         |> Option.defaultWith (fun () -> invalidOp "Store path has no directory.")
+
+    member internal this.NextContentFiles(maximum: int) =
+        let directory = Path.Combine(this.Directory, "content")
+
+        lock gate (fun () ->
+            if contentFiles.IsNone && Directory.Exists directory then
+                contentFiles <- Some(Directory.EnumerateFileSystemEntries(directory).GetEnumerator())
+
+            let result = ResizeArray<string>()
+            let mutable scanning = true
+
+            while scanning && result.Count < maximum do
+                match contentFiles with
+                | Some entries when entries.MoveNext() -> result.Add entries.Current
+                | Some entries ->
+                    entries.Dispose()
+                    contentFiles <- None
+                    scanning <- false
+                | None -> scanning <- false
+
+            List.ofSeq result)
 
     member internal _.Transact(body) =
         lock gate (fun () ->
@@ -63,6 +90,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
     interface IDisposable with
         member _.Dispose() =
             lock gate (fun () ->
+                contentFiles |> Option.iter (fun entries -> entries.Dispose())
                 connection.Dispose()
                 ownership.Dispose())
 

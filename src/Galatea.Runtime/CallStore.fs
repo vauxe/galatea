@@ -404,8 +404,9 @@ module CallStore =
 
                     execute
                         transaction
-                        "UPDATE attempts SET payload = @payload, charge = MAX(charge, @observed) WHERE id = @id AND completed = 0;"
+                        "UPDATE attempts SET metadata = @metadata, payload = @payload, charge = MAX(charge, @observed) WHERE id = @id AND completed = 0;"
                         [ "@id", box (AttemptId.toText attemptId)
+                          "@metadata", attemptMetadata transaction { attempt with usage = usage }
                           "@payload", Database.blob { attempt with usage = usage }
                           "@observed", box lowerBound ]
                     |> ignore)

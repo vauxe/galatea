@@ -51,128 +51,130 @@ module ContentStore =
 
     type Store with
         member this.RetainContent(maximumBytes, mediaType, preview, bytes: byte[]) =
-            try
-                let digest = ContentDigest.compute maximumBytes bytes |> Database.require
+            this.WithContentLock(fun () ->
+                try
+                    let digest = ContentDigest.compute maximumBytes bytes |> Database.require
 
-                let reference =
-                    ExactContentRef.tryCreate digest mediaType bytes.LongLength preview
-                    |> Database.require
+                    let reference =
+                        ExactContentRef.tryCreate digest mediaType bytes.LongLength preview
+                        |> Database.require
 
-                let directory = Path.Combine(this.Directory, "content")
-                Directory.CreateDirectory directory |> ignore
-                regular directory
-                let target = Path.Combine(directory, ContentDigest.toText digest)
+                    let directory = Path.Combine(this.Directory, "content")
+                    Directory.CreateDirectory directory |> ignore
+                    regular directory
+                    let target = Path.Combine(directory, ContentDigest.toText digest)
 
-                if not (File.Exists target) then
-                    let staging = Path.Combine(directory, "." + Guid.NewGuid().ToString("N"))
-
-                    try
-                        do
-                            use output =
-                                new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-
-                            output.Write bytes
-                            output.Flush true
-
-                        verify staging digest bytes.LongLength
+                    if not (File.Exists target) then
+                        let staging = Path.Combine(directory, "." + Guid.NewGuid().ToString("N"))
 
                         try
-                            File.Move(staging, target)
-                        with :? IOException when File.Exists target ->
-                            ()
-                    finally
-                        if File.Exists staging then
-                            File.Delete staging
+                            do
+                                use output =
+                                    new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None)
 
-                verify target digest bytes.LongLength
+                                output.Write bytes
+                                output.Flush true
 
-                this.Transact(fun transaction ->
-                    execute
-                        transaction
-                        "INSERT INTO content_objects(digest, byte_length, media_type, position) VALUES (@digest, @length, @media, @position) ON CONFLICT(digest) DO UPDATE SET available = 1 WHERE content_objects.byte_length = excluded.byte_length;"
-                        [ "@digest", box (ContentDigest.toText digest)
-                          "@length", box bytes.LongLength
-                          "@media", box mediaType
-                          "@position", box (nextPosition transaction) ]
-                    |> fun changed ->
-                        if changed <> 1 then
-                            invalidOp "Content metadata conflicts with the retained object."
+                            verify staging digest bytes.LongLength
 
-                    reference)
-            with failure ->
-                Error failure.Message
+                            try
+                                File.Move(staging, target)
+                            with :? IOException when File.Exists target ->
+                                ()
+                        finally
+                            if File.Exists staging then
+                                File.Delete staging
+
+                    verify target digest bytes.LongLength
+
+                    this.Transact(fun transaction ->
+                        execute
+                            transaction
+                            "INSERT INTO content_objects(digest, byte_length, media_type, position) VALUES (@digest, @length, @media, @position) ON CONFLICT(digest) DO UPDATE SET available = 1 WHERE content_objects.byte_length = excluded.byte_length;"
+                            [ "@digest", box (ContentDigest.toText digest)
+                              "@length", box bytes.LongLength
+                              "@media", box mediaType
+                              "@position", box (nextPosition transaction) ]
+                        |> fun changed ->
+                            if changed <> 1 then
+                                invalidOp "Content metadata conflicts with the retained object."
+
+                        reference)
+                with failure ->
+                    Error failure.Message)
 
         member this.ReadContent(reference, offset: int64, count: int, maximumReadBytes: int) =
-            try
-                if offset < 0L || count < 1 || count > maximumReadBytes then
-                    invalidOp "Invalid content range or read limit."
+            this.WithContentLock(fun () ->
+                try
+                    if offset < 0L || count < 1 || count > maximumReadBytes then
+                        invalidOp "Invalid content range or read limit."
 
-                let digest = ExactContentRef.digest reference
+                    let digest = ExactContentRef.digest reference
 
-                let metadata =
-                    this.Transact(fun transaction ->
-                        query
-                            transaction
-                            "SELECT byte_length FROM content_objects WHERE digest = @digest AND available = 1;"
-                            [ "@digest", box (ContentDigest.toText digest) ]
-                            (fun reader -> reader.GetInt64 0)
-                        |> List.tryHead)
-                    |> Database.require
+                    let metadata =
+                        this.Transact(fun transaction ->
+                            query
+                                transaction
+                                "SELECT byte_length FROM content_objects WHERE digest = @digest AND available = 1;"
+                                [ "@digest", box (ContentDigest.toText digest) ]
+                                (fun reader -> reader.GetInt64 0)
+                            |> List.tryHead)
+                        |> Database.require
 
-                let length =
-                    metadata |> Option.defaultWith (fun () -> invalidOp "Content is unavailable.")
+                    let length =
+                        metadata |> Option.defaultWith (fun () -> invalidOp "Content is unavailable.")
 
-                if length <> ExactContentRef.byteLength reference || offset > length then
-                    invalidOp "Reference metadata or offset does not match retained content."
+                    if length <> ExactContentRef.byteLength reference || offset > length then
+                        invalidOp "Reference metadata or offset does not match retained content."
 
-                let directory = Path.Combine(this.Directory, "content")
-                regular directory
-                let path = Path.Combine(directory, ContentDigest.toText digest)
-                regular path
-                use input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+                    let directory = Path.Combine(this.Directory, "content")
+                    regular directory
+                    let path = Path.Combine(directory, ContentDigest.toText digest)
+                    regular path
+                    use input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
 
-                if input.Length <> length then
-                    invalidOp "Content length does not match its metadata."
+                    if input.Length <> length then
+                        invalidOp "Content length does not match its metadata."
 
-                let bytes = Array.zeroCreate<byte> (int (min (int64 count) (length - offset)))
-                use hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
-                let buffer = Array.zeroCreate<byte> 8192
-                let mutable position = 0L
-                let mutable reading = true
+                    let bytes = Array.zeroCreate<byte> (int (min (int64 count) (length - offset)))
+                    use hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
+                    let buffer = Array.zeroCreate<byte> 8192
+                    let mutable position = 0L
+                    let mutable reading = true
 
-                while reading do
-                    let received = input.Read(buffer, 0, buffer.Length)
+                    while reading do
+                        let received = input.Read(buffer, 0, buffer.Length)
 
-                    if received = 0 then
-                        reading <- false
-                    else
-                        hash.AppendData(buffer, 0, received)
-                        let start = max position offset
-                        let finish = min (position + int64 received) (offset + int64 bytes.Length)
+                        if received = 0 then
+                            reading <- false
+                        else
+                            hash.AppendData(buffer, 0, received)
+                            let start = max position offset
+                            let finish = min (position + int64 received) (offset + int64 bytes.Length)
 
-                        if finish > start then
-                            Buffer.BlockCopy(
-                                buffer,
-                                int (start - position),
-                                bytes,
-                                int (start - offset),
-                                int (finish - start)
-                            )
+                            if finish > start then
+                                Buffer.BlockCopy(
+                                    buffer,
+                                    int (start - position),
+                                    bytes,
+                                    int (start - offset),
+                                    int (finish - start)
+                                )
 
-                        position <- position + int64 received
+                            position <- position + int64 received
 
-                        if position > length then
-                            invalidOp "Content changed during the read."
+                            if position > length then
+                                invalidOp "Content changed during the read."
 
-                if
-                    position <> length
-                    || Convert.ToHexStringLower(hash.GetHashAndReset()) <> ContentDigest.toText digest
-                then
-                    invalidOp "Content digest does not match the reference."
+                    if
+                        position <> length
+                        || Convert.ToHexStringLower(hash.GetHashAndReset()) <> ContentDigest.toText digest
+                    then
+                        invalidOp "Content digest does not match the reference."
 
-                Ok bytes
-            with failure ->
-                Error failure.Message
+                    Ok bytes
+                with failure ->
+                    Error failure.Message)
 
         member this.CaptureContent(limits: ContentLimits, mediaType, bytes: byte[]) =
             let preview =

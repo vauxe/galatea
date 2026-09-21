@@ -211,7 +211,20 @@ module internal AgentHost =
                           limits = config.limits }
                     )
 
+                let cleanHistory () =
+                    config.historyBytes
+                    |> Option.iter (fun maximum ->
+                        match store.CleanHistory(maximum, 128) with
+                        | Ok _ -> ()
+                        | Error detail ->
+                            send (
+                                Notification.Problem
+                                    { id = None
+                                      text = "History cleanup: " + detail }
+                            ))
+
                 execution.Recover()
+                cleanHistory ()
                 use schedulerStop = CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 let scheduler = execution.Run schedulerStop.Token
 
@@ -430,6 +443,7 @@ module internal AgentHost =
                     ()
 
                 do! execution.Drain()
+                cleanHistory ()
                 return outcome
             with failure ->
                 return Error failure.Message

@@ -93,7 +93,11 @@ module internal StoreRecords =
             transaction
             "SELECT payload, state FROM calls WHERE id = @id;"
             [ "@id", box (CallId.toText id) ]
-            (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
+            (fun reader ->
+                if reader.IsDBNull 0 then
+                    invalidOp "Call detail is unavailable after retention."
+
+                Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
         |> List.tryHead
         |> Option.defaultWith (fun () -> invalidOp "Call not found.")
 
@@ -102,7 +106,11 @@ module internal StoreRecords =
             transaction
             "SELECT payload FROM attempts WHERE id = @id;"
             [ "@id", box (AttemptId.toText id) ]
-            (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+            (fun reader ->
+                if reader.IsDBNull 0 then
+                    invalidOp "Attempt detail is unavailable after retention."
+
+                Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
         |> Option.defaultWith (fun () -> invalidOp "Attempt not found.")
 
@@ -118,6 +126,141 @@ module internal StoreRecords =
         |> List.takeWhile (fun attempt -> attempt.kind <> AttemptKind.Reconcile)
         |> List.length
 
+    let outcomeName outcome =
+        match outcome with
+        | CallOutcome.Returned _ -> "returned"
+        | CallOutcome.Refused _ -> "refused"
+        | CallOutcome.Failed _ -> "failed"
+        | CallOutcome.RetryAt _ -> "retry"
+        | CallOutcome.Indeterminate _ -> "indeterminate"
+
+    let recordMetadata transaction session value name source parent outcome usage started completed covered =
+        let owner =
+            sessionIn transaction session
+            |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+
+        let bytes = Serialization.encode value
+
+        Database.blob
+            {| digest =
+                ContentDigest.compute Int64.MaxValue bytes
+                |> Database.require
+                |> ContentDigest.toText
+               byteLength = bytes.LongLength
+               principal =
+                source
+                |> Option.map (fun (value: InputSource) -> value.principal)
+                |> Option.defaultValue owner.principal
+               channel = source |> Option.map _.channel |> Option.defaultValue owner.channel
+               source = source
+               parent = parent |> Option.map CallId.toText
+               name = name
+               outcome = outcome
+               usage = usage
+               startedAt = started
+               completedAt = completed
+               coveredThrough = covered |}
+
+    let inputMetadata transaction (input: Input) =
+        let parent =
+            match input.source.origin with
+            | InputOrigin.Call id -> Some id
+            | _ -> None
+
+        let covered =
+            match input.kind with
+            | InputKind.Summary position -> Some position
+            | _ -> None
+
+        recordMetadata
+            transaction
+            input.session
+            input
+            (sprintf "%A" input.kind)
+            (Some input.source)
+            parent
+            None
+            None
+            None
+            None
+            covered
+
+    let callMetadata transaction (call: Call) =
+        let name =
+            match call.target with
+            | CallTarget.Model -> "model"
+            | CallTarget.Reply _ -> "reply"
+            | CallTarget.Tool tool -> tool.name
+
+        recordMetadata transaction call.session call name None call.parent None None None None None
+
+    let attemptMetadata transaction (attempt: Attempt) =
+        let call, _ = callIn transaction attempt.call
+
+        recordMetadata
+            transaction
+            call.session
+            attempt
+            (sprintf "%A" attempt.kind)
+            None
+            (Some call.id)
+            (attempt.outcome |> Option.map outcomeName)
+            (Some attempt.usage)
+            (Some attempt.startedAt)
+            attempt.completedAt
+            None
+
+    let rememberContent transaction kind identity contents =
+        execute
+            transaction
+            "DELETE FROM record_content WHERE record_kind = @kind AND record_id = @id;"
+            [ "@kind", box kind; "@id", box identity ]
+        |> ignore
+
+        for reference in contents |> List.collect AgentContent.references |> List.distinct do
+            execute
+                transaction
+                "INSERT OR IGNORE INTO record_content(record_kind, record_id, digest) VALUES (@kind, @id, @digest);"
+                [ "@kind", box kind
+                  "@id", box identity
+                  "@digest", box (ExactContentRef.digest reference |> ContentDigest.toText) ]
+            |> ignore
+
+    let rememberAttemptContent transaction (attempt: Attempt) =
+        let transcript =
+            List.choose (function
+                | TranscriptItem.UserInput(_, body)
+                | TranscriptItem.AssistantText body
+                | TranscriptItem.ToolResult(_, body) -> Some body
+                | _ -> None)
+
+        let request =
+            attempt.request
+            |> Option.toList
+            |> List.collect (fun request ->
+                let retained =
+                    match request.purpose with
+                    | ModelPurpose.Compact cut -> transcript cut.retained
+                    | _ -> []
+
+                request.prefix :: (transcript request.conversation @ retained))
+
+        let outcome =
+            match attempt.outcome with
+            | Some(CallOutcome.Returned(AttemptOutput.Model response)) ->
+                response.items
+                |> List.choose (function
+                    | ModelItem.Text body -> Some body
+                    | _ -> None)
+            | Some(CallOutcome.Returned(AttemptOutput.Content body)) -> Option.toList body
+            | Some(CallOutcome.Refused problem)
+            | Some(CallOutcome.Failed problem)
+            | Some(CallOutcome.RetryAt(_, problem))
+            | Some(CallOutcome.Indeterminate problem) -> [ Problem.detail problem ]
+            | None -> []
+
+        rememberContent transaction "attempt" (AttemptId.toText attempt.id) (request @ outcome)
+
     let grantContent transaction session position content =
         for reference in AgentContent.references content do
             execute
@@ -130,10 +273,11 @@ module internal StoreRecords =
 
     let appendInput transaction (input: Input) meaning =
         grantContent transaction input.session input.position input.content
+        rememberContent transaction "input" (InputId.toText input.id) [ input.content ]
 
         execute
             transaction
-            "INSERT INTO inputs(id, session_id, position, kind, meaning_digest, payload, useful) VALUES (@id, @session, @position, @kind, @meaning, @payload, @useful);"
+            "INSERT INTO inputs(id, session_id, position, kind, meaning_digest, metadata, payload, useful) VALUES (@id, @session, @position, @kind, @meaning, @metadata, @payload, @useful);"
             [ "@id", box (InputId.toText input.id)
               "@session", box (SessionId.toText input.session)
               "@position", box input.position
@@ -158,12 +302,15 @@ module internal StoreRecords =
                   | InputKind.Control -> 0
                   | _ -> 1
               )
+              "@metadata", inputMetadata transaction input
               "@payload", Database.blob input ]
         |> ignore
 
     let appendCall transaction (call: Call) =
         match call.target with
-        | CallTarget.Reply content -> grantContent transaction call.session call.position content
+        | CallTarget.Reply content ->
+            grantContent transaction call.session call.position content
+            rememberContent transaction "call" (CallId.toText call.id) [ content ]
         | _ -> ()
 
         let kind =
@@ -174,13 +321,14 @@ module internal StoreRecords =
 
         execute
             transaction
-            "INSERT INTO calls(id, session_id, position, parent_id, exclusion_key, kind, state, payload) VALUES (@id, @session, @position, @parent, @key, @kind, 'admitted', @payload);"
+            "INSERT INTO calls(id, session_id, position, parent_id, exclusion_key, kind, state, metadata, payload) VALUES (@id, @session, @position, @parent, @key, @kind, 'admitted', @metadata, @payload);"
             [ "@id", box (CallId.toText call.id)
               "@session", box (SessionId.toText call.session)
               "@position", box call.position
               "@parent", call.parent |> Option.map CallId.toText |> Database.optionalText
               "@key", Database.optionalText call.exclusionKey
               "@kind", box kind
+              "@metadata", callMetadata transaction call
               "@payload", Database.blob call ]
         |> ignore
 
@@ -316,16 +464,18 @@ module internal StoreRecords =
 
         execute
             transaction
-            "INSERT INTO attempts(id, call_id, number, position, completed, charge, has_request, payload) VALUES (@id, @call, @number, @position, 0, @charge, @has_request, @payload);"
+            "INSERT INTO attempts(id, call_id, number, position, completed, charge, has_request, metadata, payload) VALUES (@id, @call, @number, @position, 0, @charge, @has_request, @metadata, @payload);"
             [ "@id", box (AttemptId.toText attempt.id)
               "@call", box (CallId.toText call.id)
               "@number", box number
               "@position", box attempt.position
               "@charge", box reservation
               "@has_request", box (if request.IsSome then 1 else 0)
+              "@metadata", attemptMetadata transaction attempt
               "@payload", Database.blob attempt ]
         |> ignore
 
+        rememberAttemptContent transaction attempt
         attempt
 
     let completeIn transaction attemptId outcome state now =
@@ -352,8 +502,9 @@ module internal StoreRecords =
         let changed =
             execute
                 transaction
-                "UPDATE attempts SET position = @position, completed = 1, recorded_at = CAST(unixepoch('subsec') * 1000 AS INTEGER), payload = @payload WHERE id = @id AND completed = 0;"
+                "UPDATE attempts SET position = @position, completed = 1, recorded_at = CAST(unixepoch('subsec') * 1000 AS INTEGER), metadata = @metadata, payload = @payload WHERE id = @id AND completed = 0;"
                 [ "@position", box completed.position
+                  "@metadata", attemptMetadata transaction completed
                   "@payload", Database.blob completed
                   "@id", box (AttemptId.toText completed.id) ]
 
@@ -384,6 +535,7 @@ module internal StoreRecords =
             [ "@state", box state; "@id", box (CallId.toText call.id) ]
         |> ignore
 
+        rememberAttemptContent transaction completed
         call, completed
 
     let content limits text =

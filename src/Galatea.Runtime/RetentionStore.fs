@@ -1,0 +1,181 @@
+namespace Galatea.Runtime
+
+open System
+open System.IO
+open Galatea.Core
+open StoreRecords
+
+type RetentionReport =
+    { retainedBytes: int64
+      removedRecords: int
+      removedContent: int
+      budgetMet: bool }
+
+[<AutoOpen>]
+module RetentionStore =
+    let private retainedBytes transaction =
+        scalar
+            transaction
+            "SELECT COALESCE(SUM(size), 0) FROM (SELECT length(payload) AS size FROM inputs UNION ALL SELECT length(payload) FROM calls UNION ALL SELECT length(payload) FROM attempts);"
+            []
+        |> unbox<int64>
+
+    type Store with
+        member this.CleanHistory(maximumBytes: int64, maximumRecords: int) =
+            this.WithContentLock(fun () ->
+                try
+                    let committed =
+                        this.Transact(fun transaction ->
+                            if maximumBytes < 0L || maximumRecords < 1 || maximumRecords > 1024 then
+                                invalidOp "Retention bounds are invalid."
+
+                            let mutable retained = retainedBytes transaction
+
+                            let candidates =
+                                if retained <= maximumBytes then
+                                    []
+                                else
+                                    query transaction """
+                                        WITH RECURSIVE
+                                        boundaries AS (
+                                            SELECT i.session_id, json_extract(i.metadata, '$.coveredThrough') AS cut, i.id AS summary
+                                            FROM inputs i WHERE i.kind = 'summary'
+                                            AND i.position = (SELECT MAX(s.position) FROM inputs s WHERE s.session_id = i.session_id AND s.kind = 'summary')
+                                        ), protected(id) AS (
+                                            SELECT id FROM calls WHERE state <> 'settled'
+                                            UNION
+                                            SELECT json_extract(metadata, '$.parent') FROM inputs WHERE consumed_by IS NULL AND retired = 0
+                                            UNION
+                                            SELECT c.parent_id FROM calls c JOIN protected p ON c.id = p.id WHERE c.parent_id IS NOT NULL
+                                        ), candidates AS (
+                                            SELECT 'input' AS kind, i.id, i.position, length(i.payload) AS size FROM inputs i JOIN boundaries b ON b.session_id = i.session_id
+                                            WHERE i.payload IS NOT NULL AND i.position <= b.cut AND i.id <> b.summary
+                                            AND (i.consumed_by IS NOT NULL OR i.retired = 1)
+                                            AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = i.consumed_by OR p.id = json_extract(i.metadata, '$.parent'))
+                                            UNION ALL
+                                            SELECT 'call', c.id, c.position, length(c.payload) FROM calls c JOIN boundaries b ON b.session_id = c.session_id
+                                            WHERE c.payload IS NOT NULL AND c.position <= b.cut AND c.state = 'settled'
+                                            AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = c.id)
+                                            UNION ALL
+                                            SELECT 'attempt', a.id, a.position, length(a.payload) FROM attempts a JOIN calls c ON c.id = a.call_id JOIN boundaries b ON b.session_id = c.session_id
+                                            WHERE a.payload IS NOT NULL AND a.position <= b.cut AND a.completed = 1
+                                            AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = c.id)
+                                        ) SELECT kind, id, size FROM candidates ORDER BY position LIMIT @limit;
+                                        """ [ "@limit", box maximumRecords ] (fun reader ->
+                                        reader.GetString 0, reader.GetString 1, reader.GetInt64 2)
+
+                            let mutable removed = 0
+
+                            for kind, id, size in candidates do
+                                if retained > maximumBytes then
+                                    let sql =
+                                        match kind with
+                                        | "input" -> "UPDATE inputs SET payload = NULL WHERE id = @id;"
+                                        | "call" -> "UPDATE calls SET payload = NULL WHERE id = @id;"
+                                        | "attempt" ->
+                                            "UPDATE attempts SET payload = NULL, has_request = 0, context_committed = 0 WHERE id = @id;"
+                                        | _ -> invalidOp "Unknown retained record kind."
+
+                                    execute transaction sql [ "@id", box id ] |> ignore
+
+                                    execute
+                                        transaction
+                                        "DELETE FROM record_content WHERE record_kind = @kind AND record_id = @id;"
+                                        [ "@kind", box kind; "@id", box id ]
+                                    |> ignore
+
+                                    retained <- retained - size
+                                    removed <- removed + 1
+
+                            // Content can be retained before the result Input commits. At a
+                            // quiescent checkpoint there is no producer between those steps.
+                            let active =
+                                scalar
+                                    transaction
+                                    "SELECT (SELECT COUNT(*) FROM calls WHERE state <> 'settled') + (SELECT COUNT(*) FROM inputs i JOIN sessions s ON s.id = i.session_id WHERE i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1 AND s.ended = 0) + (SELECT COUNT(*) FROM sessions WHERE json_extract(controls, '$.compactRequested') = 1);"
+                                    []
+                                |> unbox<int64>
+
+                            let deletions = ResizeArray<string>()
+
+                            if active = 0L then
+                                let directory = Path.Combine(this.Directory, "content")
+
+                                if
+                                    Directory.Exists directory
+                                    && File.GetAttributes(directory).HasFlag FileAttributes.ReparsePoint
+                                then
+                                    invalidOp "Content directory cannot be a link."
+
+                                let unreferenced =
+                                    query
+                                        transaction
+                                        "SELECT digest FROM content_objects o WHERE available = 1 AND NOT EXISTS (SELECT 1 FROM record_content r WHERE r.digest = o.digest) ORDER BY position LIMIT @limit;"
+                                        [ "@limit", box maximumRecords ]
+                                        (fun reader -> reader.GetString 0)
+
+                                for digest in unreferenced do
+                                    // The identity remains; unavailable bytes are never reconstructed.
+                                    execute
+                                        transaction
+                                        "UPDATE content_objects SET available = 0 WHERE digest = @digest;"
+                                        [ "@digest", box digest ]
+                                    |> ignore
+
+                                    let digest =
+                                        ContentDigest.tryParse digest |> Database.require |> ContentDigest.toText
+
+                                    deletions.Add(Path.Combine(this.Directory, "content", digest))
+
+                                if
+                                    Directory.Exists directory
+                                    && not (File.GetAttributes(directory).HasFlag FileAttributes.ReparsePoint)
+                                then
+                                    for path in this.NextContentFiles(maximumRecords - unreferenced.Length) do
+                                        let name = Path.GetFileName path |> Option.ofObj |> Option.defaultValue ""
+
+                                        let staging =
+                                            name.Length = 33
+                                            && name.StartsWith(".", StringComparison.Ordinal)
+                                            && (match Guid.TryParseExact(name.Substring(1), "N") with
+                                                | true, _ -> true
+                                                | _ -> false)
+
+                                        let digest = ContentDigest.tryParse name |> Result.toOption
+
+                                        let disposable =
+                                            staging
+                                            || (digest.IsSome
+                                                && (scalar
+                                                        transaction
+                                                        "SELECT COUNT(*) FROM content_objects WHERE digest = @digest AND available = 1;"
+                                                        [ "@digest", box name ]
+                                                    |> unbox<int64>) = 0L)
+
+                                        if
+                                            disposable
+                                            && not (File.GetAttributes(path).HasFlag FileAttributes.Directory)
+                                        then
+                                            deletions.Add path
+
+                            { retainedBytes = retained
+                              removedRecords = removed
+                              removedContent = 0
+                              budgetMet = retained <= maximumBytes },
+                            List.ofSeq deletions)
+
+                    committed
+                    |> Result.map (fun (report, paths) ->
+                        let mutable removed = 0
+
+                        for path in paths do
+                            try
+                                File.Delete path
+                                removed <- removed + 1
+                            with
+                            | :? IOException
+                            | :? UnauthorizedAccessException -> ()
+
+                        { report with removedContent = removed })
+                with failure ->
+                    Error failure.Message)
