@@ -133,15 +133,28 @@ module internal StoreRecords =
 
         execute
             transaction
-            "INSERT INTO inputs(id, session_id, position, meaning_digest, payload, useful) VALUES (@id, @session, @position, @meaning, @payload, @useful);"
+            "INSERT INTO inputs(id, session_id, position, kind, meaning_digest, payload, useful) VALUES (@id, @session, @position, @kind, @meaning, @payload, @useful);"
             [ "@id", box (InputId.toText input.id)
               "@session", box (SessionId.toText input.session)
               "@position", box input.position
+              "@kind",
+              box (
+                  match input.kind with
+                  | InputKind.Summary _ -> "summary"
+                  | InputKind.Presentation -> "presentation"
+                  | InputKind.Control -> "control"
+                  | InputKind.Message -> "message"
+                  | InputKind.ToolResult _ -> "result"
+                  | InputKind.PendingResult _ -> "pending"
+                  | InputKind.Completion -> "completion"
+                  | InputKind.Continuation -> "continuation"
+              )
               "@meaning", box meaning
               "@useful",
               box (
                   match input.kind with
                   | InputKind.PendingResult _
+                  | InputKind.Presentation
                   | InputKind.Control -> 0
                   | _ -> 1
               )

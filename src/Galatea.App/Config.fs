@@ -12,6 +12,7 @@ type HostConfiguration =
       limits: ExecutionLimits
       attemptTimeout: TimeSpan
       resultWindow: TimeSpan
+      notesRoot: string option
       localRoot: string option
       localEnabled: bool
       localExcluded: string list
@@ -230,8 +231,14 @@ module Config =
             let tools = optional root "tools" |> Option.defaultValue emptyDocument.RootElement
             fields [ "result_window_ms"; "local" ] tools
             let local = optional tools "local" |> Option.defaultValue emptyDocument.RootElement
-            fields [ "enabled"; "root"; "excluded" ] local
+            fields [ "enabled"; "root"; "excluded"; "notes" ] local
             let localRoot = text local "root"
+            let notesRoot = text local "notes"
+
+            notesRoot
+            |> Option.iter (fun path ->
+                if not (Path.IsPathFullyQualified path) then
+                    invalidOp "tools.local.notes must be absolute.")
 
             localRoot
             |> Option.iter (fun path ->
@@ -422,6 +429,7 @@ module Config =
                   plugins = plugins
                   sandbox = sandbox
                   mcp = mounts
+                  notesRoot = notesRoot
                   localRoot = localRoot
                   localEnabled = flag local "enabled" true
                   localExcluded = localExcluded

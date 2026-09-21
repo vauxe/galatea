@@ -276,6 +276,7 @@ let tests =
                                   model = model
                                   tools = [ tool ]
                                   prefix = fun _ -> body "instruction"
+                                  presentation = fun _ -> None
                                   reply =
                                     fun _ _ content _ ->
                                         replies.Add(Content.preview content)

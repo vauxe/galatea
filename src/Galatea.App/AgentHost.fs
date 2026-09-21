@@ -35,14 +35,6 @@ module internal AgentHost =
                 let config = Config.load directory |> require
                 use store = Store.openDirectory (Path.Combine(directory, "store")) |> require
 
-                let prefix _ =
-                    let path = Path.Combine(directory, "seed.md")
-
-                    if FileInfo(path).Length > limits.maxInlineUtf8Bytes then
-                        invalidOp "Seed exceeds the instruction limit."
-
-                    Content.text limits (File.ReadAllBytes path |> Utf8.decode) |> require
-
                 store.AbandonRunning(limits, Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
                 |> require
 
@@ -122,10 +114,12 @@ module internal AgentHost =
                     else
                         None
 
-                let scope =
-                    localAuthority
-                    |> Option.map (LocalAuthority.root >> List.singleton)
-                    |> Option.defaultValue []
+                let notes = AgentContext.activateNotes directory config.notesRoot
+                let fileAuthorities = Option.toList localAuthority @ [ notes ]
+                let scope = fileAuthorities |> List.map LocalAuthority.root
+
+                let prefix =
+                    AgentContext.prefix limits directory localAuthority (LocalAuthority.root notes)
 
                 let plugins =
                     AgentPlugins.activate (Path.Combine(directory, "plugins")) config.plugins
@@ -192,7 +186,7 @@ module internal AgentHost =
                 let tools =
                     BuiltinTools.create limits store
                     @ [ RecallTool.create limits store ]
-                    @ FileTools.create limits store localAuthority
+                    @ FileTools.create limits store fileAuthorities
                     @ Option.toList shell
                     @ Option.toList skills.registration
                     @ (mounted |> Seq.collect _.registrations |> Seq.toList)
@@ -207,6 +201,7 @@ module internal AgentHost =
                           model = model
                           tools = tools
                           prefix = prefix
+                          presentation = AgentContext.presentation limits store notes
                           reply = reply
                           notify = notify
                           clock = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
@@ -270,6 +265,23 @@ module internal AgentHost =
                                                 || not (Directory.Exists workingDirectory)
                                             then
                                                 invalidOp "workdir must be an existing absolute directory."
+
+                                            let target =
+                                                SessionId.derive [ "operator"; "local"; message.session ]
+                                                |> Result.mapError (sprintf "%A")
+                                                |> require
+
+                                            if (store.Session target |> require).IsNone then
+                                                match localAuthority with
+                                                | Some authority when
+                                                    not (
+                                                        LocalFilePath.within
+                                                            (LocalAuthority.root authority)
+                                                            (Path.GetFullPath workingDirectory)
+                                                    )
+                                                    ->
+                                                    invalidOp "workdir must be within the configured workspace root."
+                                                | _ -> ()
 
                                             let body = Content.text limits message.text |> require
 

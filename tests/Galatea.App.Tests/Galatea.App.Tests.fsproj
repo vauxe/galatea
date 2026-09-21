@@ -21,6 +21,7 @@
     <Compile Include="AgentPluginsTests.fs" />
     <Compile Include="ToolDiscoveryTests.fs" />
     <Compile Include="McpHttpTests.fs" />
+    <Compile Include="AgentContextTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

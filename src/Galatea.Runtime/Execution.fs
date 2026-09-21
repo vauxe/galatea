@@ -32,6 +32,7 @@ type ExecutionSettings =
       model: ModelAdapter
       tools: ToolAdapter list
       prefix: Session -> AgentContent
+      presentation: Session -> AgentContent option
       reply: Call -> Attempt -> AgentContent -> CancellationToken -> Task<CallOutcome<AgentContent option>>
       notify: RuntimeEvent -> unit
       clock: unit -> Instant
@@ -220,7 +221,17 @@ type Execution(store: Store, settings: ExecutionSettings) =
                 lock streamGate (fun () -> streaming <- false)
         }
 
-    let makeRequest (session: Session) inputs =
+    let makeRequest (session: Session) =
+        match store.PresentationEpoch session.id |> require with
+        | Some epoch ->
+            let presentation = settings.presentation session
+
+            store.RecordPresentation(settings.contentLimits, session.id, epoch, presentation)
+            |> require
+        | None -> ()
+
+        let inputs = store.PendingInputs session.id |> require
+
         let history, envelopes =
             store.Conversation(session.id, settings.contentLimits) |> require
 
@@ -488,8 +499,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                             | _ ->
                                                 let session = store.Session call.session |> require |> Option.get
 
-                                                let request =
-                                                    makeRequest session (store.PendingInputs call.session |> require)
+                                                let request = makeRequest session
 
                                                 if
                                                     Context.estimate request + settings.limits.maxOutputTokens > settings.context.windowTokens
@@ -544,6 +554,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                 |> List.exists (fun input ->
                                     match input.kind with
                                     | InputKind.Control
+                                    | InputKind.Presentation
                                     | InputKind.PendingResult _ -> false
                                     | _ -> true)
 
@@ -563,8 +574,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
                                 let prepared =
                                     try
-                                        let inputs = store.PendingInputs sessionId |> require
-                                        let request = makeRequest session inputs
+                                        let request = makeRequest session
                                         let estimated = Context.estimate request
                                         let rejected = waitingForContext.IsSome
 
@@ -577,7 +587,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                             match
                                                 store.CompactionRequest(
                                                     request,
-                                                    request.conversation.Length - inputs.Length,
+                                                    request.conversation.Length - request.inputs.Length,
                                                     settings.context.windowTokens,
                                                     settings.context.keepRecentTurns,
                                                     settings.contentLimits

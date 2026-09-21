@@ -19,6 +19,7 @@ module internal Schema =
               channel TEXT NOT NULL,
               selector TEXT NOT NULL,
               controls BLOB NOT NULL,
+              presentation_epoch TEXT,
               ended INTEGER NOT NULL DEFAULT 0 CHECK (ended IN (0, 1)),
               payload BLOB NOT NULL,
               UNIQUE (principal, channel, selector)
@@ -30,6 +31,7 @@ module internal Schema =
               session_id TEXT NOT NULL REFERENCES sessions(id),
               position INTEGER NOT NULL UNIQUE CHECK (position > 0),
               recorded_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
+              kind TEXT NOT NULL,
               meaning_digest TEXT NOT NULL,
               payload BLOB NOT NULL,
               consumed_by TEXT REFERENCES calls(id),
@@ -103,6 +105,7 @@ module internal Schema =
               PRIMARY KEY (session_id, item_count)
           ) STRICT;
           """
+          "CREATE INDEX inputs_kind ON inputs(session_id, kind, position DESC);"
           "CREATE INDEX inputs_ready ON inputs(session_id, position) WHERE consumed_by IS NULL AND retired = 0;"
           "CREATE INDEX calls_session ON calls(session_id, position);"
           "CREATE INDEX calls_ready ON calls(session_id, position) WHERE state = 'admitted';"
