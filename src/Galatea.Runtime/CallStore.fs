@@ -57,7 +57,7 @@ module CallStore =
                 let call, completed =
                     completeIn transaction attemptId (CallOutcome.Returned(AttemptOutput.Model response)) "settled" now
 
-                let controls = controlsIn transaction call.session
+                let controls = dispatchControlsIn transaction call.session
                 let cancelled = call.position < controls.cancelPosition || controls.ended
 
                 let actions =
@@ -141,11 +141,16 @@ module CallStore =
 
                         match action with
                         | ItemAdmission.Reply(index, body) ->
+                            let child = (sessionIn transaction call.session |> Option.get).assignment.IsSome
+
                             create
                                 ("reply:" + string (index: int))
                                 (CallTarget.Reply body)
                                 "reply:v1"
-                                ReplayPolicy.AtMostOnce
+                                (if child then
+                                     ReplayPolicy.Repeatable
+                                 else
+                                     ReplayPolicy.AtMostOnce)
                                 (Some("reply:" + SessionId.toText call.session))
                         | ItemAdmission.Tool(_, tool) ->
                             let toolId =
@@ -199,9 +204,11 @@ module CallStore =
                 saveControls
                     transaction
                     call.session
-                    { controls with
+                    { controlsIn transaction call.session with
                         outputRepairs = repairs
-                        paused = controls.paused || repairs >= transaction.limits.maxOutputRepairs }
+                        paused =
+                            (controlsIn transaction call.session).paused
+                            || repairs >= transaction.limits.maxOutputRepairs }
 
                 if
                     not cancelled
@@ -287,7 +294,7 @@ module CallStore =
             this.Transact(fun transaction ->
                 let attempt = attemptIn transaction attemptId
                 let call, _ = callIn transaction attempt.call
-                let controls = controlsIn transaction call.session
+                let controls = dispatchControlsIn transaction call.session
                 let cancelled = controls.ended || call.position < controls.cancelPosition
 
                 let retry =
@@ -379,7 +386,7 @@ module CallStore =
             this.Transact(fun transaction ->
                 let attempt = attemptIn transaction attemptId
                 let call, _ = callIn transaction attempt.call
-                let controls = controlsIn transaction call.session
+                let controls = dispatchControlsIn transaction call.session
 
                 let state, due =
                     if call.position < controls.cancelPosition || controls.ended then

@@ -20,12 +20,24 @@ type SessionBinding =
       readScope: string list
       writeScope: string list }
 
+type DelegationBrief =
+    { objective: ExactText
+      inputs: AgentContent
+      binding: SessionBinding
+      deadline: Instant option }
+
+type ChildAssignment =
+    { call: CallId
+      parent: SessionId
+      brief: DelegationBrief }
+
 type Session =
     { id: SessionId
       principal: string
       channel: string
       selector: string
-      binding: SessionBinding }
+      binding: SessionBinding
+      assignment: ChildAssignment option }
 
 [<RequireQualifiedAccess>]
 type InputKind =
@@ -226,6 +238,7 @@ type ExecutionLimits =
       maxAttempts: int
       maxPendingInputs: int
       maxRootSessions: int
+      maxSubagents: int
       maxOutputRepairs: int
       maxOutputTokens: int64 }
 
@@ -236,6 +249,7 @@ module ExecutionLimits =
           maxAttempts = 3
           maxPendingInputs = 128
           maxRootSessions = 128
+          maxSubagents = 8
           maxOutputRepairs = 3
           maxOutputTokens = 8192L }
 

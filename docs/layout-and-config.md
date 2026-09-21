@@ -156,6 +156,28 @@ host-file scope. See [Durable shell](shell.md).
 `tools.result_window_ms` defaults to 1,000. It controls how long Runtime waits
 for tool results before allowing a useful Input to continue the model loop.
 
+## Delegation
+
+`delegate` accepts `start`, `steer`, and `cancel`. Start requires `objective`.
+Optional `inputs` is text or an object with `text` and `references` (content
+SHA-256 digests already readable by the parent). `tools`, `workdir`, `read_scope`,
+`write_scope`, and a UTC `deadline` can narrow the parent's assignment. Empty
+`write_scope` also removes tools marked as writing. Children inherit the model
+and share the root's token budget. `limits.max_subagents` bounds active children;
+root Session capacity does not count them.
+
+Start returns a Call `handle` and child Session identity immediately. Use that
+handle with `steer` and `message`, or with `cancel`. Child replies become sourced
+messages on the parent. The final report arrives separately and refers to
+already delivered replies. A natural final response ends an ordinary child
+when no guidance or work remains. Deadlines and cancellation produce terminal
+reports; neither claims verified success.
+
+Pausing a parent pauses descendants. Resuming it preserves independent child
+pauses. Parent access changes also narrow descendant access. A full parent
+message queue delays child replies without spending Attempts. Derived results
+and pending acknowledgements do not consume message capacity.
+
 ## Timers
 
 The `timer` tool accepts `schedule` with `due` (an ISO 8601 UTC instant ending
@@ -233,6 +255,7 @@ The optional `limits` object accepts positive integers:
 | `max_attempts` | 3 |
 | `max_pending_inputs` | 128 |
 | `max_root_sessions` | 128 |
+| `max_subagents` | 8 |
 | `max_output_repairs` | 3 |
 | `attempt_timeout_ms` | 120,000 |
 | `max_provider_response_bytes` | 4,194,304 |
@@ -287,7 +310,8 @@ separately when needed.
 them in the default application data directory, which must not already exist.
 It installs the bundled credential-free configuration and seed profile. Configure
 the intended providers and tools before resuming work. Every restored Session
-starts paused; its notes paths follow the restored directory. Existing Calls
+starts paused; children inherit the root pause and retain their own controls.
+Notes paths follow the restored directory. Existing Calls
 keep their recorded bindings and unknown effects are never blindly retried.
 Pausing still permits adapter reconciliation of existing effects.
 

@@ -16,9 +16,9 @@ removed. An incompatible store fails without migration or reset.
 | persistence | fresh SQLite schema, exclusive ownership, durable receipts, transactional commits, ordered outcomes, and bounded history/content cleanup, verified portable backup, and paused restore |
 | scheduling | durable timers and exactly-once local deferred delivery, concurrent tools, exclusion keys, result windows, pending acknowledgements, and input admission while work runs |
 | controls and recovery | pause, resume, cancel, close, budget, and evidence-based resolution; recorded cancellation boundary, bounded retries, matching fingerprints, and adapter reconciliation |
-| budgets | atomic per-Session reservations and observed usage; unknown usage retains its reservation |
+| budgets | atomic shared root reservations and usage across descendants; unknown usage retains its reservation |
 | providers | Responses, Messages, Chat Completions codecs; HTTP/SSE adapters; Codex credentials and WebSocket transport with local fixture qualification |
-| tools | status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
+| tools | ordinary child Sessions, progress and terminal reports, steering, cancellation, inherited authority and deadlines, status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
 | context | stable operating/profile/workspace instructions, recorded notes presentations, conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, recovery on the original Call, optional summary model, message batching, and durable oversized-input refusal |
 | clients | bounded JSONL stdio, receipts, Attempt-scoped streams, lifecycle controls, resolution, and Session listing |
 | evaluation | isolated process runner, three artifact-graded tasks, bounded logs, deadlines, and recorded baseline |
@@ -31,7 +31,7 @@ remaining integrations are connected.
 
 - Complete media presentation and provider conformance, including native context-limit error classification.
 - Materialize selected Skills for sandbox use and exercise integrations through artifact regressions.
-- Add child Sessions, deferred child reports, shared root budgets, and verified goals.
+- Complete delegation presets and brief revision, then add checks, review children, and verified goals.
 - Complete protocol snapshots and queries, the socket server, HTTP input, and TUI.
 - Run the integrated recovery and artifact regressions, then qualify real
   terminals and separately authorized provider deployments.
@@ -70,9 +70,12 @@ before file deletion. Backup tests cover notes and content round trips, paused
 restore with unknown effects, corruption and path refusal, and fresh profiles.
 Timer tests cover native pending results, restart, cancellation, Session access,
 retention, backup, and due delivery without occupying execution capacity.
+Delegation tests cover concurrent children, exact briefs, report deduplication,
+shared reservations, inherited controls and authority, deadlines, queue
+backpressure, and backup with both active children and owed reports.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-9 tests, Runtime 45, and App 44. Evaluation-runner checks passed; the package
+9 tests, Runtime 52, and App 45. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.

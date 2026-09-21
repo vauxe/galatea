@@ -426,7 +426,13 @@ module Backup =
                         |> ignore
 
                         let controls = controlsIn transaction session.id
-                        saveControls transaction session.id { controls with paused = true }
+
+                        saveControls
+                            transaction
+                            session.id
+                            { controls with
+                                paused = session.assignment.IsNone || controls.paused }
+
                         let position = nextPosition transaction
 
                         let input =

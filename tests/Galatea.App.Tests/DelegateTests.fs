@@ -1,0 +1,200 @@
+module Galatea.App.DelegateTests
+
+open System
+open System.IO
+open System.Threading
+open System.Threading.Tasks
+open Expecto
+open Galatea.Core
+open Galatea.Runtime
+
+let private ok =
+    function
+    | Ok value -> value
+    | Error detail -> failtestf "%A" detail
+
+let tests =
+    testList
+        "delegate"
+        [ testList
+              "e2e"
+              [ testCase "native delegation runs children concurrently and returns progress and deduplicated reports"
+                <| fun () ->
+                    let root =
+                        Path.Combine(Path.GetTempPath(), "galatea-delegate-app-" + Guid.NewGuid().ToString("N"))
+
+                    try
+                        use store = Store.openDirectory root |> ok
+
+                        let limits =
+                            { maxParts = 32
+                              maxInlineUtf8Bytes = 65536L
+                              maxReferencedBytes = 1048576L
+                              maxPreviewUtf8Bytes = 1024L }
+
+                        let body value = Content.text limits value |> ok
+                        let delegateTool = DelegateTool.create limits store []
+
+                        let receipt =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = "task"
+                                  selector = "main"
+                                  requestedWorkdir = None
+                                  source =
+                                    { principal = "owner"
+                                      channel = "test"
+                                      origin = InputOrigin.Principal }
+                                  binding =
+                                    { model = "test"
+                                      dialect = "test"
+                                      workingDirectory = root
+                                      tools = set [ "delegate" ]
+                                      readScope = [ root ]
+                                      writeScope = [] }
+                                  content = body "Use two independent children." }
+                            )
+                            |> ok
+
+                        let barrier =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let gate = obj ()
+                        let mutable started = 0
+                        let mutable parentStarted = false
+                        let children = Collections.Concurrent.ConcurrentBag<SessionId>()
+                        let progress = Collections.Concurrent.ConcurrentBag<SessionId>()
+
+                        let model =
+                            { adapter = "model"
+                              turn =
+                                fun context request cancellation ->
+                                    task {
+                                        let session = store.Session context.session |> ok |> Option.get
+
+                                        let! items =
+                                            task {
+                                                match session.assignment with
+                                                | Some assignment ->
+                                                    children.Add session.id
+
+                                                    lock gate (fun () ->
+                                                        started <- started + 1
+
+                                                        if started = 2 then
+                                                            barrier.TrySetResult() |> ignore)
+
+                                                    do! barrier.Task.WaitAsync(cancellation)
+
+                                                    return
+                                                        [ ModelItem.Text(
+                                                              body (
+                                                                  ExactText.value assignment.brief.objective + " result"
+                                                              )
+                                                          ) ]
+                                                | None when not parentStarted ->
+                                                    parentStarted <- true
+
+                                                    return
+                                                        [ for name in [ "A"; "B" ] do
+                                                              yield
+                                                                  ModelItem.ToolCall
+                                                                      { providerCallId = name
+                                                                        name = "delegate"
+                                                                        arguments =
+                                                                          ExactText.tryCreate
+                                                                              4096L
+                                                                              ("{\"operation\":\"start\",\"objective\":\""
+                                                                               + name
+                                                                               + "\",\"inputs\":\"Selected evidence\",\"write_scope\":[]}")
+                                                                          |> ok } ]
+                                                | None ->
+                                                    for item in request.conversation do
+                                                        match item with
+                                                        | TranscriptItem.UserInput({ origin = InputOrigin.Session child },
+                                                                                   _) -> progress.Add child
+                                                        | _ -> ()
+
+                                                    return [ ModelItem.Text(body "Integrated results.") ]
+                                            }
+
+                                        return
+                                            CallOutcome.Returned
+                                                { items = items
+                                                  envelope = None
+                                                  stopReason =
+                                                    if
+                                                        items
+                                                        |> List.exists (function
+                                                            | ModelItem.ToolCall _ -> true
+                                                            | _ -> false)
+                                                    then
+                                                        StopReason.ToolUse
+                                                    else
+                                                        StopReason.Natural
+                                                  usage =
+                                                    { ModelUsage.unknown with
+                                                        inputTokens = Some 10L
+                                                        outputTokens = Some 10L } }
+                                    } }
+
+                        let execution =
+                            Execution(
+                                store,
+                                { context = ContextPolicy.defaults
+                                  contentLimits = limits
+                                  model = model
+                                  compactionModel = None
+                                  tools = [ delegateTool ]
+                                  prefix = fun _ -> body "instructions"
+                                  presentation = fun _ -> None
+                                  reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
+                                  notify = ignore
+                                  clock = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+                                  attemptTimeout = TimeSpan.FromSeconds 10.
+                                  inlineResultBytes = 4096L
+                                  resultWindow = TimeSpan.Zero
+                                  limits = ExecutionLimits.defaults }
+                            )
+
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                        let scheduler = execution.Run stop.Token
+
+                        try
+                            barrier.Task.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                            let deadline = DateTime.UtcNow.AddSeconds 5.
+
+                            while DateTime.UtcNow < deadline
+                                  && ((store.DeferredResults receipt.session |> ok).Length > 0 || execution.IsBusy) do
+                                Thread.Sleep 10
+
+                            Expect.equal children.Count 2 "both child model requests overlapped"
+
+                            Expect.equal
+                                (progress |> Seq.distinct |> Seq.length)
+                                2
+                                "both children report to their parent"
+
+                            for child in children do
+                                Expect.equal
+                                    (store.SessionState child |> ok)
+                                    "ended"
+                                    "natural final response ends an ordinary child"
+
+                            Expect.isEmpty
+                                (store.DeferredResults receipt.session |> ok)
+                                "reports were durably delivered"
+
+                            Expect.isFalse execution.IsBusy "the family reaches idle without a finish tool"
+                        finally
+                            stop.Cancel()
+
+                            try
+                                scheduler.GetAwaiter().GetResult()
+                            with :? OperationCanceledException ->
+                                ()
+
+                            execution.Drain().GetAwaiter().GetResult()
+                    finally
+                        if Directory.Exists root then
+                            Directory.Delete(root, true) ] ]

@@ -147,12 +147,21 @@ type Execution(store: Store, settings: ExecutionSettings) =
     let context (call: Call) (attempt: Attempt) emit =
         let (Instant now) = settings.clock ()
 
+        let deadline =
+            store.Session call.session
+            |> require
+            |> Option.bind _.assignment
+            |> Option.filter (fun _ -> attempt.kind <> AttemptKind.Reconcile)
+            |> Option.bind (fun assignment -> assignment.brief.deadline)
+            |> Option.map (fun (Instant due) -> min due (now + int64 settings.attemptTimeout.TotalMilliseconds))
+            |> Option.defaultValue (now + int64 settings.attemptTimeout.TotalMilliseconds)
+
         { session = call.session
           binding = call.binding
           callId = call.id
           attemptId = attempt.id
           kind = attempt.kind
-          deadline = Instant(now + int64 settings.attemptTimeout.TotalMilliseconds)
+          deadline = Instant deadline
           observeUsage = fun usage -> store.ObserveUsage(attempt.id, usage) |> require
           stream =
             fun delta ->
@@ -168,13 +177,19 @@ type Execution(store: Store, settings: ExecutionSettings) =
             use timeout =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
 
-            timeout.CancelAfter settings.attemptTimeout
             let context = context call attempt ignore
+            let (Instant due) = context.deadline
+            let (Instant now) = settings.clock ()
+            timeout.CancelAfter(TimeSpan.FromMilliseconds(float (max 0L (due - now))))
 
             try
                 let pending =
                     match call.target with
-                    | CallTarget.Reply body -> settings.reply call attempt body timeout.Token
+                    | CallTarget.Reply body ->
+                        match store.DeliverChildReply(settings.contentLimits, call.id, body) with
+                        | Ok true -> Task.FromResult(CallOutcome.Returned None)
+                        | Ok false -> settings.reply call attempt body timeout.Token
+                        | Error detail -> Task.FromResult(CallOutcome.RetryAt(settings.clock (), problem detail))
                     | CallTarget.Tool tool ->
                         match Map.tryFind tool.name tools with
                         | Some adapter when adapter.fingerprint = call.adapterFingerprint ->
@@ -219,7 +234,6 @@ type Execution(store: Store, settings: ExecutionSettings) =
             use timeout =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
 
-            timeout.CancelAfter settings.attemptTimeout
             let streamGate = obj ()
             let mutable streaming = true
 
@@ -228,6 +242,10 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     lock streamGate (fun () ->
                         if streaming then
                             notify (RuntimeEvent.Delta delta)))
+
+            let (Instant due) = context.deadline
+            let (Instant now) = settings.clock ()
+            timeout.CancelAfter(TimeSpan.FromMilliseconds(float (max 0L (due - now))))
 
             try
                 try
@@ -439,6 +457,11 @@ type Execution(store: Store, settings: ExecutionSettings) =
     member _.Step(sessionId, cancellation: CancellationToken) =
         task {
             cancellation.ThrowIfCancellationRequested()
+
+            store.AdvanceChildren(settings.contentLimits, settings.clock ())
+            |> require
+            |> ignore
+
             store.DeliverDueTimers(sessionId, settings.clock ()) |> require |> ignore
 
             for pair in running.ToArray() do
@@ -513,6 +536,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                 running.Count < settings.limits.maxRunningCalls
                                 && physical.Count < settings.limits.maxRunningCalls
                                 && physicallyEligible call
+                                && (match call.target with
+                                    | CallTarget.Reply _ -> store.CanDeliverReply call.session |> require
+                                    | _ -> true)
                             then
                                 let prepared =
                                     try
@@ -721,8 +747,15 @@ type Execution(store: Store, settings: ExecutionSettings) =
     member this.Run(cancellation: CancellationToken) =
         task {
             while not cancellation.IsCancellationRequested do
-                for session in store.Sessions() |> require do
-                    let! _ = this.Step(session.id, cancellation)
+                let sessions =
+                    [ yield! store.Sessions() |> require |> List.map _.id
+                      yield! store.ActiveCalls() |> require |> List.map (fun (call, _) -> call.session)
+                      yield! running.Values |> Seq.map (fun (call, _, _) -> call.session)
+                      yield! physical.Values |> Seq.map (fun (call, _) -> call.session) ]
+                    |> List.distinct
+
+                for session in sessions do
+                    let! _ = this.Step(session, cancellation)
                     ()
 
                 let! _ = pulse.WaitAsync(20, cancellation)

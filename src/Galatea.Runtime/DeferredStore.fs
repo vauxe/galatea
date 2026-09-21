@@ -39,7 +39,7 @@ module DeferredStore =
                     if kind <> "timer" || savedDue <> due || saved <> meaning then
                         invalidOp "This Call already scheduled different work."
                 | None ->
-                    let controls = controlsIn transaction call.session
+                    let controls = dispatchControlsIn transaction call.session
 
                     if state <> "running" || controls.ended || call.position < controls.cancelPosition then
                         invalidOp "This Call can no longer schedule work."
@@ -66,7 +66,7 @@ module DeferredStore =
         member this.CancelTimer(sourceCall, timerCall) =
             this.Transact(fun transaction ->
                 let source, state = callIn transaction sourceCall
-                let controls = controlsIn transaction source.session
+                let controls = dispatchControlsIn transaction source.session
 
                 match source.target with
                 | CallTarget.Tool tool when tool.name = "timer" -> ()

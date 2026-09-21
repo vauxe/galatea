@@ -46,6 +46,8 @@ module RetentionStore =
                                             UNION
                                             SELECT call_id FROM deferred_results WHERE state = 'pending'
                                             UNION
+                                            SELECT assignment_call FROM sessions WHERE ended = 0 AND assignment_call IS NOT NULL
+                                            UNION
                                             SELECT json_extract(metadata, '$.parent') FROM inputs WHERE consumed_by IS NULL AND retired = 0
                                             UNION
                                             SELECT c.parent_id FROM calls c JOIN protected p ON c.id = p.id WHERE c.parent_id IS NOT NULL
