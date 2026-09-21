@@ -33,6 +33,8 @@ and its executable checks or grading rubric. Record source snapshots and
 rubric versions so changes in the task are distinguishable from changes in
 the agent. Live-provider runs stay outside the ordinary test suite.
 
+Commands and result files for the runner are in [Run task evaluations](../eval/README.md).
+
 ## Runs
 
 Compare candidate and baseline on the same tasks, model, and budget. Record:

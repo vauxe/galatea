@@ -1,0 +1,10 @@
+{
+  "name": "local-stub",
+  "model": "stub",
+  "reasoning": "none",
+  "measurement": "harness",
+  "capabilities": [],
+  "platforms": ["linux"],
+  "command": ["dotnet", "{repo}/src/Galatea.App/bin/Debug/net10.0/Galatea.App.dll"],
+  "environment": { "XDG_DATA_HOME": "{run}/data" }
+}
