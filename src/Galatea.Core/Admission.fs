@@ -86,6 +86,7 @@ module Transcript =
         | InputKind.Control
         | InputKind.Message
         | InputKind.Continuation
+        | InputKind.Presentation
         | InputKind.Summary _ -> TranscriptItem.UserInput(input.source, input.content)
 
     let response (items: ItemAdmission list) =
@@ -108,4 +109,7 @@ module Transcript =
         let ordered values =
             values |> List.sortBy (fun (value: Input) -> value.position) |> List.map input
 
-        history @ ordered results @ ordered other
+        let presentations, other =
+            other |> List.partition (fun input -> input.kind = InputKind.Presentation)
+
+        history @ ordered results @ ordered presentations @ ordered other

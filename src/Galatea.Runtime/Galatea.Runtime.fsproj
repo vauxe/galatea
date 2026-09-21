@@ -17,6 +17,7 @@
     <Compile Include="CompactionStore.fs" />
     <Compile Include="ContentStore.fs" />
     <Compile Include="RecallStore.fs" />
+    <Compile Include="PresentationStore.fs" />
     <Compile Include="Execution.fs" />
   </ItemGroup>
 

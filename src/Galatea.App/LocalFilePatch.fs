@@ -139,7 +139,7 @@ module internal LocalFilePatch =
             with :? EncoderFallbackException ->
                 error (Some path) LocalFileFailure.InvalidUtf8
 
-    let private preparePatch limits authority workingDirectory (request: LocalPatchRequest) =
+    let private preparePatch limits resolvePath (request: LocalPatchRequest) =
         if
             List.isEmpty request.changes
             || request.changes.Length > LocalFileLimits.maximumPatchFiles limits
@@ -185,7 +185,7 @@ module internal LocalFilePatch =
                             | LocalPatchChange.Update(path, _, _)
                             | LocalPatchChange.Delete(path, _) -> path
 
-                        match resolve limits authority workingDirectory requested with
+                        match resolvePath requested with
                         | Error localFailure -> failure <- Some localFailure
                         | Ok path when not (targets.Add path) ->
                             failure <-
@@ -217,11 +217,6 @@ module internal LocalFilePatch =
                                             Some
                                                 { path = Some path
                                                   reason = LocalFileFailure.Missing }
-                                    elif parent |> Option.exists (detectedLink (LocalAuthority.root authority)) then
-                                        failure <-
-                                            Some
-                                                { path = Some path
-                                                  reason = LocalFileFailure.LinkNotAllowed }
                                     else
                                         let intendedDigest = digest (LocalFileLimits.maximumPatchUtf8Bytes limits) bytes
 
@@ -367,8 +362,8 @@ module internal LocalFilePatch =
           intendedDigestValues = prepared |> List.map (fun change -> change.path, change.intendedDigest)
           failureValue = failure }
 
-    let applyPatchWith hooks limits authority workingDirectory request =
-        match preparePatch limits authority workingDirectory request with
+    let applyPatchUsing hooks limits resolvePath request =
+        match preparePatch limits resolvePath request with
         | Error failure -> LocalPatchOutcome.Refused failure
         | Ok prepared ->
             try
@@ -438,6 +433,9 @@ module internal LocalFilePatch =
                                 File.Delete path
                         with _ ->
                             ())
+
+    let applyPatchWith hooks limits authority workingDirectory request =
+        applyPatchUsing hooks limits (resolve limits authority workingDirectory) request
 
     let applyPatch limits authority workingDirectory request =
         applyPatchWith { beforeCommit = ignore } limits authority workingDirectory request

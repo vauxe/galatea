@@ -111,6 +111,7 @@ let private settings tools model =
       model = model
       tools = tools
       prefix = fun _ -> body "instructions"
+      presentation = fun _ -> None
       reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
       notify = ignore
       clock = now

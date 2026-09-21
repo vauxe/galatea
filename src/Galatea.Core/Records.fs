@@ -36,6 +36,7 @@ type InputKind =
     | Control
     | Continuation
     | Summary of coveredThrough: int64
+    | Presentation
 
 type Input =
     { id: InputId
