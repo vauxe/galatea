@@ -17,6 +17,7 @@ directory. It reads configuration only from that directory.
 ```text
 config.json
 seed.md
+notes/
 skills/<skill>/SKILL.md
 plugins/<package>/plugin.json
 plugins/<package>/skills/<skill>/SKILL.md
@@ -29,7 +30,10 @@ store/shell-sessions/
 First launch installs missing bundled configuration and seed files and creates
 a fresh store. Existing data is preserved. Missing configuration for an
 existing store is an error. `seed.md` supplies identity instructions and is
-reread for each model request, within a 64 KiB UTF-8 limit.
+reread for each model request. App combines it with operating guidance,
+working paths, and readable workspace `AGENTS.md` files from the configured
+root to the working directory. The combined instruction text is bounded at
+64 KiB; unchanged sources produce the same prefix.
 
 ## Commands
 
@@ -40,7 +44,8 @@ A live shell process can outlast the host and be reconnected later.
 
 Plain input starts a new conversation on each launch. JSON messages with the
 same `session` selector resume its stored working directory. A message's
-optional absolute `workdir` applies when creating that Session. See the
+optional absolute `workdir` applies when creating that Session and must be
+inside the configured workspace root when workspace access is enabled. See the
 [client protocol](client.md#inbound-objects).
 
 ## Top-level configuration
@@ -117,9 +122,9 @@ See [Context and memory](memory.md#compaction) for the lifecycle.
 
 File tools are enabled by default within the invocation directory. Optional
 `tools.local.root` selects another absolute root; `enabled: false` disables
-workspace file access. `open` can still read retained content references.
+workspace file access. Notes and retained content references remain available.
 `excluded` is a list of absolute paths. The application data directory is
-always excluded. Path traversal and links are refused. Session scopes can
+excluded from workspace access. Path traversal and links are refused. Session scopes can
 narrow this authority.
 
 ```json
@@ -144,6 +149,20 @@ host-file scope. See [Durable shell](shell.md).
 
 `tools.result_window_ms` defaults to 1,000. It controls how long Runtime waits
 for tool results before allowing a useful Input to continue the model loop.
+
+## Notes
+
+Notes default to `notes/` in application data. `tools.local.notes` can select
+another absolute directory; it cannot expose other application data. File
+tools expose this directory alongside the workspace. Runtime creates needed
+plan directories; the agent creates the files only when useful.
+
+The plan is `sessions/<session-id>/plan.md`; `index.md` points to shared notes.
+On the first request and after compaction, Runtime records a bounded
+presentation of these files when present. Later file changes do not alter
+that recorded text. Each presentation retains exact content references and
+up to 8 KiB of preview per file. Files above 256 KiB receive an omission notice
+and remain readable through `open`.
 
 ## Agent Plugins and Skills
 

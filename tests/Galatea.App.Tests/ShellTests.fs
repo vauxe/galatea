@@ -117,6 +117,7 @@ let tests =
                                   model = model
                                   tools = [ adapter ]
                                   prefix = (fun _ -> body "test")
+                                  presentation = fun _ -> None
                                   reply = (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
                                   notify = ignore
                                   clock = now

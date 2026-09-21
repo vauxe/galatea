@@ -69,7 +69,7 @@ module internal FileTools =
         MachineJson.parseObject "tool arguments" (ExactText.value call.arguments)
         |> require
 
-    let create contentLimits (store: Store) (authority: LocalAuthority option) =
+    let create contentLimits (store: Store) (authorities: LocalAuthority list) =
         let body text =
             Content.text contentLimits text |> require
 
@@ -78,12 +78,18 @@ module internal FileTools =
         let returned value = CallOutcome.Returned(Some(json value))
 
         let bound (context: AttemptContext) writing requested =
+            let requested =
+                LocalFilePath.normalized limits context.binding.workingDirectory requested
+                |> Option.defaultWith (fun () -> invalidOp "Invalid file path.")
+
             let authority =
-                authority
-                |> Option.defaultWith (fun () -> invalidOp "Local files are disabled.")
+                authorities
+                |> List.sortByDescending (LocalAuthority.root >> String.length)
+                |> List.tryFind (fun authority -> LocalFilePath.within (LocalAuthority.root authority) requested)
+                |> Option.defaultWith (fun () -> invalidOp "Path is outside local file authority.")
 
             let path =
-                LocalFiles.resolve limits authority context.binding.workingDirectory requested
+                LocalFiles.resolve limits authority (LocalAuthority.root authority) requested
                 |> require
 
             let current =
@@ -148,10 +154,12 @@ module internal FileTools =
             let identity =
                 [ "files-v1"
                   declaration.contractKey
-                  authority |> Option.map LocalAuthority.root |> Option.defaultValue ""
-                  authority
-                  |> Option.map (LocalAuthority.excluded >> String.concat "\n")
-                  |> Option.defaultValue "" ]
+                  authorities
+                  |> List.map (fun authority ->
+                      Canonical.fields
+                          [ LocalAuthority.root authority
+                            LocalAuthority.excluded authority |> String.concat "\n" ])
+                  |> Canonical.fields ]
                 |> Canonical.fields
                 |> Utf8.encode
                 |> ContentDigest.compute Int64.MaxValue
@@ -194,14 +202,14 @@ module internal FileTools =
 
                     match text "path" root, text "digest" root with
                     | Some requested, None ->
-                        let authority, _ = bound context false requested
+                        let authority, path = bound context false requested
 
                         let value =
                             LocalFiles.openPath
                                 limits
                                 authority
-                                context.binding.workingDirectory
-                                { path = requested
+                                (LocalAuthority.root authority)
+                                { path = path
                                   offset = offset
                                   maximumBytes = Some(int count) }
                             |> require
@@ -242,7 +250,7 @@ module internal FileTools =
                 (fun context root _ ->
                     fields [ "path"; "mode"; "query"; "continuation"; "page_size" ] root
                     let path = required "path" root
-                    let authority, _ = bound context false path
+                    let authority, path = bound context false path
                     let pageSize = number "page_size" 32L root
 
                     if pageSize < 1L || pageSize > 128L then
@@ -252,7 +260,7 @@ module internal FileTools =
                         LocalFiles.search
                             limits
                             authority
-                            context.binding.workingDirectory
+                            (LocalAuthority.root authority)
                             { path = path
                               mode =
                                 match required "mode" root with
@@ -317,10 +325,10 @@ module internal FileTools =
                                 let _, path = bound context true requested
 
                                 match kind with
-                                | "create" -> LocalPatchChange.Create(requested, required "content" value)
+                                | "create" -> LocalPatchChange.Create(path, required "content" value)
                                 | "delete" ->
                                     LocalPatchChange.Delete(
-                                        requested,
+                                        path,
                                         required "expected_digest" value |> ContentDigest.tryParse |> require
                                     )
                                 | _ ->
@@ -345,14 +353,12 @@ module internal FileTools =
                                         invalidOp "old_text must match exactly one location."
 
                                     LocalPatchChange.Update(
-                                        requested,
+                                        path,
                                         required "expected_digest" value |> ContentDigest.tryParse |> require,
                                         [ { offset = int64 (Utf8.byteCount (source.Substring(0, index)))
                                             oldText = oldText
                                             newText = required "new_text" value } ]
                                     ))
-
-                        let authority = authority |> Option.get
 
                         let report value =
                             json
@@ -368,10 +374,16 @@ module internal FileTools =
                         beginEffect ()
 
                         match
-                            LocalFiles.applyPatch
+                            LocalFilePatch.applyPatchUsing
+                                { beforeCommit = ignore }
                                 limits
-                                authority
-                                context.binding.workingDirectory
+                                (fun path ->
+                                    try
+                                        Ok(bound context true path |> snd)
+                                    with failure ->
+                                        Error
+                                            { path = Some path
+                                              reason = LocalFileFailure.IoFailure failure.Message })
                                 { changes = changes }
                         with
                         | LocalPatchOutcome.Applied value -> CallOutcome.Returned(Some(report value))
@@ -379,7 +391,7 @@ module internal FileTools =
                         | LocalPatchOutcome.Indeterminate value ->
                             CallOutcome.Indeterminate(Problem.create (report value))))
 
-        if authority.IsSome then
+        if not authorities.IsEmpty then
             [ openTool; searchTool; patchTool ]
         else
             [ openTool ]
