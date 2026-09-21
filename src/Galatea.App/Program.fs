@@ -6,10 +6,18 @@ open System.Threading
 open Galatea.App
 
 let private run arguments =
-    if arguments <> [||] && arguments <> [| "open" |] then
-        eprintfn "This build supports open mode only; other clients have not been ported yet."
-        1
-    else
+    let complete result =
+        match result with
+        | Ok() -> 0
+        | Error detail ->
+            eprintfn "galatea: %s" detail
+            2
+
+    match arguments with
+    | [| "backup"; destination |] -> Maintenance.backup (AgentDirectory.defaultPath ()) destination |> complete
+    | [| "restore"; source |] -> Maintenance.restore (AgentDirectory.defaultPath ()) source |> complete
+    | [||]
+    | [| "open" |] ->
         use input = Console.OpenStandardInput()
         use shutdown = new CancellationTokenSource()
 
@@ -37,6 +45,9 @@ let private run arguments =
                 2
         finally
             Console.CancelKeyPress.RemoveHandler cancel
+    | _ ->
+        eprintfn "Usage: galatea [open | backup <destination> | restore <source>]"
+        1
 
 [<EntryPoint>]
 let main arguments =

@@ -18,7 +18,6 @@ module internal ProviderFactory =
               Canonical.optional configuration.keyEnvironment
               Canonical.optional configuration.authFile
               string (configuration.maxOutputTokens: int64)
-              string (configuration.contextWindow: int64)
               Canonical.optional configuration.reasoningEffort
               string (capabilities.parallelTools: bool)
               string (capabilities.strictSchema: bool)

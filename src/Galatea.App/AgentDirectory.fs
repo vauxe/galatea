@@ -31,7 +31,7 @@ module AgentDirectory =
             (Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData)
             (Environment.GetEnvironmentVariable "XDG_DATA_HOME" |> Option.ofObj)
 
-    let initialize path =
+    let internal installDefaults path =
         if OperatingSystem.IsWindows() then
             Directory.CreateDirectory path |> ignore
         else
@@ -68,8 +68,11 @@ module AgentDirectory =
                     if File.Exists temporary then
                         File.Delete temporary
 
+        install "config.json" "Galatea.default-config.json"
+        install "seed.md" "Galatea.seed.md"
+
+    let initialize path =
         // Missing configuration for an existing store is an error, not permission
         // to replace its provider or authority settings with defaults.
         if not (File.Exists(Path.Combine(path, "store", "agent.sqlite"))) then
-            install "config.json" "Galatea.default-config.json"
-            install "seed.md" "Galatea.seed.md"
+            installDefaults path
