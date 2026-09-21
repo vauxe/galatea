@@ -13,7 +13,7 @@ removed. An incompatible store fails without migration or reset.
 | area | current implementation |
 |---|---|
 | model loop | native text and tool items, per-item admission, original tool identities, result pairing, and separate reply delivery |
-| persistence | fresh SQLite schema, exclusive ownership, durable receipts, transactional turn commits, and ordered outcomes |
+| persistence | fresh SQLite schema, exclusive ownership, durable receipts, transactional commits, ordered outcomes, and bounded history/content cleanup |
 | scheduling | concurrent tools, exclusion keys, result windows, pending acknowledgements, and input admission while work runs |
 | controls and recovery | pause, resume, cancel, close, budget, and evidence-based resolution; recorded cancellation boundary, bounded retries, matching fingerprints, and adapter reconciliation |
 | budgets | atomic per-Session reservations and observed usage; unknown usage retains its reservation |
@@ -31,7 +31,7 @@ remaining integrations are connected.
 
 - Complete media presentation and provider conformance, including native context-limit error classification.
 - Materialize selected Skills for sandbox use and exercise integrations through artifact regressions.
-- Complete per-Input oversized-context refusal, optional compaction-model selection, retention, and backup.
+- Complete per-Input oversized-context refusal, optional compaction-model selection, and portable backup.
 - Add child Sessions, deferred reports, timers, shared root budgets, and verified goals.
 - Complete protocol snapshots and queries, the socket server, HTTP input, and TUI.
 - Run the integrated recovery and artifact regressions, then qualify real
@@ -65,10 +65,12 @@ invalid-summary fallback, cancellation, interrupted compaction, and smaller
 requests retried on the original Call. Instruction-read failure pauses only
 the affected Session. Notes survive restart as recorded presentations and
 refresh after compaction; patches across workspace and notes validate every
-target before writing.
+target before writing. Retention tests cover protected Call ancestry, durable
+receipts and outcomes after payload removal, bounded passes, and rollback
+before file deletion.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-9 tests, Runtime 28, and App 38. Evaluation-runner checks passed; the package
+9 tests, Runtime 31, and App 38. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.

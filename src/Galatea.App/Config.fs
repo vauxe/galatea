@@ -10,6 +10,7 @@ type HostConfiguration =
     { context: ContextPolicy
       model: ProviderConfiguration
       limits: ExecutionLimits
+      historyBytes: int64 option
       attemptTimeout: TimeSpan
       resultWindow: TimeSpan
       notesRoot: string option
@@ -212,8 +213,19 @@ module Config =
                   "max_output_repairs"
                   "attempt_timeout_ms"
                   "max_provider_response_bytes"
-                  "max_model_envelope_bytes" ]
+                  "max_model_envelope_bytes"
+                  "max_history_bytes" ]
                 limits
+
+            let historyBytes =
+                optional limits "max_history_bytes"
+                |> Option.map (fun value ->
+                    let amount = value.GetInt64()
+
+                    if amount < 0L then
+                        invalidOp "max_history_bytes must be nonnegative."
+
+                    amount)
 
             let execution = ExecutionLimits.defaults
             let outputTokens = number model "max_tokens" 8192L
@@ -433,6 +445,7 @@ module Config =
                   localRoot = localRoot
                   localEnabled = flag local "enabled" true
                   localExcluded = localExcluded
+                  historyBytes = historyBytes
                   attemptTimeout = TimeSpan.FromMilliseconds(float (integer limits "attempt_timeout_ms" 120_000))
                   resultWindow = TimeSpan.FromMilliseconds(float (integer tools "result_window_ms" 1000)) }
         with failure ->

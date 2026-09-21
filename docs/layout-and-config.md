@@ -223,6 +223,19 @@ Completed work releases execution capacity. Unknown model usage retains its
 reservation. An authorized `budget` control can raise a Session's token budget;
 `resume` does not bypass that budget.
 
+`limits.max_history_bytes` optionally enables history cleanup; it accepts a
+nonnegative byte count and is unset by default. It counts retained record
+payloads, excluding durable metadata, notes, and content files. A pass runs
+after recovery and before clean shutdown, removing at most 128 eligible
+payloads. Protected context and bounded passes can leave usage above the limit.
+See [retention](memory.md#retention) for the protection rules.
+
+Content cleanup runs only when no work can be producing an uncommitted result.
+It removes unreferenced bytes and recognized orphan files in bounded passes.
+The database records unavailability before files are deleted. `recall` retains
+identities, source, outcome, usage, original length, and digest after payload
+removal, and reports the detail as `unavailable`.
+
 ## Store and backup
 
 `Store` owns SQLite and content files. [Schema.fs](../src/Galatea.Runtime/Schema.fs)

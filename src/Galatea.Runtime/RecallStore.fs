@@ -1,6 +1,7 @@
 namespace Galatea.Runtime
 
 open System
+open System.Text.Json
 open Galatea.Core
 open StoreRecords
 
@@ -21,7 +22,9 @@ type RecallEntry =
       principal: string
       byteLength: int64
       offset: int64
-      bytes: byte[] }
+      bytes: byte[]
+      available: bool
+      metadata: JsonElement }
 
 type RecallPage =
     { snapshot: int64
@@ -102,20 +105,20 @@ module RecallStore =
                 let source =
                     if filter.scope = "history" then
                         """
-                        SELECT 'input' AS kind, i.id, i.position, i.recorded_at, json_extract(i.payload, '$.source.principal') AS principal, i.payload
+                        SELECT 'input' AS kind, i.id, i.position, i.recorded_at, json_extract(i.metadata, '$.principal') AS principal, i.payload, i.metadata
                         FROM inputs i WHERE i.session_id = @session
                         UNION ALL
-                        SELECT 'call', c.id, c.position, c.recorded_at, s.principal, c.payload
+                        SELECT 'call', c.id, c.position, c.recorded_at, s.principal, c.payload, c.metadata
                         FROM calls c JOIN sessions s ON s.id = c.session_id WHERE c.session_id = @session
                         UNION ALL
-                        SELECT 'attempt', a.id, a.position, a.recorded_at, s.principal, a.payload
+                        SELECT 'attempt', a.id, a.position, a.recorded_at, s.principal, a.payload, a.metadata
                         FROM attempts a JOIN calls c ON c.id = a.call_id JOIN sessions s ON s.id = c.session_id
                         WHERE c.session_id = @session AND a.completed = 1
                         """
                     else
                         """
                         SELECT 'content' AS kind, o.digest AS id, o.position, o.recorded_at, '' AS principal,
-                        CAST(json_object('digest', o.digest, 'byte_length', o.byte_length, 'media_type', o.media_type, 'available', o.available) AS BLOB) AS payload
+                        CAST(json_object('digest', o.digest, 'byte_length', o.byte_length, 'media_type', o.media_type, 'available', o.available) AS BLOB) AS payload, CAST('{}' AS BLOB) AS metadata
                         FROM content_objects o JOIN content_access access ON access.digest = o.digest
                         WHERE access.session_id = @session AND access.position <= @snapshot
                         """
@@ -127,10 +130,10 @@ module RecallStore =
                         SELECT * FROM records WHERE position > @after AND position <= @snapshot
                         AND (@id IS NULL OR id = @id) ORDER BY position LIMIT 129
                     )
-                    SELECT kind, id, position, recorded_at, principal, length(payload), substr(payload, @offset + 1, @bytes),
+                    SELECT kind, id, position, recorded_at, principal, COALESCE(length(payload), json_extract(metadata, '$.byteLength')), substr(COALESCE(payload, X''), @offset + 1, @bytes),
                         (@kind IS NULL OR kind = @kind) AND (@principal IS NULL OR principal = @principal)
                         AND (@from IS NULL OR recorded_at >= @from) AND (@until IS NULL OR recorded_at <= @until)
-                        AND (@query IS NULL OR instr(CAST(payload AS TEXT), @query) > 0)
+                        AND (@query IS NULL OR instr(CAST(COALESCE(payload, metadata) AS TEXT), @query) > 0), payload IS NOT NULL, metadata
                     FROM page ORDER BY position;
                     """
 
@@ -161,7 +164,17 @@ module RecallStore =
                               principal = reader.GetString 4
                               byteLength = reader.GetInt64 5
                               offset = offset
-                              bytes = reader.GetFieldValue<byte[]> 6 })
+                              bytes =
+                                if reader.IsDBNull 6 then
+                                    [||]
+                                else
+                                    reader.GetFieldValue<byte[]> 6
+                              available = reader.GetBoolean 8
+                              metadata =
+                                use document =
+                                    JsonDocument.Parse(ReadOnlyMemory<byte>(reader.GetFieldValue<byte[]> 9))
+
+                                document.RootElement.Clone() })
 
                 let mutable processed = 0
                 let mutable after = cursor.after

@@ -46,15 +46,11 @@ module HistoryStore =
 
         member this.HasReturnedAttempt(call: CallId) =
             this.Transact(fun transaction ->
-                query
+                scalar
                     transaction
-                    "SELECT payload FROM attempts WHERE call_id = @call AND completed = 1;"
+                    "SELECT COUNT(*) FROM attempts WHERE call_id = @call AND completed = 1 AND json_extract(metadata, '$.outcome') = 'returned';"
                     [ "@call", box (CallId.toText call) ]
-                    (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
-                |> List.exists (fun attempt ->
-                    match attempt.outcome with
-                    | Some(CallOutcome.Returned _) -> true
-                    | _ -> false))
+                |> unbox<int64> > 0L)
 
         member this.Conversation(session, limits) =
             this.Transact(fun transaction ->
@@ -114,13 +110,19 @@ module HistoryStore =
 
         member this.Attempts() =
             this.Transact(fun transaction ->
-                query transaction "SELECT payload FROM attempts ORDER BY position;" [] (fun reader ->
-                    Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0)))
+                query
+                    transaction
+                    "SELECT payload FROM attempts WHERE payload IS NOT NULL ORDER BY position;"
+                    []
+                    (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0)))
 
         member this.Calls() =
             this.Transact(fun transaction ->
-                query transaction "SELECT payload, state FROM calls ORDER BY position;" [] (fun reader ->
-                    Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1))
+                query
+                    transaction
+                    "SELECT payload, state FROM calls WHERE payload IS NOT NULL ORDER BY position;"
+                    []
+                    (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1))
 
         member this.OriginAttempt(parent) =
             this.Transact(fun transaction ->
@@ -129,11 +131,10 @@ module HistoryStore =
                 | Some id ->
                     query
                         transaction
-                        "SELECT payload FROM attempts WHERE call_id = @id AND completed = 1 ORDER BY position DESC LIMIT 1;"
+                        "SELECT id FROM attempts WHERE call_id = @id AND completed = 1 ORDER BY position DESC LIMIT 1;"
                         [ "@id", box (CallId.toText id) ]
-                        (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
-                    |> List.tryHead
-                    |> Option.map _.id)
+                        (fun reader -> AttemptId.tryParse (reader.GetString 0) |> Database.require)
+                    |> List.tryHead)
 
         member this.ActiveCalls() =
             this.Transact(fun transaction ->

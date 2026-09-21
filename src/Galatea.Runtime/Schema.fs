@@ -33,7 +33,8 @@ module internal Schema =
               recorded_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
               kind TEXT NOT NULL,
               meaning_digest TEXT NOT NULL,
-              payload BLOB NOT NULL,
+              metadata BLOB NOT NULL,
+              payload BLOB,
               consumed_by TEXT REFERENCES calls(id),
               retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
               useful INTEGER NOT NULL DEFAULT 1 CHECK (useful IN (0, 1))
@@ -52,7 +53,8 @@ module internal Schema =
               initial_result INTEGER NOT NULL DEFAULT 0 CHECK (initial_result IN (0, 1)),
               kind TEXT NOT NULL CHECK (kind IN ('model', 'tool', 'reply')),
               state TEXT NOT NULL CHECK (state IN ('admitted', 'running', 'settled', 'blocked')),
-              payload BLOB NOT NULL
+              metadata BLOB NOT NULL,
+              payload BLOB
           ) STRICT;
           """
           """
@@ -66,7 +68,8 @@ module internal Schema =
               charge INTEGER NOT NULL DEFAULT 0 CHECK (charge >= 0),
               context_committed INTEGER NOT NULL DEFAULT 0 CHECK (context_committed IN (0, 1)),
               has_request INTEGER NOT NULL DEFAULT 0 CHECK (has_request IN (0, 1)),
-              payload BLOB NOT NULL,
+              metadata BLOB NOT NULL,
+              payload BLOB,
               UNIQUE (call_id, number)
           ) STRICT;
           """
@@ -105,6 +108,15 @@ module internal Schema =
               PRIMARY KEY (session_id, item_count)
           ) STRICT;
           """
+          """
+          CREATE TABLE record_content (
+              record_kind TEXT NOT NULL,
+              record_id TEXT NOT NULL,
+              digest TEXT NOT NULL,
+              PRIMARY KEY (record_kind, record_id, digest)
+          ) STRICT;
+          """
+          "CREATE INDEX record_content_digest ON record_content(digest);"
           "CREATE INDEX inputs_kind ON inputs(session_id, kind, position DESC);"
           "CREATE INDEX inputs_ready ON inputs(session_id, position) WHERE consumed_by IS NULL AND retired = 0;"
           "CREATE INDEX calls_session ON calls(session_id, position);"

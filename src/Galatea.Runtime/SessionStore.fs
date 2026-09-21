@@ -41,10 +41,13 @@ module SessionStore =
                 let existing =
                     query
                         transaction
-                        "SELECT payload, meaning_digest FROM inputs WHERE id = @id;"
+                        "SELECT id, session_id, position, meaning_digest FROM inputs WHERE id = @id;"
                         [ "@id", box (InputId.toText inputId) ]
                         (fun reader ->
-                            Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
+                            {| id = InputId.tryParse (reader.GetString 0) |> Database.require
+                               session = SessionId.tryParse (reader.GetString 1) |> Database.require
+                               position = reader.GetInt64 2 |},
+                            reader.GetString 3)
                     |> List.tryHead
 
                 match existing with
@@ -221,10 +224,13 @@ module SessionStore =
                 let existing =
                     query
                         transaction
-                        "SELECT payload, meaning_digest FROM inputs WHERE id = @id;"
+                        "SELECT id, session_id, position, meaning_digest FROM inputs WHERE id = @id;"
                         [ "@id", box (InputId.toText id) ]
                         (fun reader ->
-                            Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
+                            {| id = InputId.tryParse (reader.GetString 0) |> Database.require
+                               session = SessionId.tryParse (reader.GetString 1) |> Database.require
+                               position = reader.GetInt64 2 |},
+                            reader.GetString 3)
                     |> List.tryHead
 
                 match existing with
@@ -337,13 +343,16 @@ module SessionStore =
 
                                 execute
                                     transaction
-                                    "INSERT INTO attempts(id, call_id, number, position, completed, payload) VALUES (@id, @call, @number, @position, 1, @payload);"
+                                    "INSERT INTO attempts(id, call_id, number, position, completed, metadata, payload) VALUES (@id, @call, @number, @position, 1, @metadata, @payload);"
                                     [ "@id", box (AttemptId.toText attempt.id)
                                       "@call", box (CallId.toText call.id)
                                       "@number", box number
                                       "@position", box attempt.position
+                                      "@metadata", attemptMetadata transaction attempt
                                       "@payload", Database.blob attempt ]
                                 |> ignore
+
+                                rememberAttemptContent transaction attempt
 
                             execute
                                 transaction
