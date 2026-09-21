@@ -1,0 +1,464 @@
+module Galatea.Runtime.CompactionTests
+
+open System
+open System.IO
+open System.Threading
+open System.Threading.Tasks
+open Expecto
+open Galatea.Core
+open Galatea.Runtime
+
+let private ok =
+    function
+    | Ok value -> value
+    | Error error -> failtestf "%A" error
+
+let private limits =
+    { maxParts = 16
+      maxInlineUtf8Bytes = 65_536L
+      maxReferencedBytes = 1_048_576L
+      maxPreviewUtf8Bytes = 1024L }
+
+let private body text = Content.text limits text |> ok
+
+let private source =
+    { principal = "owner"
+      channel = "test"
+      origin = InputOrigin.Principal }
+
+let private now () =
+    Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+
+let private binding root =
+    { model = "test"
+      dialect = "test"
+      workingDirectory = root
+      tools = Set.empty
+      readScope = []
+      writeScope = [] }
+
+let private response text =
+    { items = [ ModelItem.Text(body text) ]
+      envelope = None
+      stopReason = StopReason.Natural
+      usage =
+        { ModelUsage.unknown with
+            inputTokens = Some 10L
+            outputTokens = Some 10L } }
+
+let private temporary action =
+    let root =
+        Path.Combine(Path.GetTempPath(), "galatea-compaction-" + Guid.NewGuid().ToString("N"))
+
+    try
+        action root
+    finally
+        if Directory.Exists root then
+            Directory.Delete(root, true)
+
+let private admit (store: Store) root selector id text =
+    store.AdmitMessage(
+        limits,
+        { requestId = id
+          selector = selector
+          source = source
+          binding = binding root
+          requestedWorkdir = None
+          content = body text }
+    )
+    |> ok
+
+let private request (store: Store) root session =
+    let history, envelopes = store.Conversation(session, limits) |> ok
+    let inputs = store.PendingInputs session |> ok
+
+    { session = session
+      purpose = ModelPurpose.Respond
+      binding = binding root
+      prefix = body "instructions"
+      prefixDigest = "prefix"
+      tools = []
+      conversation = Transcript.appendInputs history inputs
+      envelopes = envelopes
+      inputs = inputs |> List.map _.id }
+
+let private seed (store: Store) root =
+    let mutable session = None
+
+    for number in 1..3 do
+        let receipt =
+            admit store root "main" (string number) (String.replicate 4000 (string number))
+
+        session <- Some receipt.session
+
+        let _, attempt =
+            store.ClaimTurn(request store root receipt.session, "model", now ()) |> ok
+
+        store.CommitTurn(
+            limits,
+            attempt.id,
+            response (String.replicate 1000 (string number)),
+            (fun _ _ -> Error "no tools"),
+            now ()
+        )
+        |> ok
+        |> ignore
+
+    session.Value
+
+let private compact (store: Store) root session =
+    let request = request store root session
+
+    store.CompactionRequest(request, request.conversation.Length - request.inputs.Length, 128_000L, 1, limits)
+    |> ok
+    |> Option.get
+
+let private settings model =
+    { context =
+        { ContextPolicy.defaults with
+            windowTokens = 20_000L
+            thresholdTokens = 10_000L
+            keepRecentTurns = 1 }
+      contentLimits = limits
+      model = model
+      tools = []
+      prefix = fun _ -> body "instructions"
+      reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
+      notify = ignore
+      clock = now
+      attemptTimeout = TimeSpan.FromSeconds 3.
+      inlineResultBytes = 16_384L
+      resultWindow = TimeSpan.Zero
+      limits =
+        { ExecutionLimits.defaults with
+            maxOutputTokens = 128L } }
+
+let tests =
+    testList
+        "compaction"
+        [ testList
+              "integration"
+              [ testCase "summary and exact retained tail survive reopening without replaying envelopes"
+                <| fun () ->
+                    temporary (fun root ->
+                        let session, expected =
+                            use store = Store.openDirectory root |> ok
+                            let session = seed store root
+                            let compact = compact store root session
+                            Expect.isEmpty compact.tools "summary cannot invoke tools"
+                            Expect.isEmpty compact.envelopes "portable compaction drops envelopes"
+
+                            let retained =
+                                match compact.purpose with
+                                | ModelPurpose.Compact cut -> cut.retained
+                                | _ -> failtest "purpose"
+
+                            Expect.equal retained.Length 2 "one recent user and assistant turn retained exactly"
+                            let _, attempt = store.ClaimCompaction(compact, "model", now ()) |> ok
+
+                            store.CompleteCompaction(
+                                limits,
+                                4096L,
+                                attempt.id,
+                                CallOutcome.Returned(response "Task and decisions."),
+                                now ()
+                            )
+                            |> ok
+                            |> ignore
+
+                            let history, envelopes = store.Conversation(session, limits) |> ok
+                            Expect.equal (List.tail history) retained "retained tail is unchanged"
+                            Expect.isEmpty envelopes "old envelopes are invalidated"
+                            Expect.equal history.Length 3 "one summary replaces older turns"
+                            session, history
+
+                        use reopened = Store.openDirectory root |> ok
+
+                        Expect.equal
+                            (reopened.Conversation(session, limits) |> ok |> fst)
+                            expected
+                            "reopen uses committed summary")
+                testCase "invalid summaries retry the same Call then write an explicit fallback without tool actions"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = seed store root
+                        let compact = compact store root session
+                        let call, first = store.ClaimCompaction(compact, "model", now ()) |> ok
+                        let mutable attempt = first
+
+                        for number in 1..3 do
+                            let invalid =
+                                { response "" with
+                                    items = [ ModelItem.Invalid "broken item" ] }
+
+                            store.CompleteCompaction(limits, 4096L, attempt.id, CallOutcome.Returned invalid, now ())
+                            |> ok
+                            |> ignore
+
+                            if number < 3 then
+                                attempt <- store.ClaimCall(call.id, now ()) |> ok |> snd
+
+                        Expect.equal (store.CallState call.id |> ok) "settled" "bounded fallback settles the same Call"
+                        let history, _ = store.Conversation(session, limits) |> ok
+
+                        match history.Head with
+                        | TranscriptItem.UserInput(_, content) ->
+                            Expect.stringContains
+                                (Content.preview content)
+                                "Model summary unavailable"
+                                "fallback is explicit"
+                        | _ -> failtest "expected summary Input"
+
+                        Expect.equal
+                            (store.Attempts()
+                             |> ok
+                             |> List.filter (fun item -> item.call = call.id)
+                             |> List.length)
+                            3
+                            "attempt cap")
+                testCase "compaction can close a pending native tool round without losing new guidance"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let receipt = admit store root "main" "first" (String.replicate 4000 "x")
+
+                        let tool =
+                            { providerCallId = "work-1"
+                              name = "work"
+                              arguments = ExactText.tryCreate 4096L "{}" |> ok }
+
+                        let declaration =
+                            { name = "work"
+                              description = "work"
+                              inputSchema = ExactText.tryCreate 4096L "{}" |> ok
+                              contractKey = "work" }
+
+                        let request =
+                            { request store root receipt.session with
+                                tools = [ declaration ] }
+
+                        let _, attempt = store.ClaimTurn(request, "model", now ()) |> ok
+
+                        let returned =
+                            { response "" with
+                                items = [ ModelItem.ToolCall tool ] }
+
+                        let _, children =
+                            store.CommitTurn(
+                                limits,
+                                attempt.id,
+                                returned,
+                                (fun _ _ -> Ok("tool", ReplayPolicy.Repeatable, None)),
+                                now ()
+                            )
+                            |> ok
+
+                        let _, running = store.ClaimCall(children.Head.id, now ()) |> ok
+
+                        store.CompleteCall(
+                            limits,
+                            running.id,
+                            CallOutcome.Returned(Some(body (String.replicate 4000 "result"))),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let guidance = admit store root "main" "guidance" "keep the new requirement"
+                        let compact = compact store root receipt.session
+
+                        Expect.isTrue
+                            (Context.closed compact.conversation)
+                            "the summary request contains complete native pairs"
+
+                        Expect.equal compact.inputs.Length 1 "only the covered native result is consumed by compaction"
+                        let _, attempt = store.ClaimCompaction(compact, "model", now ()) |> ok
+
+                        store.CompleteCompaction(
+                            limits,
+                            4096L,
+                            attempt.id,
+                            CallOutcome.Returned(response "The completed tool result."),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let pending = store.PendingInputs receipt.session |> ok
+
+                        Expect.equal
+                            (pending |> List.map _.id)
+                            [ guidance.input ]
+                            "steering remains unconsumed and exact")
+                testCase "interrupted compaction resumes its recorded request on the same Call"
+                <| fun () ->
+                    temporary (fun root ->
+                        let session, call, frozen =
+                            use store = Store.openDirectory root |> ok
+                            let session = seed store root
+                            let frozen = compact store root session
+                            let call, _ = store.ClaimCompaction(frozen, "model", now ()) |> ok
+                            session, call, frozen
+
+                        use reopened = Store.openDirectory root |> ok
+                        reopened.AbandonRunning(limits, now ()) |> ok |> ignore
+                        reopened.ReopenRepeatable(call.id, "model") |> ok |> ignore
+                        let _, attempt = reopened.ClaimCall(call.id, now ()) |> ok
+
+                        Expect.equal
+                            attempt.request
+                            (Some frozen)
+                            "recovery does not reconstruct or change the compaction request"
+
+                        Expect.equal attempt.number 2L "restart creates an Attempt, not a Call"
+
+                        reopened.CompleteCompaction(
+                            limits,
+                            4096L,
+                            attempt.id,
+                            CallOutcome.Returned(response "Recovered summary."),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.equal
+                            (reopened.Conversation(session, limits) |> ok |> fst |> List.length)
+                            3
+                            "summary plus retained turn")
+                testCase "cancelled compaction commits usage but no summary or fallback"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = seed store root
+                        let before = store.Conversation(session, limits) |> ok
+
+                        let _, attempt =
+                            store.ClaimCompaction(compact store root session, "model", now ()) |> ok
+
+                        store.ApplyControl(limits, session, "cancel", source, SessionControl.Cancel, now ())
+                        |> ok
+                        |> ignore
+
+                        store.CompleteCompaction(
+                            limits,
+                            4096L,
+                            attempt.id,
+                            CallOutcome.Returned(response "must not install"),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.equal (store.Conversation(session, limits) |> ok) before "cancel cannot change context"
+                        Expect.equal (store.BudgetUsage session |> ok) 80L "all four provider usages remain charged") ]
+          testList
+              "e2e"
+              [ testCase "automatic compaction continues the task and consumes each new input once"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let mutable compacted = 0
+                        let mutable turns = 0
+
+                        let model =
+                            { adapter = "model"
+                              turn =
+                                fun _ request _ ->
+                                    match request.purpose with
+                                    | ModelPurpose.Compact _ ->
+                                        compacted <- compacted + 1
+                                        Task.FromResult(CallOutcome.Returned(response "Earlier task context."))
+                                    | ModelPurpose.Respond ->
+                                        turns <- turns + 1
+                                        Task.FromResult(CallOutcome.Returned(response (String.replicate 3000 "a"))) }
+
+                        let execution = Execution(store, settings model)
+
+                        for number in 1..3 do
+                            let receipt =
+                                admit store root "main" (string number) (String.replicate 4000 (string number))
+
+                            execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                            Expect.isEmpty (store.PendingInputs receipt.session |> ok) "new input consumed"
+
+                        Expect.equal turns 3 "one ordinary turn for each message"
+                        Expect.isGreaterThan compacted 0 "context threshold invokes durable compaction")
+                testCase "provider rejection shrinks context before retrying the unconsumed input"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let mutable turns = 0
+                        let mutable compacted = false
+
+                        let model =
+                            { adapter = "model"
+                              turn =
+                                fun _ request _ ->
+                                    match request.purpose with
+                                    | ModelPurpose.Compact _ ->
+                                        compacted <- true
+                                        Task.FromResult(CallOutcome.Returned(response "Earlier work."))
+                                    | ModelPurpose.Respond ->
+                                        turns <- turns + 1
+
+                                        if turns = 2 then
+                                            Task.FromResult(
+                                                CallOutcome.Refused(Problem.tooLarge (body "context too long"))
+                                            )
+                                        else
+                                            if turns = 3 then
+                                                Expect.isTrue compacted "a rejected request cannot be resent unchanged"
+
+                                            Task.FromResult(CallOutcome.Returned(response (String.replicate 3000 "a"))) }
+
+                        let configuration =
+                            { settings model with
+                                context = ContextPolicy.defaults }
+
+                        let execution = Execution(store, configuration)
+                        let first = admit store root "main" "first" (String.replicate 4000 "b")
+                        execution.RunUntilIdle(first.session, CancellationToken.None).GetAwaiter().GetResult()
+                        admit store root "main" "second" "continue" |> ignore
+                        execution.RunUntilIdle(first.session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.equal turns 3 "rejection plus one smaller retry"
+
+                        let ordinary =
+                            store.Attempts()
+                            |> ok
+                            |> List.filter (fun attempt ->
+                                attempt.request
+                                |> Option.exists (fun request -> request.purpose = ModelPurpose.Respond))
+
+                        Expect.equal
+                            (ordinary |> List.map _.call |> List.distinct |> List.length)
+                            2
+                            "retry retains its logical Call identity"
+
+                        Expect.isEmpty (store.PendingInputs first.session |> ok) "input eventually consumed")
+                testCase "instruction read failure pauses only its Session"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let bad = admit store root "bad" "bad" "hello"
+                        let good = admit store root "good" "good" "hello"
+
+                        let model =
+                            { adapter = "model"
+                              turn = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(response "ok")) }
+
+                        let configuration =
+                            { settings model with
+                                prefix =
+                                    fun session ->
+                                        if session.id = bad.session then
+                                            invalidOp "instruction read failed"
+                                        else
+                                            body "instructions" }
+
+                        let execution = Execution(store, configuration)
+                        execution.RunUntilIdle(bad.session, CancellationToken.None).GetAwaiter().GetResult()
+                        execution.RunUntilIdle(good.session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.isTrue (store.Controls bad.session |> ok).paused "bad Session pauses durably"
+                        Expect.isEmpty (store.PendingInputs good.session |> ok) "other Session remains usable") ] ]

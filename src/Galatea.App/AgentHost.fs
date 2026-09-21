@@ -64,7 +64,10 @@ module internal AgentHost =
                     | RuntimeEvent.CallChanged(call, attempt, state) ->
                         let target =
                             match call.target with
-                            | CallTarget.Model -> "model"
+                            | CallTarget.Model ->
+                                match attempt |> Option.bind _.request |> Option.map _.purpose with
+                                | Some(ModelPurpose.Compact _) -> "compact"
+                                | _ -> "model"
                             | CallTarget.Reply _ -> "reply"
                             | CallTarget.Tool tool -> tool.name
 
@@ -188,6 +191,7 @@ module internal AgentHost =
 
                 let tools =
                     BuiltinTools.create limits store
+                    @ [ RecallTool.create limits store ]
                     @ FileTools.create limits store localAuthority
                     @ Option.toList shell
                     @ Option.toList skills.registration
@@ -198,7 +202,8 @@ module internal AgentHost =
                 let execution =
                     Execution(
                         store,
-                        { contentLimits = limits
+                        { context = config.context
+                          contentLimits = limits
                           model = model
                           tools = tools
                           prefix = prefix
@@ -365,12 +370,30 @@ module internal AgentHost =
                                     send (
                                         Notification.Query("sessions", id, JsonSerializer.SerializeToElement sessions)
                                     )
-                                | Ok(Request.Recall(id, _)) ->
-                                    send (
-                                        Notification.Problem
-                                            { id = Some id
-                                              text = "This request is not implemented in the current build." }
-                                    )
+                                | Ok(Request.Recall(id, request)) ->
+                                    let result =
+                                        try
+                                            let sessionId =
+                                                request.GetProperty("session").GetString()
+                                                |> Option.ofObj
+                                                |> Option.defaultWith (fun () -> invalidOp "session is required.")
+                                                |> SessionId.tryParse
+                                                |> Result.mapError (sprintf "%A")
+                                                |> require
+
+                                            let session =
+                                                store.Session sessionId
+                                                |> require
+                                                |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
+
+                                            RecallTool.query store session.id request
+                                        with failure ->
+                                            Error failure.Message
+
+                                    match result with
+                                    | Ok result -> send (Notification.Query("recall", id, result))
+                                    | Error reason -> send (Notification.Problem { id = Some id; text = reason })
+
 
                         while execution.IsBusy
                               && not cancellation.IsCancellationRequested

@@ -123,9 +123,10 @@ let tests =
                             { session = receipt.session
                               binding = binding directory
                               prefix = body "instruction"
+                              purpose = ModelPurpose.Respond
                               prefixDigest = "prefix"
                               tools = [ declaration ]
-                              conversation = []
+                              conversation = store.PendingInputs receipt.session |> ok |> Transcript.appendInputs []
                               envelopes = []
                               inputs = [ receipt.input ] }
 
@@ -270,7 +271,8 @@ let tests =
                         let execution =
                             Execution(
                                 store,
-                                { contentLimits = limits
+                                { context = ContextPolicy.defaults
+                                  contentLimits = limits
                                   model = model
                                   tools = [ tool ]
                                   prefix = fun _ -> body "instruction"

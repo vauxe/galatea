@@ -18,7 +18,8 @@ removed. An incompatible store fails without migration or reset.
 | controls and recovery | pause, resume, cancel, close, budget, and evidence-based resolution; recorded cancellation boundary, bounded retries, matching fingerprints, and adapter reconciliation |
 | budgets | atomic per-Session reservations and observed usage; unknown usage retains its reservation |
 | providers | Responses, Messages, Chat Completions codecs; HTTP/SSE adapters; Codex credentials and WebSocket transport with local fixture qualification |
-| tools | status, content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
+| tools | status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
+| context | conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, and recovery on the original Call |
 | clients | bounded JSONL stdio, receipts, Attempt-scoped streams, lifecycle controls, resolution, and Session listing |
 | evaluation | isolated process runner, three artifact-graded tasks, bounded logs, deadlines, and recorded baseline |
 
@@ -28,9 +29,9 @@ The refactor is in progress. The coordinated record/store/loop replacement is
 working; scheduler and provider conformance are being completed before the
 remaining integrations are connected.
 
-- Complete media presentation, provider conformance, and configurable context limits.
+- Complete media presentation and provider conformance, including native context-limit error classification.
 - Materialize selected Skills for sandbox use and exercise integrations through artifact regressions.
-- Implement notes, compaction, bounded recall, retention, and backup.
+- Complete instruction and notes presentations, per-Input oversized-context refusal, optional compaction-model selection, retention, and backup.
 - Add child Sessions, deferred reports, timers, shared root budgets, and verified goals.
 - Complete protocol snapshots and queries, the socket server, HTTP input, and TUI.
 - Run the integrated recovery and artifact regressions, then qualify real
@@ -58,9 +59,14 @@ Tool tests cover exact retained bytes and corruption, retention failure,
 overlapped patches, narrowed authority, Skills and plugin boundaries, MCP
 pagination and bearer headers, catalog selection after restart, and a shell
 process surviving Runtime reconstruction without duplicate launch or input.
+Context tests cover frozen recall cursors and byte ranges, content-access
+separation, native pairs across compaction, exact retained turns after restart,
+invalid-summary fallback, cancellation, interrupted compaction, and smaller
+requests retried on the original Call. Instruction-read failure pauses only
+the affected Session.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-9 tests, Runtime 16, and App 34. Evaluation-runner checks passed; the package
+9 tests, Runtime 28, and App 35. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.

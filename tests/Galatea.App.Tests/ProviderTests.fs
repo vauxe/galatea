@@ -65,6 +65,7 @@ let private request kind =
           readScope = []
           writeScope = [] }
       prefix = body "instructions"
+      purpose = ModelPurpose.Respond
       prefixDigest = "stable-prefix"
       tools = [ declaration ]
       conversation = [ TranscriptItem.UserInput(source, body "calculate") ]

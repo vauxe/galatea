@@ -9,6 +9,9 @@ module CallStore =
     type Store with
         member this.ClaimTurn(request: TurnRequest, fingerprint, now) =
             this.Transact(fun transaction ->
+                if request.purpose <> ModelPurpose.Respond then
+                    invalidOp "A normal turn requires a response request."
+
                 if request.inputs.IsEmpty then
                     invalidOp "A turn requires useful input."
 
@@ -22,17 +25,7 @@ module CallStore =
                 if running <> 0L then
                     invalidOp "Session already has active or blocked model work."
 
-                for input in request.inputs do
-                    let ready =
-                        scalar
-                            transaction
-                            "SELECT COUNT(*) FROM inputs WHERE id = @id AND session_id = @session AND consumed_by IS NULL AND retired = 0;"
-                            [ "@id", box (InputId.toText input)
-                              "@session", box (SessionId.toText request.session) ]
-                        |> unbox<int64>
-
-                    if ready <> 1L then
-                        invalidOp "Turn input is no longer ready."
+                validateTurnInputs transaction request
 
                 let call =
                     { id =
@@ -82,6 +75,51 @@ module CallStore =
 
                     if changed <> 1 then
                         invalidOp "Input was already consumed."
+
+                if not cancelled then
+                    execute
+                        transaction
+                        "UPDATE attempts SET context_committed = 1 WHERE id = @id;"
+                        [ "@id", box (AttemptId.toText attemptId) ]
+                    |> ignore
+
+                    let resultInputs =
+                        request.inputs
+                        |> List.choose (fun id ->
+                            query
+                                transaction
+                                "SELECT payload FROM inputs WHERE id = @id;"
+                                [ "@id", box (InputId.toText id) ]
+                                (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
+                            |> List.tryHead)
+                        |> List.filter (fun input ->
+                            match input.kind with
+                            | InputKind.ToolResult _
+                            | InputKind.PendingResult _ -> true
+                            | _ -> false)
+
+                    let boundary =
+                        request.conversation.Length - request.inputs.Length + resultInputs.Length
+
+                    let before = request.conversation |> List.take boundary
+
+                    let addCut count position =
+                        if count > 0 then
+                            execute
+                                transaction
+                                "INSERT OR IGNORE INTO context_cuts(session_id, position, item_count) VALUES (@session, @position, @count);"
+                                [ "@session", box (SessionId.toText call.session)
+                                  "@position", box position
+                                  "@count", box count ]
+                            |> ignore
+
+                    if not resultInputs.IsEmpty && Context.closed before then
+                        addCut boundary (resultInputs |> List.maxBy _.position).position
+
+                    let history = request.conversation @ Transcript.response actions
+
+                    if Context.closed history then
+                        addCut history.Length completed.position
 
                 let admitted =
                     actions
@@ -185,7 +223,7 @@ module CallStore =
             this.Transact(fun transaction ->
                 query
                     transaction
-                    "SELECT payload FROM calls WHERE session_id = @session AND state = 'admitted' AND eligible_at <= @now ORDER BY position;"
+                    "SELECT payload FROM calls WHERE session_id = @session AND state = 'admitted' AND context_wait = 0 AND eligible_at <= @now ORDER BY position;"
                     [ "@session", box (SessionId.toText session); "@now", box now ]
                     (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)))
 
@@ -195,7 +233,6 @@ module CallStore =
 
                 let request =
                     match call.target with
-                    | CallTarget.Model when retryRequest.IsSome -> retryRequest
                     | CallTarget.Model ->
                         query
                             transaction
@@ -203,6 +240,15 @@ module CallStore =
                             [ "@id", box (CallId.toText id) ]
                             (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
                         |> List.tryPick _.request
+                        |> Option.map (fun original ->
+                            match original.purpose, retryRequest with
+                            | ModelPurpose.Respond, Some fresh ->
+                                if fresh.session <> call.session || fresh.purpose <> ModelPurpose.Respond then
+                                    invalidOp "Retry request does not match this Call."
+
+                                validateTurnInputs transaction fresh
+                                fresh
+                            | _ -> original)
                     | _ -> None
 
                 call, claimIn transaction call request now)
@@ -311,10 +357,17 @@ module CallStore =
                 let state, due =
                     if call.position < controls.cancelPosition || controls.ended then
                         "settled", 0L
-                    elif executionCount transaction call.id >= transaction.limits.maxAttempts then
-                        "blocked", 0L
                     else
                         match outcome with
+                        | _ when executionCount transaction call.id >= transaction.limits.maxAttempts -> "blocked", 0L
+                        | CallOutcome.Refused problem when Problem.kind problem = ProblemKind.TooLarge ->
+                            execute
+                                transaction
+                                "UPDATE calls SET context_wait = 1 WHERE id = @id;"
+                                [ "@id", box (CallId.toText call.id) ]
+                            |> ignore
+
+                            "admitted", 0L
                         | CallOutcome.RetryAt(Instant instant, _) -> "admitted", instant
                         | CallOutcome.Indeterminate _ -> "admitted", 0L
                         | _ -> "blocked", 0L

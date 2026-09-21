@@ -29,6 +29,7 @@ module internal Schema =
               id TEXT PRIMARY KEY NOT NULL,
               session_id TEXT NOT NULL REFERENCES sessions(id),
               position INTEGER NOT NULL UNIQUE CHECK (position > 0),
+              recorded_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
               meaning_digest TEXT NOT NULL,
               payload BLOB NOT NULL,
               consumed_by TEXT REFERENCES calls(id),
@@ -41,9 +42,11 @@ module internal Schema =
               id TEXT PRIMARY KEY NOT NULL,
               session_id TEXT NOT NULL REFERENCES sessions(id),
               position INTEGER NOT NULL UNIQUE CHECK (position > 0),
+              recorded_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
               parent_id TEXT REFERENCES calls(id),
               exclusion_key TEXT,
               eligible_at INTEGER NOT NULL DEFAULT 0,
+              context_wait INTEGER NOT NULL DEFAULT 0 CHECK (context_wait IN (0, 1)),
               initial_result INTEGER NOT NULL DEFAULT 0 CHECK (initial_result IN (0, 1)),
               kind TEXT NOT NULL CHECK (kind IN ('model', 'tool', 'reply')),
               state TEXT NOT NULL CHECK (state IN ('admitted', 'running', 'settled', 'blocked')),
@@ -56,8 +59,10 @@ module internal Schema =
               call_id TEXT NOT NULL REFERENCES calls(id),
               number INTEGER NOT NULL CHECK (number > 0),
               position INTEGER NOT NULL UNIQUE CHECK (position > 0),
+              recorded_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
               completed INTEGER NOT NULL CHECK (completed IN (0, 1)),
               charge INTEGER NOT NULL DEFAULT 0 CHECK (charge >= 0),
+              context_committed INTEGER NOT NULL DEFAULT 0 CHECK (context_committed IN (0, 1)),
               has_request INTEGER NOT NULL DEFAULT 0 CHECK (has_request IN (0, 1)),
               payload BLOB NOT NULL,
               UNIQUE (call_id, number)
@@ -69,6 +74,7 @@ module internal Schema =
               byte_length INTEGER NOT NULL CHECK (byte_length >= 0),
               media_type TEXT NOT NULL,
               position INTEGER NOT NULL UNIQUE CHECK (position > 0),
+              recorded_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
               available INTEGER NOT NULL DEFAULT 1 CHECK (available IN (0, 1))
           ) STRICT;
           """
@@ -81,6 +87,22 @@ module internal Schema =
           ) STRICT;
           """
           "CREATE INDEX tool_selections_session ON tool_selections(session_id, position DESC);"
+          """
+          CREATE TABLE content_access (
+              session_id TEXT NOT NULL REFERENCES sessions(id),
+              digest TEXT NOT NULL,
+              position INTEGER NOT NULL,
+              PRIMARY KEY (session_id, digest)
+          ) STRICT;
+          """
+          """
+          CREATE TABLE context_cuts (
+              session_id TEXT NOT NULL REFERENCES sessions(id),
+              position INTEGER NOT NULL,
+              item_count INTEGER NOT NULL CHECK (item_count > 0),
+              PRIMARY KEY (session_id, item_count)
+          ) STRICT;
+          """
           "CREATE INDEX inputs_ready ON inputs(session_id, position) WHERE consumed_by IS NULL AND retired = 0;"
           "CREATE INDEX calls_session ON calls(session_id, position);"
           "CREATE INDEX calls_ready ON calls(session_id, position) WHERE state = 'admitted';"

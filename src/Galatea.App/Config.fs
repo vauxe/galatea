@@ -4,9 +4,11 @@ open System
 open System.IO
 open System.Text.Json
 open Galatea.Core
+open Galatea.Runtime
 
 type HostConfiguration =
-    { model: ProviderConfiguration
+    { context: ContextPolicy
+      model: ProviderConfiguration
       limits: ExecutionLimits
       attemptTimeout: TimeSpan
       resultWindow: TimeSpan
@@ -61,7 +63,7 @@ module Config =
     let parse raw =
         try
             let root = MachineJson.parseObject "configuration" raw |> require
-            fields [ "model"; "limits"; "tools"; "mcp"; "sandbox"; "plugins" ] root
+            fields [ "model"; "limits"; "tools"; "mcp"; "sandbox"; "plugins"; "compaction" ] root
             let model = root.GetProperty("model")
 
             fields
@@ -385,8 +387,37 @@ module Config =
             if provider.maxOutputTokens >= provider.contextWindow then
                 invalidOp "max_tokens must leave room for input within context_window."
 
+            let compaction =
+                optional root "compaction" |> Option.defaultValue emptyDocument.RootElement
+
+            fields [ "threshold_tokens"; "keep_recent_turns"; "max_summary_bytes" ] compaction
+
+            let recent =
+                match optional compaction "keep_recent_turns" with
+                | None -> 2
+                | Some value ->
+                    let count = value.GetInt32()
+
+                    if count < 0 then
+                        invalidOp "keep_recent_turns must be nonnegative."
+
+                    count
+
+            let context =
+                { windowTokens = provider.contextWindow
+                  thresholdTokens = number compaction "threshold_tokens" (provider.contextWindow / 4L * 3L)
+                  keepRecentTurns = recent
+                  summaryBytes = number compaction "max_summary_bytes" 4096L }
+
+            if
+                context.thresholdTokens >= context.windowTokens
+                || context.summaryBytes > 65_024L
+            then
+                invalidOp "Compaction threshold must be below context_window; max_summary_bytes must not exceed 65024."
+
             Ok
-                { model = provider
+                { context = context
+                  model = provider
                   limits = execution
                   plugins = plugins
                   sandbox = sandbox

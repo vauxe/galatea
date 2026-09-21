@@ -10,6 +10,8 @@
     <Compile Include="NativeTests.fs" />
     <Compile Include="SchedulingTests.fs" />
     <Compile Include="ContentTests.fs" />
+    <Compile Include="RecallTests.fs" />
+    <Compile Include="CompactionTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

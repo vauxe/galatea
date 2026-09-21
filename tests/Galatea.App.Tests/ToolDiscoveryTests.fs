@@ -123,7 +123,8 @@ let tests =
                             let execution =
                                 Execution(
                                     store,
-                                    { contentLimits = limits
+                                    { context = ContextPolicy.defaults
+                                      contentLimits = limits
                                       model = model
                                       tools = tools
                                       prefix = (fun _ -> body "test")

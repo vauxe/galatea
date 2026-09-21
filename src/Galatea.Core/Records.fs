@@ -35,6 +35,7 @@ type InputKind =
     | Completion
     | Control
     | Continuation
+    | Summary of coveredThrough: int64
 
 type Input =
     { id: InputId
@@ -69,8 +70,21 @@ type NativeEnvelope =
       prefixDigest: string
       content: ExactText }
 
+type CompactionCut =
+    { position: int64
+      itemCount: int
+      retained: TranscriptItem list
+      originalBytes: int64
+      retainedTurns: int }
+
+[<RequireQualifiedAccess>]
+type ModelPurpose =
+    | Respond
+    | Compact of CompactionCut
+
 type TurnRequest =
     { session: SessionId
+      purpose: ModelPurpose
       binding: SessionBinding
       prefix: AgentContent
       prefixDigest: string
@@ -227,6 +241,7 @@ module ExecutionLimits =
 [<RequireQualifiedAccess>]
 type SessionControl =
     | Pause
+    | Compact
     | Resume
     | Cancel
     | Close
@@ -234,7 +249,8 @@ type SessionControl =
     | Bind of SessionBinding
 
 type ControlState =
-    { budgetPaused: bool
+    { compactRequested: bool
+      budgetPaused: bool
       paused: bool
       ended: bool
       cancelPosition: int64
@@ -243,7 +259,8 @@ type ControlState =
 
 module ControlState =
     let initial =
-        { budgetPaused = false
+        { compactRequested = false
+          budgetPaused = false
           paused = false
           ended = false
           cancelPosition = 0L

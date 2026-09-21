@@ -7,13 +7,16 @@
   <ItemGroup>
     <Compile Include="Schema.fs" />
     <Compile Include="Serialization.fs" />
+    <Compile Include="Context.fs" />
     <Compile Include="StoreRecords.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="SessionStore.fs" />
     <Compile Include="CallStore.fs" />
     <Compile Include="RecoveryStore.fs" />
     <Compile Include="HistoryStore.fs" />
+    <Compile Include="CompactionStore.fs" />
     <Compile Include="ContentStore.fs" />
+    <Compile Include="RecallStore.fs" />
     <Compile Include="Execution.fs" />
   </ItemGroup>
 
