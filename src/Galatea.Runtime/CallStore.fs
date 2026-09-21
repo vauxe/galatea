@@ -287,7 +287,12 @@ module CallStore =
             this.Transact(fun transaction ->
                 let attempt = attemptIn transaction attemptId
                 let call, _ = callIn transaction attempt.call
-                let retry = executionCount transaction call.id < transaction.limits.maxAttempts
+                let controls = controlsIn transaction call.session
+                let cancelled = controls.ended || call.position < controls.cancelPosition
+
+                let retry =
+                    not cancelled
+                    && executionCount transaction call.id < transaction.limits.maxAttempts
 
                 let recorded, body, state, due =
                     match outcome with
@@ -301,7 +306,9 @@ module CallStore =
                     | CallOutcome.RetryAt(Instant instant, problem) ->
                         CallOutcome.RetryAt(Instant instant, problem),
                         Problem.detail problem,
-                        (if retry then "admitted" else "blocked"),
+                        (if cancelled then "settled"
+                         elif retry then "admitted"
+                         else "blocked"),
                         instant
                     | CallOutcome.Indeterminate problem ->
                         let repeatable = call.replayPolicy = ReplayPolicy.Repeatable && retry
@@ -335,7 +342,27 @@ module CallStore =
                             else
                                 InputKind.Completion, "completion:" + string (attempt.number: int64)
 
-                        let input = derivedInput transaction call.session call.id suffix kind body
+                        let deferred =
+                            match outcome with
+                            | CallOutcome.Returned _ ->
+                                scalar
+                                    transaction
+                                    "SELECT COUNT(*) FROM deferred_results WHERE call_id = @call;"
+                                    [ "@call", box (CallId.toText call.id) ]
+                                |> unbox<int64> > 0L
+                            | _ -> false
+
+                        let input =
+                            if deferred && initial <> 0L then
+                                None
+                            else
+                                let kind =
+                                    if deferred then
+                                        InputKind.PendingResult tool.providerCallId
+                                    else
+                                        kind
+
+                                Some(derivedInput transaction call.session call.id suffix kind body)
 
                         execute
                             transaction
@@ -343,7 +370,7 @@ module CallStore =
                             [ "@id", box (CallId.toText call.id) ]
                         |> ignore
 
-                        Some input
+                        input
                     | _ -> None
 
                 completed, result)

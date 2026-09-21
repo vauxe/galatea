@@ -431,6 +431,31 @@ let tests =
                             (store.CallState calls.Head.id |> ok)
                             "blocked"
                             "uncertainty is retained without restarting cancelled work")
+                testCase "a late unknown read result cannot schedule another execution after cancellation"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let session, calls =
+                            prepare store directory [ toolCall "read" ] ReplayPolicy.Repeatable None
+
+                        let _, attempt = store.ClaimCall(calls.Head.id, now ()) |> ok
+
+                        store.ApplyControl(contentLimits, session, "cancel", source, SessionControl.Cancel, now ())
+                        |> ok
+                        |> ignore
+
+                        let outcome = CallOutcome.Indeterminate(Problem.create (body "late unknown result"))
+                        store.CompleteCall(contentLimits, attempt.id, outcome, now ()) |> ok |> ignore
+
+                        Expect.equal
+                            (store.CallState calls.Head.id |> ok)
+                            "blocked"
+                            "unknown effect remains inspectable without a queued retry"
+
+                        Expect.isEmpty
+                            (store.EligibleCalls(session, now ()) |> ok)
+                            "cancelled read cannot dispatch again")
                 testCase "cancelled model output retains usage and cannot create actions"
                 <| fun () ->
                     temporary (fun directory ->

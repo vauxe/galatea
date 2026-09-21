@@ -185,7 +185,7 @@ module internal AgentHost =
 
                 let tools =
                     BuiltinTools.create limits store
-                    @ [ RecallTool.create limits store ]
+                    @ [ RecallTool.create limits store; TimerTool.create limits store ]
                     @ FileTools.create limits store fileAuthorities
                     @ Option.toList shell
                     @ Option.toList skills.registration

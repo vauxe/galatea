@@ -156,6 +156,19 @@ host-file scope. See [Durable shell](shell.md).
 `tools.result_window_ms` defaults to 1,000. It controls how long Runtime waits
 for tool results before allowing a useful Input to continue the model loop.
 
+## Timers
+
+The `timer` tool accepts `schedule` with `due` (an ISO 8601 UTC instant ending
+in `Z`) and `text`, or `cancel` with a returned `handle`. Scheduling returns
+immediately. Runtime records the owed notice and delivers it once when due,
+including after restart. It does not keep a process alive while the host is
+stopped; overdue notices arrive at the next launch. Waiting uses no execution
+slot and does not call the model. `status` lists pending completions.
+
+Session cancellation cancels its pending timers. A paused Session can receive
+a due notice but cannot act on it until resumed. Cleanup and portable backup
+preserve owed notices and their content.
+
 ## Notes
 
 Notes default to `notes/` in application data. `tools.local.notes` can select
