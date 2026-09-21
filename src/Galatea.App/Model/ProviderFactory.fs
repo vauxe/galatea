@@ -29,7 +29,7 @@ module internal ProviderFactory =
         |> require
         |> ContentDigest.toText
 
-    let create limits (configuration: ProviderConfiguration) =
+    let private createAdapter limits (configuration: ProviderConfiguration) =
         if configuration.kind = "stub" then
             { adapter = fingerprint configuration
               turn =
@@ -183,3 +183,25 @@ module internal ProviderFactory =
 
                             return complete |> Option.defaultWith finish
                         }) }
+
+    let create limits configuration =
+        let adapter = createAdapter limits configuration
+
+        { adapter with
+            turn =
+                fun context request cancellation ->
+                    if
+                        request.binding.model <> configuration.model
+                        || request.binding.dialect <> dialect configuration
+                    then
+                        Task.FromResult(
+                            CallOutcome.Refused(
+                                Problem.create (
+                                    content
+                                        limits
+                                        "The requested model binding does not match the configured provider. Rebind the Session before continuing."
+                                )
+                            )
+                        )
+                    else
+                        adapter.turn context request cancellation }

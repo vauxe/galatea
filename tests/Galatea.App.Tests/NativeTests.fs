@@ -70,6 +70,21 @@ let tests =
                     Expect.isError
                         (Config.parse """{"model":{"kind":"stub"},"compaction":{"keep_recent_turns":-1}}""")
                         "negative retention is rejected"
+                testCase "compaction can select another model on the configured provider"
+                <| fun () ->
+                    let config =
+                        Config.parse
+                            """{"model":{"kind":"openai-responses","model":"task-model","key_env":"TEST_KEY"},"compaction":{"model":"summary-model","context_window":64000}}"""
+                        |> ok
+
+                    let summary = config.compactionModel |> Option.get
+                    Expect.equal summary.model "summary-model" "selected summary model"
+                    Expect.equal summary.contextWindow 64000L "independent fit window"
+                    Expect.equal summary.keyEnvironment config.model.keyEnvironment "same provider authority"
+
+                    Expect.isError
+                        (Config.parse """{"model":{"kind":"stub"},"compaction":{"context_window":64000}}""")
+                        "window without selected model is rejected"
                 testCase "protocol validates identity and fields"
                 <| fun () ->
                     Expect.isError

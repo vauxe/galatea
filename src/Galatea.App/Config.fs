@@ -9,6 +9,7 @@ open Galatea.Runtime
 type HostConfiguration =
     { context: ContextPolicy
       model: ProviderConfiguration
+      compactionModel: ProviderConfiguration option
       limits: ExecutionLimits
       historyBytes: int64 option
       attemptTimeout: TimeSpan
@@ -409,7 +410,34 @@ module Config =
             let compaction =
                 optional root "compaction" |> Option.defaultValue emptyDocument.RootElement
 
-            fields [ "threshold_tokens"; "keep_recent_turns"; "max_summary_bytes" ] compaction
+            fields
+                [ "model"
+                  "context_window"
+                  "threshold_tokens"
+                  "keep_recent_turns"
+                  "max_summary_bytes" ]
+                compaction
+
+            let compactionModel =
+                text compaction "model"
+                |> Option.map (fun name ->
+                    if String.IsNullOrWhiteSpace name then
+                        invalidOp "compaction.model cannot be empty."
+
+                    if stub && name <> "stub" then
+                        invalidOp "The stub provider has no other model."
+
+                    let window = number compaction "context_window" provider.contextWindow
+
+                    if window <= outputTokens then
+                        invalidOp "Compaction context_window must leave room for input."
+
+                    { provider with
+                        model = name
+                        contextWindow = window })
+
+            if compactionModel.IsNone && (optional compaction "context_window").IsSome then
+                invalidOp "compaction.context_window requires compaction.model."
 
             let recent =
                 match optional compaction "keep_recent_turns" with
@@ -437,6 +465,7 @@ module Config =
             Ok
                 { context = context
                   model = provider
+                  compactionModel = compactionModel
                   limits = execution
                   plugins = plugins
                   sandbox = sandbox

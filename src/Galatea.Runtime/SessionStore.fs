@@ -152,6 +152,72 @@ module SessionStore =
 
                 appendInput transaction input "runtime")
 
+        member this.RefuseContextInput(limits, inputId) =
+            this.Transact(fun transaction ->
+                let input =
+                    query
+                        transaction
+                        "SELECT payload FROM inputs WHERE id = @id AND consumed_by IS NULL AND retired = 0;"
+                        [ "@id", box (InputId.toText inputId) ]
+                        (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
+                    |> List.tryHead
+
+                match input with
+                | None -> None
+                | Some input ->
+                    if input.kind <> InputKind.Message then
+                        invalidOp "Only an ordinary message can be refused for context size."
+
+                    let session = sessionIn transaction input.session |> Option.get
+
+                    let detail =
+                        "Input "
+                        + InputId.toText input.id
+                        + " was refused because it cannot fit the context window. Shorten the message, put large text in a file, or increase the configured window."
+
+                    let body = content limits detail
+
+                    execute
+                        transaction
+                        "UPDATE inputs SET retired = 1 WHERE id = @id;"
+                        [ "@id", box (InputId.toText input.id) ]
+                    |> ignore
+
+                    let notice =
+                        { input with
+                            id =
+                                InputId.derive [ "context-refusal"; InputId.toText input.id ]
+                                |> Database.require
+                            position = nextPosition transaction
+                            source =
+                                { input.source with
+                                    origin = InputOrigin.Runtime "context" }
+                            kind = InputKind.Control
+                            content = body }
+
+                    appendInput transaction notice "context-refusal"
+                    // The refusal is delivered to its source and remains recallable.
+                    // It does not fill the next model request with administrative text.
+                    execute
+                        transaction
+                        "UPDATE inputs SET retired = 1 WHERE id = @id;"
+                        [ "@id", box (InputId.toText notice.id) ]
+                    |> ignore
+
+                    let reply =
+                        { id = CallId.derive [ "context-refusal"; InputId.toText input.id ] |> Database.require
+                          session = input.session
+                          position = nextPosition transaction
+                          parent = None
+                          target = CallTarget.Reply body
+                          binding = session.binding
+                          adapterFingerprint = "reply:v1"
+                          replayPolicy = ReplayPolicy.AtMostOnce
+                          exclusionKey = Some("reply:" + SessionId.toText input.session) }
+
+                    appendCall transaction reply
+                    Some detail)
+
         member this.Controls(session) =
             this.Transact(fun transaction -> controlsIn transaction session)
 

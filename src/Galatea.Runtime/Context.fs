@@ -21,6 +21,43 @@ module Context =
     let estimate (request: TurnRequest) =
         int64 (Serialization.encode (request.prefix, request.tools, request.conversation, request.envelopes)).LongLength
 
+    // Native results and recorded presentations must stay with their context.
+    // Ordinary messages can wait for another turn, but cannot be silently cut.
+    let fitPending window output (request: TurnRequest) (inputs: Input list) =
+        let history =
+            request.conversation |> List.take (request.conversation.Length - inputs.Length)
+
+        let required, messages =
+            inputs |> List.partition (fun input -> input.kind <> InputKind.Message)
+
+        let compose (selected: Input list) =
+            let selected = selected |> List.sortBy _.position
+
+            { request with
+                conversation = Transcript.appendInputs history selected
+                inputs = selected |> List.map _.id }
+
+        let fits selected =
+            estimate (compose selected) + output <= window
+
+        if not (fits required) then
+            Error
+                "The instructions, retained history, or tool results exceed the context window. Reduce their size or increase the configured window."
+        else
+            let refused, candidates =
+                messages |> List.partition (fun input -> not (fits (required @ [ input ])))
+
+            let mutable selected = required
+            let mutable full = false
+
+            for input in candidates do
+                if not full && fits (selected @ [ input ]) then
+                    selected <- selected @ [ input ]
+                else
+                    full <- true
+
+            Ok(compose selected, refused)
+
     let closed (items: TranscriptItem list) =
         let mutable pending = Set.empty
         let mutable valid = true

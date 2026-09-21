@@ -153,6 +153,30 @@ let tests =
                         (fingerprint { config with model = "another-model" })
                         (fingerprint config)
                         "changing the actual model changes the binding"
+                testCase "a changed model binding is refused before credential lookup or network access"
+                <| fun () ->
+                    let config = configuration "openai-responses"
+                    let model = ProviderFactory.create limits config
+                    let original = request "responses"
+
+                    for binding in
+                        [ { original.binding with
+                              model = "different-model" }
+                          { original.binding with
+                              dialect = "messages" } ] do
+                        match
+                            model.turn
+                                (context ignore ignore)
+                                { original with binding = binding }
+                                CancellationToken.None
+                            |> fun work -> work.GetAwaiter().GetResult()
+                        with
+                        | CallOutcome.Refused problem ->
+                            Expect.stringContains
+                                (Content.preview (Problem.detail problem))
+                                "binding"
+                                "mismatch is explicit"
+                        | outcome -> failtestf "Unexpected outcome %A" outcome
                 testCase "Responses preserves native tool pairs and encrypted reasoning"
                 <| fun () ->
                     let configuration = configuration "openai-responses"
@@ -352,7 +376,10 @@ let tests =
                                             { configuration kind with
                                                 baseUrl = endpoint }
 
-                                    model.turn (context ignore ignore) (request kind) token
+                                    model.turn
+                                        (context ignore ignore)
+                                        (request (ProviderJson.dialect (configuration kind)))
+                                        token
                                     |> fun task -> task.GetAwaiter().GetResult())
 
                             match outcome with

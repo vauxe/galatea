@@ -107,15 +107,21 @@ The optional `compaction` object accepts:
 
 | field | default | accepted values |
 |---|---|---|
+| `model` | Session model | model identifier on the same configured provider |
+| `context_window` | `model.context_window` | positive; requires `compaction.model` and space for output |
 | `threshold_tokens` | three quarters of `context_window` | positive and below the window |
 | `keep_recent_turns` | 2 | nonnegative integer |
 | `max_summary_bytes` | 4,096 | 1–65,024 |
 
 A request above the threshold triggers compaction when a complete earlier
 round can be summarized. Runtime reduces the retained turn count when needed.
-A request that still cannot fit pauses its Session with a recorded problem;
-change the input or settings before resuming. `compact` also requests
-compaction. The same model, budget, and Attempt limit apply.
+When a batch is too large, fitting messages wait for successive turns. A message
+that cannot fit by itself after compaction is refused with a recorded reply;
+its original text remains in history. Instructions, presentations, and native
+tool pairs are never cut to make room. If those cannot fit, the Session pauses
+with a recorded problem. `compact` also requests compaction. A selected summary
+model uses the same provider endpoint, credentials, budget, output cap, and
+Attempt limit; it does not change the Session's model.
 See [Context and memory](memory.md#compaction) for the lifecycle.
 
 ## Docker Sandbox and local tools
