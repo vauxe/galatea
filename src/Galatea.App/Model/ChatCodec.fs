@@ -117,6 +117,8 @@ module internal ChatCodec =
               cacheWriteTokens = None }
 
     let decode limits configuration request (root: JsonElement) =
+        ProviderHttp.checkResponseError root
+
         let choice =
             root.GetProperty("choices")
             |> items
@@ -191,6 +193,7 @@ module internal ChatCodec =
                 false
             else
                 let event = parse raw
+                ProviderHttp.checkResponseError event
 
                 match field event "usage" with
                 | Some value when value.ValueKind = JsonValueKind.Object ->

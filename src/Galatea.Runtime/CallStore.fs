@@ -203,26 +203,24 @@ module CallStore =
                             None)
                     |> List.choose id
 
-                let repairs =
-                    if response.stopReason = StopReason.OutputLimit then
-                        controls.outputRepairs + 1
-                    else
-                        0
+                let limited =
+                    response.stopReason = StopReason.OutputLimit
+                    || response.stopReason = StopReason.ContextLimit
 
-                saveControls
-                    transaction
-                    call.session
-                    { controlsIn transaction call.session with
-                        outputRepairs = repairs
-                        paused =
-                            (controlsIn transaction call.session).paused
-                            || repairs >= transaction.limits.maxOutputRepairs }
+                let repairs = if limited then controls.outputRepairs + 1 else 0
 
-                if
-                    not cancelled
-                    && response.stopReason = StopReason.OutputLimit
-                    && repairs < transaction.limits.maxOutputRepairs
-                then
+                if not cancelled then
+                    let own = controlsIn transaction call.session
+
+                    saveControls
+                        transaction
+                        call.session
+                        { own with
+                            outputRepairs = repairs
+                            compactRequested = own.compactRequested || response.stopReason = StopReason.ContextLimit
+                            paused = own.paused || repairs >= transaction.limits.maxOutputRepairs }
+
+                if not cancelled && limited && repairs < transaction.limits.maxOutputRepairs then
                     derivedInput
                         transaction
                         call.session

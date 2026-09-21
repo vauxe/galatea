@@ -110,6 +110,8 @@ module internal ResponsesCodec =
         root.ToJsonString()
 
     let decode limits configuration request (root: JsonElement) =
+        ProviderHttp.checkResponseError root
+
         let output =
             field root "output"
             |> Option.map items
@@ -214,6 +216,7 @@ module internal ResponsesCodec =
 
         member _.Receive raw =
             let event = parse raw
+            ProviderHttp.checkResponseError event
 
             match stringField event "type" with
             | "response.output_text.delta"
