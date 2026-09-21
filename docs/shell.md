@@ -39,18 +39,18 @@ returned session handle.
 
 ## Identity and ordering
 
-The launch Operation deterministically derives its session handle. Each
-interact or terminate Operation has its own stable identity. Durable state below
+The launch Call deterministically derives its session handle. Each
+interact or terminate Call has its own stable identity. Durable state below
 `store/shell-sessions/` records:
 
 - the exact launch plan and worker identity;
 - current command and capture state;
 - ordered control requests and acknowledgements;
 - captured output segments and the consumed byte position;
-- one bounded output-slice selection per Operation.
+- one bounded output-slice selection per Call.
 
 A client lock serializes control calls for one session. The worker processes
-request files in sequence and writes one acknowledgement for each Operation.
+request files in sequence and writes one acknowledgement for each Call.
 Reconciliation finds an existing request or acknowledgement before sending
 input or termination, so retry does not duplicate the logical control action.
 
@@ -83,7 +83,7 @@ durable segments. A result selects one bounded slice with `output_start`,
 larger data becomes an exact content reference.
 
 The consumed position advances only after Runtime has a terminal `Returned`
-Attempt for the Operation that received the slice. Restart recovery can
+Attempt for the Call that received the slice. Restart recovery can
 therefore redeliver an uncommitted slice without skipping accepted output.
 Fully consumed segments are then eligible for removal and buffer reuse.
 
@@ -111,7 +111,7 @@ The adapter uses `ReplayPolicy.AtMostOnce` with reconciliation. On recovery:
 
 - launch derives the same session and returns its durable snapshot;
 - an acknowledged control request returns the resulting snapshot;
-- a queued request remains tied to the same Operation identity;
+- a queued request remains tied to the same Call identity;
 - an absent request is enqueued once;
 - missing or conflicting ownership evidence returns `Indeterminate`.
 

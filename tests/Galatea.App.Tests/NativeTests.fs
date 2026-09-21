@@ -1,0 +1,113 @@
+module Galatea.App.NativeTests
+
+open System
+open System.IO
+open System.Text
+open System.Text.Json
+open System.Threading
+open Expecto
+open Galatea.Protocol
+
+let private ok =
+    function
+    | Ok value -> value
+    | Error error -> failtestf "%A" error
+
+let private parseLines (text: string) =
+    text.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+    |> Array.map (fun line -> use document = JsonDocument.Parse line in document.RootElement.Clone())
+
+let private kind (value: JsonElement) = value.GetProperty("kind").GetString()
+
+let private run directory text =
+    use input = new MemoryStream(Encoding.UTF8.GetBytes(text: string))
+    use output = new StringWriter()
+
+    AgentHost.run directory directory input output CancellationToken.None
+    |> fun work -> work.GetAwaiter().GetResult() |> ok
+
+    parseLines (output.ToString())
+
+let tests =
+    testList
+        "native"
+        [ testList
+              "unit"
+              [ testCase "bad frames drain to the next line without corrupting it"
+                <| fun () ->
+                    use input =
+                        new MemoryStream(
+                            [| yield! Encoding.UTF8.GetBytes "123456\nok\n"
+                               yield 255uy
+                               yield 10uy
+                               yield! Encoding.UTF8.GetBytes "last" |]
+                        )
+
+                    let reader = LineReader(input, 4)
+
+                    let read () =
+                        reader.Read(CancellationToken.None).GetAwaiter().GetResult()
+
+                    Expect.isError (read () |> Option.get) "oversized frame is rejected"
+                    Expect.equal (read ()) (Some(Ok "ok")) "next frame remains intact"
+                    Expect.isError (read () |> Option.get) "invalid UTF-8 is rejected"
+                    Expect.equal (read ()) (Some(Ok "last")) "EOF completes a final frame"
+                    Expect.isNone (read ()) "EOF is stable"
+                testCase "protocol validates identity and fields"
+                <| fun () ->
+                    Expect.isError
+                        (Protocol.decode 1024 "{\"kind\":\"message\",\"id\":\"a\",\"id\":\"b\"}")
+                        "duplicate properties are rejected"
+
+                    let missing = Protocol.decode 1024 "{\"kind\":\"message\",\"id\":\"a\"}"
+
+                    match missing with
+                    | Error problem -> Expect.equal problem.id (Some "a") "valid request id correlates the error"
+                    | _ -> failtest "Missing fields were accepted"
+
+                    Expect.isError
+                        (Protocol.decode 1024 "{\"kind\":\"sessions\",\"id\":\"a\",\"extra\":0}")
+                        "unknown fields are rejected" ]
+          testList
+              "e2e"
+              [ testCase "stdio redelivery returns one durable receipt and one reply"
+                <| fun () ->
+                    let directory =
+                        Path.Combine(Path.GetTempPath(), "galatea-host-" + Guid.NewGuid().ToString("N"))
+
+                    Directory.CreateDirectory directory |> ignore
+
+                    try
+                        let message =
+                            "{\"kind\":\"message\",\"id\":\"request\",\"session\":\"main\",\"text\":\"你好\"}\n"
+
+                        let first = run directory (message + message)
+                        let accepted = first |> Array.filter (fun value -> kind value = "accepted")
+                        Expect.equal accepted.Length 2 "both deliveries have receipts"
+
+                        Expect.equal
+                            (accepted[0].GetRawText())
+                            (accepted[1].GetRawText())
+                            "redelivery returns original identity and position"
+
+                        let replies = first |> Array.filter (fun value -> kind value = "reply")
+                        Expect.equal replies.Length 1 "duplicate input does not execute again"
+
+                        Expect.equal
+                            (replies[0].GetProperty("text").GetString())
+                            "你好"
+                            "Unicode reply survives persistence and framing"
+
+                        let reopened = run directory message
+
+                        Expect.isFalse
+                            (reopened |> Array.exists (fun value -> kind value = "reply"))
+                            "reopening does not redeliver replies"
+
+                        let conflict = run directory (message.Replace("你好", "changed"))
+
+                        Expect.isTrue
+                            (conflict |> Array.exists (fun value -> kind value = "problem"))
+                            "conflicting request is refused"
+                    finally
+                        Directory.Delete(directory, true) ] ]

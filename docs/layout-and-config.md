@@ -1,407 +1,203 @@
 # Layout and configuration
 
-Use this reference to find data files, choose command options, edit configuration,
-and back up the store. Start with [README.md](../README.md) for a first run.
-Names such as `Event`, `Decision`, `Operation`, and `Attempt` refer to code types;
-[Implementation status](status.md#implemented) lists the current capabilities.
+This reference describes the running application's paths and configuration.
+[Implementation status](status.md) records work still required by the design.
 
 ## Application data
 
-Each OS account uses one default data directory, independent of the working
-directory. Relative data paths in this document are rooted here.
+Galatea creates its data directory automatically, independently of the working
+directory. It reads configuration only from that directory.
 
-| platform | data directory |
+| platform | directory |
 |---|---|
-| Linux | `$XDG_DATA_HOME/galatea` when set to an absolute path; otherwise `$HOME/.local/share/galatea` |
+| Linux | `$XDG_DATA_HOME/galatea` when absolute; otherwise `$HOME/.local/share/galatea` |
 | macOS | `$HOME/Library/Application Support/Galatea` |
-| Windows | the OS local application-data directory, with `Galatea` appended |
-
-First launch installs missing configuration, bundled seed, and storage,
-preserving existing files. An existing store with missing configuration or
-invalid data fails startup rather than resetting it.
+| Windows | the OS local application-data directory with `Galatea` appended |
 
 ```text
-  config.json
-  seed.md
-  skills/                         optional direct Agent Skills packages
-    <skill>/SKILL.md
-  plugins/                        optional selected Agent Plugins packages
-    <package>/plugin.json
-    <package>/skills/<skill>/SKILL.md
-  store/                          initialized on first launch
-    agent.sqlite
-    agent.lock
-    content/<sha256>
-    shell-sessions/
-    views/profile.md
-    views/goals.md
-    views/memory.md
+config.json
+seed.md
+skills/<skill>/SKILL.md
+plugins/<package>/plugin.json
+plugins/<package>/skills/<skill>/SKILL.md
+store/agent.sqlite
+store/agent.lock
+store/content/<sha256>
+store/shell-sessions/
 ```
 
-Configuration may explicitly authorize resources outside this directory:
-credential files, a local workspace and sandbox, and MCP commands or URLs.
-Their owning sections below define those boundaries.
-
-`config.json` is strict UTF-8 JSON, at most 1 MiB, with unique recognized
-fields. `seed.md` is strict UTF-8 and initializes the profile when the store is
-first created. Later launches do not reread it.
-
-`AgentActivation` validates the directory, configuration, resolved limits,
-selected plugins, and Docker Sandbox binding before the store opens.
-Activation errors stop startup. Package and Skill notices are emitted as
-bounded startup JSON.
+First launch installs missing bundled configuration and seed files and creates
+a fresh store. Existing data is preserved. Missing configuration for an
+existing store is an error. `seed.md` supplies identity instructions and is
+reread for each model request, within a 64 KiB UTF-8 limit.
 
 ## Commands
 
-```sh
-dotnet run --project src/Galatea.App
-dotnet run --project src/Galatea.App -- serve
-```
+`dotnet run --project src/Galatea.App -- open` reads plain lines or JSONL
+requests from stdin and schedules their work. Omitting `open` has the same
+behavior. EOF drains currently runnable work; Ctrl-C interrupts the host.
+A live shell process can outlast the host and be reconnected later.
 
-Omitting the mode selects `open`, which processes work and stdin, then closes
-after EOF. `serve` keeps scheduling after stdin disconnects.
-
-A launch starts a new conversation in the current working directory.
-`--thread <thread-id>` resumes an existing conversation and its working
-directory. `--new-thread` explicitly selects a new conversation and conflicts
-with `--thread`. `--cwd <absolute-path>` explicitly sets the selected
-conversation's working directory without expanding tool authority.
+Plain input starts a new conversation on each launch. JSON messages with the
+same `session` selector resume its stored working directory. A message's
+optional absolute `workdir` applies when creating that Session. See the
+[client protocol](client.md#inbound-objects).
 
 ## Top-level configuration
 
-The recognized top-level fields are:
-
-| field | required | meaning |
-|---|---|---|
-| `model` | yes | one model provider |
-| `sandbox` | when Docker shell is enabled | verified Docker Sandbox binding |
-| `plugins` | no | selected package directory names |
-| `tools` | no | Skills, local tools, subagents, and MCP mounts |
-| `limits` | no | limits on content, context, incomplete work, and concurrency |
-
-The bundled configuration uses the local echo provider:
+`config.json` is a UTF-8 JSON object, at most 1 MiB. Duplicate and unknown
+fields are rejected. `model` is required; `limits`, `tools`, `sandbox`, `mcp`,
+and `plugins` are optional. Restart after changing configuration.
 
 ```json
-{
-  "model": { "kind": "stub" },
-  "tools": {
-    "skills": true,
-    "mcp": []
-  }
-}
+{"model":{"kind":"stub"}}
 ```
 
-## Model providers
+The stub echoes user input and does not choose tools.
 
-API-key providers use:
+## Model providers
 
 ```json
 {
   "model": {
     "kind": "openai-responses",
-    "model": "<model-name>",
-    "base_url": "https://api.openai.com/v1",
-    "key_env": "OPENAI_API_KEY",
-    "max_tokens": 8192,
-    "reasoning_effort": "high"
+    "model": "your-model-id",
+    "key_env": "OPENAI_API_KEY"
   }
 }
 ```
 
-`kind` may be `openai-chat`, `openai-responses`, or `anthropic`. `model` and
-`key_env` are required. `base_url`, `max_tokens`, and `reasoning_effort` are
-optional, except Anthropic requires `max_tokens`. The configuration contains an
-environment-variable name, not the credential value. `key_env` may contain
-only ASCII letters, digits, and underscores. `base_url` accepts an absolute
-HTTP or HTTPS URL. Use HTTP only for a trusted loopback endpoint because
-provider requests carry the selected credential.
+| kind | credential | default endpoint |
+|---|---|---|
+| `stub` | none | no network request |
+| `openai-responses` | `key_env` | `https://api.openai.com/v1` |
+| `openai-chat` | `key_env` | `https://api.openai.com/v1` |
+| `anthropic` | `key_env` | `https://api.anthropic.com/v1` |
+| `openai-chatgpt`, `openai-chatgpt-lite` | `auth_file` | `https://chatgpt.com/backend-api/codex` |
 
-When `base_url` is omitted, OpenAI kinds use `https://api.openai.com/v1` and
-Anthropic uses `https://api.anthropic.com`. `reasoning_effort` is a nonblank,
-provider-specific value sent with the request.
+API keys come only from the named environment variable. Subscription adapters
+use an absolute `auth_file`, defaulting to the selected Codex `auth.json`
+under `$CODEX_HOME` or `$HOME/.codex`. They bind its principal at activation;
+changing accounts requires restarting Galatea. Configuration never contains
+raw credentials. `base_url` overrides an HTTP(S) endpoint without embedded
+credentials, a query, or a fragment.
 
-ChatGPT/Codex providers use:
+Optional model fields are `max_tokens` (8,192), `context_window` (128,000),
+`max_concurrent_turns` (4), and `reasoning_effort`. Output tokens must leave
+room for input in the context window.
 
-```json
-{
-  "model": {
-    "kind": "openai-chatgpt",
-    "model": "<model-name>",
-    "auth_file": "/absolute/path/to/auth.json",
-    "reasoning_effort": "high"
-  }
-}
-```
-
-`kind` may be `openai-chatgpt` or `openai-chatgpt-lite`. `auth_file` is an
-optional absolute path. When omitted, the adapter uses `auth.json` under
-`CODEX_HOME`, or `.codex/auth.json` under the user profile when `CODEX_HOME` is
-unset. Token refresh atomically replaces the selected file. The file must be
-writable, and only one process may write it while Galatea runs.
-`reasoning_effort` is optional. For the two ChatGPT kinds, `ultra` is sent to
-the backend as `max`.
-
-The stub accepts only `{ "kind": "stub" }`.
+`capabilities` accepts `parallel_tool_calls`, `strict_schema`,
+`reasoning_replay` (`none`, `same_model`, `always`), `reasoning_field`
+(`reasoning`, `reasoning_content`), and `reasoning_summary` (`none` disables it).
+Chat Completions defaults to conservative capabilities; its reasoning replay
+requires a field name. Other native adapters enable parallel tools and strict
+schemas by default, with reasoning replay restricted to the same model.
+Strict mode is used only when it preserves the tool's original schema.
 
 ## Docker Sandbox and local tools
 
-Local file tools and shell commands use the same workspace root and exclusions:
+File tools are enabled by default within the invocation directory. Optional
+`tools.local.root` selects another absolute root; `enabled: false` disables
+workspace file access. `open` can still read retained content references.
+`excluded` is a list of absolute paths. The application data directory is
+always excluded. Path traversal and links are refused. Session scopes can
+narrow this authority.
 
 ```json
 {
+  "model": {"kind":"stub"},
+  "tools": {"local":{"root":"/absolute/workspace","excluded":[]}},
   "sandbox": {
-    "cli": "/usr/bin/sbx",
-    "name": "galatea-work",
-    "workspace": "/absolute/workspace"
-  },
-  "tools": {
-    "local": {
-      "root": "/absolute/workspace",
-      "exclude": ["/absolute/workspace/private"],
-      "files": true,
-      "shell": { "kind": "docker-sandbox" }
-    }
+    "cli":"/absolute/path/to/sbx",
+    "name":"existing-sandbox",
+    "workspace":"/absolute/workspace"
   }
 }
 ```
 
-`root`, `workspace`, `cli`, and every excluded path are absolute. `root` must
-exist. Up to 64 excluded paths are accepted. The agent store is excluded
-automatically. `files` defaults to `true`. Omitting `shell` leaves only the
-configured file tools.
+`sandbox` enables the durable shell. Its workspace must equal the local root
+and must not overlap application data. Activation verifies the existing `shell`
+sandbox and policy through the configured CLI; it never creates a sandbox.
+Linux/Android and `/usr/bin/setsid` are required. A Windows `sbx.exe` can be
+selected from WSL; workspace paths remain Linux paths. The shell needs the
+Session's full sandbox workspace scope because it cannot enforce a narrower
+host-file scope. See [Durable shell](shell.md).
 
-The sandbox `name` is 2 to 64 ASCII letters, digits, hyphens, or periods. It
-starts with a letter or digit; `default` is reserved.
-
-On WSL, `cli` may name the Windows installation directly, for example
-`/mnt/c/Users/<windows-user>/AppData/Local/DockerSandboxes/bin/sbx.exe`. Keep
-`root` and `workspace` as Linux paths. When that CLI reports the workspace as
-`\\wsl.localhost\<WSL_DISTRO_NAME>\...`, activation resolves it to the same
-Linux directory before comparing the binding.
-
-Enabling `shell` requires `sandbox`, and `sandbox.workspace` must equal
-`tools.local.root`. The CLI must be the existing standalone `sbx` executable.
-The selected sandbox must already exist with Docker's `shell` agent and the
-exact workspace mount. The application data directory and workspace must not overlap.
-
-App validates the binding with `sbx version`, `sbx ls --json`, and
-`sbx policy ls <name> --json`. The binding and canonical policy digest become
-part of the shell capability fingerprint. Each new command rechecks the policy
-digest before Galatea creates its launch plan.
+`tools.result_window_ms` defaults to 1,000. It controls how long Runtime waits
+for tool results before allowing a useful Input to continue the model loop.
 
 ## Agent Plugins and Skills
 
-Select Agent Plugins packages by directory name:
+Direct Skills under `skills/` are discovered at startup. Each has a UTF-8
+`SKILL.md` with YAML `name` and `description`. The `skill` tool lists, loads,
+and reads confined resources. Changed instructions require reactivation.
+Invalid discovered Skills produce notices; duplicate names keep the first.
 
-```json
-{
-  "plugins": ["research-tools", "writing-style"],
-  "tools": { "skills": true }
-}
-```
-
-Each selected directory is `plugins/<name>/`. It contains a valid Agent
-Plugins 1.0.0 `plugin.json`. Galatea records the manifest digest and activates
-valid Agent Skills below the fixed `skills/` component. Package failures stop
-activation; unsupported or invalid optional components and invalid individual
-Skills produce startup notices.
-
-A minimal manifest is:
-
-```json
-{
-  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-  "name": "research-tools"
-}
-```
-
-At most 128 distinct plugins may be selected. Both the configured directory
-selection and manifest `name` use the Agent Plugins package-name syntax: 1 to
-64 lowercase ASCII letters, digits, dots, or hyphens, beginning and ending with
-a letter or digit, with no `--` or `..`.
-The selection chooses the local directory. The manifest name is the portable
-package identity, so the two values may differ.
-
-Galatea currently activates only the plugin's fixed `skills/` component. A
-plugin `mcp.json` is not mounted; its presence produces a startup notice.
-Configure MCP tool servers explicitly under `tools.mcp`; this setting does not
-configure Agent-to-Agent communication.
-
-`tools.skills` defaults to `true`. It controls direct packages under
-`skills/`; selected plugin Skills remain active when it is `false`. A
-valid immediate child contains `SKILL.md` with Agent Skills YAML frontmatter.
-The `name` equals the directory name and uses lowercase ASCII letters, digits,
-and single hyphens. `description` is nonblank and at most 1024 characters.
-Optional `license`, `compatibility`, `metadata`, and `allowed-tools` fields are
-validated by the Skill parser.
-
-The `skill` tool lists loaded packages, reads the version of `SKILL.md` recorded
-at startup, and reads resource files within the package's path and size limits.
-Links in package roots, instruction files, and traversed resource paths are
-rejected. Duplicate Skill names keep the first activation and produce a notice.
-
-## Scratch subagents
-
-```json
-{
-  "tools": {
-    "subagents": {
-      "environment": "You are a focused reviewer.",
-      "working_directory": "/absolute/workspace",
-      "tools": ["open", "search"]
-    }
-  }
-}
-```
-
-`environment` and `working_directory` are required. The environment is
-nonblank; the working directory is an existing absolute directory. `tools` is
-an optional unique list of at most 128 tool names that must be available during
-activation. It defines the largest set available to a child; each start request
-selects a subset. Reply and continuation capabilities are supplied by the
-subagent host.
+`plugins: ["package-name"]` explicitly selects packages under `plugins/`.
+Selected manifests must satisfy the supported Agent Plugins format. Galatea
+loads their fixed `skills/` component and reports unsupported components.
+Package content is not executed and cannot grant authority. Configure MCP
+separately; a package's `mcp.json` is not activated.
 
 ## MCP mounts
 
-One stdio mount:
-
 ```json
 {
-  "tools": {
-    "mcp": [
-      {
-        "prefix": "repo",
-        "discovery_timeout_ms": 10000,
-        "call_timeout_ms": 60000,
-        "transport": {
-          "kind": "stdio",
-          "command": "/absolute/path/to/server",
-          "arguments": ["--root", "/absolute/workspace"],
-          "max_message_bytes": 1048576
-        }
-      }
-    ]
-  }
+  "model": {"kind":"stub"},
+  "mcp": [
+    {"prefix":"repo","command":"/absolute/server","args":["--root","/absolute/workspace"]},
+    {"prefix":"remote","url":"https://example.test/mcp"}
+  ]
 }
 ```
 
-One Streamable HTTP mount:
+Each mount uses exactly one `command` or `url`. Prefixes are unique; tool
+names become `<prefix>_<server-name>`. Optional `max_message_bytes` defaults
+to 4 MiB, `discovery_timeout_ms` to 30,000, and `call_timeout_ms` to 120,000.
+Discovery negotiates MCP revision `2025-11-25` and publishes server tools only.
+An incomplete discovery fails the mount. At most 32 mounts activate.
 
-```json
-{
-  "tools": {
-    "mcp": [
-      {
-        "prefix": "remote",
-        "discovery_timeout_ms": 10000,
-        "call_timeout_ms": 60000,
-        "transport": {
-          "kind": "http",
-          "url": "https://example.test/mcp",
-          "max_response_bytes": 8388608
-        }
-      }
-    ]
-  }
-}
-```
+`writes` defaults to `true`; set it to `false` only for a read-only service.
+Writing mounts are withheld when a Session has no write scope. HTTP mounts
+accept `auth: {"env":"TOKEN_ENV"}` or `auth: {"file":"/absolute/token-file"}`.
+The bounded bearer token is read for each request; its source is part of the
+adapter fingerprint. Stdio processes use their inherited environment.
 
-Timeouts and byte limits are positive integers. Stdio accepts at most 64
-nonblank arguments. HTTP requires an absolute `http` or `https` URL. Prefixes
-are nonblank and unique. A discovered server tool `name` is published as
-`<prefix>_name`; the result must match `[a-zA-Z0-9_-]{1,64}`. Discovery
-negotiates MCP revision `2025-11-25`. If discovery is incomplete, none of that
-mount's tools are registered.
+Large registries use the `tools` discovery tool. Selections retain exact
+contract keys and apply to following requests. They cannot add permissions.
 
 ## Limits
 
-All configured limits are positive whole numbers. Defaults are:
+The optional `limits` object accepts positive integers:
 
-| field | default | bounds |
-|---|---|---|
-| `max_inline_bytes` | 65,536 | one inline UTF-8 value |
-| `max_referenced_bytes` | 67,108,864 | one referenced content object |
-| `max_input_bytes` | 65,536 | one console input line |
-| `max_provider_response_bytes` | 8,388,608 | one provider response |
-| `max_model_envelope_bytes` | 16,777,216 | retained neutral provider evidence |
-| `model_attempt_ms` | 600,000 | one model Attempt wait |
-| `operation_attempt_ms` | 600,000 | one capability Attempt wait |
-| `max_pending_events` | 128 | model Events not yet handled and reserved capability-result Events |
-| `max_active_operations` | 512 | capability Operations not yet complete |
-| `max_reminders` | 64 | incomplete Operations that reserve reminder slots |
-| `max_subagents` | 8 | running scratch agents |
-| `max_concurrent_calls` | 8 | calls started together in one scheduler batch |
-| `max_tools` | 256 | configured MCP mounts and total tools in the active registry |
-| `max_cadence_steps` | 256 | operations processed before returning control to the host loop |
-| `max_context_bytes` | 8,388,608 | one estimated model context |
-| `max_history_facts` | 256 | recent facts considered for context |
-| `max_history_bytes` | unset | retained Event and capability-Operation content bytes |
-| `max_actions` | 64 | state changes and calls in one Decision |
-| `max_goals` | 64 | current goals |
-| `max_memories` | 256 | current memories |
+| field | default |
+|---|---|
+| `max_running_calls` | 16 |
+| `max_attempts` | 3 |
+| `max_pending_inputs` | 128 |
+| `max_root_sessions` | 128 |
+| `max_output_repairs` | 3 |
+| `attempt_timeout_ms` | 120,000 |
+| `max_provider_response_bytes` | 4,194,304 |
+| `max_model_envelope_bytes` | 262,144 |
 
-`max_input_bytes` is at most `max_inline_bytes`. `max_inline_bytes` must also be
-large enough for the built-in runtime instruction and Decision format;
-activation reports the required minimum when it is too small. `max_reminders`
-is at most `max_active_operations`. Array-backed byte limits fit the runtime
-array limit. `max_tools` separately caps the configured MCP mount count and the
-total tool count in the active registry.
-
-Limits on incomplete work restrict how much work can be accepted at once.
-An Operation frees capacity when it becomes `Settled`, so these limits do not
-restrict the total number of tasks over the agent's lifetime.
-After processing `max_cadence_steps` operations, the scheduler returns control
-to the host loop. In `serve` mode, later iterations continue processing the work.
+Completed work releases execution capacity. Unknown model usage retains its
+reservation. An authorized `budget` control can raise a Session's token budget;
+`resume` does not bypass that budget.
 
 ## Store and backup
 
-`AgentStore` manages `agent.sqlite` and its content files.
-[AgentStoreSchema.fs](../src/Galatea.Runtime/AgentStoreSchema.fs) generates the
-SQLite schema from F# row records. Opening a store checks the schema for an
-exact match and refuses a mismatch; it does not migrate the database.
+`Store` owns SQLite and content files. [Schema.fs](../src/Galatea.Runtime/Schema.fs)
+contains the complete SQL schema. Opening an incompatible database fails
+without migration. Do not delete a store to resolve a schema error; select
+fresh development data and preserve the original.
 
-Backup and restore are APIs for applications embedding `Galatea.Runtime`; the
-shipped CLI exposes `open` (the default) and `serve`. The call order is:
+To inspect a closed store with SQLite:
 
-```fsharp
-BackupLimits.tryCreate
-    maximumDatabaseBytes
-    maximumContentObjects
-    maximumContentObjectBytes
-    maximumTotalContentBytes
-    maximumManifestBytes
-
-Backup.create limits openStore backupDirectory
-Backup.restore limits backupDirectory newStoreDirectory
+```sh
+sqlite3 /absolute/data/galatea/store/agent.sqlite '.schema'
 ```
 
-`BackupLimits.tryCreate` validates operator-selected artifact bounds.
-`Backup.create` returns `Result<unit, BackupError>`. `Backup.restore` returns an
-opened `AgentStore` on success; the caller owns and disposes that store. Both
-directory arguments may be absolute or relative, but Runtime normalizes them
-before checking overlap and existence.
-
-`Galatea.Runtime.Backup.create` writes a new backup directory containing:
-
-```text
-manifest.json
-agent.sqlite
-content/<digest>
-```
-
-`Backup.restore` validates the manifest and database digest, exact SQLite
-schema, SQLite integrity and foreign keys, current agent identity, registered
-content metadata, and content-file digests before publishing a new store
-directory. Source and destination may not overlap, and the destination must be
-absent.
-
-The backup covers Runtime state and registered content. Agent configuration,
-seed material, packages, and credential sources belong to the deployment and
-are copied under its policy. Generated views can be rebuilt from SQLite.
-
-`store/shell-sessions/` contains running adapter state and is outside this
-portable backup. Before `Backup.create`, stop the scheduler and recovery loop.
-Every shell session must be terminal with `ownership_complete`, every shell
-Operation must be `Settled`, and no shell I/O may remain in progress. The caller
-is responsible for establishing this stopped state. Other unfinished Runtime
-work remains in SQLite and follows its normal recovery policy after restore.
+The live database uses WAL; copying `agent.sqlite` alone is not a consistent
+backup. Follow the implementation status for the portable backup API as it is
+connected during this refactor.

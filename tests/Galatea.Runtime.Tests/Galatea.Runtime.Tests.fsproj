@@ -6,20 +6,10 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="..\TestSupport.fs">
-      <Link>TestSupport.fs</Link>
-    </Compile>
-    <Compile Include="AgentStoreSchemaTests.fs" />
-    <Compile Include="AgentStoreTests.fs" />
-    <Compile Include="AgentContentStoreTests.fs" />
-    <Compile Include="AgentRetentionTests.fs" />
-    <Compile Include="BackupTests.fs" />
-    <Compile Include="AgentSessionTests.fs" />
-    <Compile Include="AgentHistoryTests.fs" />
-    <Compile Include="AgentInspectionTests.fs" />
-    <Compile Include="AgentRecallTests.fs" />
-    <Compile Include="AgentLoopTests.fs" />
-    <Compile Include="TestSuites.fs" />
+    <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
+    <Compile Include="NativeTests.fs" />
+    <Compile Include="SchedulingTests.fs" />
+    <Compile Include="ContentTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

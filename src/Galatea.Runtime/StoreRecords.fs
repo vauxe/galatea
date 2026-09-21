@@ -1,0 +1,365 @@
+namespace Galatea.Runtime
+
+open System
+open Microsoft.Data.Sqlite
+open Galatea.Core
+
+module internal Database =
+    let command (connection: SqliteConnection) (transaction: SqliteTransaction) sql parameters =
+        let command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- sql
+
+        for name, value in parameters do
+            command.Parameters.AddWithValue(name, value) |> ignore
+
+        command
+
+    let execute connection transaction sql parameters =
+        use command = command connection transaction sql parameters
+        command.ExecuteNonQuery()
+
+    let scalar connection transaction sql parameters =
+        use command = command connection transaction sql parameters
+        command.ExecuteScalar()
+
+    let query connection transaction sql parameters read =
+        use command = command connection transaction sql parameters
+        use reader = command.ExecuteReader()
+
+        [ while reader.Read() do
+              yield read reader ]
+
+    let require =
+        function
+        | Ok value -> value
+        | Error error -> invalidOp (sprintf "%A" error)
+
+    let blob value = Serialization.encode value |> box
+
+    let optionalText value =
+        value |> Option.map box |> Option.defaultValue (box DBNull.Value)
+
+type internal StoreTransaction =
+    { connection: SqliteConnection
+      transaction: SqliteTransaction
+      limits: ExecutionLimits }
+
+module internal StoreRecords =
+    let execute (transaction: StoreTransaction) sql parameters =
+        Database.execute transaction.connection transaction.transaction sql parameters
+
+    let scalar (transaction: StoreTransaction) sql parameters =
+        Database.scalar transaction.connection transaction.transaction sql parameters
+
+    let query (transaction: StoreTransaction) sql parameters read =
+        Database.query transaction.connection transaction.transaction sql parameters read
+
+    let nextPosition transaction =
+        scalar
+            transaction
+            "UPDATE metadata SET next_position = next_position + 1 WHERE id = 1 RETURNING next_position - 1;"
+            []
+        |> unbox<int64>
+
+    let sessionIn transaction id =
+        query
+            transaction
+            "SELECT payload FROM sessions WHERE id = @id;"
+            [ "@id", box (SessionId.toText id) ]
+            (fun reader -> Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0))
+        |> List.tryHead
+
+    let controlsIn transaction id =
+        query
+            transaction
+            "SELECT controls FROM sessions WHERE id = @id;"
+            [ "@id", box (SessionId.toText id) ]
+            (fun reader -> Serialization.decode<ControlState> (reader.GetFieldValue<byte[]> 0))
+        |> List.tryHead
+        |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+
+    let saveControls transaction id controls =
+        execute
+            transaction
+            "UPDATE sessions SET controls = @controls, ended = @ended WHERE id = @id;"
+            [ "@id", box (SessionId.toText id)
+              "@controls", Database.blob controls
+              "@ended", box (if controls.ended then 1 else 0) ]
+        |> ignore
+
+    let callIn transaction id =
+        query
+            transaction
+            "SELECT payload, state FROM calls WHERE id = @id;"
+            [ "@id", box (CallId.toText id) ]
+            (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
+        |> List.tryHead
+        |> Option.defaultWith (fun () -> invalidOp "Call not found.")
+
+    let attemptIn transaction id =
+        query
+            transaction
+            "SELECT payload FROM attempts WHERE id = @id;"
+            [ "@id", box (AttemptId.toText id) ]
+            (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+        |> List.tryHead
+        |> Option.defaultWith (fun () -> invalidOp "Attempt not found.")
+
+    let executionCount transaction id =
+        let attempts =
+            query
+                transaction
+                "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC;"
+                [ "@id", box (CallId.toText id) ]
+                (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+
+        attempts
+        |> List.takeWhile (fun attempt -> attempt.kind <> AttemptKind.Reconcile)
+        |> List.length
+
+    let appendInput transaction (input: Input) meaning =
+        execute
+            transaction
+            "INSERT INTO inputs(id, session_id, position, meaning_digest, payload, useful) VALUES (@id, @session, @position, @meaning, @payload, @useful);"
+            [ "@id", box (InputId.toText input.id)
+              "@session", box (SessionId.toText input.session)
+              "@position", box input.position
+              "@meaning", box meaning
+              "@useful",
+              box (
+                  match input.kind with
+                  | InputKind.PendingResult _
+                  | InputKind.Control -> 0
+                  | _ -> 1
+              )
+              "@payload", Database.blob input ]
+        |> ignore
+
+    let appendCall transaction (call: Call) =
+        let kind =
+            match call.target with
+            | CallTarget.Model -> "model"
+            | CallTarget.Tool _ -> "tool"
+            | CallTarget.Reply _ -> "reply"
+
+        execute
+            transaction
+            "INSERT INTO calls(id, session_id, position, parent_id, exclusion_key, kind, state, payload) VALUES (@id, @session, @position, @parent, @key, @kind, 'admitted', @payload);"
+            [ "@id", box (CallId.toText call.id)
+              "@session", box (SessionId.toText call.session)
+              "@position", box call.position
+              "@parent", call.parent |> Option.map CallId.toText |> Database.optionalText
+              "@key", Database.optionalText call.exclusionKey
+              "@kind", box kind
+              "@payload", Database.blob call ]
+        |> ignore
+
+    let claimIn transaction (call: Call) request now =
+        let controls = controlsIn transaction call.session
+
+        if controls.ended || controls.paused || call.position < controls.cancelPosition then
+            invalidOp "Session does not permit dispatch."
+
+        let (Instant instant) = now
+
+        let due =
+            scalar transaction "SELECT eligible_at FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
+            |> unbox<int64>
+
+        if due > instant then
+            invalidOp "Call retry is not due."
+
+        let count =
+            scalar transaction "SELECT COUNT(*) FROM calls WHERE state = 'running';" []
+            |> unbox<int64>
+
+        if count >= int64 transaction.limits.maxRunningCalls then
+            invalidOp "Running Call capacity is full."
+
+        match call.exclusionKey with
+        | Some key ->
+            let preceding =
+                scalar
+                    transaction
+                    "SELECT COUNT(*) FROM calls WHERE exclusion_key = @key AND id <> @id AND (state = 'running' OR (state IN ('admitted', 'blocked') AND position < @position));"
+                    [ "@key", box key
+                      "@id", box (CallId.toText call.id)
+                      "@position", box call.position ]
+                |> unbox<int64>
+
+            if preceding > 0L then
+                invalidOp "Exclusion key is occupied."
+        | None -> ()
+
+        let reservation =
+            match request with
+            | None -> 0L
+            | Some(request: TurnRequest) ->
+                let providerRunning =
+                    scalar transaction "SELECT COUNT(*) FROM calls WHERE kind = 'model' AND state = 'running';" []
+                    |> unbox<int64>
+
+                if providerRunning >= int64 transaction.limits.maxProviderTurns then
+                    invalidOp "Provider capacity is full."
+                // Conservative UTF-8 estimate, including declarations and the actual conversation.
+                let estimate =
+                    int64 (Serialization.encode (request.prefix, request.tools, request.conversation)).LongLength
+                    + transaction.limits.maxOutputTokens
+
+                let charged =
+                    scalar
+                        transaction
+                        "SELECT COALESCE(SUM(a.charge), 0) FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session;"
+                        [ "@session", box (SessionId.toText call.session) ]
+                    |> unbox<int64>
+
+                if
+                    controls.budget
+                    |> Option.exists (fun budget -> estimate > budget - min budget charged)
+                then
+                    invalidOp "Token budget cannot cover the next Attempt."
+
+                estimate
+
+        let changed =
+            execute
+                transaction
+                "UPDATE calls SET state = 'running' WHERE id = @id AND state = 'admitted';"
+                [ "@id", box (CallId.toText call.id) ]
+
+        if changed <> 1 then
+            invalidOp "Call is not eligible to start."
+
+        let number =
+            scalar
+                transaction
+                "SELECT COALESCE(MAX(number), 0) + 1 FROM attempts WHERE call_id = @id;"
+                [ "@id", box (CallId.toText call.id) ]
+            |> unbox<int64>
+
+        let attempt =
+            { id =
+                AttemptId.derive [ CallId.toText call.id; string (number: int64) ]
+                |> Database.require
+              call = call.id
+              number = number
+              position = nextPosition transaction
+              kind = AttemptKind.Execute
+              startedAt = now
+              completedAt = None
+              request = request
+              outcome = None
+              usage = ModelUsage.unknown }
+
+        execute
+            transaction
+            "INSERT INTO attempts(id, call_id, number, position, completed, charge, has_request, payload) VALUES (@id, @call, @number, @position, 0, @charge, @has_request, @payload);"
+            [ "@id", box (AttemptId.toText attempt.id)
+              "@call", box (CallId.toText call.id)
+              "@number", box number
+              "@position", box attempt.position
+              "@charge", box reservation
+              "@has_request", box (if request.IsSome then 1 else 0)
+              "@payload", Database.blob attempt ]
+        |> ignore
+
+        attempt
+
+    let completeIn transaction attemptId outcome state now =
+        let attempt = attemptIn transaction attemptId
+
+        if attempt.completedAt.IsSome then
+            invalidOp "Attempt already completed."
+
+        let call, current = callIn transaction attempt.call
+
+        if current <> "running" then
+            invalidOp "Call is no longer running."
+
+        let completed =
+            { attempt with
+                position = nextPosition transaction
+                completedAt = Some now
+                outcome = Some outcome
+                usage =
+                    (match outcome with
+                     | CallOutcome.Returned(AttemptOutput.Model response) -> Usage.merge attempt.usage response.usage
+                     | _ -> attempt.usage) }
+
+        let changed =
+            execute
+                transaction
+                "UPDATE attempts SET position = @position, completed = 1, payload = @payload WHERE id = @id AND completed = 0;"
+                [ "@position", box completed.position
+                  "@payload", Database.blob completed
+                  "@id", box (AttemptId.toText completed.id) ]
+
+        if changed <> 1 then
+            invalidOp "Attempt changed during completion."
+
+        match outcome with
+        | CallOutcome.Returned(AttemptOutput.Model response) ->
+            match response.usage.inputTokens, response.usage.outputTokens with
+            | Some input, Some output when input >= 0L && output >= 0L && input <= System.Int64.MaxValue - output ->
+                execute
+                    transaction
+                    "UPDATE attempts SET charge = @charge WHERE id = @id;"
+                    [ "@id", box (AttemptId.toText completed.id); "@charge", box (input + output) ]
+                |> ignore
+            | _ -> ()
+        | CallOutcome.Refused _ ->
+            execute
+                transaction
+                "UPDATE attempts SET charge = 0 WHERE id = @id;"
+                [ "@id", box (AttemptId.toText completed.id) ]
+            |> ignore
+        | _ -> ()
+
+        execute
+            transaction
+            "UPDATE calls SET state = @state WHERE id = @id;"
+            [ "@state", box state; "@id", box (CallId.toText call.id) ]
+        |> ignore
+
+        call, completed
+
+    let content limits text =
+        ExactText.tryCreate limits.maxInlineUtf8Bytes text
+        |> Database.require
+        |> ContentPart.Text
+        |> List.singleton
+        |> AgentContent.tryCreate limits
+        |> Database.require
+
+    let derivedInput transaction session sourceCall suffix kind body =
+        let owner =
+            sessionIn transaction session
+            |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+
+        let input =
+            { id = InputId.derive [ CallId.toText sourceCall; suffix ] |> Database.require
+              session = session
+              position = nextPosition transaction
+              source =
+                { principal = owner.principal
+                  channel = owner.channel
+                  origin = InputOrigin.Call sourceCall }
+              kind = kind
+              content = body }
+
+        appendInput
+            transaction
+            input
+            (ContentDigest.compute Int64.MaxValue (Serialization.encode input)
+             |> Database.require
+             |> ContentDigest.toText)
+
+        let controls = controlsIn transaction session
+        let call, _ = callIn transaction sourceCall
+
+        if call.position < controls.cancelPosition || controls.ended then
+            execute transaction "UPDATE inputs SET retired = 1 WHERE id = @id;" [ "@id", box (InputId.toText input.id) ]
+            |> ignore
+
+        input

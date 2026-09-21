@@ -3,10 +3,9 @@
 Galatea is a self-hosted AI agent that uses tools to complete tasks. It saves
 conversations and action history so it can resume work after a restart.
 
-It supports local files, Docker Sandbox commands, Skills, MCP tools, and
-subagents. Models connect through OpenAI, Anthropic, compatible endpoints,
-or ChatGPT/Codex authentication. See [implementation status](docs/status.md)
-for the difference between current capabilities and the design.
+The implementation is being rebuilt around native model tool calls and a
+durable execution loop. See [implementation status](docs/status.md) for the
+capabilities connected in the current branch and the remaining work.
 
 ## Quick start
 
@@ -21,12 +20,13 @@ dotnet run --project src/Galatea.App --no-build
 First launch initializes the [application data directory](docs/layout-and-config.md#application-data)
 with a local echo model that needs no credentials. Enter a line to receive a
 JSONL reply; press Ctrl-D on an empty line to exit (Ctrl-Z then Enter on Windows).
-Run again to start a new conversation with existing data retained, or use
-`--thread <thread-id>` to resume one.
+Plain input starts a new conversation on each launch. To continue a conversation,
+send JSON requests with the same `session` selector; see the
+[client protocol](docs/client.md#inbound-objects).
 
-For [a real model](docs/operations.md#use-a-real-model-provider) or
-[file access](docs/operations.md#give-the-agent-local-file-access), see the
-operations guide.
+File tools use the invocation directory by default. See the operations guide
+for [a real model](docs/operations.md#use-a-real-model-provider) and
+[tool configuration](docs/operations.md#give-the-agent-local-file-access).
 
 ## Documentation
 

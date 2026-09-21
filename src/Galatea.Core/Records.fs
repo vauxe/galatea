@@ -1,0 +1,269 @@
+namespace Galatea.Core
+
+[<RequireQualifiedAccess>]
+type InputOrigin =
+    | Principal
+    | Session of SessionId
+    | Call of CallId
+    | Runtime of string
+
+type InputSource =
+    { principal: string
+      channel: string
+      origin: InputOrigin }
+
+type SessionBinding =
+    { model: string
+      dialect: string
+      workingDirectory: string
+      tools: Set<string>
+      readScope: string list
+      writeScope: string list }
+
+type Session =
+    { id: SessionId
+      principal: string
+      channel: string
+      selector: string
+      binding: SessionBinding }
+
+[<RequireQualifiedAccess>]
+type InputKind =
+    | Message
+    | ToolResult of providerCallId: string
+    | PendingResult of providerCallId: string
+    | Completion
+    | Control
+    | Continuation
+
+type Input =
+    { id: InputId
+      session: SessionId
+      position: int64
+      source: InputSource
+      kind: InputKind
+      content: AgentContent }
+
+type ToolDeclaration =
+    { name: string
+      description: string
+      inputSchema: ExactText
+      contractKey: string }
+
+type NativeToolCall =
+    { providerCallId: string
+      name: string
+      arguments: ExactText }
+
+[<RequireQualifiedAccess>]
+type TranscriptItem =
+    | UserInput of InputSource * AgentContent
+    | AssistantText of AgentContent
+    | ToolCall of NativeToolCall
+    | ToolResult of providerCallId: string * content: AgentContent
+
+type NativeEnvelope =
+    { at: int
+      dialect: string
+      model: string
+      prefixDigest: string
+      content: ExactText }
+
+type TurnRequest =
+    { session: SessionId
+      binding: SessionBinding
+      prefix: AgentContent
+      prefixDigest: string
+      tools: ToolDeclaration list
+      conversation: TranscriptItem list
+      envelopes: NativeEnvelope list
+      inputs: InputId list }
+
+[<RequireQualifiedAccess>]
+type ModelItem =
+    | Text of AgentContent
+    | ToolCall of NativeToolCall
+    | Invalid of string
+
+[<RequireQualifiedAccess>]
+type StopReason =
+    | Natural
+    | ToolUse
+    | OutputLimit
+
+type ModelUsage =
+    { inputTokens: int64 option
+      outputTokens: int64 option
+      cacheReadTokens: int64 option
+      cacheWriteTokens: int64 option }
+
+type TurnResponse =
+    { items: ModelItem list
+      envelope: NativeEnvelope option
+      stopReason: StopReason
+      usage: ModelUsage }
+
+[<RequireQualifiedAccess>]
+type ProblemKind =
+    | General
+    | TooLarge
+    | Interrupted
+
+[<Struct>]
+type Problem = private Problem of ProblemKind * AgentContent
+
+module Problem =
+    let create detail = Problem(ProblemKind.General, detail)
+
+    let interrupted detail =
+        Problem(ProblemKind.Interrupted, detail)
+
+    let tooLarge detail = Problem(ProblemKind.TooLarge, detail)
+    let kind (Problem(kind, _)) = kind
+    let detail (Problem(_, detail)) = detail
+
+[<RequireQualifiedAccess>]
+type CallOutcome<'output> =
+    | Returned of 'output
+    | Refused of Problem
+    | Failed of Problem
+    | RetryAt of Instant * Problem
+    | Indeterminate of Problem
+
+[<RequireQualifiedAccess>]
+type ReplayPolicy =
+    | Repeatable
+    | AtMostOnce
+
+[<RequireQualifiedAccess>]
+type AttemptKind =
+    | Execute
+    | Reconcile
+
+[<RequireQualifiedAccess>]
+type CallTarget =
+    | Model
+    | Tool of NativeToolCall
+    | Reply of AgentContent
+
+type Call =
+    { id: CallId
+      session: SessionId
+      position: int64
+      parent: CallId option
+      target: CallTarget
+      binding: SessionBinding
+      adapterFingerprint: string
+      replayPolicy: ReplayPolicy
+      exclusionKey: string option }
+
+[<RequireQualifiedAccess>]
+type AttemptOutput =
+    | Model of TurnResponse
+    | Content of AgentContent option
+
+type Attempt =
+    { id: AttemptId
+      call: CallId
+      number: int64
+      position: int64
+      kind: AttemptKind
+      startedAt: Instant
+      completedAt: Instant option
+      request: TurnRequest option
+      outcome: CallOutcome<AttemptOutput> option
+      usage: ModelUsage }
+
+[<RequireQualifiedAccess>]
+type CallState =
+    | Admitted
+    | Running
+    | Settled
+    | Blocked
+
+type TextDelta =
+    { session: SessionId
+      turn: CallId
+      attempt: AttemptId
+      reasoning: bool
+      text: string }
+
+type AttemptContext =
+    { session: SessionId
+      binding: SessionBinding
+      callId: CallId
+      attemptId: AttemptId
+      kind: AttemptKind
+      deadline: Instant
+      stream: TextDelta -> unit
+      observeUsage: ModelUsage -> unit }
+
+module ModelUsage =
+    let unknown =
+        { inputTokens = None
+          outputTokens = None
+          cacheReadTokens = None
+          cacheWriteTokens = None }
+
+type ExecutionLimits =
+    { maxRunningCalls: int
+      maxProviderTurns: int
+      maxAttempts: int
+      maxPendingInputs: int
+      maxRootSessions: int
+      maxOutputRepairs: int
+      maxOutputTokens: int64 }
+
+module ExecutionLimits =
+    let defaults =
+        { maxRunningCalls = 16
+          maxProviderTurns = 4
+          maxAttempts = 3
+          maxPendingInputs = 128
+          maxRootSessions = 128
+          maxOutputRepairs = 3
+          maxOutputTokens = 8192L }
+
+[<RequireQualifiedAccess>]
+type SessionControl =
+    | Pause
+    | Resume
+    | Cancel
+    | Close
+    | Budget of int64
+    | Bind of SessionBinding
+
+type ControlState =
+    { budgetPaused: bool
+      paused: bool
+      ended: bool
+      cancelPosition: int64
+      budget: int64 option
+      outputRepairs: int }
+
+module ControlState =
+    let initial =
+        { budgetPaused = false
+          paused = false
+          ended = false
+          cancelPosition = 0L
+          budget = None
+          outputRepairs = 0 }
+
+[<RequireQualifiedAccess>]
+type BlockedCallResolution =
+    | Retry of Problem
+    | Returned of AgentContent option
+    | Failed of Problem
+
+module Usage =
+    let merge prior reported =
+        let take newer older =
+            match newer with
+            | Some value when value >= 0L -> Some value
+            | _ -> older
+
+        { inputTokens = take reported.inputTokens prior.inputTokens
+          outputTokens = take reported.outputTokens prior.outputTokens
+          cacheReadTokens = take reported.cacheReadTokens prior.cacheReadTokens
+          cacheWriteTokens = take reported.cacheWriteTokens prior.cacheWriteTokens }

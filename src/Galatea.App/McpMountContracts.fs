@@ -7,8 +7,15 @@ type McpMountTransport =
     | Stdio of maximumMessageBytes: int * command: string * arguments: string list
     | Http of maximumResponseBytes: int * url: string
 
+[<RequireQualifiedAccess>]
+type McpAuth =
+    | Environment of name: string
+    | File of path: string
+
 type McpMountOptions =
     { prefix: string
+      writes: bool
+      auth: McpAuth option
       discoveryTimeout: TimeSpan
       callTimeout: TimeSpan
       transport: McpMountTransport }

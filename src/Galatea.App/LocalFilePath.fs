@@ -23,7 +23,12 @@ module internal LocalFilePath =
         if samePath parent candidate then
             true
         else
-            let prefix = parent + Path.DirectorySeparatorChar.ToString()
+            let prefix =
+                if Path.EndsInDirectorySeparator parent then
+                    parent
+                else
+                    parent + Path.DirectorySeparatorChar.ToString()
+
             candidate.StartsWith(prefix, comparison)
 
     let internal normalized limits baseDirectory requested =

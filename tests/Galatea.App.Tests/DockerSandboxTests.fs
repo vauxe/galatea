@@ -85,10 +85,8 @@ let ``activation verifies one exact shell sandbox and its policy`` () =
 
         Expect.isFalse
             (String.IsNullOrWhiteSpace(
-                binding
-                |> DockerSandbox.fingerprint
-                |> CapabilityFingerprint.digest
-                |> ContentDigest.toText
+                binding |> DockerSandbox.fingerprint
+
             ))
             "the verified binding has one frozen fingerprint"
     finally

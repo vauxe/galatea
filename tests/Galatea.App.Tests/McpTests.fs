@@ -24,13 +24,6 @@ let private limits: ContentLimits =
       maxReferencedBytes = 65_536L
       maxPreviewUtf8Bytes = 1024L }
 
-let private content value =
-    [ ExactText.tryCreate limits.maxInlineUtf8Bytes value
-      |> requireOk "text"
-      |> ContentPart.Text ]
-    |> AgentContent.tryCreate limits
-    |> requireOk "content"
-
 let private directory () =
     Path.Combine(Path.GetTempPath(), "galatea-mcp-test-" + Guid.NewGuid().ToString("N"))
 
@@ -118,18 +111,7 @@ let ``MCP discovery publishes only server tools`` () =
 let ``mounted MCP tools use the common capability adapter`` () =
     let path = directory ()
 
-    let seed = ExactText.tryCreate limits.maxInlineUtf8Bytes "seed" |> requireOk "seed"
-
-    let workingDirectory =
-        ExactText.tryCreate limits.maxInlineUtf8Bytes path
-        |> requireOk "working directory"
-        |> NonBlankText.tryCreate
-        |> requireOk "working directory"
-
-    use store =
-        AgentSession.create path seed workingDirectory (Instant 1L) limits
-        |> requireOk "store"
-
+    use store = Store.openDirectory path |> requireOk "store"
     let mutable toolCalls = 0
     let mutable disposed = false
 
@@ -159,32 +141,40 @@ let ``mounted MCP tools use the common capability adapter`` () =
 
     let options: McpMountOptions =
         { prefix = "remote"
+          auth = None
+          writes = false
           discoveryTimeout = TimeSpan.FromSeconds 2.0
           callTimeout = TimeSpan.FromSeconds 2.0
           transport = McpMountTransport.Http(4096, "https://example.test/mcp") }
 
     let mounted =
-        McpTools.mountClient limits (fun () -> 10L) store options client
-        |> _.GetAwaiter().GetResult()
+        McpTools.mountClient limits store options client |> _.GetAwaiter().GetResult()
 
     try
-        let registry =
-            ToolRegistry.tryCreate 1 1024L 4096L mounted.registrations
-            |> requireOk "registry"
+        let handler = mounted.registrations |> List.exactlyOne
 
-        let contract =
-            ToolRegistry.publications registry
-            |> List.exactlyOne
-            |> ToolPublication.contract
-
-        let handler =
-            ToolRegistry.resolve contract registry
-            |> Option.defaultWith (fun () -> failtest "mounted tool has no handler")
+        let context =
+            { session = SessionId.derive [ "mcp" ] |> requireOk "session"
+              binding =
+                { model = "test"
+                  dialect = "test"
+                  workingDirectory = path
+                  tools = set [ handler.declaration.name ]
+                  readScope = []
+                  writeScope = [] }
+              callId = CallId.derive [ "mcp" ] |> requireOk "call"
+              attemptId = AttemptId.derive [ "mcp" ] |> requireOk "attempt"
+              kind = AttemptKind.Execute
+              deadline = Instant Int64.MaxValue
+              stream = ignore
+              observeUsage = ignore }
 
         let result =
             handler.execute
-                (Galatea.TestSupport.attemptContext "operation-1")
-                (CapabilityCall.Tool(ToolRequest.create contract (content "{}")))
+                context
+                { providerCallId = "native"
+                  name = handler.declaration.name
+                  arguments = ExactText.tryCreate 1024L "{}" |> requireOk "arguments" }
                 Threading.CancellationToken.None
             |> _.GetAwaiter().GetResult()
 
@@ -196,8 +186,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
                 Expect.equal (ExactContentRef.mediaType audio) "audio/wav" "audio keeps its media type"
 
                 Expect.equal
-                    (AgentContentStore.read limits.maxReferencedBytes store audio
-                     |> requireOk "audio bytes")
+                    (store.ReadContent(audio, 0L, 3, 1024) |> requireOk "audio bytes")
                     [| 1uy; 2uy; 3uy |]
                     "audio keeps its exact bytes"
             | content -> failtestf "unexpected MCP content: %A" content

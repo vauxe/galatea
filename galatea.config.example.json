@@ -1,9 +1,5 @@
 {
   "model": {
     "kind": "stub"
-  },
-  "tools": {
-    "skills": true,
-    "mcp": []
   }
 }

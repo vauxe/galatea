@@ -75,12 +75,16 @@
         "type": "Project",
         "dependencies": {
           "Galatea.Core": "[1.0.0, )",
+          "Galatea.Protocol": "[1.0.0, )",
           "Galatea.Runtime": "[1.0.0, )",
           "YamlDotNet": "[18.1.0, )",
           "ZstdSharp.Port": "[0.8.8, )"
         }
       },
       "galatea.core": {
+        "type": "Project"
+      },
+      "galatea.protocol": {
         "type": "Project"
       },
       "galatea.runtime": {

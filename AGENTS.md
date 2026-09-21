@@ -29,7 +29,7 @@ specification.
 
 | path | responsibility |
 |---|---|
-| `src/Galatea.Core` | semantic types, Decision validation, pure transitions, and model-context construction |
+| `src/Galatea.Core` | semantic types, native item validation, pure rules, and model-context construction |
 | `src/Galatea.Runtime` | persistence, admission, capacity, scheduling, Attempts, recovery, history, retention, and backup |
 | `src/Galatea.App` | configuration, providers, tools, packages, processes, networks, and user interfaces |
 | `seed/` | agent seed material; not developer documentation |
@@ -87,7 +87,7 @@ dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list un
 dotnet fsi --warnaserror+ eval/tests.fsx
 dotnet run --project src/Galatea.App
 dotnet run --project src/Galatea.App -- serve
-dotnet run --project src/Galatea.App -- --thread <thread-id>
+dotnet run --project src/Galatea.App -- open
 ```
 
 Use the solution graph build as the repository-wide gate. During an edit loop,

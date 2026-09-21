@@ -170,7 +170,7 @@ never on `model.kind`:
 | reasoning summary | `reasoning.summary` requested; summary deltas streamed to the sink | same | `thinking.display: summarized`; thinking deltas streamed to the sink | the endpoint's field when it streams one, else `none` |
 | prompt caching | automatic; `prompt_cache_key` is the Session identity | automatic | explicit `cache_control` breakpoints after the system content and after the last conversation item | automatic where the endpoint offers it |
 | parallel tool calls | yes | yes | yes | per endpoint |
-| strict tool schema | yes, deterministic transform | yes | yes, `strict: true` with the same transform | per endpoint, default off |
+| strict tool schema | when the declared schema qualifies | yes | when the declared schema qualifies | per endpoint, default off |
 
 Provider-managed state and compaction may be adapter optimizations when the
 ledger retains the inputs, outputs, and continuity data needed for recovery.
@@ -193,7 +193,7 @@ The adapter renders the request parts into its dialect:
 Rules:
 
 - Tool declarations are serialized deterministically from the neutral
-  publication. A strict-schema transform is deterministic and part of the
+  publication. Strict publication preserves the original schema and is part of the
   adapter fingerprint. The contract key is computed on the neutral declaration
   and does not change per dialect.
 - Each model-issued tool call receives one native result before continuation.
