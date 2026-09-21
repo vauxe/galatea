@@ -100,8 +100,11 @@ module AgentRetention =
         command.Transaction <- transaction
 
         command.CommandText <-
-            "SELECT o.event_id, parent.operation_id FROM operations o "
-            + "LEFT JOIN attempts parent ON parent.id = o.parent_attempt_id WHERE o.id = @id;"
+            """
+            SELECT o.event_id, parent.operation_id FROM operations o
+            LEFT JOIN attempts parent ON parent.id = o.parent_attempt_id
+            WHERE o.id = @id;
+            """
 
         parameter command "@id" id
         use reader = command.ExecuteReader()
@@ -169,13 +172,15 @@ module AgentRetention =
         command.Transaction <- transaction
 
         command.CommandText <-
-            "SELECT category, id, byte_length FROM ("
-            + "SELECT 'event' AS category, e.id, e.position, length(e.payload) AS byte_length "
-            + "FROM events e WHERE e.payload IS NOT NULL "
-            + "UNION ALL "
-            + "SELECT 'operation', o.id, o.position, length(o.payload) "
-            + "FROM operations o WHERE o.payload IS NOT NULL AND o.state = 'settled'"
-            + ") ORDER BY position, category, id LIMIT @limit;"
+            """
+            SELECT category, id, byte_length FROM (
+                SELECT 'event' AS category, e.id, e.position, length(e.payload) AS byte_length
+                FROM events e WHERE e.payload IS NOT NULL
+                UNION ALL
+                SELECT 'operation', o.id, o.position, length(o.payload)
+                FROM operations o WHERE o.payload IS NOT NULL AND o.state = 'settled'
+            ) ORDER BY position, category, id LIMIT @limit;
+            """
 
         parameter command "@limit" maximum
         use reader = command.ExecuteReader()
@@ -200,8 +205,10 @@ module AgentRetention =
         command.Transaction <- transaction
 
         command.CommandText <-
-            "SELECT COALESCE((SELECT SUM(length(payload)) FROM events WHERE payload IS NOT NULL), 0) "
-            + "+ COALESCE((SELECT SUM(length(payload)) FROM operations WHERE payload IS NOT NULL), 0);"
+            """
+            SELECT COALESCE((SELECT SUM(length(payload)) FROM events WHERE payload IS NOT NULL), 0)
+                 + COALESCE((SELECT SUM(length(payload)) FROM operations WHERE payload IS NOT NULL), 0);
+            """
 
         Convert.ToInt64(command.ExecuteScalar())
 
@@ -261,7 +268,7 @@ module AgentRetention =
                     execute
                         connection
                         transaction
-                        (sprintf "UPDATE %s SET payload = NULL WHERE id = @id AND payload IS NOT NULL;" table)
+                        $"UPDATE %s{table} SET payload = NULL WHERE id = @id AND payload IS NOT NULL;"
                         [ "@id", box reference.id ]
 
                 if changed <> 1 then
@@ -292,23 +299,25 @@ module AgentRetention =
 
     [<Literal>]
     let private retainedPayloads =
-        "SELECT bytes FROM ("
-        + "SELECT payload AS bytes FROM state "
-        + "UNION ALL SELECT payload FROM threads "
-        + "UNION ALL SELECT source FROM events "
-        + "UNION ALL SELECT payload FROM events WHERE payload IS NOT NULL "
-        + "UNION ALL SELECT payload FROM operations WHERE payload IS NOT NULL "
-        + "UNION ALL SELECT problem FROM operations WHERE problem IS NOT NULL "
-        + "UNION ALL SELECT outcome FROM attempts WHERE outcome IS NOT NULL "
-        + "UNION ALL SELECT model_request FROM attempts WHERE model_request IS NOT NULL "
-        + "UNION ALL SELECT decision FROM attempts WHERE decision IS NOT NULL "
-        + "UNION ALL SELECT decision_outcome FROM attempts WHERE decision_outcome IS NOT NULL"
-        + ")"
+        """
+        SELECT bytes FROM (
+            SELECT payload AS bytes FROM state
+            UNION ALL SELECT payload FROM threads
+            UNION ALL SELECT source FROM events
+            UNION ALL SELECT payload FROM events WHERE payload IS NOT NULL
+            UNION ALL SELECT payload FROM operations WHERE payload IS NOT NULL
+            UNION ALL SELECT problem FROM operations WHERE problem IS NOT NULL
+            UNION ALL SELECT outcome FROM attempts WHERE outcome IS NOT NULL
+            UNION ALL SELECT model_request FROM attempts WHERE model_request IS NOT NULL
+            UNION ALL SELECT decision FROM attempts WHERE decision IS NOT NULL
+            UNION ALL SELECT decision_outcome FROM attempts WHERE decision_outcome IS NOT NULL
+        )
+        """
 
     let private scanRetainedDigests maximum (connection: SqliteConnection) (transaction: SqliteTransaction) =
         use count = connection.CreateCommand()
         count.Transaction <- transaction
-        count.CommandText <- "SELECT COUNT(*) FROM (" + retainedPayloads + ");"
+        count.CommandText <- $"SELECT COUNT(*) FROM (%s{retainedPayloads});"
         let total = count.ExecuteScalar() |> Convert.ToInt64
 
         if total > int64 maximum then

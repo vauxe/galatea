@@ -297,12 +297,12 @@ module internal RowCodec =
         let parameters =
             columns |> Array.map (fun column -> "@" + column.name) |> String.concat ", "
 
-        sprintf "INSERT INTO %s (%s) VALUES (%s);" (quote table) names parameters
+        $"INSERT INTO %s{quote table} (%s{names}) VALUES (%s{parameters});"
 
     let selectSql<'row> table =
         let names = columns<'row> () |> Array.map (_.name >> quote) |> String.concat ", "
 
-        sprintf "SELECT %s FROM %s" names (quote table)
+        $"SELECT %s{names} FROM %s{quote table}"
 
     let bind<'row> (command: SqliteCommand) (row: 'row) =
         let columns = columns<'row> ()
@@ -457,27 +457,23 @@ module internal AgentStoreSchema =
             table.rowType
             |> RowShape.columns
             |> Array.map (fun column ->
-                sprintf "%s %s%s" (quote column.name) column.sqlType (if column.nullable then "" else " NOT NULL"))
+                let nullability = if column.nullable then "" else " NOT NULL"
+                $"%s{quote column.name} %s{column.sqlType}%s{nullability}")
             |> Array.toList
 
-        let primaryKey = "PRIMARY KEY (" + key table.primaryKey + ")"
+        let primaryKey = $"PRIMARY KEY (%s{key table.primaryKey})"
 
-        let unique =
-            table.unique |> List.map (fun columns -> "UNIQUE (" + key columns + ")")
+        let unique = table.unique |> List.map (fun columns -> $"UNIQUE (%s{key columns})")
 
         let foreignKeys =
             table.foreignKeys
             |> List.map (fun foreignKey ->
-                "FOREIGN KEY ("
-                + key foreignKey.columns
-                + ") REFERENCES "
-                + quote foreignKey.targetTable
-                + " ("
-                + key foreignKey.targetColumns
-                + ")"
-                + (foreignKey.onDelete
-                   |> Option.map (fun value -> " ON DELETE " + value)
-                   |> Option.defaultValue ""))
+                let onDelete =
+                    match foreignKey.onDelete with
+                    | Some action -> $" ON DELETE %s{action}"
+                    | None -> ""
+
+                $"FOREIGN KEY (%s{key foreignKey.columns}) REFERENCES %s{quote foreignKey.targetTable} (%s{key foreignKey.targetColumns})%s{onDelete}")
 
         let derivedChecks =
             table.rowType
@@ -485,29 +481,26 @@ module internal AgentStoreSchema =
             |> Array.choose (fun column ->
                 column.allowedSqlValues
                 |> Option.map (fun values ->
-                    "CHECK (" + quote column.name + " IN (" + String.concat ", " values + "))"))
+                    let allowedValues = String.concat ", " values
+                    $"CHECK (%s{quote column.name} IN (%s{allowedValues}))"))
             |> Array.toList
 
-        let checks = table.checks |> List.map (fun condition -> "CHECK (" + condition + ")")
+        let checks = table.checks |> List.map (fun condition -> $"CHECK (%s{condition})")
 
-        sprintf
-            "CREATE TABLE %s (%s) STRICT"
-            (quote table.name)
-            (String.concat ", " (columns @ [ primaryKey ] @ unique @ foreignKeys @ derivedChecks @ checks))
+        let definitions =
+            String.concat ", " (columns @ [ primaryKey ] @ unique @ foreignKeys @ derivedChecks @ checks)
+
+        $"CREATE TABLE %s{quote table.name} (%s{definitions}) STRICT"
 
     let private createIndex (table: Table) (index: Index) =
-        "CREATE "
-        + (if index.unique then "UNIQUE " else "")
-        + "INDEX "
-        + quote index.name
-        + " ON "
-        + quote table.name
-        + " ("
-        + key index.columns
-        + ")"
-        + (index.condition
-           |> Option.map (fun value -> " WHERE " + value)
-           |> Option.defaultValue "")
+        let unique = if index.unique then "UNIQUE " else ""
+
+        let condition =
+            match index.condition with
+            | Some value -> $" WHERE %s{value}"
+            | None -> ""
+
+        $"CREATE %s{unique}INDEX %s{quote index.name} ON %s{quote table.name} (%s{key index.columns})%s{condition}"
 
     let private statements =
         [ yield! tables |> List.map (fun table -> "table", table.name, createTable table)

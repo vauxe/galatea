@@ -13,7 +13,8 @@ open Galatea.Runtime
 type internal AgentHostResult = { agent: AgentId; thread: ThreadId }
 
 type internal AgentHostServices =
-    { clock: unit -> int64
+    { dataDirectory: unit -> string
+      clock: unit -> int64
       newRunIdentity: unit -> string }
 
 module internal AgentHost =
@@ -312,8 +313,11 @@ module internal AgentHost =
         : Task<Result<AgentHostResult, string>> =
         task {
             try
+                let dataDirectory = services.dataDirectory ()
+                AgentDirectory.initialize dataDirectory
+
                 let activation =
-                    AgentActivation.activate options.agentDirectory |> require "agent activation"
+                    AgentActivation.activate dataDirectory |> require "agent activation"
 
                 let directory = AgentActivation.directory activation
                 let host = AgentActivation.configuration activation
@@ -326,28 +330,27 @@ module internal AgentHost =
                 let requestedWorkingDirectory =
                     options.workingDirectory |> Option.map normalizedDirectory
 
-                let store =
-                    match options.mode with
-                    | CliMode.Create ->
+                let store, created =
+                    match AgentSession.openExisting limits.currentViews (AgentDirectory.storeDirectory directory) with
+                    | Ok store -> store, false
+                    | Error(AgentSessionFailure.Store { reason = AgentStoreFailure.Missing }) ->
                         let seed =
                             AgentDirectory.loadSeed (int limits.content.maxInlineUtf8Bytes) directory
                             |> require "seed"
 
-                        AgentSession.create
-                            (AgentDirectory.storeDirectory directory)
-                            seed
-                            (nonBlank
-                                16_384L
-                                (requestedWorkingDirectory |> Option.defaultValue fallbackWorkingDirectory))
-                            (Instant(services.clock ()))
-                            limits.content
-                        |> require "create agent"
-                    | CliMode.Open ->
-                        AgentSession.openExisting limits.currentViews (AgentDirectory.storeDirectory directory)
-                        |> require "open agent"
-                    | CliMode.Serve ->
-                        AgentSession.openExisting limits.currentViews (AgentDirectory.storeDirectory directory)
-                        |> require "open agent"
+                        let store =
+                            AgentSession.create
+                                (AgentDirectory.storeDirectory directory)
+                                seed
+                                (nonBlank
+                                    16_384L
+                                    (requestedWorkingDirectory |> Option.defaultValue fallbackWorkingDirectory))
+                                (Instant(services.clock ()))
+                                limits.content
+                            |> require "initialize store"
+
+                        store, true
+                    | Error failure -> abort (sprintf "open store: %A" failure)
 
                 use store = store
 
@@ -360,7 +363,7 @@ module internal AgentHost =
 
                 let selectedThread =
                     match options.thread with
-                    | ThreadSelection.Default -> AgentState.defaultThread state
+                    | ThreadSelection.New when created -> AgentState.defaultThread state
                     | ThreadSelection.Existing id ->
                         match AgentSession.readThread id store |> require "selected thread" with
                         | Some _ -> id
@@ -740,5 +743,6 @@ module internal AgentHost =
         }
 
     let services () =
-        { clock = fun () -> DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        { dataDirectory = AgentDirectory.defaultPath
+          clock = fun () -> DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
           newRunIdentity = fun () -> Guid.NewGuid().ToString("N") }

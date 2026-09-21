@@ -209,6 +209,69 @@ let ``recall continuation binds the filter and original causal ceiling`` () =
         (Error AgentRecallFailure.InvalidContinuation)
         "a continuation cannot be replayed under another filter"
 
+let ``completing an attempt between pages does not change the original search`` () =
+    let store, agent, thread, source, _ = createFixture ()
+    use store = store
+    let event = EventId.derive [ "recall-event" ] |> requireOk "event"
+
+    let operationId =
+        OperationId.derive [ EventId.toText event; "model" ]
+        |> requireOk "operation"
+        |> OperationId.toText
+
+    let _, attempt =
+        AgentStore.startAttempt store operationId AttemptKind.Execute "model" 20L 40L (Some [| 1uy |])
+        |> requireOk "start attempt"
+
+    let later = EventId.derive [ "input-during-attempt" ] |> requireOk "later event"
+
+    AgentInbox.admit contentLimits workLimits store later thread source EventKind.Input [] 21L
+    |> requireOk "later input"
+    |> ignore
+
+    let request =
+        { filter =
+            { emptyFilter with
+                scope = Some AgentRecallScope.History }
+          continuation = None
+          pageSize = 1 }
+
+    let search request =
+        AgentRecall.search contentLimits viewLimits recallLimits agent thread request store
+        |> requireOk "search"
+
+    let first = search request
+    Expect.isSome first.continuation "the later input remains on the next page"
+
+    let nextRequest =
+        { request with
+            continuation = first.continuation }
+
+    let before = search nextRequest
+    let ceiling = AgentStore.recallSnapshot store |> requireOk "snapshot" |> _.history
+
+    AgentStore.completeAttempt
+        store
+        attempt.id
+        22L
+        (Codec.encode (CallOutcome.Returned RecordedOutput.NoContent))
+        None
+        None
+        OperationCompletion.Settle
+    |> requireOk "complete attempt"
+
+    Expect.equal (search nextRequest) before "a completion cannot enter an existing page sequence"
+
+    let original =
+        AgentHistory.readRange contentLimits 16 agent thread 0L ceiling store
+        |> requireOk "original history"
+
+    Expect.equal original.items.Length 2 "replaying the original ceiling still returns only its two inputs"
+
+    let fresh = search { request with pageSize = 16 }
+    Expect.equal fresh.items.Length 3 "a new search includes the completed attempt"
+    Expect.equal (fresh.items |> List.last |> _.kind) "result" "the result follows the input received during execution"
+
 let tests =
     testList
         "Galatea.Runtime.AgentRecallTests"
@@ -219,4 +282,7 @@ let tests =
                     ``recall searches history memory and retained content through one contract``
                 testCase
                     "recall continuation binds the filter and original causal ceiling"
-                    ``recall continuation binds the filter and original causal ceiling`` ] ]
+                    ``recall continuation binds the filter and original causal ceiling``
+                testCase
+                    "completing an attempt between pages does not change the original search"
+                    ``completing an attempt between pages does not change the original search`` ] ]
