@@ -282,7 +282,17 @@ module CompactionStore =
                             [ "@id", box (CallId.toText call.id) ]
                         |> ignore
                     else
+                        let mutable consumedUseful = false
+
                         for id in request.inputs do
+                            consumedUseful <-
+                                consumedUseful
+                                || (scalar
+                                        transaction
+                                        "SELECT useful FROM inputs WHERE id = @id;"
+                                        [ "@id", box (InputId.toText id) ]
+                                    |> unbox<int64> = 1L)
+
                             let changed =
                                 execute
                                     transaction
@@ -315,7 +325,7 @@ module CompactionStore =
                             [ "@call", box (CallId.toText call.id); "@id", box (InputId.toText input.id) ]
                         |> ignore
 
-                        if not request.inputs.IsEmpty then
+                        if consumedUseful then
                             let useful =
                                 scalar
                                     transaction

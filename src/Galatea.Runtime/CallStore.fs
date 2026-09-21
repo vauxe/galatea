@@ -27,12 +27,19 @@ module CallStore =
 
                 validateTurnInputs transaction request
 
+                let cause =
+                    request.inputs
+                    |> List.tryFind (fun id ->
+                        scalar
+                            transaction
+                            "SELECT useful FROM inputs WHERE id = @id;"
+                            [ "@id", box (InputId.toText id) ]
+                        |> unbox<int64> = 1L)
+                    |> Option.defaultWith (fun () -> invalidOp "A turn requires useful input.")
+
                 let call =
                     { id =
-                        CallId.derive
-                            [ "model"
-                              SessionId.toText request.session
-                              InputId.toText request.inputs.Head ]
+                        CallId.derive [ "model"; SessionId.toText request.session; InputId.toText cause ]
                         |> Database.require
                       session = request.session
                       position = nextPosition transaction
@@ -66,15 +73,16 @@ module CallStore =
                     else
                         Admission.items limits request.tools response
 
-                for input in request.inputs do
-                    let changed =
-                        execute
-                            transaction
-                            "UPDATE inputs SET consumed_by = @call WHERE id = @id AND consumed_by IS NULL;"
-                            [ "@call", box (CallId.toText call.id); "@id", box (InputId.toText input) ]
+                if not cancelled then
+                    for input in request.inputs do
+                        let changed =
+                            execute
+                                transaction
+                                "UPDATE inputs SET consumed_by = @call WHERE id = @id AND consumed_by IS NULL;"
+                                [ "@call", box (CallId.toText call.id); "@id", box (InputId.toText input) ]
 
-                    if changed <> 1 then
-                        invalidOp "Input was already consumed."
+                        if changed <> 1 then
+                            invalidOp "Input was already consumed."
 
                 if not cancelled then
                     execute

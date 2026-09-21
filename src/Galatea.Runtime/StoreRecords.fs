@@ -621,8 +621,13 @@ module internal StoreRecords =
         let call, _ = callIn transaction sourceCall
 
         if call.position < controls.cancelPosition || controls.ended then
-            execute transaction "UPDATE inputs SET retired = 1 WHERE id = @id;" [ "@id", box (InputId.toText input.id) ]
-            |> ignore
+            let sql =
+                match kind with
+                | InputKind.ToolResult _
+                | InputKind.PendingResult _ when not controls.ended -> "UPDATE inputs SET useful = 0 WHERE id = @id;"
+                | _ -> "UPDATE inputs SET retired = 1 WHERE id = @id;"
+
+            execute transaction sql [ "@id", box (InputId.toText input.id) ] |> ignore
 
         input
 
@@ -641,8 +646,15 @@ module internal StoreRecords =
 
         execute
             transaction
-            "UPDATE inputs SET retired = 1 WHERE session_id = @session AND consumed_by IS NULL;"
-            [ "@session", box (SessionId.toText sessionId) ]
+            "UPDATE inputs SET retired = CASE WHEN @ended = 0 AND kind IN ('result', 'pending', 'presentation') THEN retired ELSE 1 END, useful = 0 WHERE session_id = @session AND consumed_by IS NULL;"
+            [ "@session", box (SessionId.toText sessionId)
+              "@ended",
+              box (
+                  if (dispatchControlsIn transaction sessionId).ended then
+                      1
+                  else
+                      0
+              ) ]
         |> ignore
 
         let unstarted =
@@ -695,3 +707,36 @@ module internal StoreRecords =
                     "UPDATE calls SET state = 'settled' WHERE id = @id;"
                     [ "@id", box (CallId.toText call.id) ]
                 |> ignore
+
+        let unpaired =
+            query
+                transaction
+                "SELECT payload, state FROM calls WHERE session_id = @session AND kind = 'tool' AND initial_result = 0;"
+                [ "@session", box (SessionId.toText sessionId) ]
+                (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
+
+        for call, state in unpaired do
+            match call.target with
+            | CallTarget.Tool tool ->
+                let kind, detail =
+                    if state = "settled" then
+                        InputKind.ToolResult tool.providerCallId, "Cancelled before dispatch."
+                    else
+                        InputKind.PendingResult tool.providerCallId,
+                        "Task cancelled. Existing effects remain subject to observation or reconciliation."
+
+                derivedInput
+                    transaction
+                    sessionId
+                    call.id
+                    "initial"
+                    kind
+                    (content contentLimits ("Call " + CallId.toText call.id + ": " + detail))
+                |> ignore
+
+                execute
+                    transaction
+                    "UPDATE calls SET initial_result = 1 WHERE id = @id;"
+                    [ "@id", box (CallId.toText call.id) ]
+                |> ignore
+            | _ -> ()

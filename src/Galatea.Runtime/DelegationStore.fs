@@ -64,8 +64,10 @@ module DelegationStore =
 
                     pending < int64 transaction.limits.maxPendingInputs)
 
-        member this.DeliverChildReply(limits, sourceCall, body: AgentContent) =
+        member this.CompleteChildReply(limits, attemptId, body: AgentContent, now) =
             this.Transact(fun transaction ->
+                let attempt = attemptIn transaction attemptId
+                let sourceCall = attempt.call
                 let call, _ = callIn transaction sourceCall
 
                 if call.target <> CallTarget.Reply body then
@@ -74,8 +76,16 @@ module DelegationStore =
                 let child = sessionIn transaction call.session |> Option.get
 
                 match child.assignment with
-                | None -> false
+                | None -> invalidOp "This reply belongs to a root Session."
                 | Some assignment ->
+                    let _, completed =
+                        completeIn
+                            transaction
+                            attemptId
+                            (CallOutcome.Returned(AttemptOutput.Content None))
+                            "settled"
+                            now
+
                     let id = InputId.derive [ CallId.toText sourceCall; "progress" ] |> Database.require
 
                     let exists =
@@ -132,7 +142,7 @@ module DelegationStore =
                                 [ "@id", box (InputId.toText id) ]
                             |> ignore
 
-                    true)
+                    completed)
 
         member this.AdvanceChildren(limits, (Instant now as instant)) =
             this.Transact(fun transaction ->
