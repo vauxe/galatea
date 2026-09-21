@@ -3,6 +3,7 @@
     <Project Path="src/Galatea.Core/Galatea.Core.fsproj" />
     <Project Path="src/Galatea.Runtime/Galatea.Runtime.fsproj" />
     <Project Path="src/Galatea.App/Galatea.App.fsproj" />
+    <Project Path="src/Galatea.Protocol/Galatea.Protocol.fsproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Galatea.Core.Tests/Galatea.Core.Tests.fsproj" />

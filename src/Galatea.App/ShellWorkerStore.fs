@@ -39,7 +39,7 @@ module internal ShellWorkerStore =
 
     type internal Launch =
         { session: string
-          actionId: OperationId
+          actionId: CallId
           program: string
           arguments: string list
           workingDirectory: string
@@ -74,7 +74,7 @@ module internal ShellWorkerStore =
           reason: string option }
 
     type internal Observation =
-        { actionId: OperationId
+        { actionId: CallId
           startOffset: int64
           endOffset: int64 }
 
@@ -278,7 +278,7 @@ module internal ShellWorkerStore =
         let root = JsonObject()
         addInt64 root "version" 1L
         addString root "session" launch.session
-        addString root "action_id" (OperationId.toText launch.actionId)
+        addString root "action_id" (CallId.toText launch.actionId)
         addString root "program" launch.program
         addString root "working_directory" launch.workingDirectory
         addBool root "termination_is_conclusive" launch.terminationIsConclusive
@@ -301,7 +301,7 @@ module internal ShellWorkerStore =
 
         { session = requiredString root "session"
           actionId =
-            OperationId.tryParse (requiredString root "action_id")
+            CallId.tryParse (requiredString root "action_id")
             |> Result.defaultWith (fun failure -> invalidOp (sprintf "invalid shell launch action: %A" failure))
           program = requiredString root "program"
           arguments =
@@ -465,7 +465,7 @@ module internal ShellWorkerStore =
     let internal observationJson (observation: Observation) =
         let root = JsonObject()
         addInt64 root "version" 1L
-        addString root "action_id" (OperationId.toText observation.actionId)
+        addString root "action_id" (CallId.toText observation.actionId)
         addInt64 root "start_offset" observation.startOffset
         addInt64 root "end_offset" observation.endOffset
         root
@@ -478,7 +478,7 @@ module internal ShellWorkerStore =
             invalidOp "unsupported shell observation"
 
         { actionId =
-            OperationId.tryParse (requiredString root "action_id")
+            CallId.tryParse (requiredString root "action_id")
             |> Result.defaultWith (fun failure -> invalidOp (sprintf "invalid shell observation action: %A" failure))
           startOffset = root.GetProperty("start_offset").GetInt64()
           endOffset = root.GetProperty("end_offset").GetInt64() }
@@ -491,7 +491,7 @@ module internal ShellWorkerStore =
                 character >= '0' && character <= '9' || character >= 'a' && character <= 'f'))
 
     let deriveSession actionId =
-        OperationId.toText actionId
+        CallId.toText actionId
         |> Utf8.encode
         |> SHA256.HashData
         |> Convert.ToHexString

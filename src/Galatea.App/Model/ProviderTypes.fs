@@ -1,0 +1,193 @@
+namespace Galatea.App
+
+open System
+open System.Text.Json
+open System.Text.Json.Nodes
+open Galatea.Core
+open Galatea.Runtime
+
+[<RequireQualifiedAccess>]
+type ReasoningReplay =
+    | None
+    | SameModel
+    | Always
+
+type ProviderCapabilities =
+    { parallelTools: bool
+      strictSchema: bool
+      reasoningReplay: ReasoningReplay
+      reasoningField: string option
+      reasoningSummary: string option }
+
+type ProviderConfiguration =
+    { kind: string
+      model: string
+      baseUrl: string
+      keyEnvironment: string option
+      authFile: string option
+      maxOutputTokens: int64
+      contextWindow: int64
+      reasoningEffort: string option
+      capabilities: ProviderCapabilities
+      maxResponseBytes: int
+      maxEnvelopeBytes: int }
+
+module internal ProviderJson =
+    exception InvalidResponse of string
+
+    let require =
+        function
+        | Ok value -> value
+        | Error error -> raise (InvalidResponse(sprintf "%A" error))
+
+    let node (fields: (string * (JsonNode | null)) list) =
+        let value = JsonObject()
+
+        for key, content in fields do
+            value[key] <- content
+
+        value
+
+    let text value : JsonNode =
+        (JsonValue.Create(value: string) |> nonNull) :> JsonNode
+
+    let number value : JsonNode = JsonValue.Create(value: int64)
+    let boolean value : JsonNode = JsonValue.Create(value: bool)
+
+    let array (values: seq<JsonNode | null>) =
+        let array = JsonArray()
+
+        for value in values do
+            array.Add value
+
+        array
+
+    let field (value: JsonElement) name =
+        if value.ValueKind <> JsonValueKind.Object then
+            None
+        else
+            match value.TryGetProperty(name: string) with
+            | true, found -> Some found
+            | _ -> None
+
+    let asString (value: JsonElement) =
+        if value.ValueKind <> JsonValueKind.String then
+            raise (InvalidResponse "Expected a JSON string.")
+
+        value.GetString()
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> raise (InvalidResponse "Missing string."))
+
+    let stringField value name =
+        field value name
+        |> Option.map asString
+        |> Option.defaultWith (fun () -> raise (InvalidResponse("Missing " + name)))
+
+    let optionalString value name =
+        field value name
+        |> Option.bind (fun value ->
+            if value.ValueKind = JsonValueKind.Null then
+                None
+            else
+                Some(asString value))
+
+    let items (value: JsonElement) =
+        if value.ValueKind <> JsonValueKind.Array then
+            raise (InvalidResponse "Expected a JSON array.")
+
+        value.EnumerateArray() |> Seq.toList
+
+    let count value name =
+        field value name
+        |> Option.bind (fun value ->
+            if value.ValueKind <> JsonValueKind.Number then
+                None
+            else
+                match value.TryGetInt64() with
+                | true, count when count >= 0L -> Some count
+                | _ -> None)
+
+    let parse value =
+        MachineJson.parseObject "Provider JSON" value |> require
+
+    let content limits value = Content.text limits value |> require
+
+    let sourceText (source: InputSource) body =
+        let attribution =
+            JsonSerializer.Serialize
+                {| principal = source.principal
+                   channel = source.channel
+                   origin = sprintf "%A" source.origin |}
+
+        "Source: " + attribution + "\n" + Content.preview body
+
+    // Strict mode may only constrain generation when it preserves the declared contract.
+    // In particular, do not invent null semantics for optional fields on external tools.
+    let rec supportsStrict (schema: JsonNode | null) =
+        match schema with
+        | :? JsonObject as value ->
+            let nested (keyword: string) =
+                match value[keyword] with
+                | :? JsonArray as values -> values |> Seq.forall supportsStrict
+                | null -> true
+                | _ -> false
+
+            let objects =
+                match value["properties"] with
+                | :? JsonObject as properties ->
+                    let required =
+                        match value["required"] with
+                        | :? JsonArray as values ->
+                            values |> Seq.map (fun item -> (nonNull item).GetValue<string>()) |> Set.ofSeq
+                        | _ -> Set.empty
+
+                    let closed =
+                        match value["additionalProperties"] with
+                        | :? JsonValue as flag -> flag.ToJsonString() = "false"
+                        | _ -> false
+
+                    closed
+                    && required = (properties |> Seq.map _.Key |> Set.ofSeq)
+                    && properties |> Seq.forall (fun property -> supportsStrict property.Value)
+                | _ ->
+                    match value["type"] with
+                    | :? JsonValue as kind when kind.ToJsonString() = "\"object\"" -> false
+                    | _ -> true
+
+            objects
+            && nested "anyOf"
+            && isNull value["oneOf"]
+            && isNull value["allOf"]
+            && isNull value["$ref"]
+            && (match value["items"] with
+                | null -> true
+                | item -> supportsStrict item)
+        | _ -> false
+
+    let dialect configuration =
+        match configuration.kind with
+        | "openai-responses"
+        | "openai-chatgpt"
+        | "openai-chatgpt-lite" -> "responses"
+        | "anthropic" -> "messages"
+        | "openai-chat" -> "chat"
+        | _ -> "stub"
+
+    let envelope (configuration: ProviderConfiguration) (request: TurnRequest) content =
+        ExactText.tryCreate (int64 configuration.maxEnvelopeBytes) content
+        |> Result.map (fun content ->
+            { at = request.conversation.Length
+              dialect = dialect configuration
+              model = configuration.model
+              prefixDigest = request.prefixDigest
+              content = content })
+        |> require
+
+    let reusable (configuration: ProviderConfiguration) (request: TurnRequest) (envelope: NativeEnvelope) =
+        envelope.dialect = dialect configuration
+        && envelope.prefixDigest = request.prefixDigest
+        && envelope.at <= request.conversation.Length
+        && (match configuration.capabilities.reasoningReplay with
+            | ReasoningReplay.None -> false
+            | ReasoningReplay.SameModel -> envelope.model = configuration.model
+            | ReasoningReplay.Always -> true)

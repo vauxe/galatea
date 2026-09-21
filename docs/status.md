@@ -1,72 +1,66 @@
 # Implementation status
 
-This page lists what works today and what remains to implement. Use the design
-documents for intended behavior and the operational guides for the current
-commands and configuration.
-
-## Implementation approach
-
-The design is a fresh implementation with a new store, APIs, and configuration.
-It requires no old-data migration, compatibility wrappers, or parallel legacy
-path. Reuse code only where it fits the new contracts; replace obsolete code
-and tests rather than preserving their behavior.
-
-The table below describes the existing implementation, not completion of the
-new design.
+This page records the gap between the [design](../ARCHITECTURE.md) and the
+running code. Follow the [refactoring plan](refactoring-plan.md) for delivery
+order and acceptance criteria.
 
 ## Implemented
 
-| area | state |
+The active branch uses the new Session, Input, Call, and Attempt records.
+The old Decision/Operation loop, database format, and its callers have been
+removed. An incompatible store fails without migration or reset.
+
+| area | current implementation |
 |---|---|
-| durable kernel | Event, Operation, Attempt; intent before I/O; repeatable and at-most-once replay; reconciliation; `Blocked`; fingerprint binding; evidence-based recovery |
-| providers | stub, OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, ChatGPT and Codex transports; whole-Decision decoding; history rendered as labeled text |
-| tools | `status`, `recall`, `skill`, `open`, `search`, `apply_patch`, durable Docker Sandbox `shell`, `subagent`, MCP over stdio and Streamable HTTP, console reply, reminders |
-| packages | Agent Skills packages and the `skills/` component of Agent Plugins 1.0.0 |
-| storage | six SQLite tables, history with results ordered by completion commit, digest-addressed content, generated views, retention, backup and restore |
-| clients | console JSONL over stdin and stdout; default `open` and `serve`; automatic data initialization; new conversations use the invocation directory |
-| evaluation | F# process runner, isolated trial copies, three artifact-graded tasks, bounded logs, deadlines, and versioned result records; no live capability measurements yet |
+| model loop | native text and tool items, per-item admission, original tool identities, result pairing, and separate reply delivery |
+| persistence | fresh SQLite schema, exclusive ownership, durable receipts, transactional turn commits, and ordered outcomes |
+| scheduling | concurrent tools, exclusion keys, result windows, pending acknowledgements, and input admission while work runs |
+| controls and recovery | pause, resume, cancel, close, budget, and evidence-based resolution; recorded cancellation boundary, bounded retries, matching fingerprints, and adapter reconciliation |
+| budgets | atomic per-Session reservations and observed usage; unknown usage retains its reservation |
+| providers | Responses, Messages, Chat Completions codecs; HTTP/SSE adapters; Codex credentials and WebSocket transport with local fixture qualification |
+| tools | status, content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
+| clients | bounded JSONL stdio, receipts, Attempt-scoped streams, lifecycle controls, resolution, and Session listing |
+| evaluation | isolated process runner, three artifact-graded tasks, bounded logs, deadlines, and recorded baseline |
 
-The terminal UI is not implemented and its framework is undecided. Candidates
-include Hex1b, XenoAtom.Terminal.UI, Terminal.Gui, and the F# libraries SageTUI
-and Mire. Choose through a small prototype against the
-[terminal interaction checks](client.md#tests), considering F# integration,
-terminal compatibility, and maintenance cost. No TUI framework dependency has
-been added.
+## Remaining work
 
-## Order
+The refactor is in progress. The coordinated record/store/loop replacement is
+working; scheduler and provider conformance are being completed before the
+remaining integrations are connected.
 
-Follow the [refactoring plan](refactoring-plan.md) for phase dependencies,
-replacement boundaries, and acceptance criteria. Update progress here rather
-than maintaining another completion checklist in the plan.
+- Complete media presentation, provider conformance, and configurable context limits.
+- Materialize selected Skills for sandbox use and exercise integrations through artifact regressions.
+- Implement notes, compaction, bounded recall, retention, and backup.
+- Add child Sessions, deferred reports, timers, shared root budgets, and verified goals.
+- Complete protocol snapshots and queries, the socket server, HTTP input, and TUI.
+- Run the integrated recovery and artifact regressions, then qualify real
+  terminals and separately authorized provider deployments.
 
-The pre-refactor baseline is `d94cb85`. Its local verification passed the
-solution build, 144 tests, formatting, static analysis, dependency audit, and
-documentation link checks. These checks validate the existing code; they are
-not a task-capability evaluation of the new design.
+Only `open` mode is currently wired through the application. The previous
+`serve`, `--thread`, and configuration formats are not supported. Configuration
+and operations describe the new activation and tools. Subsystem contracts
+remain the reference for the remaining work.
 
-Phase 0 has a working runner and deterministic baseline. The
-[recorded stub run](../eval/baselines/d94cb85-stub.json) covers three tasks with
-five trials each: all 15 artifact checks fail as expected for an echo model,
-with successful executor exits and no infrastructure errors. Runner tests
-verify correct and incorrect artifacts, unsupported execution, process failure,
-output limits, deadlines, and evidence preservation. They are included in CI.
-Token usage and cost are unmeasured; no live capability baseline is claimed.
+## Evidence
 
-The next step is phase 1: replace the records, store, and minimal loop together.
-TUI prototyping can begin after the minimal protocol exists, without delaying
-core execution work.
+The pre-refactor reference is `d94cb85`. Its 144 passing tests qualified that
+implementation, not the new design. Phase 0 committed the evaluation runner
+and plan in `7397ccb`. The [recorded stub baseline](../eval/baselines/d94cb85-stub.json)
+contains three tasks with five trials each: all 15 artifact checks fail as
+expected for an echo model, without executor or infrastructure failures.
 
-## Configuration changes
+New deterministic tests cover native tool cycles, rollback, input redelivery,
+causal ordering, concurrent and serialized tools, input during slow work,
+cancellation, reservations, restart, unknown effects, and sourced resolution.
+Provider tests cover native request shapes, reasoning replay, malformed items,
+stream assembly, HTTP response classification, and Codex WebSocket frames.
+Tool tests cover exact retained bytes and corruption, retention failure,
+overlapped patches, narrowed authority, Skills and plugin boundaries, MCP
+pagination and bearer headers, catalog selection after restart, and a shell
+process surviving Runtime reconstruction without duplicate launch or input.
 
-Add configuration with the feature that consumes it, document its actual
-units and defaults in [Layout and configuration](layout-and-config.md), and
-remove obsolete fields with their replacements. Prefer useful defaults to
-exposing every strategy as a permanent setting. The subsystem contracts own
-the required behavior; they do not require a particular public configuration
-schema before implementation.
-
-The new loop, goal policy, context handling, and client protocol remain to be
-implemented. This includes request receipts, streams identified by Attempt,
-content-reference reads, shared budget reservations, and atomic version checks
-with file writes. These are design contracts, not verified current capabilities.
-The existing store accepts only an exact schema match.
+On 2026-09-22, the solution graph build and locked restore passed. Core passed
+9 tests, Runtime 16, and App 34. Evaluation-runner checks passed; the package
+audit reported no known vulnerabilities. Analyzer checks passed the required
+string rules. This is a deterministic integration checkpoint, not completed
+refactoring or a live capability, cost, or terminal-usability qualification.

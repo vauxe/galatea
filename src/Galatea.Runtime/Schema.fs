@@ -1,0 +1,131 @@
+namespace Galatea.Runtime
+
+open Microsoft.Data.Sqlite
+
+module internal Schema =
+    let version = 1L
+
+    let statements =
+        [ """
+          CREATE TABLE metadata (
+              id INTEGER PRIMARY KEY CHECK (id = 1),
+              next_position INTEGER NOT NULL CHECK (next_position > 0)
+          ) STRICT;
+          """
+          """
+          CREATE TABLE sessions (
+              id TEXT PRIMARY KEY NOT NULL,
+              principal TEXT NOT NULL,
+              channel TEXT NOT NULL,
+              selector TEXT NOT NULL,
+              controls BLOB NOT NULL,
+              ended INTEGER NOT NULL DEFAULT 0 CHECK (ended IN (0, 1)),
+              payload BLOB NOT NULL,
+              UNIQUE (principal, channel, selector)
+          ) STRICT;
+          """
+          """
+          CREATE TABLE inputs (
+              id TEXT PRIMARY KEY NOT NULL,
+              session_id TEXT NOT NULL REFERENCES sessions(id),
+              position INTEGER NOT NULL UNIQUE CHECK (position > 0),
+              meaning_digest TEXT NOT NULL,
+              payload BLOB NOT NULL,
+              consumed_by TEXT REFERENCES calls(id),
+              retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
+              useful INTEGER NOT NULL DEFAULT 1 CHECK (useful IN (0, 1))
+          ) STRICT;
+          """
+          """
+          CREATE TABLE calls (
+              id TEXT PRIMARY KEY NOT NULL,
+              session_id TEXT NOT NULL REFERENCES sessions(id),
+              position INTEGER NOT NULL UNIQUE CHECK (position > 0),
+              parent_id TEXT REFERENCES calls(id),
+              exclusion_key TEXT,
+              eligible_at INTEGER NOT NULL DEFAULT 0,
+              initial_result INTEGER NOT NULL DEFAULT 0 CHECK (initial_result IN (0, 1)),
+              kind TEXT NOT NULL CHECK (kind IN ('model', 'tool', 'reply')),
+              state TEXT NOT NULL CHECK (state IN ('admitted', 'running', 'settled', 'blocked')),
+              payload BLOB NOT NULL
+          ) STRICT;
+          """
+          """
+          CREATE TABLE attempts (
+              id TEXT PRIMARY KEY NOT NULL,
+              call_id TEXT NOT NULL REFERENCES calls(id),
+              number INTEGER NOT NULL CHECK (number > 0),
+              position INTEGER NOT NULL UNIQUE CHECK (position > 0),
+              completed INTEGER NOT NULL CHECK (completed IN (0, 1)),
+              charge INTEGER NOT NULL DEFAULT 0 CHECK (charge >= 0),
+              has_request INTEGER NOT NULL DEFAULT 0 CHECK (has_request IN (0, 1)),
+              payload BLOB NOT NULL,
+              UNIQUE (call_id, number)
+          ) STRICT;
+          """
+          """
+          CREATE TABLE content_objects (
+              digest TEXT PRIMARY KEY NOT NULL,
+              byte_length INTEGER NOT NULL CHECK (byte_length >= 0),
+              media_type TEXT NOT NULL,
+              position INTEGER NOT NULL UNIQUE CHECK (position > 0),
+              available INTEGER NOT NULL DEFAULT 1 CHECK (available IN (0, 1))
+          ) STRICT;
+          """
+          """
+          CREATE TABLE tool_selections (
+              call_id TEXT PRIMARY KEY NOT NULL REFERENCES calls(id),
+              session_id TEXT NOT NULL REFERENCES sessions(id),
+              position INTEGER NOT NULL UNIQUE,
+              contract_keys BLOB NOT NULL
+          ) STRICT;
+          """
+          "CREATE INDEX tool_selections_session ON tool_selections(session_id, position DESC);"
+          "CREATE INDEX inputs_ready ON inputs(session_id, position) WHERE consumed_by IS NULL AND retired = 0;"
+          "CREATE INDEX calls_session ON calls(session_id, position);"
+          "CREATE INDEX calls_ready ON calls(session_id, position) WHERE state = 'admitted';"
+          "CREATE UNIQUE INDEX attempts_running ON attempts(call_id) WHERE completed = 0;"
+          "CREATE INDEX attempts_history ON attempts(position) WHERE completed = 1;" ]
+
+    let execute (connection: SqliteConnection) (transaction: SqliteTransaction) text =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- text
+        command.ExecuteNonQuery() |> ignore
+
+    let create (connection: SqliteConnection) =
+        use transaction = connection.BeginTransaction()
+
+        for statement in statements do
+            execute connection transaction statement
+
+        execute connection transaction "INSERT INTO metadata(id, next_position) VALUES (1, 1);"
+        execute connection transaction $"PRAGMA user_version = %d{version};"
+        transaction.Commit()
+
+    let private catalog (connection: SqliteConnection) =
+        use command = connection.CreateCommand()
+
+        command.CommandText <-
+            "SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name;"
+
+        use reader = command.ExecuteReader()
+
+        [ while reader.Read() do
+              yield reader.GetString 0, reader.GetString 1, (reader.GetString(2).Replace("\r\n", "\n")) ]
+
+    let validate (connection: SqliteConnection) =
+        use command = connection.CreateCommand()
+        command.CommandText <- "PRAGMA user_version;"
+
+        if unbox<int64> (command.ExecuteScalar()) <> version then
+            Error "Unsupported store schema version; use a new data directory."
+        else
+            use expected = new SqliteConnection("Data Source=:memory:")
+            expected.Open()
+            create expected
+
+            if catalog connection = catalog expected then
+                Ok()
+            else
+                Error "Store schema does not match this runtime."

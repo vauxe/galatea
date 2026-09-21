@@ -6,16 +6,10 @@
 
   <ItemGroup>
     <Compile Include="Primitives.fs" />
-    <Compile Include="Identity.fs" />
-    <Compile Include="Domain.fs" />
-    <Compile Include="Reminders.fs" />
-    <Compile Include="StateChanges.fs" />
-    <Compile Include="CurrentViews.fs" />
-    <Compile Include="Decisions.fs" />
-    <Compile Include="Outcomes.fs" />
-    <Compile Include="Transition.fs" />
-    <Compile Include="ContextTypes.fs" />
-    <Compile Include="Context.fs" />
+    <Compile Include="RecordIdentity.fs" />
+    <Compile Include="Content.fs" />
+    <Compile Include="Records.fs" />
+    <Compile Include="Admission.fs" />
   </ItemGroup>
 
   <ItemGroup>

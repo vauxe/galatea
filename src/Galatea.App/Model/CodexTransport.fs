@@ -1,0 +1,86 @@
+namespace Galatea.App
+
+open System
+open System.IO
+open System.Net
+open System.Net.WebSockets
+open System.Text
+open System.Text.Json.Nodes
+open System.Threading
+open Galatea.Core
+
+module internal CodexTransport =
+    let read configuration (authorize: ProviderHttp.RequestAuthorizer) body onData cancellation =
+        task {
+            use socket = new ClientWebSocket()
+            socket.Options.CollectHttpResponseDetails <- true
+            let! authorization = authorize cancellation
+
+            for name, value in authorization.headers do
+                socket.Options.SetRequestHeader(name, value)
+
+            socket.Options.SetRequestHeader("OpenAI-Beta", "responses_websockets=2026-02-06")
+            let builder = UriBuilder(configuration.baseUrl.TrimEnd('/') + "/responses")
+            builder.Scheme <- if builder.Scheme = "https" then "wss" else "ws"
+            let mutable unsupported = false
+
+            try
+                do! socket.ConnectAsync(builder.Uri, ProviderHttp.http, cancellation)
+            with :? WebSocketException as failure ->
+                if socket.HttpStatusCode = HttpStatusCode.Unauthorized then
+                    match authorization.onUnauthorized with
+                    | Some recover ->
+                        let! _ = recover ProviderHttp.RecoverRejection
+                        ()
+                    | None -> ()
+
+                    return raise (ProviderHttp.ProviderUnauthorized "Codex WebSocket authorization was rejected.")
+                elif socket.HttpStatusCode = HttpStatusCode.UpgradeRequired then
+                    unsupported <- true
+                else
+                    return raise failure
+
+            if unsupported then
+                do!
+                    ProviderHttp.readSse
+                        configuration.maxResponseBytes
+                        (configuration.baseUrl.TrimEnd('/') + "/responses")
+                        authorize
+                        body
+                        true
+                        onData
+                        cancellation
+            else
+                let request = JsonNode.Parse(body: string) |> nonNull
+                request.AsObject().Remove("stream") |> ignore
+                request["type"] <- ProviderJson.text "response.create"
+                let bytes = Utf8.encode (request.ToJsonString())
+                do! socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Text, true, cancellation)
+                let buffer = Array.zeroCreate<byte> 8192
+                use message = new MemoryStream()
+                let mutable total = 0
+                let mutable reading = true
+                let utf8 = UTF8Encoding(false, true)
+
+                while reading do
+                    let! frame = socket.ReceiveAsync(buffer.AsMemory(), cancellation)
+
+                    if frame.MessageType = WebSocketMessageType.Close then
+                        raise (IOException "Codex socket closed before the response finished.")
+
+                    if frame.MessageType <> WebSocketMessageType.Text then
+                        raise (ProviderJson.InvalidResponse "Unexpected binary provider frame.")
+
+                    if frame.Count > configuration.maxResponseBytes - total then
+                        raise (InvalidDataException "Codex response exceeds its byte limit.")
+
+                    total <- total + frame.Count
+                    message.Write(buffer, 0, frame.Count)
+
+                    if frame.EndOfMessage then
+                        let payload = utf8.GetString(message.GetBuffer(), 0, int message.Length)
+                        message.SetLength 0L
+                        reading <- onData payload
+
+                socket.Abort()
+        }

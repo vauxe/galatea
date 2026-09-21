@@ -18,7 +18,12 @@ module internal McpHttpClient =
 
     // Streamable HTTP is request/response, not a long-lived duplex byte pipe. Each call owns exactly one POST and
     // disposes its response as soon as the matching JSON-RPC id arrives, even when the server keeps an SSE body open.
-    let internal connectHttp (callTimeout: TimeSpan) (maxResponseBytes: int) (url: string) : McpClient =
+    let internal connectHttp
+        (callTimeout: TimeSpan)
+        (maxResponseBytes: int)
+        (url: string)
+        (authorize: unit -> string option)
+        : McpClient =
         if callTimeout <= TimeSpan.Zero then
             invalidArg (nameof callTimeout) "MCP call timeout must be positive"
 
@@ -140,6 +145,18 @@ module internal McpHttpClient =
 
                 request.Headers.TryAddWithoutValidation("MCP-Protocol-Version", protocolVersion)
                 |> ignore
+
+                match authorize () with
+                | Some token ->
+                    if
+                        token.Length < 1
+                        || token.Length > 16_384
+                        || token |> Seq.exists (fun character -> character < '!' || character > '~')
+                    then
+                        invalidOp "MCP bearer credential must be bounded visible ASCII."
+
+                    request.Headers.Authorization <- Headers.AuthenticationHeaderValue("Bearer", token)
+                | None -> ()
 
                 match sessionId with
                 | Some id -> request.Headers.TryAddWithoutValidation("Mcp-Session-Id", id) |> ignore

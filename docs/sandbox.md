@@ -1,109 +1,64 @@
 # Process and network boundary
 
-This document explains what Galatea's tools can access and what enforces their
-permissions. Core validates requests, Runtime records requests and results,
-and App adapters execute them. The adapter's process or service determines
-which external resources it can reach. Configuration syntax is in
-[Layout and configuration](layout-and-config.md).
+Runtime records work; App adapters access files, processes, and services.
+Configuration supplies authority, and Session bindings can narrow it. Text
+from a model, tool, or package cannot expand that authority.
 
 ## Agent activation
 
-The process account owns the default application data directory. That directory contains
-configuration, seed and package files, current state, action history,
-provider responses, tool arguments and results, content objects, generated
-views, and shell-session records. Filesystem permissions protect this material
-at rest.
+Application data belongs to the process account. It includes configuration,
+identity instructions, history, provider envelopes, content objects, and shell
+records. `agent.lock` allows one scheduler to own the store.
 
-`agent.lock` allows only one process to open the store for scheduling and recovery.
-
-Startup preserves this order:
-
-1. App initializes missing application data, then `AgentActivation` parses configuration,
-   resolves limits, validates selected Agent Plugin manifests, and verifies the
-   configured Docker Sandbox;
-2. Runtime creates the first store or opens and validates the existing SQLite schema;
-3. Runtime records an `Indeterminate` terminal result for each abandoned
-   running model Attempt without calling a provider;
-4. App activates Skills, built-in adapters, MCP mounts, and the provider, then
-   makes the capability registry immutable for the run;
-5. Runtime marks each remaining interrupted capability Attempt
-   `Indeterminate`. The Operation can retry or reconcile only when the active
-   adapter matches its stored contract, including the fingerprint; otherwise,
-   Runtime blocks it.
+App initializes missing data and validates configuration, opens the exact store
+schema, then records abandoned running Attempts as indeterminate. It activates
+the provider, selected Skills and plugins, MCP mounts, and any configured
+sandbox. Recovery compares adapter fingerprints before reopening or reconciling
+Calls. A failed activation does not reset stored work.
 
 ## Docker Sandbox shell
 
-The production shell uses one pre-created Docker Sandbox. The exact binding and
-activation checks are defined in [Layout and configuration](layout-and-config.md#docker-sandbox-and-local-tools).
-Shell requests, sessions, and recovery are defined in [Durable shell](shell.md).
+The production shell uses a pre-created Docker Sandbox. The binding, workspace,
+and policy checks are specified in [configuration](layout-and-config.md#docker-sandbox-and-local-tools).
 
-Docker Sandbox supplies the command VM, filesystem isolation, process boundary,
-and network policy. Galatea supplies durable request identity, pipe capture,
-result retention, Attempt deadlines, and reconciliation. A Runtime deadline
-does not assert that a sandboxed process stopped. Killing the local exec client
-does not prove that the sandboxed command stopped, so that path remains
-indeterminate. Docker enforces the effective policy if it changes after
-Galatea's pre-launch check.
+Docker supplies filesystem, process, and network isolation. Galatea supplies
+stable Call identities, durable pipe capture, result retention, deadlines, and
+reconciliation. The host worker owns the local `sbx exec` client. Killing that
+client does not prove that its sandbox command stopped; such termination stays
+indeterminate. See [Durable shell](shell.md).
+
+The shell requires the full configured workspace scope. It is refused when a
+Session has narrower file scopes that the command adapter cannot enforce.
+Local file exclusions do not themselves establish a process sandbox policy.
 
 ## Host-side adapters
 
-Other adapters retain their own explicit authority:
-
-| adapter | authority |
+| adapter | effective boundary |
 |---|---|
-| local `open`, `search`, `apply_patch` | configured host root, exclusions, link policy, and process account |
-| model provider | configured URL, named credential source, host TLS and egress policy |
-| stdio MCP | configured executable and arguments under the host process account |
-| Streamable HTTP MCP | configured URL under host TLS and egress policy |
-| Skills and plugins | selected instruction and resource files below the application data directory; no executable activation |
-| scratch subagent | shared model adapter and selected existing capability subset |
+| local file tools | configured root, exclusions, Session scopes, link checks, and OS permissions |
+| model provider | selected endpoint, credential principal, TLS, and host egress policy |
+| stdio MCP | configured command running under the host process account |
+| HTTP MCP | configured endpoint, TLS, and host egress policy |
+| Skills and plugins | selected package files; activation executes no package content |
 
-A local file patch can change only paths allowed by the configured file-tool
-boundary, but the host operating system still controls actual filesystem
-permission. A stdio MCP server receives the environment and operating-system
-authority of its child process. Selecting its command authorizes that server to
-publish tools and receive committed call arguments.
+Local patches coordinate version checks and writes between Galatea calls.
+This prevents their overlapping updates from silently overwriting each other;
+it is not OS isolation against unrelated processes modifying the same paths.
+A multi-file patch can report a partial outcome.
 
-Package and Skill activation reads instructions and resources. It does not
-execute package content or grant credentials. Installation and package
-selection are host-policy actions applied before the next activation.
+Selecting a stdio MCP command authorizes that process and its inherited
+environment. Plugin manifests do not activate MCP servers or grant credentials.
+Every general MCP action uses at-most-once recovery unless its configured
+adapter can prove a stronger contract.
 
 ## External outcomes
 
-Runtime records a capability Operation and running Attempt before external I/O.
-Replay policy reflects the adapter's real boundary:
+A Call and running Attempt commit before external I/O. Repeatable reads can
+run again after interruption. At-most-once actions need external evidence or
+an authorized resolution when their effect is unknown. Shell reconciliation
+uses the same command and control identities instead of sending new actions.
 
-- repeatable reads may execute again after interruption;
-- stable subagent identities make a retry find the existing session instead of
-  creating a duplicate;
-- file patches, shell control, console replies, and general MCP calls use
-  at-most-once behavior;
-- the shell adapter reconciles the same durable session and request;
-- an external result that cannot be proved becomes `Indeterminate`.
-
-These records let Runtime distinguish a known result from an uncertain one.
-The operating system, Docker, providers, and remote servers control resource
-usage, network access, and how long external processes keep running.
-
-## Extension guidance
-
-A new adapter declares its authority in configuration and incorporates every
-behavior-affecting non-secret value into its capability fingerprint. Its
-public tool definition and typed call are checked before commitment. During
-execution, it validates the remaining input before an external effect, applies
-byte and concurrency limits, and uses the common outcome type to report
-success, refusal, failure, a retry time, or an unknown result.
-
-The same rules apply to user interfaces, voice, notifications, and device
-control. See [Extension boundaries](../ARCHITECTURE.md#extension-boundaries)
-for where each extension belongs.
-
-## Deployment authority
-
-The operating-system account controls host adapters and child processes.
-Docker policy controls sandbox commands. Providers and remote MCP servers
-control their own resources and effect lifetime. Apply the
-[deployment checklist](../SECURITY.md#deployment-checklist) to all three.
-
-Protocol byte limits protect decoding and retained state; they do not provide
-physical isolation.
+Deadlines bound the current wait, not the lifetime of an external process.
+Byte limits bound decoding and retained content; they do not provide physical
+isolation. Apply the [deployment policy](../SECURITY.md#deployment-checklist)
+to the host account, Docker policy, and external services.

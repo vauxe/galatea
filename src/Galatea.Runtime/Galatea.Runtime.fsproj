@@ -5,23 +5,16 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="AgentStoreSchema.fs" />
-    <Compile Include="Codec.fs" />
-    <Compile Include="AgentStore.fs" />
-    <Compile Include="AgentInspection.fs" />
-    <Compile Include="AgentContentStore.fs" />
-    <Compile Include="AgentState.fs" />
-    <Compile Include="AgentInbox.fs" />
-    <Compile Include="AgentOperation.fs" />
-    <Compile Include="AgentRetention.fs" />
-    <Compile Include="AgentViews.fs" />
-    <Compile Include="Backup.fs" />
-    <Compile Include="AgentSession.fs" />
-    <Compile Include="AgentHistory.fs" />
-    <Compile Include="AgentRecall.fs" />
-    <Compile Include="AgentContext.fs" />
-    <Compile Include="AgentLoop.fs" />
-    <Compile Include="AgentScheduler.fs" />
+    <Compile Include="Schema.fs" />
+    <Compile Include="Serialization.fs" />
+    <Compile Include="StoreRecords.fs" />
+    <Compile Include="Store.fs" />
+    <Compile Include="SessionStore.fs" />
+    <Compile Include="CallStore.fs" />
+    <Compile Include="RecoveryStore.fs" />
+    <Compile Include="HistoryStore.fs" />
+    <Compile Include="ContentStore.fs" />
+    <Compile Include="Execution.fs" />
   </ItemGroup>
 
   <ItemGroup>

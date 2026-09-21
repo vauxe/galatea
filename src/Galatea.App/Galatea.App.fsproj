@@ -6,13 +6,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="Model/ProviderProtocol.fs" />
-    <Compile Include="Model/ProviderFormat.fs" />
     <Compile Include="UnicodeText.fs" />
     <Compile Include="Json.fs" />
-    <Compile Include="Model/ProviderJson.fs" />
-    <Compile Include="Model/ProviderContent.fs" />
-    <Compile Include="AgentStoreBlobReader.fs" />
     <Compile Include="BoundedIO.fs" />
     <Compile Include="LocalFileContracts.fs" />
     <Compile Include="LocalFilePath.fs" />
@@ -20,45 +15,37 @@
     <Compile Include="LocalFileSearch.fs" />
     <Compile Include="LocalFilePatch.fs" />
     <Compile Include="LocalFiles.fs" />
+    <Compile Include="AgentDirectory.fs" />
+    <Compile Include="HttpBody.fs" />
+    <Compile Include="Model/ProviderTypes.fs" />
+    <Compile Include="Model/ProviderHttp.fs" />
+    <Compile Include="Model/ResponsesCodec.fs" />
+    <Compile Include="Model/MessagesCodec.fs" />
+    <Compile Include="Model/ChatCodec.fs" />
+    <Compile Include="Model/CodexAuth.fs" />
+    <Compile Include="Model/CodexTransport.fs" />
+    <Compile Include="Model/ProviderFactory.fs" />
+    <Compile Include="McpProtocolContracts.fs" />
+    <Compile Include="McpMountContracts.fs" />
+    <Compile Include="McpStdioTransport.fs" />
+    <Compile Include="McpJsonRpcClient.fs" />
+    <Compile Include="McpHandshake.fs" />
+    <Compile Include="McpHttpClient.fs" />
+    <Compile Include="McpDiscovery.fs" />
+    <Compile Include="BuiltinTools.fs" />
+    <Compile Include="DockerSandbox.fs" />
     <Compile Include="ShellContracts.fs" />
     <Compile Include="ShellWorkerStore.fs" />
     <Compile Include="ShellWorkerProcess.fs" />
     <Compile Include="ShellWorker.fs" />
-    <Compile Include="Cli.fs" />
-    <Compile Include="AgentDirectory.fs" />
-    <Compile Include="Config.fs" />
-    <Compile Include="DockerSandbox.fs" />
-    <Compile Include="AgentPlugins.fs" />
-    <Compile Include="Model/DecisionProjection.fs" />
-    <Compile Include="Model/ModelFrameProjection.fs" />
-    <Compile Include="LimitWiring.fs" />
-    <Compile Include="AgentActivation.fs" />
-    <Compile Include="ToolRegistry.fs" />
-    <Compile Include="LocalTools.fs" />
     <Compile Include="Shell.fs" />
+    <Compile Include="Config.fs" />
+    <Compile Include="FileTools.fs" />
+    <Compile Include="AgentPlugins.fs" />
     <Compile Include="Skills.fs" />
-    <Compile Include="StateTools.fs" />
-    <Compile Include="RecallTool.fs" />
-    <Compile Include="HttpBody.fs" />
-    <Compile Include="Model/ProviderHttp.fs" />
-    <Compile Include="McpProtocolContracts.fs" />
-    <Compile Include="McpMountContracts.fs" />
-    <Compile Include="McpJsonRpcClient.fs" />
-    <Compile Include="McpHandshake.fs" />
-    <Compile Include="McpStdioTransport.fs" />
-    <Compile Include="McpHttpClient.fs" />
-    <Compile Include="McpDiscovery.fs" />
     <Compile Include="McpTools.fs" />
-    <Compile Include="Subagents.fs" />
-    <Compile Include="Model/ProviderBridge.fs" />
-    <Compile Include="Model/CodexAuth.fs" />
-    <Compile Include="Model/OpenAiChat.fs" />
-    <Compile Include="Model/OpenAiResponsesCodec.fs" />
-    <Compile Include="Model/OpenAiResponsesStream.fs" />
-    <Compile Include="Model/ChatGptTransport.fs" />
-    <Compile Include="Model/OpenAiResponses.fs" />
-    <Compile Include="Model/Anthropic.fs" />
-    <Compile Include="ProviderWiring.fs" />
+    <Compile Include="ToolDiscovery.fs" />
+    <Compile Include="ClientControl.fs" />
     <Compile Include="AgentHost.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
@@ -77,6 +64,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Galatea.Core\Galatea.Core.fsproj" />
     <ProjectReference Include="..\Galatea.Runtime\Galatea.Runtime.fsproj" />
+    <ProjectReference Include="..\Galatea.Protocol\Galatea.Protocol.fsproj" />
   </ItemGroup>
 
   <ItemGroup>

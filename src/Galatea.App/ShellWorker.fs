@@ -72,7 +72,7 @@ module internal ShellWorker =
         bytes
 
     let private observationFor limits directory actionId (state: WorkerState) =
-        let operationId = OperationId.toText actionId
+        let operationId = CallId.toText actionId
         let path = observationPath directory operationId
 
         let observation =
@@ -188,13 +188,13 @@ module internal ShellWorker =
                 |> Option.defaultWith (fun () -> raise (TimeoutException "shell session is busy"))
         }
 
-    let private reconcileConsumption (store: AgentStore) directory =
+    let private reconcileConsumption (store: Store) directory =
         let mutable consumed = readConsumed directory
 
         let observations =
             Directory.EnumerateFiles(observationDirectory directory, "*.json")
             |> Seq.map readObservation
-            |> Seq.sortBy (fun value -> value.startOffset, value.endOffset, OperationId.toText value.actionId)
+            |> Seq.sortBy (fun value -> value.startOffset, value.endOffset, CallId.toText value.actionId)
             |> List.ofSeq
 
         let mutable advancing = true
@@ -204,7 +204,7 @@ module internal ShellWorker =
                 observations
                 |> List.filter (fun value -> value.startOffset <= consumed && value.endOffset > consumed)
                 |> List.choose (fun value ->
-                    match AgentStore.hasReturnedAttempt store (OperationId.toText value.actionId) with
+                    match store.HasReturnedAttempt value.actionId with
                     | Ok true -> Some value.endOffset
                     | Ok false -> None
                     | Error failure -> invalidOp (sprintf "could not reconcile shell output consumption: %A" failure))
@@ -276,7 +276,7 @@ module internal ShellWorker =
             root: string,
             planCommand: string -> string -> Result<ShellCommandPlan, string>,
             limits: ShellWorkerLimits,
-            store: AgentStore
+            store: Store
         ) =
 
         let root = Path.GetFullPath root
@@ -296,7 +296,7 @@ module internal ShellWorker =
         let snapshot
             (cancellation: CancellationToken)
             (directory: string)
-            (actionId: OperationId)
+            (actionId: CallId)
             (waitMs: int)
             (waitForOutput: bool)
             =
@@ -313,7 +313,7 @@ module internal ShellWorker =
                 return observationFor limits directory actionId state
             }
 
-        new(root: string, program: string, arguments: string list, limits: ShellWorkerLimits, store: AgentStore) =
+        new(root: string, program: string, arguments: string list, limits: ShellWorkerLimits, store: Store) =
             Backend(
                 root,
                 (fun workingDirectory command ->
@@ -326,14 +326,20 @@ module internal ShellWorker =
                 store
             )
 
+        member _.LaunchCall(session: string) =
+            if not (validSession session) then
+                None
+            else
+                let path = launchPath (sessionPath root session)
+
+                if File.Exists path then
+                    Some((readLaunch (sessionPath root session)).actionId)
+                else
+                    None
+
         member _.StartAsync
-            (
-                actionId: OperationId,
-                workingDirectory: string,
-                command: string,
-                waitMs: int,
-                cancellation: CancellationToken
-            ) =
+            (actionId: CallId, workingDirectory: string, command: string, waitMs: int, cancellation: CancellationToken)
+            =
             task {
                 let session = deriveSession actionId
                 let directory = sessionPath root session
@@ -423,7 +429,7 @@ module internal ShellWorker =
 
         member _.InteractAsync
             (
-                actionId: OperationId,
+                actionId: CallId,
                 session: string,
                 input: byte[] option,
                 eof: bool,
@@ -447,7 +453,7 @@ module internal ShellWorker =
                             use! _sessionLock = acquireClientLock cancellation directory
                             reconcileConsumption store directory
                             let state = refreshState directory
-                            let operationId = OperationId.toText actionId
+                            let operationId = CallId.toText actionId
 
                             let! operationResult =
                                 task {
@@ -496,7 +502,7 @@ module internal ShellWorker =
                             return Error(ShellBackendFailure.Indeterminate failure.Message)
             }
 
-        member _.TerminateAsync(actionId: OperationId, session: string, waitMs: int, cancellation: CancellationToken) =
+        member _.TerminateAsync(actionId: CallId, session: string, waitMs: int, cancellation: CancellationToken) =
             task {
                 match requireSession session with
                 | Error failure -> return Error failure
@@ -508,7 +514,7 @@ module internal ShellWorker =
                             use! _sessionLock = acquireClientLock cancellation directory
                             reconcileConsumption store directory
                             let state = refreshState directory
-                            let operationId = OperationId.toText actionId
+                            let operationId = CallId.toText actionId
 
                             let! operationResult =
                                 task {
@@ -591,18 +597,18 @@ module internal ShellWorker =
             && Directory.Exists directory
             && File.Exists(statePath directory)
 
-        member _.OperationState(session: string, actionId: OperationId) =
+        member _.OperationState(session: string, actionId: CallId) =
             if not (validSession session) then
                 ShellOperationState.Refused "invalid shell session identity"
             else
                 let directory = sessionPath root session
 
                 if Directory.Exists directory && File.Exists(statePath directory) then
-                    operationState directory (OperationId.toText actionId)
+                    operationState directory (CallId.toText actionId)
                 else
                     ShellOperationState.SessionMissing
 
-        member _.SnapshotAsync(actionId: OperationId, session: string, waitMs: int, cancellation: CancellationToken) =
+        member _.SnapshotAsync(actionId: CallId, session: string, waitMs: int, cancellation: CancellationToken) =
             task {
                 match requireSession session with
                 | Error failure -> return Error failure

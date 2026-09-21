@@ -1,0 +1,186 @@
+namespace Galatea.App
+
+open System
+open System.Threading.Tasks
+open Galatea.Core
+open Galatea.Runtime
+open ProviderJson
+
+module internal ProviderFactory =
+    let private fingerprint configuration =
+        let capabilities = configuration.capabilities
+
+        Canonical.fields
+            [ "native-provider-v1"
+              configuration.kind
+              configuration.model
+              configuration.baseUrl
+              Canonical.optional configuration.keyEnvironment
+              Canonical.optional configuration.authFile
+              string (configuration.maxOutputTokens: int64)
+              string (configuration.contextWindow: int64)
+              Canonical.optional configuration.reasoningEffort
+              string (capabilities.parallelTools: bool)
+              string (capabilities.strictSchema: bool)
+              sprintf "%A" capabilities.reasoningReplay
+              Canonical.optional capabilities.reasoningField
+              Canonical.optional capabilities.reasoningSummary ]
+        |> Utf8.encode
+        |> ContentDigest.compute Int64.MaxValue
+        |> require
+        |> ContentDigest.toText
+
+    let create limits (configuration: ProviderConfiguration) =
+        if configuration.kind = "stub" then
+            { adapter = fingerprint configuration
+              turn =
+                fun context request _ ->
+                    let body =
+                        match List.tryLast request.conversation with
+                        | Some(TranscriptItem.UserInput(source, body)) when source.origin = InputOrigin.Principal ->
+                            Some body
+                        | _ -> None
+
+                    body
+                    |> Option.iter (fun body ->
+                        context.stream
+                            { session = context.session
+                              turn = context.callId
+                              attempt = context.attemptId
+                              reasoning = false
+                              text = Content.preview body })
+
+                    Task.FromResult(
+                        CallOutcome.Returned
+                            { items = body |> Option.map ModelItem.Text |> Option.toList
+                              envelope = None
+                              stopReason = StopReason.Natural
+                              usage =
+                                { ModelUsage.unknown with
+                                    inputTokens = Some 0L
+                                    outputTokens = Some 0L } }
+                    ) }
+        else
+            let subscription =
+                configuration.kind = "openai-chatgpt"
+                || configuration.kind = "openai-chatgpt-lite"
+
+            let authorize: ProviderHttp.RequestAuthorizer =
+                if subscription then
+                    let source =
+                        CodexAuth.createSource
+                            configuration.maxResponseBytes
+                            (configuration.authFile |> Option.defaultWith CodexAuth.defaultAuthPath)
+                            "galatea"
+                        |> Option.defaultWith (fun () ->
+                            invalidOp "The selected Codex authentication file is unavailable.")
+
+                    fun cancellation ->
+                        task {
+                            let! authorization = source.authorize cancellation
+
+                            return
+                                if configuration.kind = "openai-chatgpt-lite" then
+                                    { authorization with
+                                        headers =
+                                            ("x-openai-internal-codex-responses-lite", "true") :: authorization.headers }
+                                else
+                                    authorization
+                        }
+                else
+                    fun _ ->
+                        task {
+                            let name =
+                                configuration.keyEnvironment
+                                |> Option.defaultWith (fun () -> invalidOp "Missing credential binding.")
+
+                            let key =
+                                Environment.GetEnvironmentVariable name
+                                |> Option.ofObj
+                                |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                                |> Option.defaultWith (fun () ->
+                                    raise (
+                                        ProviderHttp.ProviderUnauthorized(
+                                            "Credential environment variable is not set: " + name
+                                        )
+                                    ))
+
+                            let headers =
+                                if configuration.kind = "anthropic" then
+                                    [ "x-api-key", key; "anthropic-version", "2023-06-01" ]
+                                else
+                                    [ "Authorization", "Bearer " + key ]
+
+                            return
+                                { headers = headers
+                                  onUnauthorized = None }
+                        }
+
+            { adapter = fingerprint configuration
+              turn =
+                fun context request cancellation ->
+                    ProviderHttp.captureOutcome limits cancellation (fun () ->
+                        task {
+                            let body, endpoint, receive, finish, decode =
+                                match configuration.kind with
+                                | "anthropic" ->
+                                    let stream = MessagesCodec.Stream(limits, configuration, request, context)
+
+                                    MessagesCodec.render configuration request,
+                                    "/messages",
+                                    stream.Receive,
+                                    stream.Finish,
+                                    MessagesCodec.decode limits configuration request
+                                | "openai-chat" ->
+                                    let stream = ChatCodec.Stream(limits, configuration, request, context)
+
+                                    ChatCodec.render configuration request,
+                                    "/chat/completions",
+                                    stream.Receive,
+                                    stream.Finish,
+                                    ChatCodec.decode limits configuration request
+                                | _ ->
+                                    let stream = ResponsesCodec.Stream(limits, configuration, request, context)
+
+                                    ResponsesCodec.render configuration request,
+                                    "/responses",
+                                    stream.Receive,
+                                    stream.Finish,
+                                    ResponsesCodec.decode limits configuration request
+
+                            let mutable complete = None
+
+                            let onData raw =
+                                if raw = "[DONE]" then
+                                    receive raw
+                                else
+                                    let value = parse raw
+
+                                    if
+                                        (field value "output").IsSome
+                                        || (optionalString value "type" = Some "message")
+                                        || ((field value "choices").IsSome
+                                            && (optionalString value "object" = Some "chat.completion"))
+                                    then
+                                        let response = decode value
+                                        context.observeUsage response.usage
+                                        complete <- Some response
+                                        false
+                                    else
+                                        receive raw
+
+                            if subscription then
+                                do! CodexTransport.read configuration authorize body onData cancellation
+                            else
+                                do!
+                                    ProviderHttp.readSse
+                                        configuration.maxResponseBytes
+                                        (configuration.baseUrl + endpoint)
+                                        authorize
+                                        body
+                                        false
+                                        onData
+                                        cancellation
+
+                            return complete |> Option.defaultWith finish
+                        }) }
