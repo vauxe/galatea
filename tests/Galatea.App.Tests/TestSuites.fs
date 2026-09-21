@@ -5,7 +5,8 @@ open Expecto
 let tests =
     testList
         "Galatea.App.TestSuites"
-        [ ConfigTests.tests
+        [ CliTests.tests
+          ConfigTests.tests
           DockerSandboxTests.tests
           AgentPluginsTests.tests
           AgentActivationTests.tests

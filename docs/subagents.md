@@ -1,88 +1,127 @@
-# Subagents
+# Delegation
 
-Galatea's scratch subagent is an isolated child thread in the same process and
-store. It uses the same Event, Operation, Attempt, outcome, scheduling, and
-persistence contracts as ordinary work. Galatea defines no separate
-persistence format or scheduling rules for it.
+An agent can delegate part of its work to a child Session. The child uses the
+same model loop and recovery rules as its parent. A task brief tells it what
+to do and which of the parent's resources it may use. A review is a child
+task with evaluation criteria and selected evidence; see [Checks](tool-interface.md#checks).
 
-## Scratch subagent
+## Starting a child
 
-`tools.subagents` activates one child environment, working directory, and
-maximum set of available tools. The `subagent` tool accepts:
+The `delegate` tool has three operations: `start`, `steer`, and `cancel`.
+`start` accepts a **delegation brief**:
 
-- `start` with a prompt, optional material, and a selected tool subset;
-- `steer` with a stable handle and message;
-- `cancel` with a stable handle.
+| field | meaning |
+|---|---|
+| `objective` | what to find out or produce |
+| `inputs` | context and references to paths, content, or history selected for the assignment |
+| `tools` | optional subset; defaults to the preset or parent tools, filtered by granted access |
+| `workdir` | optional working directory in the selected environment; defaults to the parent's |
+| `read_scope` | optional readable paths within inherited authority; defaults to the parent's |
+| `write_scope` | optional writable paths within inherited authority; defaults to the preset or parent's |
+| `preset` | optional configured defaults, including model and execution environment |
+| `requirements` | optional checks for the returned work; verdicts accompany the report |
+| `goal` | optional continued pursuit of the objective under [Goals](../ARCHITECTURE.md#goals); absent for ordinary delegation |
+| `deadline` | optional earlier deadline within the parent's deadline |
 
-The start Operation identity is the handle. It derives the child thread, initial
-Event, and one terminal parent Event. Repeating a start call therefore finds or
-resumes the same logical scratch context.
+The `start` Call identity is the child's handle. It determines the child Session
+identity and first Input. Retrying that Call finds the existing child. `start`
+returns the handle immediately. The final report arrives later as that Call's
+deferred completion, so waiting for the child does not occupy an execution slot.
 
-## Isolation
+## Scope
 
-The child context contains:
+The child inherits the root principal. Parent messages retain the parent's
+Session identity; a child report never becomes a human instruction. The brief
+can narrow tools, data access, deadlines, and execution authority, never widen
+them. A child can delegate again only within those limits.
 
-- the configured environment as profile and instruction;
-- the configured working directory;
-- the explicit prompt and material;
-- only the child thread's Events and history;
-- reply and continuation permission;
-- the selected subset of configured child tools.
+Working directory, read visibility, and write permission are separate. Local
+file tools enforce allowed paths and exclusions. An execution adapter must
+enforce the granted boundary or refuse the binding: setting a shell's working
+directory does not restrict its filesystem access. Read-only children receive
+no writing tools or MCP mounts marked `writes`, except the explicitly granted
+plan-file access under [Notes](memory.md#notes).
 
-The child receives empty goal and memory views and no shared-state change
-permission. Core therefore rejects profile, goal, or memory mutation in a child
-Decision. A selected tool still runs under that adapter's configured authority.
+A configured environment may provide a shared workspace or an isolated copy,
+such as a git worktree, within the parent's authorized resources. Mapping a
+copy does not grant access to new source resources. A worktree separates edits;
+it is not a security boundary. A preset that supplies a shell must also supply
+an execution boundary compatible with the brief.
 
-The subagent capability fingerprint includes the environment, working
-directory, and each allowed tool's public contract and adapter fingerprint. A
-pending child start cannot recover under a changed child environment or tool
-meaning.
+For shared work, the parent assigns write ownership and avoids overlapping
+edits. This is coordination, not a directory lease. For isolated work, the
+child returns a patch or artifact references and the parent integrates them.
+Integration is a separate action and may need new validation. Returned content
+references are readable by the parent; a child-local path alone is not a
+transfer mechanism. Notes follow the inherited scope and any narrowing in the
+brief; a read-only or isolated review is a preset, not a separate runtime mode.
 
-## Execution and completion
+## Running
 
-Each child model call and capability call is an ordinary Operation on the child
-thread. Child runners and the main scheduler can overlap external waits;
-SQLite orders their short commits. `max_subagents` bounds simultaneously
-running child runners, while the common work and content limits govern their
-durable records.
+Parent and child share the scheduler. Their model usage counts toward the root
+Session's budget.
 
-A child Decision may continue, call selected tools, or return one text reply.
-Its first terminal outcome admits one stable `CapabilityResult` Event on the
-parent thread:
+- `steer` admits a sourced message on the child. An optional revised brief
+  updates the assignment and any active goal, preserving inherited requirements
+  and authority. Compatible work continues; irrelevant results do not invalidate
+  an outstanding assessment.
+- Child replies deliver progress, questions, findings, or blockers to the
+  parent as message Inputs. They do not finish the assignment or replace its
+  final report.
+  Delivery deduplicates by reply Call identity and uses normal Input bounds.
+  The model reports useful changes rather than streaming every observation.
+- Waiting occupies no execution slot. A child pursuing a goal may wait for a
+  parent answer and report what it needs. The next `steer` wakes it. An ordinary
+  child may return a question or partial result for the parent to act on.
+- Parent pause applies to descendants; resume removes that inherited pause
+  but preserves independent child pauses and exhausted limits. Parent cancel
+  cancels descendant goals and follows the
+  [cancellation boundary](../ARCHITECTURE.md#session-state). Late replies and
+  results remain recorded but cannot restart cancelled work.
+
+## Report
+
+An ordinary child finishes when the model gives a final response and has no new
+tool requests, unread guidance, or relevant work still pending. A response that
+requests tools or reaches its output limit does not end the assignment.
+Returning needs no separate model assessment. Configured checks use ordinary
+Calls. Their verdicts accompany the result, including missing or failed
+evidence. A child pursuing a goal returns when that goal ends.
+
+The report is the deferred completion of the parent's `delegate` Call:
 
 ```json
-{"status":"completed","handle":"<operation-id>","report":"text"}
+{"status":"returned","handle":"<call-id>","report":"text","evidence":[]}
 ```
 
-Runner failure reports `failed`; explicit cancellation reports `cancelled`.
-The terminal Event identity prevents later model Decisions for that child from
-committing. Already committed child capability Operations still complete or
-reconcile under the common lifecycle before terminal cleanup finishes.
+`returned` means the child supplied a result, not that its objective was proven.
+The report includes any goal outcome, check verdicts, and artifact references.
+If its final text was already delivered as a reply, it references that reply
+instead of repeating the text.
+`failed` reports an execution failure, an exhausted deadline, or a failed
+continued goal; `cancelled` reports cancellation. Missing evidence never blocks
+reporting a failure or partial result. The parent decides how to use the work;
+only satisfied requirements support a verified-success claim.
 
-Each `steer` call derives one child Event from its Operation. Cancellation uses
-the same terminal Event identity as completion. On retry, these identities find
-the existing record or admit it exactly once.
+Runtime records the terminal outcome, ends the assignment, and admits the
+report on the parent atomically. Unstarted Calls are refused; active unrelated
+work is cancelled where possible and reconciles otherwise. No later turn
+commits on the ended child. Reports name any unresolved effects. Follow-up
+work can reference the child's retained history and artifacts in a new brief.
 
-Committing the terminal Event signals the parent host. The host waits on that
-signal or the next due Operation instead of polling SQLite.
+## Recovery
 
-## Scratch recovery
+Startup reconstructs children and pending reports from recorded Calls, terminal
+turns, and any goal outcomes. Stable identities prevent duplicate children,
+progress messages, and terminal reports for the same operation. Pending children
+run under `max_subagents`. Retention protects the assignment and goal sources
+until the child ends, and protects any undelivered report until delivery or
+explicit cancellation under [Result window](tool-interface.md#result-window).
 
-The start Operation stores its terminal Event as `subject_id`. Startup scans
-subagent Operations whose terminal Event is still absent, reconstructs the
-stable child thread and initial Event when needed, and queues the same handle
-under `max_subagents`.
+## When to delegate
 
-The subagent adapter is `Repeatable` because start, steer, cancel, and terminal
-reporting all use deterministic identities. Recovery cannot create a second
-child or terminal report for the same logical call. Retention protects the
-required start Operation and ancestry while a child remains active or needs
-terminal cleanup.
-
-## Related documents
-
-| subject | document |
-|---|---|
-| subagent configuration | [Layout and configuration](layout-and-config.md) |
-| common capability contract | [Tool interface](tool-interface.md) |
-| process and store authority | [Process and network boundary](sandbox.md) |
+Delegate when a separate investigation, implementation, or review is worth the
+coordination it requires. Give the child enough context, a clear expected
+result, and instructions on how its work will be integrated. Use parallel tool
+calls when the work only needs independent tools. The model chooses roles,
+team size, and task division; [Evaluation](evaluation.md) tests those choices.

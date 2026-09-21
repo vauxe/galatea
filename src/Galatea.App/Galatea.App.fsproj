@@ -64,6 +64,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="../../galatea.config.example.json" LogicalName="Galatea.default-config.json" />
+    <EmbeddedResource Include="../../seed/seed.md" LogicalName="Galatea.seed.md" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- pure-managed zstd (no native deps): compresses the ChatGPT-subscription request body the backend accepts -->
     <PackageReference Include="ZstdSharp.Port" />
     <PackageReference Include="YamlDotNet" />

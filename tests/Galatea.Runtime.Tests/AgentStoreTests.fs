@@ -493,6 +493,110 @@ let ``a rejected decision completes its attempt and retries the same operation``
         (Some DecisionOutcome.Stale)
         "the reason for not applying is stored beside the decision"
 
+let ``decision completion and its derived records commit in causal order or roll back together`` () =
+    let store, _, thread = createStore ()
+    use store = store
+    let event = eventId "decision-order"
+    admit (workLimits 8) store thread event "work" 1L |> ignore
+    let operationId = modelId event |> OperationId.toText
+
+    let _, attempt =
+        AgentStore.startAttempt store operationId AttemptKind.Execute "model" 2L 10L (Some [| 1uy |])
+        |> requireOk "start model"
+
+    let call = childOperation attempt.id event thread 0L "decision-child" None
+    let input = AgentStore.readEvent store (EventId.toText event) |> requireOk "input"
+
+    let continuation =
+        { input with
+            id = eventId "decision-continuation" |> EventId.toText
+            createdAt = 3L }
+
+    let decision =
+        Decision.tryCreate { maxActions = 1 } [] [] None |> requireOk "decision"
+
+    let commit calls =
+        AgentStore.commitDecision
+            (workLimits 8)
+            store
+            attempt.id
+            3L
+            returned
+            (Codec.encode decision)
+            (Codec.encode DecisionOutcome.Applied)
+            (fun _ -> failtest "unexpected decision rejection")
+            (fun _ threadRow ->
+                Ok
+                    { statePayload = None
+                      threadId = threadRow.id
+                      threadRevision = threadRow.revision
+                      threadPayload = threadRow.payload
+                      calls = calls
+                      continuation = Some continuation
+                      contentReferences = [] })
+
+    let before = AgentStore.readState store |> requireOk "state before"
+
+    let threadBefore =
+        AgentStore.readThread store (ThreadId.toText thread)
+        |> requireOk "thread before"
+
+    let operationBefore =
+        AgentStore.readOperation store operationId |> requireOk "operation before"
+
+    Expect.isError (commit [ call; call ]) "a duplicate derived call fails after attempting completion"
+
+    Expect.equal
+        (AgentStore.readState store |> requireOk "state after rollback")
+        before
+        "position allocation rolls back"
+
+    Expect.equal
+        (AgentStore.readAttempt store attempt.id |> requireOk "attempt after rollback")
+        attempt
+        "completion rolls back"
+
+    Expect.equal
+        (AgentStore.readThread store (ThreadId.toText thread)
+         |> requireOk "thread after rollback")
+        threadBefore
+        "thread update rolls back"
+
+    Expect.equal
+        (AgentStore.readOperation store operationId
+         |> requireOk "operation after rollback")
+        operationBefore
+        "settlement rolls back"
+
+    Expect.isError (AgentStore.readOperation store call.id) "no derived call survives the failed transaction"
+
+    Expect.equal
+        (commit [ call ] |> requireOk "commit decision")
+        DecisionCommitResult.Applied
+        "the same attempt can still complete"
+
+    let completed =
+        AgentStore.readAttempt store attempt.id |> requireOk "completed attempt"
+
+    let storedCall = AgentStore.readOperation store call.id |> requireOk "derived call"
+
+    let storedInput =
+        AgentStore.readEvent store continuation.id |> requireOk "continuation"
+
+    Expect.isGreaterThan completed.position attempt.position "completion receives a new position"
+    Expect.isLessThan completed.position storedCall.position "model result precedes its requested call"
+    Expect.isLessThan storedCall.position storedInput.position "continuation follows the requested call"
+    Expect.equal storedCall.parentAttemptId (Some attempt.id) "attempt identity is unchanged"
+
+    let path = AgentStore.databasePath store |> Path.GetDirectoryName
+    (store :> IDisposable).Dispose()
+    use reopened = AgentStore.openExisting path |> requireOk "reopen"
+
+    Expect.equal
+        (AgentStore.readAttempt reopened attempt.id |> requireOk "reopened attempt")
+        completed
+        "completion order survives reopening"
+
 let tests =
     testList
         "Galatea.Runtime.AgentStoreTests"
@@ -524,4 +628,7 @@ let tests =
                     ``operator retry reopens the same blocked operation``
                 testCase
                     "a rejected decision completes its attempt and retries the same operation"
-                    ``a rejected decision completes its attempt and retries the same operation`` ] ]
+                    ``a rejected decision completes its attempt and retries the same operation``
+                testCase
+                    "decision completion and its derived records commit in causal order or roll back together"
+                    ``decision completion and its derived records commit in causal order or roll back together`` ] ]

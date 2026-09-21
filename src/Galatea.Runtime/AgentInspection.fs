@@ -110,9 +110,11 @@ module AgentInspection =
         scalar
             connection
             transaction
-            ("SELECT COUNT(*) FROM events e JOIN operations o ON o.event_id = e.id AND o.kind = 'model' WHERE "
-             + condition
-             + ";")
+            $"""
+            SELECT COUNT(*) FROM events e
+            JOIN operations o ON o.event_id = e.id AND o.kind = 'model'
+            WHERE %s{condition};
+            """
 
     let private attemptCount (connection: SqliteConnection) (transaction: SqliteTransaction) state =
         let condition =
@@ -120,7 +122,7 @@ module AgentInspection =
             | AttemptProgress.Running -> "completed_at IS NULL"
             | AttemptProgress.Completed -> "completed_at IS NOT NULL"
 
-        scalar connection transaction ("SELECT COUNT(*) FROM attempts WHERE " + condition + ";")
+        scalar connection transaction $"SELECT COUNT(*) FROM attempts WHERE %s{condition};"
 
     let private rows<'row>
         (connection: SqliteConnection)
@@ -133,13 +135,8 @@ module AgentInspection =
         use command = connection.CreateCommand()
         command.Transaction <- transaction
 
-        command.CommandText <-
-            RowCodec.selectSql<'row> table
-            + " WHERE "
-            + condition
-            + " ORDER BY "
-            + order
-            + " LIMIT @limit;"
+        let select = RowCodec.selectSql<'row> table
+        command.CommandText <- $"%s{select} WHERE %s{condition} ORDER BY %s{order} LIMIT @limit;"
 
         command.Parameters.AddWithValue("@limit", maximum) |> ignore
         use reader = command.ExecuteReader()
@@ -155,7 +152,13 @@ module AgentInspection =
         command.Transaction <- transaction
 
         command.CommandText <-
-            "SELECT e.*, o.state AS operation_state FROM events e JOIN operations o ON o.event_id = e.id AND o.kind = 'model' WHERE o.state <> 'settled' ORDER BY e.position LIMIT @limit;"
+            """
+            SELECT e.*, o.state AS operation_state FROM events e
+            JOIN operations o ON o.event_id = e.id AND o.kind = 'model'
+            WHERE o.state <> 'settled'
+            ORDER BY e.position
+            LIMIT @limit;
+            """
 
         command.Parameters.AddWithValue("@limit", maximum) |> ignore
         use reader = command.ExecuteReader()
@@ -179,7 +182,12 @@ module AgentInspection =
         command.Transaction <- transaction
 
         command.CommandText <-
-            "SELECT e.*, o.state AS operation_state FROM events e JOIN operations o ON o.event_id = e.id AND o.kind = 'model' ORDER BY e.position DESC LIMIT 1;"
+            """
+            SELECT e.*, o.state AS operation_state FROM events e
+            JOIN operations o ON o.event_id = e.id AND o.kind = 'model'
+            ORDER BY e.position DESC
+            LIMIT 1;
+            """
 
         use reader = command.ExecuteReader()
 

@@ -11,6 +11,7 @@
     <Compile Include="..\TestSupport.fs">
       <Link>TestSupport.fs</Link>
     </Compile>
+    <Compile Include="CliTests.fs" />
     <Compile Include="ConfigTests.fs" />
     <Compile Include="DockerSandboxTests.fs" />
     <Compile Include="AgentPluginsTests.fs" />

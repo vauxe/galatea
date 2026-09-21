@@ -1,59 +1,92 @@
 # Tool interface
 
-A capability is an action that the model may request, such as calling a tool,
-sending a reply, or scheduling a reminder. Galatea never performs one as an
-unrecorded function call. It first commits one logical capability `Operation`,
-then records each execution as an `Attempt`.
+Tools, replies, delegation, checks, and timers share the Call lifecycle:
+record the request, then record each execution as an Attempt. This document
+defines their adapters, authority, and results. Model Calls use the same
+lifecycle with the response contract in [Provider boundary](providers.md).
 
-## Capability lifecycle
-
-Every model-visible external tool uses the same path:
+## Call lifecycle
 
 ```text
-ToolPublication
-  -> CapabilityCall.Tool
-  -> capability Operation
+turn commit
+  -> Call admitted
   -> running Attempt
-  -> CapabilityAdapter
+  -> adapter
   -> terminal Attempt
-  -> optional CapabilityResult Event
+  -> recorded outcome and any model-facing result
 ```
 
-Built-in tools and MCP-discovered tools share this contract. Replies and
-reminders are other `CapabilityCall` variants and use the same Operation and
-Attempt lifecycle. Profile, goal, and memory updates are pure `StateChange`
-values applied inside the Decision transaction.
+The result window below applies to model-issued tool calls.
 
-## Publications and registry
+## Per-call admission
 
-App registers a tool with:
+When committing a model response, Runtime checks each complete tool call
+separately before accepting it. Rejecting one does not reject the others:
 
-```fsharp
-type ToolRegistration =
-    { name: string
-      description: string
-      inputSchema: string
-      handler: CapabilityAdapter }
-```
+- The Call identity derives from the turn identity and the provider's call
+  identity. A repeated provider item with the same arguments finds the same
+  Call. Two items in one turn with the same identity and different arguments
+  are malformed and both are refused.
+- Admission checks contract permission, adapter fingerprint, exclusion key,
+  and budget. A rejected Call produces a result Input for the next turn. It is
+  never a silent drop.
+- Before committing the Call, Runtime resolves the adapter and calls
+  `exclusionKey`. That function may reject input needed to identify a shared
+  resource. The adapter's decoder validates the remaining fields when it runs.
+- Independent Calls may run in parallel under the exclusion-key and capacity
+  rules. Calls that share a key run in `position` order.
 
-`ToolRegistry` validates the configured count, bounded nonblank fields, JSON
-object schemas, unique names, unique contracts, and adapter identity. It derives
-the public contract from:
+A **contract key** identifies a tool declaration by the digest of its name,
+description, and input schema. An adapter **fingerprint** is the digest of its
+identity and configuration; recovery requires the recorded fingerprint.
 
-```text
-name + description + input schema -> ToolContractKey
-```
+## Result window
 
-The provider sees these exact fields. A native tool call becomes a
-`ToolRequest` carrying the same contract key and exact JSON object input.
-Runtime resolves only that key. Changing any public field creates a different
-contract.
+Every model-issued tool call produces one initial result Input before the next
+turn. Runtime waits up to `tools.result_window_ms` for those Calls, or until a
+useful Input arrives, whichever is first. A Call that settles inside the
+window returns its result. A Call that has not settled returns a pending result
+naming the Call; its completion arrives later as another result Input. The
+model sees the same shape for a slow tool, a child Session, and a timer.
 
-The registry folds the public contract digest, adapter fingerprint, replay
-policy, and result-Event rule into the final capability fingerprint. This
-fingerprint is a digest used to detect changes in meaning. An Operation that is
-not yet `Settled` therefore cannot silently move to a different handler. Names
-beginning with `galatea_` remain reserved for Core semantic functions.
+After a pending result, completion depends on the tool. A slow tool's Attempt keeps
+running past the window and completes when the adapter returns, within its deadline.
+`delegate` and `timer` settle at once: the child's report and Runtime's
+due-time notice are deferred completions owed by a settled Call, so no Attempt
+runs for hours. Recovery delivers them when the child reports or the timer
+comes due. The Call records that delivery is still owed, its destination, and
+any due time and content references. Each deferred delivery commits with its
+local result Input, using the Call identity for deduplication. Until delivery or explicit
+cancellation, these records and referenced content survive compaction,
+retention, and backup. A settled Call alone is not proof that delivery is done.
+
+Pending results alone do not make the Session runnable. A non-pending tool
+result does, including a `check` result with `pass`, `fail`, or `unknown`.
+Checks requested by Runtime feed the continuation decision, not an independent
+model wakeup. Successful reply delivery does not wake its sender;
+delivery problems notify the origin. Child replies can wake the parent. Results
+after cancellation follow the [cancellation
+boundary](../ARCHITECTURE.md#session-state).
+
+## Authority
+
+Configuration and the Session binding define available authority: tools,
+read and write scopes, execution environments, and external services. Child
+briefs can only narrow it. Dispatch enforces authority changes since admission.
+The action adapter checks its preconditions before execution; see
+[Checks](#checks). A model assessment cannot grant authority or replace the
+execution boundary.
+
+Galatea does not hold a Call for human approval. When an action needs the
+principal's confirmation, the model asks in a reply and waits for a sourced
+answer, then issues a new Call. The adapter checks that the
+confirmation covers the exact request and retains its source Input. A refusal is a result, not a pending
+permission. Tools that must never run under this policy are not published.
+
+Commands execute through the configured execution adapter, which enforces
+its granted filesystem, process, and network authority. The Docker Sandbox
+adapter is described in [Durable shell](shell.md); its deployment boundary is
+defined in [Process and network boundary](sandbox.md).
 
 ## Adapter contract
 
@@ -62,9 +95,8 @@ type CapabilityAdapter =
     { adapter: string
       fingerprint: CapabilityFingerprint
       replayPolicy: ReplayPolicy
-      createsResultEvent: bool
       exclusionKey:
-        OperationId -> CapabilityCall -> Result<ExclusionKey option, Problem>
+        CallId -> CapabilityCall -> Result<ExclusionKey option, Problem>
       reconcile:
         (AttemptContext
           -> CapabilityCall
@@ -77,115 +109,182 @@ type CapabilityAdapter =
           -> Task<CallOutcome<AgentContent option>> }
 ```
 
-App's provider decoder accepts only strict JSON-object arguments and creates a
-bounded `ToolRequest`. Core validates the typed `CapabilityCall` and its
-contract permission. Before committing the Operation, Runtime resolves the
-adapter and calls `exclusionKey`; that function may reject input needed to
-identify a shared resource. The adapter's decoder is the executable validator
-for the remaining tool-specific fields. It runs in `execute` or `reconcile`
-after Runtime stores a running Attempt.
-
-The adapter receives stable Operation and Attempt identities, Attempt kind,
-deadline, exact call, and cancellation. The published JSON Schema defines the
-model-facing contract and contributes to the contract key.
-
-The adapter returns one common outcome:
+The adapter receives the Call and Attempt identifiers, attempt kind, deadline,
+arguments, and cancellation token. It reports one of these outcomes:
 
 | outcome | meaning |
 |---|---|
-| `Returned` | accepted completion, optionally with content |
+| `Returned` | the adapter returned a result, optionally with content |
 | `Refused` | execution did not begin |
 | `Failed` | execution began and failed conclusively |
 | `RetryAt` | safe to retry at or after an exact instant |
-| `Indeterminate` | the boundary cannot prove the external outcome |
+| `Indeterminate` | the adapter cannot determine the external outcome |
 
-Runtime tries to retain returned content by digest before the terminal Attempt
-commits. If retention fails, the Attempt records `RecordedOutput.NotStored`
-with the computed digest and a bounded problem; the adapter outcome remains
-`Returned`. When `createsResultEvent` is true, terminal completion and the
-derived Event commit together, and that Event carries the returned content
-when present. A conclusive `Refused` or `Failed` outcome also marks such an
-Operation `Settled` and sends its bounded problem through that Event, so the
-model can correct the request. A capability without a result Event is marked
-`Blocked` on a conclusive problem because it has no causal feedback path.
-Content-free completion can mark an Operation `Settled` without another model
-turn.
+Runtime retains returned content by digest before the terminal Attempt
+commits. If retention fails, the outcome remains `Returned`, and the result
+Input carries the digest, the byte length, and a bounded problem instead of
+the content. The action completed, but its returned content could not be saved.
+Every adapter, including MCP, follows this rule. A `Refused` or `Failed` outcome
+settles the Call and sends its bounded problem to the model as the result, so
+the model can correct the request.
 
 `Repeatable` permits execution after an interrupted Attempt. After an
 indeterminate outcome, `AtMostOnce` needs a reconciliation function; without
-one, the Operation becomes `Blocked`. Reconciliation checks the original
-action's external result without repeating that action. Adapter exceptions and
-expired waits become indeterminate at the Runtime boundary. A late return is
-accepted only while its exact Attempt remains running.
+one, the Call becomes blocked. Reconciliation checks the original action's
+external result without repeating that action. Adapter exceptions and expired
+waits become indeterminate at the Runtime boundary. A late return is accepted
+only while its exact Attempt remains running.
 
-An exclusion key serializes Operations that share a stateful resource. An
-adapter without a key promises that different calls may overlap safely or owns
-its own internal serialization.
+An exclusion key serializes Calls that share a stateful resource. An adapter
+without a key promises that different calls may overlap safely or owns its own
+internal serialization. A writing tool enforces the Session's granted write
+scope and is published only while its binding grants write access;
+[Sessions](../ARCHITECTURE.md#sessions) owns that rule.
 
 ## Operator resolution
 
-`AgentOperation.resolve` is a `Galatea.Runtime` host API, not a CLI command. A
-host uses it only after an Operation is `Blocked` and an operator or external
-reconciliation process has established new evidence.
-
-The resolution type is:
+A blocked Call is resolved by a `resolve` control Input from an authorized
+principal. The control carries one value:
 
 ```fsharp
-type BlockedOperationResolution =
+type BlockedCallResolution =
     | Retry of Problem
     | Returned of AgentContent option
     | Failed of Problem
 ```
 
-The caller supplies content limits, an open store, the Operation identity, an
-`EventSource` that identifies the resolver, the resolution time, and one value
-above:
-
-```fsharp
-AgentOperation.resolve
-    contentLimits
-    store
-    operationId
-    source
-    resolvedAt
-    resolution
-```
-
 | resolution | effect |
 |---|---|
-| `Retry reason` | record a reconciliation Attempt and reopen the same Operation at `resolvedAt` |
-| `Returned content` | settle a capability Operation with the confirmed result; a model Operation cannot use this case |
-| `Failed reason` | settle the Operation with a confirmed failure |
+| `Retry reason` | record a reconciliation Attempt and reopen the Call now |
+| `Returned content` | settle the Call with the confirmed result; a turn Call cannot use this case |
+| `Failed reason` | settle the Call with a confirmed failure |
 
-When the capability creates a result Event, `Returned` or `Failed` commits that
-Event with the resolution Attempt. The function returns the optional stored
-Event. It rejects a non-blocked Operation and never infers which resolution is
-safe; that evidence belongs to the host boundary.
+The result Input reaches the model like any other. Runtime rejects a
+resolution for a Call that is not blocked. It never infers which resolution is
+safe; the principal must supply evidence for that choice. A local client
+on the [client protocol](client.md) is one source of such controls.
 
 ## Built-in tools
 
-The host composes one registry:
-
 | tool | purpose | replay policy |
 |---|---|---|
-| `status` | bounded current state, work, capacity, and offered tools | repeatable |
-| `recall` | snapshot-paged history, memory, and content search | repeatable |
+| `status` | bounded Session state, Calls, capacity, budget, and offered tools | repeatable |
+| `recall` | snapshot-paged history and content search | repeatable |
 | `skill` | list and load activated Skill instructions and resources | repeatable |
-| `open` | read an exact byte range from a local regular file | repeatable |
+| `tools` | discover and select authorized tool contracts for following turns | repeatable |
+| `open` | read a bounded byte range from a content reference or an authorized local regular file | repeatable |
 | `search` | bounded path or strict UTF-8 text search | repeatable |
 | `apply_patch` | preconditioned file create, update, and delete | at most once |
 | `shell` | run, interact with, or terminate a durable sandbox command session | at most once with reconciliation |
-| `subagent` | start, steer, or cancel a scratch context | repeatable with stable identities |
-| `<prefix>_<name>` | invoke one discovered MCP tool | at most once |
+| `check` | evaluate one requirement against an identified subject | underlying adapter policy |
+| `delegate` | start, steer, or cancel a child Session | repeatable with stable identities |
+| `timer` | schedule or cancel a timer; schedule settles at once and Runtime admits its completion at the due instant; cancel records the owed completion as cancelled, and no due-time notice follows | repeatable with stable identities |
+| `<prefix>_<name>` | invoke one discovered MCP tool | at most once by default |
 
-`status` and `recall` are always published. Other entries follow host
-configuration and activation. Console reply is a capability adapter but is
-published through the semantic reply permission rather than the external tool
-list.
+Ordinary Sessions receive `status` and `recall`. A Session receiving content
+references also receives `open` for those references; local-path access still
+requires its file permissions. Other tools follow the binding and configuration;
+reviewers receive the subset their brief grants. Assistant text is a reply Call
+and needs no tool.
+
+## Tool discovery
+
+Activation fixes the authorized tool registry for the process lifetime. Each model request
+includes a selection of tool declarations within its size limits. Small tool
+sets can be offered in full; larger catalogs use `tools` to search descriptions
+and select contracts for the next request. When contracts are hidden, the
+discovery tool remains offered. Selection records exact contract keys and cannot
+add authority. A model may call a tool only after its declaration appeared in
+that turn's request. Adapter fingerprints protect recovery; selection controls what the model sees.
+
+## Replies
+
+Assistant text becomes a reply Call: progress, a question, a result, or a
+failure report. Root replies go to their origin channel; child replies go to
+their parent. Replies communicate with the recipient; goal outcomes record
+whether an objective completed, failed, or was cancelled. A reply alone does
+not establish goal success. Ordinary conversations need no goal.
+
+External reply delivery is at most once: record the Attempt before writing, then
+retain the receipt or unknown outcome. Unknown delivery is not resent
+automatically. Parent-child delivery is local and commits its Input with the
+receipt, so recovery deduplicates it. Replies and goal outcomes appear through
+the [client protocol](client.md#outbound-objects). Runtime records a root goal
+outcome and a reply Call to its origin in one transaction; the callback receives
+its structured goal state. Delivery failure does not undo the goal outcome.
+
+## Completion and publication
+
+A goal succeeds when the continuation policy judges the objective met and all
+required checks pass for the reported outputs. Relevant unfinished work must
+be resolved first. Missing, failed, or unknown checks prevent success, but
+never prevent progress updates or failure reports. [Goals](../ARCHITECTURE.md#goals)
+defines continuation and waiting.
+
+Evidence identifies what was checked: exact artifact digests or a snapshot
+supplied by the execution environment. Checks run against that version, and
+the completion record names it. If the work changes, evidence for an older
+version cannot verify the new output. An artifact check that cannot establish which
+version it examined returns `unknown`. Live service checks record what was
+observed and when; they do not certify future service state.
+
+Runtime validates the recorded requirement, input version, and verdict. It
+does not track arbitrary external changes or lock all workspace writes around
+completion. The check adapter or execution environment supplies a stable input
+when the check needs one.
+
+Publishing, deploying, or sending an artifact is an ordinary tool action. Its
+adapter binds the exact output, checks any required evidence and confirmation,
+and enforces its own authority and replay contract. Goal completion alone does
+not authorize publication.
+
+## Checks
+
+A **check** runs a configured command, tool, or review against specified input.
+Its result names the requirement, checked input, verdict (`pass`, `fail`, or
+`unknown`), and evidence. The Call already records the adapter's contract
+fingerprint. A successfully executed test runner may still report failing tests.
+
+- Executable checks use normal tool authority, deadlines, and replay policy.
+  An inconclusive observation produces `unknown`.
+- Reviews use ordinary child Sessions with the objective, rubric, selected
+  evidence, and permitted tools. They omit the producer's conversation and
+  private plan by default; the brief may provide attributed context. A review
+  is fallible and returns through the ordinary report path.
+
+The `check` tool runs a named `tools.checks` entry. The continuation policy uses
+it for missing required evidence and yields while it runs, releasing the model
+slot. Results resume that decision unless new guidance needs a turn first;
+returning a check result does not itself require another model assessment.
+
+An action adapter may require confirmation or matching check evidence before
+execution. It validates these against the exact request and returns `Refused`
+with a reason when they are absent or invalid. There is no general hook engine
+around model turns, tools, replies, or compaction. Tests, formatters, and reviews
+remain ordinary Calls.
+
+Requirements come from the principal's goal request, configured defaults, or
+a child brief. The model may add evidence or ask for a revision, but cannot
+remove required checks. Children cannot weaken inherited requirements.
+
+## Results by reference
+
+When a tool result exceeds `tools.inline_result_bytes`, Runtime saves its full
+content separately. The model receives a preview and a reference containing
+the digest, byte length, and media type; `open` can read the needed range.
+This limit applies to all tools, including MCP results and shell output slices.
+Text previews show the beginning and end, with the omitted byte range stated.
+
+`open` accepts either a content reference or a local path, plus an offset and
+optional byte count. Reference reads go through Runtime's content API, which
+checks access, metadata, and digest; they do not expose paths under `store/`
+or grant workspace access. Missing or removed content returns `unavailable`,
+not a replacement read from the original file. Local-path behavior follows
+[Local file tools](#local-file-tools).
 
 ## Skills
 
-Skill activation accepts roots from `<agent>/skills/` and selected Agent Plugin
+Skill activation accepts roots from `skills/` and selected Agent Plugin
 `skills/` components. Each immediate package directory is processed in stable
 order. A valid package binds its directory, frontmatter name and description,
 and exact `SKILL.md` digest. Invalid individual packages produce notices and do
@@ -199,14 +298,16 @@ must remain inside the package through every segment and cannot traverse links.
 
 Strict UTF-8 files return inline when they fit. Binary or larger resource bytes
 become exact content references. Skill instructions influence the model only
-after the model loads them; package content does not expand host authority.
+after the model loads them. `allowed-tools` in Skill frontmatter is advisory
+and maps to no permission.
 
 ## Local file tools
 
-The local authority is one root plus explicit exclusions. Every selected path
-resolves from the Operation's recorded thread working directory, remains below
-the root, avoids exclusions, and satisfies link checks. The agent store is an
-automatic exclusion. The root and sorted exclusions contribute to adapter
+Configured roots and exclusions bound local authority. Each Session selects
+read and write paths within them, plus any granted notes paths. Paths resolve
+from its working directory, remain within the relevant scope, avoid exclusions,
+and satisfy link checks. The `store/` directory is
+automatically excluded. The roots and sorted exclusions contribute to adapter
 fingerprints.
 
 `open` reads an offset and optional byte count. It returns strict UTF-8 inline
@@ -215,15 +316,26 @@ metadata contains the resolved path, selected-range digest, whole-file length,
 range bounds, completion flag, media type, and delivery form.
 
 `search` supports path-name and strict UTF-8 text modes. Entry, byte, hit,
-preview, and page limits bound each search. A continuation binds the exact
-request to one observed filesystem snapshot.
+preview, and page limits bound each search. A continuation binds the request
+and scan progress. Search observes a live filesystem; pages do not promise an
+immutable snapshot. Reads and edits recheck the files they use.
 
 `apply_patch` accepts distinct create, update, and delete items. Updates and
-deletes require the exact current digest. Updates carry ordered byte offsets
-with exact old and new UTF-8 text. The adapter validates and stages the complete
-request before writing, then verifies each changed path. A failure after writes
-begin returns `Indeterminate` with confirmed and unresolved path states; its
-at-most-once Operation is not executed again automatically.
+deletes require a version precondition. The model-facing adapter may accept
+patches or exact text replacements; it resolves them against the observed
+version into unambiguous edits. Byte offsets are not a universal model
+interface. The adapter validates and stages the
+complete request before writing, then verifies each changed path. Concurrent
+patches to overlapping paths serialize the version check and writes together;
+checking the version before waiting for a lock is insufficient. This coordinates
+Galatea file-tool writes, not arbitrary shell or external writers; those require
+shared write ownership or an isolated workspace. A failure
+after writes begin returns `Indeterminate` with confirmed and unresolved path
+states; its at-most-once Call is not executed again automatically. A
+Session without any granted write paths cannot call it. Child access follows its granted
+paths, independently of its working directory. The ledger records each patched
+path's old and new digest. Workspace versioning and checkpoints belong to the
+execution environment, such as git, rather than the Call lifecycle.
 
 ## MCP discovery
 
@@ -236,19 +348,27 @@ Each configured MCP mount activates atomically:
 5. validate and namespace all declarations;
 6. publish the complete registration set.
 
-Discovery accepts at most 256 pages and 4,096 declarations. Repeated cursors,
+Discovery bounds pages, bytes, and declarations. Repeated cursors,
 invalid shapes, duplicate names, or incomplete discovery reject the mount.
 For prefix `remote`, server tool `echo` becomes `remote_echo`.
-This client consumes server-published tools as model-facing capabilities. MCP
-does not provide Galatea with agent identity, delegation, mailboxes, or an
-Agent-to-Agent lifecycle.
 
-MCP calls use `AtMostOnce` because the protocol declaration does not establish
-idempotence. Galatea sends the original server name and exact JSON object as
+A mount marked `writes: true` in configuration changes external state and is
+withheld where the binding has no write authority. Mount identities include
+namespace, endpoint, and credential binding; distinct authorized mounts may
+use the same endpoint. MCP calls default to `AtMostOnce`; a configured adapter
+may declare stronger replay guarantees when the service contract establishes
+them. Protocol annotations alone do not establish idempotence. Galatea sends the original server name and exact JSON object as
 `arguments`. Text, image, audio, and `structuredContent` results are decoded in
-order under content bounds. `isError: true` becomes `Failed`. A malformed or
-unretainable post-call result becomes `Indeterminate` because the server may
-already have performed the call.
+order under content bounds. `isError: true` becomes `Failed`. A malformed
+post-call result becomes `Indeterminate` because the server may already have
+performed the call. An unretainable result follows the
+[adapter contract](#adapter-contract): `Returned` with digest and problem.
+
+MCP capabilities are negotiated by the adapter. Resources and prompts can map
+to sourced content; sampling and elicitation require an explicitly enabled
+path through recorded model Calls or principal input. Unsupported requests
+receive a protocol error. A server request cannot grant itself execution
+authority or bypass budgets and input admission.
 
 ## MCP transports
 
@@ -259,32 +379,33 @@ pending calls and terminates its process tree.
 
 Streamable HTTP sends one POST per JSON-RPC request. It accepts bounded JSON or
 SSE responses, sends `MCP-Protocol-Version`, and retains one validated
-`Mcp-Session-Id`. Owner calls are ordered for deterministic session assignment.
-Redirects and cookies are disabled. Supported reverse requests receive a
-protocol response; unsupported requests receive a JSON-RPC error.
+`Mcp-Session-Id`. `tools.mcp[].auth` names an environment variable or token
+file whose value is sent as a bearer token. Redirects and cookies are disabled.
+Supported reverse requests receive a protocol response; unsupported requests
+receive a JSON-RPC error.
 
-## Console reply
+## Packages
 
-The reply adapter uses `AtMostOnce`. It accepts text content, reads the
-Operation's global position, writes one JSONL object to stdout, and flushes
-before returning content-free success. For example:
+Load Agent Skills packages and the `skills/` component of selected Agent Plugins
+under [Skills](#skills). Loading reads instructions and resources; it does not
+execute code or grant authority. Workspace instructions enter the request
+under [Context and memory](memory.md#request).
 
-```json
-{"sequence":12,"text":"reply text"}
-```
+When `tools.skills.materialize` is set, activation copies selected Skills
+read-only into `<tools.local.root>/.galatea/skills/<name>/`. The copy's digest
+is part of the Skill fingerprint. The model may run its scripts through `shell`
+under the normal sandbox permissions.
+
+Tools and MCP mounts, named checks, and delegation presets use explicit
+configuration. Other plugin components produce an unsupported-component notice.
+Additional integrations use the existing adapter boundaries when needed.
 
 ## Trust boundary
 
-Tool arguments, declarations, results, files, process output, and package
-content are untrusted input. Their owning adapters use strict bounded decoders,
-preserve source identity, and expose only explicitly configured authority.
-Runtime supplies durable request and outcome records; the App adapter and its
-execution environment supply external authority.
-
-## Related documents
-
-| subject | document |
-|---|---|
-| tool configuration | [Layout and configuration](layout-and-config.md) |
-| durable shell details | [Durable shell](shell.md) |
-| process and network authority | [Process and network boundary](sandbox.md) |
+Tool arguments, declarations, results, files, process output, package content,
+and Inputs are untrusted data. Their owning adapters use strict bounded
+decoders, preserve principal and source identity, and expose only explicitly
+configured authority. Content cannot grant authority or change requirements; see
+[Design principles](../ARCHITECTURE.md#design-principles). Runtime supplies
+durable request and outcome records; the App adapter and its execution
+environment supply external authority.

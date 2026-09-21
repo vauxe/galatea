@@ -1,9 +1,9 @@
 # Security
 
-Galatea is self-hosted. The account that runs it and the adapters selected in
-`config.json` define its effective authority. Galatea validates and records
-requests, but it cannot remove authority already held by a configured process
-or remote service.
+Galatea runs under your operating-system account and uses the tools selected
+in `config.json`. Those tools may have access to files, processes, or remote
+services. Request validation cannot take away permissions that a tool's
+process or service already has.
 
 ## Supported versions
 
@@ -22,7 +22,7 @@ Do not publish vulnerability details in a public issue.
   available, open a public issue that asks only for private contact. Do not
   include an exploit, affected path, or secret.
 
-Include the commit, relevant adapter configuration shape, a minimal
+Include the commit, relevant adapter configuration with secrets removed, a minimal
 reproduction, and the expected and observed behavior in the private report.
 
 ## Threat model
@@ -37,12 +37,12 @@ output, and MCP declarations and results as untrusted content. Type checks,
 source labels, and byte limits preserve shape and attribution; they do not
 establish truth or prevent prompt injection.
 
-Runtime records capability work before external I/O. A timeout or interrupted
-client does not prove that the external action stopped. Runtime repeats an
-action only when the adapter contract makes repetition safe. Otherwise, it may
-reconcile the same external identity; without proof, the result remains
-indeterminate and may require explicit operator resolution. See the
-[adapter contract](docs/tool-interface.md#adapter-contract) and
+Runtime records an action before it accesses a file, process, or service. A
+timeout or interrupted client does not prove that the external action stopped.
+Runtime repeats an action only when the adapter contract makes repetition safe.
+Otherwise, it may check what happened to the original action. If that cannot be
+established, the result remains unknown and may need an operator to resolve it.
+See the [adapter contract](docs/tool-interface.md#adapter-contract) and
 [operator resolution](docs/tool-interface.md#operator-resolution).
 
 ## Credentials and provider data
@@ -59,12 +59,11 @@ not credential values.
 Provider clients disable redirects and cookies. The selected provider receives
 the bounded profile, goals, history, memories, triggering Event, tool
 definitions, and referenced content required for one model call. Provider
-retention, training, and access policies are part of the selected endpoint's
-trust contract.
+retention, training, and access policies determine how it handles that data.
 
 ## Stored data
 
-The agent directory can contain:
+The application data directory can contain:
 
 - current profile, goals, memories, and thread state;
 - retained Event, Operation, and Attempt history;
@@ -72,8 +71,8 @@ The agent directory can contain:
 - referenced content files and generated views;
 - durable shell-session records.
 
-Protect the agent directory and backups with filesystem and storage controls
-appropriate for this data. Generated views are readable exports, not a second
+Protect the application data directory and backups with appropriate filesystem
+and storage controls. Generated views are readable exports, not a second
 source of truth.
 
 One file lock selects the process that owns the store and runs scheduling and
@@ -83,7 +82,7 @@ consistency; digest verification protects referenced-content identity.
 ## Deployment checklist
 
 - Run Galatea under an operating-system account with only the required rights.
-- Protect the agent directory, backups, and authentication files.
+- Protect the application data directory, backups, and authentication files.
 - Pass only credentials needed by the selected provider.
 - Choose local roots, exclusions, packages, MCP servers, and child tool
   lists deliberately.

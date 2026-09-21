@@ -567,11 +567,14 @@ module internal AgentStore =
               updatedAt = createdAt })
 
     let workUsageSql =
-        "SELECT "
-        + "COUNT(*) FILTER (WHERE kind = 'model' OR (kind = 'capability' AND creates_result_event = 1)), "
-        + "COUNT(*) FILTER (WHERE kind = 'capability'), "
-        + "COUNT(*) FILTER (WHERE reserves_reminder_slot = 1) "
-        + "FROM operations WHERE state <> 'settled';"
+        """
+        SELECT
+            COUNT(*) FILTER (WHERE kind = 'model' OR (kind = 'capability' AND creates_result_event = 1)),
+            COUNT(*) FILTER (WHERE kind = 'capability'),
+            COUNT(*) FILTER (WHERE reserves_reminder_slot = 1)
+        FROM operations
+        WHERE state <> 'settled';
+        """
 
     let readWorkUsage (connection: SqliteConnection) (transaction: SqliteTransaction) =
         use command = connection.CreateCommand()
@@ -741,7 +744,15 @@ module internal AgentStore =
           yield
               "NOT EXISTS (SELECT 1 FROM attempts running WHERE running.operation_id = o.id AND running.completed_at IS NULL)"
           yield
-              "(o.exclusion_key IS NULL OR NOT EXISTS (SELECT 1 FROM operations prior WHERE prior.id <> o.id AND prior.exclusion_key = o.exclusion_key AND prior.state <> 'settled' AND prior.position < o.position))"
+              """
+              (o.exclusion_key IS NULL OR NOT EXISTS (
+                  SELECT 1 FROM operations prior
+                  WHERE prior.id <> o.id
+                    AND prior.exclusion_key = o.exclusion_key
+                    AND prior.state <> 'settled'
+                    AND prior.position < o.position
+              ))
+              """
 
           match threadId with
           | Some _ -> yield "o.thread_id = @thread_id"
@@ -751,19 +762,22 @@ module internal AgentStore =
               yield "o.kind = 'capability'"
 
           for name in excludedParameterNames do
-              yield "o.thread_id <> " + name ]
+              yield $"o.thread_id <> %s{name}" ]
 
     let eligibleOperationSql (threadId: string option) capabilityOnly excludedParameterNames =
         let filters =
             "o.ready_at <= @now"
             :: operationCandidateFilters threadId capabilityOnly excludedParameterNames
 
-        RowCodec.selectSql<OperationRow> "operations"
-        + " o INDEXED BY "
-        + AgentStoreSchema.operationsReadyIndex
-        + " WHERE "
-        + String.concat " AND " filters
-        + " ORDER BY o.ready_at, o.position LIMIT 1;"
+        let select = RowCodec.selectSql<OperationRow> "operations"
+        let condition = String.concat " AND " filters
+
+        $"""
+        %s{select} o INDEXED BY %s{AgentStoreSchema.operationsReadyIndex}
+        WHERE %s{condition}
+        ORDER BY o.ready_at, o.position
+        LIMIT 1;
+        """
 
     let private nextEligibleIn threadId capabilityOnly excluded now store =
         readSnapshot store (fun connection transaction ->
@@ -801,13 +815,18 @@ module internal AgentStore =
             command.Transaction <- transaction
             let excludedParameterNames = bindExcludedThreadParameters command excluded
 
+            let condition =
+                operationCandidateFilters None false excludedParameterNames
+                |> String.concat " AND "
+
             command.CommandText <-
-                "SELECT o.ready_at FROM operations o INDEXED BY "
-                + AgentStoreSchema.operationsReadyIndex
-                + " WHERE "
-                + (operationCandidateFilters None false excludedParameterNames
-                   |> String.concat " AND ")
-                + " ORDER BY o.ready_at, o.position LIMIT 1;"
+                $"""
+                SELECT o.ready_at
+                FROM operations o INDEXED BY %s{AgentStoreSchema.operationsReadyIndex}
+                WHERE %s{condition}
+                ORDER BY o.ready_at, o.position
+                LIMIT 1;
+                """
 
             let value = command.ExecuteScalar()
 
@@ -918,46 +937,56 @@ module internal AgentStore =
         | None -> Error AgentStoreFailure.Missing
         | Some row when Option.isSome row.completedAt -> Error AgentStoreFailure.Conflict
         | Some row ->
-            let attemptChanged =
-                execute
-                    connection
-                    transaction
-                    "UPDATE attempts SET completed_at = @completed_at, outcome = @outcome, decision = @decision, decision_outcome = @decision_outcome WHERE id = @id AND completed_at IS NULL;"
-                    [ "@completed_at", box completedAt
-                      "@outcome", box outcome
-                      "@decision", decision |> Option.map box |> Option.defaultValue (box DBNull.Value)
-                      "@decision_outcome", decisionOutcome |> Option.map box |> Option.defaultValue (box DBNull.Value)
-                      "@id", box attemptId ]
-
-            if attemptChanged <> 1 then
-                Error AgentStoreFailure.Conflict
-            else
-                let state, problem, readyAt =
-                    match completion with
-                    | OperationCompletion.Settle -> "settled", box DBNull.Value, completedAt
-                    | OperationCompletion.RetryAt readyAt -> "open", box DBNull.Value, readyAt
-                    | OperationCompletion.Block problem -> "blocked", box problem, completedAt
-
-                let operationChanged =
+            // Running attempts are absent from history. Publish their results at completion,
+            // beyond every earlier pagination ceiling, in the same transaction as settlement.
+            reservePositionsIn connection transaction 1L
+            |> Result.bind (fun position ->
+                let attemptChanged =
                     execute
                         connection
                         transaction
-                        "UPDATE operations SET state = @state, problem = @problem, ready_at = @ready_at, updated_at = @updated_at WHERE id = @id AND state = 'open';"
-                        [ "@state", box state
-                          "@problem", problem
-                          "@ready_at", box readyAt
-                          "@updated_at", box completedAt
-                          "@id", box row.operationId ]
+                        """
+                        UPDATE attempts
+                        SET position = @position, completed_at = @completed_at, outcome = @outcome,
+                            decision = @decision, decision_outcome = @decision_outcome
+                        WHERE id = @id AND completed_at IS NULL;
+                        """
+                        [ "@position", box position
+                          "@completed_at", box completedAt
+                          "@outcome", box outcome
+                          "@decision", decision |> Option.map box |> Option.defaultValue (box DBNull.Value)
+                          "@decision_outcome",
+                          decisionOutcome |> Option.map box |> Option.defaultValue (box DBNull.Value)
+                          "@id", box attemptId ]
 
-                if operationChanged = 1 then
-                    Ok row
-                else
+                if attemptChanged <> 1 then
                     Error AgentStoreFailure.Conflict
+                else
+                    let state, problem, readyAt =
+                        match completion with
+                        | OperationCompletion.Settle -> "settled", box DBNull.Value, completedAt
+                        | OperationCompletion.RetryAt readyAt -> "open", box DBNull.Value, readyAt
+                        | OperationCompletion.Block problem -> "blocked", box problem, completedAt
+
+                    let operationChanged =
+                        execute
+                            connection
+                            transaction
+                            "UPDATE operations SET state = @state, problem = @problem, ready_at = @ready_at, updated_at = @updated_at WHERE id = @id AND state = 'open';"
+                            [ "@state", box state
+                              "@problem", problem
+                              "@ready_at", box readyAt
+                              "@updated_at", box completedAt
+                              "@id", box row.operationId ]
+
+                    if operationChanged = 1 then
+                        Ok()
+                    else
+                        Error AgentStoreFailure.Conflict)
 
     let completeAttempt store attemptId completedAt outcome decision decisionOutcome completion =
         protect store (fun connection transaction ->
-            completeAttemptIn connection transaction attemptId completedAt outcome decision decisionOutcome completion
-            |> Result.map ignore)
+            completeAttemptIn connection transaction attemptId completedAt outcome decision decisionOutcome completion)
 
     let private insertDerivedEvent connection transaction (draft: EventRow) createdAt =
         reservePositionsIn connection transaction 2L
@@ -1021,7 +1050,14 @@ module internal AgentStore =
                                     execute
                                         connection
                                         transaction
-                                        "UPDATE operations SET state = @state, problem = NULL, ready_at = @ready_at, updated_at = @at WHERE id = @id AND state = 'blocked' AND NOT EXISTS (SELECT 1 FROM attempts WHERE operation_id = @id AND completed_at IS NULL);"
+                                        """
+                                        UPDATE operations
+                                        SET state = @state, problem = NULL, ready_at = @ready_at, updated_at = @at
+                                        WHERE id = @id AND state = 'blocked'
+                                          AND NOT EXISTS (
+                                              SELECT 1 FROM attempts WHERE operation_id = @id AND completed_at IS NULL
+                                          );
+                                        """
                                         [ "@state", box state
                                           "@ready_at", box readyAt
                                           "@at", box resolvedAt
@@ -1191,6 +1227,16 @@ module internal AgentStore =
                                 else
                                     Error AgentStoreFailure.Conflict)
                             |> Result.bind (fun () ->
+                                completeAttemptIn
+                                    connection
+                                    transaction
+                                    attemptId
+                                    completedAt
+                                    returnedOutcome
+                                    (Some decision)
+                                    (Some appliedOutcome)
+                                    OperationCompletion.Settle)
+                            |> Result.bind (fun () ->
                                 let factCount =
                                     int64 write.calls.Length + (if Option.isSome write.continuation then 2L else 0L)
 
@@ -1217,25 +1263,26 @@ module internal AgentStore =
                                     |> Result.map (fun model ->
                                         insert<EventRow> "events" connection transaction event
                                         insert<OperationRow> "operations" connection transaction model))
-                            |> Result.bind (fun () ->
-                                completeAttemptIn
-                                    connection
-                                    transaction
-                                    attemptId
-                                    completedAt
-                                    returnedOutcome
-                                    (Some decision)
-                                    (Some appliedOutcome)
-                                    OperationCompletion.Settle)
                             |> Result.map (fun _ -> DecisionCommitResult.Applied))
 
     [<Literal>]
     let private historyFacts =
-        "SELECT category, id, position FROM ("
-        + "SELECT 'event' AS category, e.id, e.position FROM events e WHERE e.thread_id = @thread_id "
-        + "UNION ALL SELECT 'operation', o.id, o.position FROM operations o WHERE o.thread_id = @thread_id AND o.kind = 'capability' "
-        + "UNION ALL SELECT 'attempt', a.id, a.position FROM attempts a JOIN operations o ON o.id = a.operation_id WHERE o.thread_id = @thread_id AND a.completed_at IS NOT NULL"
-        + ") WHERE position <= @through"
+        """
+        SELECT category, id, position FROM (
+            SELECT 'event' AS category, e.id, e.position
+            FROM events e
+            WHERE e.thread_id = @thread_id
+            UNION ALL
+            SELECT 'operation', o.id, o.position
+            FROM operations o
+            WHERE o.thread_id = @thread_id AND o.kind = 'capability'
+            UNION ALL
+            SELECT 'attempt', a.id, a.position
+            FROM attempts a
+            JOIN operations o ON o.id = a.operation_id
+            WHERE o.thread_id = @thread_id AND a.completed_at IS NOT NULL
+        ) WHERE position <= @through
+        """
 
     let private historyReference (reader: SqliteDataReader) =
         reader.GetString 0, reader.GetString 1, reader.GetInt64 2
@@ -1276,12 +1323,12 @@ module internal AgentStore =
                     scalarInt64
                         connection
                         transaction
-                        ("SELECT COUNT(*) FROM (" + historyFacts + ");")
+                        $"SELECT COUNT(*) FROM (%s{historyFacts});"
                         [ "@thread_id", box threadId; "@through", box through ]
 
                 use command = connection.CreateCommand()
                 command.Transaction <- transaction
-                command.CommandText <- historyFacts + " ORDER BY position DESC, category, id LIMIT @limit;"
+                command.CommandText <- $"%s{historyFacts} ORDER BY position DESC, category, id LIMIT @limit;"
                 command.Parameters.AddWithValue("@thread_id", threadId) |> ignore
                 command.Parameters.AddWithValue("@through", through) |> ignore
                 command.Parameters.AddWithValue("@limit", maximumFacts) |> ignore
@@ -1311,8 +1358,7 @@ module internal AgentStore =
                 command.Transaction <- transaction
 
                 command.CommandText <-
-                    historyFacts
-                    + " AND position > @after ORDER BY position, category, id LIMIT @limit;"
+                    $"%s{historyFacts} AND position > @after ORDER BY position, category, id LIMIT @limit;"
 
                 command.Parameters.AddWithValue("@thread_id", threadId) |> ignore
                 command.Parameters.AddWithValue("@through", through.position) |> ignore
@@ -1346,7 +1392,16 @@ module internal AgentStore =
                 command.Transaction <- transaction
 
                 command.CommandText <-
-                    "SELECT e.thread_id, e.source FROM events e JOIN (SELECT thread_id, MIN(position) AS first_position FROM events GROUP BY thread_id) first ON first.thread_id = e.thread_id AND first.first_position = e.position WHERE EXISTS (SELECT 1 FROM operations o WHERE o.thread_id = e.thread_id AND o.state <> 'settled') ORDER BY e.thread_id;"
+                    """
+                    SELECT e.thread_id, e.source FROM events e
+                    JOIN (
+                        SELECT thread_id, MIN(position) AS first_position FROM events GROUP BY thread_id
+                    ) first ON first.thread_id = e.thread_id AND first.first_position = e.position
+                    WHERE EXISTS (
+                        SELECT 1 FROM operations o WHERE o.thread_id = e.thread_id AND o.state <> 'settled'
+                    )
+                    ORDER BY e.thread_id;
+                    """
 
                 use reader = command.ExecuteReader()
                 let values = ResizeArray<string * EventSource>()
@@ -1402,16 +1457,26 @@ module internal AgentStore =
             execute
                 connection
                 transaction
-                "UPDATE operations SET state = 'settled', ready_at = @at, updated_at = @at WHERE thread_id = @thread AND kind = 'model' AND state = 'open' AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.operation_id = operations.id AND a.completed_at IS NULL);"
+                """
+                UPDATE operations
+                SET state = 'settled', ready_at = @at, updated_at = @at
+                WHERE thread_id = @thread AND kind = 'model' AND state = 'open'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM attempts a WHERE a.operation_id = operations.id AND a.completed_at IS NULL
+                  );
+                """
                 [ "@thread", box threadId; "@at", box updatedAt ]
             |> ignore
 
             Ok())
 
     let capabilityWorkInThreadSql =
-        "SELECT EXISTS(SELECT 1 FROM operations INDEXED BY "
-        + AgentStoreSchema.operationsReadyIndex
-        + " WHERE thread_id = @thread AND kind = 'capability' AND state = 'open' AND ready_at <= @now);"
+        $"""
+        SELECT EXISTS(
+            SELECT 1 FROM operations INDEXED BY %s{AgentStoreSchema.operationsReadyIndex}
+            WHERE thread_id = @thread AND kind = 'capability' AND state = 'open' AND ready_at <= @now
+        );
+        """
 
     let hasCapabilityWorkInThread store threadId now =
         readSnapshot store (fun connection transaction ->
@@ -1439,7 +1504,14 @@ module internal AgentStore =
                 execute
                     connection
                     transaction
-                    "UPDATE operations SET state = 'blocked', problem = @problem, ready_at = @at, updated_at = @at WHERE id = @id AND state = 'open' AND NOT EXISTS (SELECT 1 FROM attempts WHERE operation_id = @id AND completed_at IS NULL);"
+                    """
+                    UPDATE operations
+                    SET state = 'blocked', problem = @problem, ready_at = @at, updated_at = @at
+                    WHERE id = @id AND state = 'open'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM attempts WHERE operation_id = @id AND completed_at IS NULL
+                      );
+                    """
                     [ "@problem", box problem; "@at", box updatedAt; "@id", box operationId ]
 
             if changed = 1 then

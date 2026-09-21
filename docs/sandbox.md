@@ -1,29 +1,27 @@
 # Process and network boundary
 
-Galatea separates the layer that defines and validates a request from the layer
-that can execute it. Core decides which typed transition is valid. Runtime
-stores and orders the request and outcome. The App adapter and its execution
-environment determine which external resources the call can reach. This
-document identifies those authority boundaries; configuration syntax is in
+This document explains what Galatea's tools can access and what enforces their
+permissions. Core validates requests, Runtime records requests and results,
+and App adapters execute them. The adapter's process or service determines
+which external resources it can reach. Configuration syntax is in
 [Layout and configuration](layout-and-config.md).
 
 ## Agent activation
 
-The process account owns the selected agent directory. That directory contains
-configuration, seed and package material, current state, causal history,
-provider evidence, capability arguments and results, content objects, generated
+The process account owns the default application data directory. That directory contains
+configuration, seed and package files, current state, action history,
+provider responses, tool arguments and results, content objects, generated
 views, and shell-session records. Filesystem permissions protect this material
 at rest.
 
-`agent.lock` elects one process to own the store and run scheduling and
-recovery.
+`agent.lock` allows only one process to open the store for scheduling and recovery.
 
 Startup preserves this order:
 
-1. `AgentActivation` selects the agent directory, parses strict configuration,
+1. App initializes missing application data, then `AgentActivation` parses configuration,
    resolves limits, validates selected Agent Plugin manifests, and verifies the
    configured Docker Sandbox;
-2. Runtime opens the store and validates the exact SQLite schema;
+2. Runtime creates the first store or opens and validates the existing SQLite schema;
 3. Runtime records an `Indeterminate` terminal result for each abandoned
    running model Attempt without calling a provider;
 4. App activates Skills, built-in adapters, MCP mounts, and the provider, then
@@ -57,7 +55,7 @@ Other adapters retain their own explicit authority:
 | model provider | configured URL, named credential source, host TLS and egress policy |
 | stdio MCP | configured executable and arguments under the host process account |
 | Streamable HTTP MCP | configured URL under host TLS and egress policy |
-| Skills and plugins | selected instruction and resource files below the agent directory; no executable activation |
+| Skills and plugins | selected instruction and resource files below the application data directory; no executable activation |
 | scratch subagent | shared model adapter and selected existing capability subset |
 
 A local file patch can change only paths allowed by the configured file-tool
@@ -83,9 +81,9 @@ Replay policy reflects the adapter's real boundary:
 - the shell adapter reconciles the same durable session and request;
 - an external result that cannot be proved becomes `Indeterminate`.
 
-These rules preserve semantic evidence. Operating-system, Docker, provider, and
-remote-server controls still own CPU, memory, disk, process count, network
-reachability, and physical resource lifetime.
+These records let Runtime distinguish a known result from an uncertain one.
+The operating system, Docker, providers, and remote servers control resource
+usage, network access, and how long external processes keep running.
 
 ## Extension guidance
 
@@ -93,8 +91,8 @@ A new adapter declares its authority in configuration and incorporates every
 behavior-affecting non-secret value into its capability fingerprint. Its
 public tool definition and typed call are checked before commitment. During
 execution, it validates the remaining input before an external effect, applies
-byte and concurrency bounds, and returns the common outcome that matches what
-its boundary can prove.
+byte and concurrency limits, and uses the common outcome type to report
+success, refusal, failure, a retry time, or an unknown result.
 
 The same rules apply to user interfaces, voice, notifications, and device
 control. See [Extension boundaries](../ARCHITECTURE.md#extension-boundaries)
@@ -109,11 +107,3 @@ control their own resources and effect lifetime. Apply the
 
 Protocol byte limits protect decoding and retained state; they do not provide
 physical isolation.
-
-## Related documents
-
-| subject | document |
-|---|---|
-| vulnerability reporting and deployment checklist | [Security](../SECURITY.md) |
-| common capability contract | [Tool interface](tool-interface.md) |
-| shell execution and recovery | [Durable shell](shell.md) |

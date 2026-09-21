@@ -8,17 +8,21 @@ specification.
 1. Read [README.md](README.md) for the product, current capabilities, and
    documentation map.
 2. Read [ARCHITECTURE.md](ARCHITECTURE.md) when a change affects semantics,
-   persistence, scheduling, recovery, or a layer boundary.
+   persistence, scheduling, recovery, or a layer boundary. It describes the
+   design; [docs/status.md](docs/status.md) says what the code implements.
 3. Read only the subsystem document that owns the contract you will change.
 
 | change area | owning document |
 |---|---|
-| CLI, directories, configuration, limits, backup | [Layout and configuration](docs/layout-and-config.md) |
-| state, history, context, recall, retention | [State, history, and context](docs/memory.md) |
-| model adapters and Decision decoding | [Provider boundary](docs/providers.md) |
-| tools, Skills, local files, MCP client | [Tool interface](docs/tool-interface.md) |
+| CLI, directories, configuration, limits, budgets, backup | [Layout and configuration](docs/layout-and-config.md) |
+| request composition, compaction, notes, recall, retention | [Context and memory](docs/memory.md) |
+| model adapters, dialects, operating instruction | [Provider boundary](docs/providers.md) |
+| Call lifecycle, authority, tools, checks, packages, MCP client | [Tool interface](docs/tool-interface.md) |
 | Docker Sandbox shell | [Durable shell](docs/shell.md) |
-| scratch subagents | [Subagents](docs/subagents.md) |
+| child Sessions and briefs | [Delegation](docs/subagents.md) |
+| client protocol, terminal client | [Client protocol and terminal client](docs/client.md) |
+| the gap between design and code | [Implementation status](docs/status.md) |
+| task evaluation and strategy comparisons | [Evaluation](docs/evaluation.md) |
 | process, network, and deployment authority | [Process and network boundary](docs/sandbox.md) |
 
 ## Code ownership
@@ -43,14 +47,22 @@ Galatea.App ------------------> Galatea.Core
 - Give each document one primary job. README onboards, Architecture explains
   why, subsystem documents define exact contracts, and Security defines trust
   and reporting policy.
-- State the rule before its reason. Use short sentences, active voice, common
-  words, and sentence-case English headings.
+- State what happens before explaining why. Use complete sentences, active
+  voice, and familiar words. Explain technical details where readers need them;
+  avoid compressed lists of jargon. Use sentence-case English headings.
 - Define a project-specific term when it first appears. Keep real type and
-  field names in code style, then explain them in ordinary language.
+  field names in code style, then explain them in ordinary language. In Chinese
+  translations, retain English terms when they are clearer than a literal
+  translation; distinguish hashes from text summaries.
 - Put each fact in its owning document. Link to it instead of copying detailed
   configuration, limits, or lifecycle rules into several files.
-- Describe the current implementation as current. Label proposals and future
-  extensions explicitly.
+- Design documents describe the design: Architecture, Context and memory,
+  Provider boundary, Tool interface, Delegation, Client protocol and terminal
+  client, and Evaluation. Operational documents describe the running code:
+  the README quick start, Layout and configuration, Common operations,
+  Durable shell, Process and network boundary, and Security. `docs/status.md`
+  is the only document that records the gap; update it in the same change
+  that moves the code or the design.
 - English documents are the committed source. Optional `*.zh-CN.md`
   translations stay local and are not required or checked by CI.
 - Keep entry points and policy at the repository root. Put detailed subsystem
@@ -72,10 +84,9 @@ dotnet run --project tests/Galatea.App.Tests --no-build
 dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
 dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
 dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
-dotnet run --project src/Galatea.App -- create --agent <agent-directory>
-dotnet run --project src/Galatea.App -- open --agent <agent-directory>
-dotnet run --project src/Galatea.App -- serve --agent <agent-directory>
-dotnet run --project src/Galatea.App -- open --agent <agent-directory> --new-thread
+dotnet run --project src/Galatea.App
+dotnet run --project src/Galatea.App -- serve
+dotnet run --project src/Galatea.App -- --thread <thread-id>
 ```
 
 Use the solution graph build as the repository-wide gate. During an edit loop,
@@ -121,7 +132,7 @@ API keys come only from environment variables named by `key_env`.
 `openai-chatgpt` and `openai-chatgpt-lite` use the selected Codex `auth.json`.
 See [Layout and configuration](docs/layout-and-config.md#model-providers).
 
-Galatea does not discover configuration implicitly. `--agent` selects one
-directory whose `config.json` contains credential names or paths, never raw
-secrets. Do not commit a real agent directory, authentication file, or generated
-store.
+Configuration and data locations follow [Layout and configuration](docs/layout-and-config.md).
+Do not discover runtime configuration from workspace files or parent directories.
+`config.json` contains credential names or paths, never raw secrets. Do not
+commit application data, authentication files, or a generated store.

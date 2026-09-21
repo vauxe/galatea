@@ -21,17 +21,28 @@ let private requireOk label =
     | Ok value -> value
     | Error error -> failtestf "%s failed: %A" label error
 
-let private invoke directory mode (input: string) =
-    let options = Cli.parse [| mode; "--agent"; directory |] |> requireOk "CLI"
+let private invokeWith directory workingDirectory arguments (input: string) =
+    let options = Cli.parse arguments |> requireOk "CLI"
     use source = new MemoryStream(Encoding.UTF8.GetBytes input)
     use output = new StringWriter(CultureInfo.InvariantCulture)
     use errors = new StringWriter(CultureInfo.InvariantCulture)
 
     let result =
-        AgentHost.run (AgentHost.services ()) directory options source output errors CancellationToken.None
+        AgentHost.run
+            { AgentHost.services () with
+                dataDirectory = fun () -> directory }
+            workingDirectory
+            options
+            source
+            output
+            errors
+            CancellationToken.None
         |> fun pending -> pending.GetAwaiter().GetResult()
 
     result, output.ToString()
+
+let private invoke directory mode input =
+    invokeWith directory directory [| mode |] input
 
 let private run directory mode input =
     let result, output = invoke directory mode input
@@ -65,7 +76,7 @@ let private chatReply identity text =
         (JsonSerializer.Serialize identity)
         delta
 
-let ``agent host create and open use the six-fact store`` () =
+let ``agent host initialization and reopen use the six-fact store`` () =
     let directory =
         Path.Combine(Path.GetTempPath(), "galatea-agent-host-test-" + Guid.NewGuid().ToString("N"))
 
@@ -75,7 +86,7 @@ let ``agent host create and open use the six-fact store`` () =
         File.WriteAllText(Path.Combine(directory, "config.json"), "{\"model\":{\"kind\":\"stub\"}}")
         File.WriteAllText(Path.Combine(directory, "seed.md"), "Be exact.")
 
-        Expect.equal (run directory "create" "first\n" |> outputText) "first" "create runs one model and reply path"
+        Expect.equal (run directory "open" "first\n" |> outputText) "first" "first launch runs one model and reply path"
         File.Delete(Path.Combine(directory, "seed.md"))
         Expect.equal (run directory "open" "second\n" |> outputText) "second" "open resumes the same typed store"
 
@@ -111,16 +122,24 @@ let ``serve keeps the scheduler alive after its console disconnects`` () =
     try
         File.WriteAllText(Path.Combine(directory, "config.json"), "{\"model\":{\"kind\":\"stub\"}}")
         File.WriteAllText(Path.Combine(directory, "seed.md"), "Be exact.")
-        run directory "create" "" |> ignore
+        run directory "open" "" |> ignore
 
-        let options = Cli.parse [| "serve"; "--agent"; directory |] |> requireOk "serve CLI"
+        let options = Cli.parse [| "serve" |] |> requireOk "serve CLI"
         use source = new MemoryStream()
         use output = new StringWriter(CultureInfo.InvariantCulture)
         use errors = new StringWriter(CultureInfo.InvariantCulture)
         use cancellation = new CancellationTokenSource()
 
         let running =
-            AgentHost.run (AgentHost.services ()) directory options source output errors cancellation.Token
+            AgentHost.run
+                { AgentHost.services () with
+                    dataDirectory = fun () -> directory }
+                directory
+                options
+                source
+                output
+                errors
+                cancellation.Token
 
         Task.Delay(100).GetAwaiter().GetResult()
         Expect.isFalse running.IsCompleted "console EOF is a client disconnect, not host shutdown"
@@ -148,7 +167,7 @@ let ``cadence limit yields with durable work ready`` () =
         File.WriteAllText(Path.Combine(directory, "seed.md"), "Be exact.")
 
         Expect.equal
-            (run directory "create" "one\n" |> outputText)
+            (run directory "open" "one\n" |> outputText)
             "one"
             "each wake continues the durable queue without treating the cadence boundary as failure"
     finally
@@ -248,7 +267,7 @@ let ``startup does not consume external event capacity`` () =
         )
 
         File.WriteAllText(Path.Combine(directory, "seed.md"), "Be exact.")
-        run directory "create" "" |> ignore
+        run directory "open" "" |> ignore
         let limits = LimitWiring.resolveLimits HostConfig.defaults |> requireOk "limits"
 
         do
@@ -335,7 +354,7 @@ let ``configured HTTP provider runs through the production loop`` () =
         File.WriteAllText(Path.Combine(directory, "seed.md"), "Be exact.")
 
         Expect.equal
-            (run directory "create" "provider input\n" |> outputText)
+            (run directory "open" "provider input\n" |> outputText)
             "configured reply"
             "the configured provider completes through the same durable loop"
 
@@ -355,14 +374,105 @@ let ``configured HTTP provider runs through the production loop`` () =
         if Directory.Exists directory then
             Directory.Delete(directory, true)
 
+let ``bare launch initializes once and preserves existing thread bindings`` () =
+    let root =
+        Path.Combine(Path.GetTempPath(), "galatea-startup-" + Guid.NewGuid().ToString("N"))
+
+    let data = Path.Combine(root, "data")
+    let firstWorkspace = Path.Combine(root, "first")
+    let secondWorkspace = Path.Combine(root, "second")
+    Directory.CreateDirectory firstWorkspace |> ignore
+    Directory.CreateDirectory secondWorkspace |> ignore
+
+    try
+        let first, output = invokeWith data firstWorkspace [||] "hello\n"
+        let first = first |> requireOk "first launch"
+        Expect.equal (outputText output) "hello" "bundled stub runs without setup"
+
+        if not (OperatingSystem.IsWindows()) then
+            Expect.equal
+                (File.GetUnixFileMode data)
+                (UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
+                "new application data is private to its OS account"
+
+        let configuration = File.ReadAllText(Path.Combine(data, "config.json"))
+        Expect.isTrue (File.Exists(Path.Combine(data, "seed.md"))) "bundled seed installed"
+        let second, _ = invokeWith data secondWorkspace [||] ""
+        let second = second |> requireOk "second launch"
+        Expect.equal first.agent second.agent "same durable agent"
+        Expect.notEqual first.thread second.thread "new conversation on normal launch"
+        Expect.equal (File.ReadAllText(Path.Combine(data, "config.json"))) configuration "configuration preserved"
+
+        let resumed, _ =
+            invokeWith data secondWorkspace [| "--thread"; ThreadId.toText first.thread |] ""
+
+        Expect.equal (resumed |> requireOk "resume").thread first.thread "explicit conversation restored"
+
+        let limits = LimitWiring.resolveLimits HostConfig.defaults |> requireOk "limits"
+
+        do
+            use store =
+                AgentSession.openExisting limits.currentViews (Path.Combine(data, "store"))
+                |> requireOk "store"
+
+            for id, expected in [ first.thread, firstWorkspace; second.thread, secondWorkspace ] do
+                let thread = AgentSession.readThread id store |> requireOk "thread" |> Option.get
+
+                Expect.equal
+                    (ThreadContext.workingDirectory thread |> NonBlankText.text |> ExactText.value)
+                    expected
+                    "workspace remains bound"
+
+        File.WriteAllText(Path.Combine(data, "config.json"), "invalid")
+        let invalid, _ = invokeWith data firstWorkspace [||] ""
+        Expect.isError invalid "invalid config is not reset"
+        Expect.equal (File.ReadAllText(Path.Combine(data, "config.json"))) "invalid" "invalid file preserved"
+        File.Delete(Path.Combine(data, "config.json"))
+        let missing, _ = invokeWith data firstWorkspace [||] ""
+        Expect.isError missing "existing store without config fails"
+        Expect.isFalse (File.Exists(Path.Combine(data, "config.json"))) "existing authority is not silently replaced"
+    finally
+        Directory.Delete(root, true)
+
+let ``startup refuses an occupied or invalid store`` () =
+    let directory =
+        Path.Combine(Path.GetTempPath(), "galatea-startup-refusal-" + Guid.NewGuid().ToString("N"))
+
+    Directory.CreateDirectory directory |> ignore
+
+    try
+        let first, _ = invokeWith directory directory [||] ""
+        first |> requireOk "initialize" |> ignore
+        let limits = LimitWiring.resolveLimits HostConfig.defaults |> requireOk "limits"
+        let database = Path.Combine(directory, "store", "agent.sqlite")
+
+        do
+            use store =
+                AgentSession.openExisting limits.currentViews (Path.Combine(directory, "store"))
+                |> requireOk "store"
+
+            let busy, _ = invokeWith directory directory [||] ""
+            Expect.isError busy "a second host cannot acquire the store"
+
+        File.WriteAllText(database, "invalid database")
+        let invalid, _ = invokeWith directory directory [||] ""
+        Expect.isError invalid "invalid store is not initialized again"
+        Expect.equal (File.ReadAllText database) "invalid database" "invalid store preserved"
+    finally
+        Directory.Delete(directory, true)
+
 let tests =
     testList
         "Galatea.App.AgentHostTests"
         [ testList
               "e2e"
               [ testCase
-                    "agent host create and open use the six-fact store"
-                    ``agent host create and open use the six-fact store``
+                    "bare launch initializes once and preserves existing thread bindings"
+                    ``bare launch initializes once and preserves existing thread bindings``
+                testCase "startup refuses an occupied or invalid store" ``startup refuses an occupied or invalid store``
+                testCase
+                    "agent host initialization and reopen use the six-fact store"
+                    ``agent host initialization and reopen use the six-fact store``
                 testCase
                     "serve keeps the scheduler alive after its console disconnects"
                     ``serve keeps the scheduler alive after its console disconnects``
