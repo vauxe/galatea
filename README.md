@@ -33,7 +33,7 @@ operations guide.
 - Start here: [operations](docs/operations.md),
   [configuration](docs/layout-and-config.md), [security](SECURITY.md).
 - Design: [architecture](ARCHITECTURE.md), [implementation status](docs/status.md),
-  [evaluation](docs/evaluation.md).
+  [refactoring plan](docs/refactoring-plan.md), [evaluation](docs/evaluation.md).
 - Model loop: [context and memory](docs/memory.md),
   [providers](docs/providers.md), [tools](docs/tool-interface.md).
 - Execution: [delegation](docs/subagents.md), [shell](docs/shell.md),

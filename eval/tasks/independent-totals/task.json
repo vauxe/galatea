@@ -1,0 +1,8 @@
+{
+  "id": "independent-totals",
+  "objective": "Read east.json and west.json independently. Write totals.json with integer keys east, west, and combined containing each array's sum and their combined sum. Leave both inputs unchanged.",
+  "timeoutSeconds": 120,
+  "budgetTokens": 16000,
+  "requires": [],
+  "grader": ["dotnet", "fsi", "{task}/grade.fsx", "--", "{workspace}"]
+}
