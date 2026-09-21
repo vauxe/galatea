@@ -456,6 +456,177 @@ let tests =
                         Expect.isEmpty
                             (store.EligibleCalls(session, now ()) |> ok)
                             "cancelled read cannot dispatch again")
+                testCase "cancel preserves native pairs without waking old work or losing results to a cancelled turn"
+                <| fun () ->
+                    for phase in [ "queued"; "running"; "in-flight-result" ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+
+                            let session, calls =
+                                prepare store directory [ toolCall "native" ] ReplayPolicy.Repeatable None
+
+                            let work =
+                                if phase = "queued" then
+                                    None
+                                else
+                                    Some(store.ClaimCall(calls.Head.id, now ()) |> ok |> snd)
+
+                            let mutable reading = None
+
+                            if phase = "in-flight-result" then
+                                store.CompleteCall(
+                                    contentLimits,
+                                    work.Value.id,
+                                    CallOutcome.Returned(Some(body "observed result")),
+                                    now ()
+                                )
+                                |> ok
+                                |> ignore
+
+                                let history, envelopes = store.Conversation(session, contentLimits) |> ok
+                                let inputs = store.PendingInputs session |> ok
+
+                                let request =
+                                    { session = session
+                                      purpose = ModelPurpose.Respond
+                                      binding = binding directory
+                                      prefix = body "instructions"
+                                      prefixDigest = "prefix"
+                                      tools = [ declaration ]
+                                      conversation = Transcript.appendInputs history inputs
+                                      envelopes = envelopes
+                                      inputs = inputs |> List.map _.id }
+
+                                reading <- Some(store.ClaimTurn(request, "model-v1", now ()) |> ok |> snd)
+
+                            store.ApplyControl(contentLimits, session, "cancel", source, SessionControl.Cancel, now ())
+                            |> ok
+                            |> ignore
+
+                            if phase = "running" then
+                                store.CompleteCall(
+                                    contentLimits,
+                                    work.Value.id,
+                                    CallOutcome.Returned(Some(body "late result")),
+                                    now ()
+                                )
+                                |> ok
+                                |> ignore
+
+                            reading
+                            |> Option.iter (fun attempt ->
+                                store.CommitTurn(
+                                    contentLimits,
+                                    attempt.id,
+                                    response [],
+                                    (fun _ _ -> Error "no tools"),
+                                    now ()
+                                )
+                                |> ok
+                                |> ignore)
+
+                            Expect.isFalse
+                                (store.HasUsefulInput session |> ok)
+                                "cancelled results are not a reason to dispatch"
+
+                            let mutable turns = 0
+
+                            let model =
+                                { adapter = "model-v1"
+                                  turn =
+                                    fun _ request _ ->
+                                        turns <- turns + 1
+
+                                        Expect.isTrue
+                                            (Context.closed request.conversation)
+                                            "new guidance has complete native pairs"
+
+                                        Task.FromResult(CallOutcome.Returned(response [])) }
+
+                            let execution = Execution(store, settings [] model)
+                            execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+                            Expect.equal turns 0 "cancellation never resumes old work"
+
+                            store.AdmitMessage(contentLimits, message directory "new" "new task")
+                            |> ok
+                            |> ignore
+
+                            execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+                            Expect.equal turns 1 "new guidance can safely start another turn")
+                testCase "resolving a failed model Call preserves native results for its continuation"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let session, calls =
+                            prepare store directory [ toolCall "native" ] ReplayPolicy.Repeatable None
+
+                        let _, work = store.ClaimCall(calls.Head.id, now ()) |> ok
+
+                        store.CompleteCall(contentLimits, work.id, CallOutcome.Returned(Some(body "observed")), now ())
+                        |> ok
+                        |> ignore
+
+                        let history, envelopes = store.Conversation(session, contentLimits) |> ok
+                        let inputs = store.PendingInputs session |> ok
+
+                        let request =
+                            { session = session
+                              purpose = ModelPurpose.Respond
+                              binding = binding directory
+                              prefix = body "instructions"
+                              prefixDigest = "prefix"
+                              tools = [ declaration ]
+                              conversation = Transcript.appendInputs history inputs
+                              envelopes = envelopes
+                              inputs = inputs |> List.map _.id }
+
+                        let call, attempt = store.ClaimTurn(request, "model-v1", now ()) |> ok
+
+                        store.FailTurn(
+                            attempt.id,
+                            CallOutcome.Failed(Problem.create (body "invalid response")),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        store.Resolve(
+                            contentLimits,
+                            call.id,
+                            "resolve",
+                            source,
+                            BlockedCallResolution.Failed(
+                                Problem.create (body "Confirmed failure; report the observed result.")
+                            ),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let mutable turns = 0
+
+                        let model =
+                            { adapter = "model-v1"
+                              turn =
+                                fun _ request _ ->
+                                    turns <- turns + 1
+
+                                    Expect.isTrue
+                                        (Context.closed request.conversation)
+                                        "resolution cannot consume an uncommitted native pair"
+
+                                    Task.FromResult(CallOutcome.Returned(response [])) }
+
+                        Execution(store, settings [] model)
+                            .RunUntilIdle(session, CancellationToken.None)
+                            .GetAwaiter()
+                            .GetResult()
+
+                        Expect.equal
+                            turns
+                            1
+                            "resolution schedules a fresh continuation without reusing the settled Call")
                 testCase "cancelled model output retains usage and cannot create actions"
                 <| fun () ->
                     temporary (fun directory ->

@@ -306,6 +306,93 @@ let tests =
                         Expect.isTrue
                             (store.CanDeliverReply child |> ok)
                             "delivery resumes after the parent consumes its messages")
+                testCase "child reply receipt and parent input commit together and roll back together"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, calls = prepare store root 1
+                        let child, _ = start store calls.Head
+                        let _, turn = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
+                        let text = body "A child result."
+
+                        let _, replies =
+                            store.CommitTurn(
+                                limits,
+                                turn.id,
+                                response [ ModelItem.Text text ],
+                                (fun _ _ -> Error "no tools"),
+                                Instant 6L
+                            )
+                            |> ok
+
+                        let reply = replies.Head
+                        let _, delivery = store.ClaimCall(reply.id, Instant 7L) |> ok
+
+                        store.Configure
+                            { ExecutionLimits.defaults with
+                                maxPendingInputs = 1 }
+
+                        let binding = (store.Session parent |> ok |> Option.get).binding
+
+                        store.AdmitMessage(
+                            limits,
+                            { requestId = "guidance"
+                              selector = "main"
+                              requestedWorkdir = None
+                              source = owner
+                              binding = binding
+                              content = body "new guidance" }
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.isError
+                            (store.CompleteChildReply(limits, delivery.id, text, Instant 8L))
+                            "capacity changed before delivery"
+
+                        Expect.equal
+                            (store.CallState reply.id |> ok)
+                            "running"
+                            "failed transaction did not commit a receipt"
+
+                        Expect.isFalse
+                            (store.PendingInputs parent
+                             |> ok
+                             |> List.exists (fun input -> input.source.origin = InputOrigin.Session child))
+                            "failed transaction admitted no parent message"
+
+                        let _, consuming = store.ClaimTurn(request store parent, "model", Instant 9L) |> ok
+
+                        store.CommitTurn(limits, consuming.id, response [], (fun _ _ -> Error "no tools"), Instant 10L)
+                        |> ok
+                        |> ignore
+
+                        let completed =
+                            store.CompleteChildReply(limits, delivery.id, text, Instant 11L) |> ok
+
+                        let delivered =
+                            store.PendingInputs parent
+                            |> ok
+                            |> List.find (fun input -> input.source.origin = InputOrigin.Session child)
+
+                        Expect.isLessThan completed.position delivered.position "receipt precedes its delivered input"
+
+                        Expect.equal
+                            (store.CallState reply.id |> ok)
+                            "settled"
+                            "receipt and message are visible together"
+
+                        Expect.isError
+                            (store.CompleteChildReply(limits, delivery.id, text, Instant 12L))
+                            "an already completed Attempt cannot redeliver"
+
+                        Expect.equal
+                            (store.PendingInputs parent
+                             |> ok
+                             |> List.filter (fun input -> input.source.origin = InputOrigin.Session child)
+                             |> List.length)
+                            1
+                            "exactly one parent message")
                 testCase "children reserve tokens atomically from the same root budget"
                 <| fun () ->
                     temporary (fun root ->

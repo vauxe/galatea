@@ -249,7 +249,7 @@ below even when they would otherwise be useful.
 budget or deadline.
 
 `cancel` records a control boundary at its committed `position`. It refuses
-unstarted Calls, retires ready Inputs, cancels the goal, and signals running
+unstarted Calls, retires ready task Inputs, cancels the goal, and signals running
 model, compaction, and assessment requests. Responses committed before the
 boundary remain history. After the boundary, a cancelled request cannot commit
 actions, summaries, or continuation decisions, even if its response has arrived.
@@ -259,6 +259,11 @@ model Attempt retains any known outcome and usage; if its outcome cannot be
 confirmed, Runtime closes it as `Indeterminate`. Its Call is settled by the
 control and is neither retried nor blocked. Missing usage keeps its budget
 reservation. Only a request that never started may be `Refused` for cancellation.
+
+Initial native tool results remain available to pair with already committed
+tool calls, but cannot wake the model. Context presentations also remain
+available. A cancelled model request does not consume these Inputs. New guidance
+can therefore start a valid request without resuming the cancelled task.
 
 Running tools finish or reconcile under their adapter contract. Their results
 and older deferred completions remain recorded, but cannot wake the Session or
