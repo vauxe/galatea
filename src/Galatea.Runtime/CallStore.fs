@@ -1,0 +1,358 @@
+namespace Galatea.Runtime
+
+open System
+open Galatea.Core
+open StoreRecords
+
+[<AutoOpen>]
+module CallStore =
+    type Store with
+        member this.ClaimTurn(request: TurnRequest, fingerprint, now) =
+            this.Transact(fun transaction ->
+                if request.inputs.IsEmpty then
+                    invalidOp "A turn requires useful input."
+
+                let running =
+                    scalar
+                        transaction
+                        "SELECT COUNT(*) FROM calls WHERE session_id = @session AND kind = 'model' AND state IN ('admitted', 'running', 'blocked');"
+                        [ "@session", box (SessionId.toText request.session) ]
+                    |> unbox<int64>
+
+                if running <> 0L then
+                    invalidOp "Session already has active or blocked model work."
+
+                for input in request.inputs do
+                    let ready =
+                        scalar
+                            transaction
+                            "SELECT COUNT(*) FROM inputs WHERE id = @id AND session_id = @session AND consumed_by IS NULL AND retired = 0;"
+                            [ "@id", box (InputId.toText input)
+                              "@session", box (SessionId.toText request.session) ]
+                        |> unbox<int64>
+
+                    if ready <> 1L then
+                        invalidOp "Turn input is no longer ready."
+
+                let call =
+                    { id =
+                        CallId.derive
+                            [ "model"
+                              SessionId.toText request.session
+                              InputId.toText request.inputs.Head ]
+                        |> Database.require
+                      session = request.session
+                      position = nextPosition transaction
+                      parent = None
+                      target = CallTarget.Model
+                      binding = request.binding
+                      adapterFingerprint = fingerprint
+                      replayPolicy = ReplayPolicy.Repeatable
+                      exclusionKey = Some("model:" + SessionId.toText request.session) }
+
+                appendCall transaction call
+                call, claimIn transaction call (Some request) now)
+
+        member this.CommitTurn(limits, attemptId, response: TurnResponse, toolBinding, now) =
+            this.Transact(fun transaction ->
+                let attempt = attemptIn transaction attemptId
+
+                let request =
+                    attempt.request
+                    |> Option.defaultWith (fun () -> invalidOp "Attempt has no model request.")
+
+                let call, completed =
+                    completeIn transaction attemptId (CallOutcome.Returned(AttemptOutput.Model response)) "settled" now
+
+                let controls = controlsIn transaction call.session
+                let cancelled = call.position < controls.cancelPosition || controls.ended
+
+                let actions =
+                    if cancelled then
+                        []
+                    else
+                        Admission.items limits request.tools response
+
+                for input in request.inputs do
+                    let changed =
+                        execute
+                            transaction
+                            "UPDATE inputs SET consumed_by = @call WHERE id = @id AND consumed_by IS NULL;"
+                            [ "@call", box (CallId.toText call.id); "@id", box (InputId.toText input) ]
+
+                    if changed <> 1 then
+                        invalidOp "Input was already consumed."
+
+                let admitted =
+                    actions
+                    |> List.mapi (fun ordinal action ->
+                        let create identity target fingerprint policy key =
+                            let child =
+                                { id = CallId.derive [ CallId.toText call.id; identity ] |> Database.require
+                                  session = call.session
+                                  position = nextPosition transaction
+                                  parent = Some call.id
+                                  target = target
+                                  binding = request.binding
+                                  adapterFingerprint = fingerprint
+                                  replayPolicy = policy
+                                  exclusionKey = key }
+
+                            appendCall transaction child
+                            Some child
+
+                        match action with
+                        | ItemAdmission.Reply(index, body) ->
+                            create
+                                ("reply:" + string (index: int))
+                                (CallTarget.Reply body)
+                                "reply:v1"
+                                ReplayPolicy.AtMostOnce
+                                (Some("reply:" + SessionId.toText call.session))
+                        | ItemAdmission.Tool(_, tool) ->
+                            let toolId =
+                                CallId.derive [ CallId.toText call.id; "tool:" + tool.providerCallId ]
+                                |> Database.require
+
+                            match toolBinding toolId tool with
+                            | Ok(fingerprint, policy, key) ->
+                                create ("tool:" + tool.providerCallId) (CallTarget.Tool tool) fingerprint policy key
+                            | Error reason ->
+                                derivedInput
+                                    transaction
+                                    call.session
+                                    call.id
+                                    ("refusal:" + tool.providerCallId)
+                                    (InputKind.ToolResult tool.providerCallId)
+                                    (content limits reason)
+                                |> ignore
+
+                                None
+                        | ItemAdmission.RejectedTool(tool, reason) ->
+                            derivedInput
+                                transaction
+                                call.session
+                                call.id
+                                ("refusal:" + tool.providerCallId)
+                                (InputKind.ToolResult tool.providerCallId)
+                                (content limits reason)
+                            |> ignore
+
+                            None
+                        | ItemAdmission.Diagnostic reason ->
+                            derivedInput
+                                transaction
+                                call.session
+                                call.id
+                                ("diagnostic:" + string (ordinal: int))
+                                InputKind.Continuation
+                                (content limits reason)
+                            |> ignore
+
+                            None)
+                    |> List.choose id
+
+                let repairs =
+                    if response.stopReason = StopReason.OutputLimit then
+                        controls.outputRepairs + 1
+                    else
+                        0
+
+                saveControls
+                    transaction
+                    call.session
+                    { controls with
+                        outputRepairs = repairs
+                        paused = controls.paused || repairs >= transaction.limits.maxOutputRepairs }
+
+                if
+                    not cancelled
+                    && response.stopReason = StopReason.OutputLimit
+                    && repairs < transaction.limits.maxOutputRepairs
+                then
+                    derivedInput
+                        transaction
+                        call.session
+                        call.id
+                        "output-limit"
+                        InputKind.Continuation
+                        (content limits "Continue the interrupted response.")
+                    |> ignore
+
+                completed, admitted)
+
+        member this.EligibleCalls(session, Instant now) =
+            this.Transact(fun transaction ->
+                query
+                    transaction
+                    "SELECT payload FROM calls WHERE session_id = @session AND state = 'admitted' AND eligible_at <= @now ORDER BY position;"
+                    [ "@session", box (SessionId.toText session); "@now", box now ]
+                    (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)))
+
+        member this.ClaimCall(id, now, ?retryRequest: TurnRequest) =
+            this.Transact(fun transaction ->
+                let call, _ = callIn transaction id
+
+                let request =
+                    match call.target with
+                    | CallTarget.Model when retryRequest.IsSome -> retryRequest
+                    | CallTarget.Model ->
+                        query
+                            transaction
+                            "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC;"
+                            [ "@id", box (CallId.toText id) ]
+                            (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                        |> List.tryPick _.request
+                    | _ -> None
+
+                call, claimIn transaction call request now)
+
+        member this.PendingResults(contentLimits, session) =
+            this.Transact(fun transaction ->
+                let calls =
+                    query
+                        transaction
+                        "SELECT payload FROM calls WHERE session_id = @session AND kind = 'tool' AND initial_result = 0;"
+                        [ "@session", box (SessionId.toText session) ]
+                        (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0))
+
+                for call in calls do
+                    match call.target with
+                    | CallTarget.Tool tool ->
+                        derivedInput
+                            transaction
+                            session
+                            call.id
+                            "initial"
+                            (InputKind.PendingResult tool.providerCallId)
+                            (content
+                                contentLimits
+                                ("Pending Call " + CallId.toText call.id + ". Its completion will arrive later."))
+                        |> ignore
+
+                        execute
+                            transaction
+                            "UPDATE calls SET initial_result = 1 WHERE id = @id;"
+                            [ "@id", box (CallId.toText call.id) ]
+                        |> ignore
+                    | _ -> ())
+
+        member this.CompleteCall(contentLimits, attemptId, outcome: CallOutcome<AgentContent option>, now) =
+            this.Transact(fun transaction ->
+                let attempt = attemptIn transaction attemptId
+                let call, _ = callIn transaction attempt.call
+                let retry = executionCount transaction call.id < transaction.limits.maxAttempts
+
+                let recorded, body, state, due =
+                    match outcome with
+                    | CallOutcome.Returned value ->
+                        CallOutcome.Returned(AttemptOutput.Content value),
+                        value |> Option.defaultWith (fun () -> content contentLimits "Completed."),
+                        "settled",
+                        0L
+                    | CallOutcome.Refused problem -> CallOutcome.Refused problem, Problem.detail problem, "settled", 0L
+                    | CallOutcome.Failed problem -> CallOutcome.Failed problem, Problem.detail problem, "settled", 0L
+                    | CallOutcome.RetryAt(Instant instant, problem) ->
+                        CallOutcome.RetryAt(Instant instant, problem),
+                        Problem.detail problem,
+                        (if retry then "admitted" else "blocked"),
+                        instant
+                    | CallOutcome.Indeterminate problem ->
+                        let repeatable = call.replayPolicy = ReplayPolicy.Repeatable && retry
+
+                        CallOutcome.Indeterminate problem,
+                        Problem.detail problem,
+                        (if repeatable then "admitted" else "blocked"),
+                        0L
+
+                let call, completed = completeIn transaction attemptId recorded state now
+
+                execute
+                    transaction
+                    "UPDATE calls SET eligible_at = @due WHERE id = @id;"
+                    [ "@due", box due; "@id", box (CallId.toText call.id) ]
+                |> ignore
+
+                let result =
+                    match call.target with
+                    | CallTarget.Tool tool when state <> "admitted" ->
+                        let initial =
+                            scalar
+                                transaction
+                                "SELECT initial_result FROM calls WHERE id = @id;"
+                                [ "@id", box (CallId.toText call.id) ]
+                            |> unbox<int64>
+
+                        let kind, suffix =
+                            if initial = 0L then
+                                InputKind.ToolResult tool.providerCallId, "initial"
+                            else
+                                InputKind.Completion, "completion:" + string (attempt.number: int64)
+
+                        let input = derivedInput transaction call.session call.id suffix kind body
+
+                        execute
+                            transaction
+                            "UPDATE calls SET initial_result = 1 WHERE id = @id;"
+                            [ "@id", box (CallId.toText call.id) ]
+                        |> ignore
+
+                        Some input
+                    | _ -> None
+
+                completed, result)
+
+        member this.FailTurn(attemptId, outcome: CallOutcome<AttemptOutput>, now) =
+            this.Transact(fun transaction ->
+                let attempt = attemptIn transaction attemptId
+                let call, _ = callIn transaction attempt.call
+                let controls = controlsIn transaction call.session
+
+                let state, due =
+                    if call.position < controls.cancelPosition || controls.ended then
+                        "settled", 0L
+                    elif executionCount transaction call.id >= transaction.limits.maxAttempts then
+                        "blocked", 0L
+                    else
+                        match outcome with
+                        | CallOutcome.RetryAt(Instant instant, _) -> "admitted", instant
+                        | CallOutcome.Indeterminate _ -> "admitted", 0L
+                        | _ -> "blocked", 0L
+
+                let _, completed = completeIn transaction attemptId outcome state now
+
+                execute
+                    transaction
+                    "UPDATE calls SET eligible_at = @due WHERE id = @id;"
+                    [ "@due", box due; "@id", box (CallId.toText call.id) ]
+                |> ignore
+
+                completed)
+
+        member this.BlockBinding(id) =
+            this.Transact(fun transaction ->
+                execute
+                    transaction
+                    "UPDATE calls SET state = 'blocked' WHERE id = @id AND state = 'admitted';"
+                    [ "@id", box (CallId.toText id) ]
+                |> ignore)
+
+        member this.ObserveUsage(attemptId, reported: ModelUsage) =
+            this.Transact(fun transaction ->
+                let attempt = attemptIn transaction attemptId
+
+                if attempt.completedAt.IsNone && attempt.request.IsSome then
+                    let usage = Usage.merge attempt.usage reported
+
+                    let lowerBound =
+                        match usage.inputTokens, usage.outputTokens with
+                        | Some input, Some output when input <= Int64.MaxValue - output -> input + output
+                        | _ -> 0L
+
+                    execute
+                        transaction
+                        "UPDATE attempts SET payload = @payload, charge = MAX(charge, @observed) WHERE id = @id AND completed = 0;"
+                        [ "@id", box (AttemptId.toText attemptId)
+                          "@payload", Database.blob { attempt with usage = usage }
+                          "@observed", box lowerBound ]
+                    |> ignore)

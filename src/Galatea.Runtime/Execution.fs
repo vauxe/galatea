@@ -1,0 +1,564 @@
+namespace Galatea.Runtime
+
+open System
+open System.Threading
+open System.Threading.Tasks
+open System.Collections.Concurrent
+open Galatea.Core
+
+type ModelAdapter =
+    { adapter: string
+      turn: AttemptContext -> TurnRequest -> CancellationToken -> Task<CallOutcome<TurnResponse>> }
+
+type ToolAdapter =
+    { declaration: ToolDeclaration
+      fingerprint: string
+      requiresWrite: bool
+      replayPolicy: ReplayPolicy
+      exclusionKey: CallId -> NativeToolCall -> Result<string option, string>
+      reconcile:
+          (AttemptContext -> NativeToolCall -> CancellationToken -> Task<CallOutcome<AgentContent option>>) option
+      execute: AttemptContext -> NativeToolCall -> CancellationToken -> Task<CallOutcome<AgentContent option>> }
+
+[<RequireQualifiedAccess>]
+type RuntimeEvent =
+    | CallChanged of Call * Attempt option * CallState
+    | Delta of TextDelta
+    | Problem of SessionId * string
+
+type ExecutionSettings =
+    { contentLimits: ContentLimits
+      model: ModelAdapter
+      tools: ToolAdapter list
+      prefix: Session -> AgentContent
+      reply: Call -> Attempt -> AgentContent -> CancellationToken -> Task<CallOutcome<AgentContent option>>
+      notify: RuntimeEvent -> unit
+      clock: unit -> Instant
+      attemptTimeout: TimeSpan
+      inlineResultBytes: int64
+      resultWindow: TimeSpan
+      limits: ExecutionLimits }
+
+module Content =
+    let text limits value =
+        ExactText.tryCreate limits.maxInlineUtf8Bytes value
+        |> Result.bind (fun text -> Ok(ContentPart.Text text))
+        |> Result.mapError (sprintf "%A")
+        |> Result.bind (fun part -> AgentContent.tryCreate limits [ part ] |> Result.mapError (sprintf "%A"))
+
+    let preview content =
+        AgentContent.content content
+        |> List.map (function
+            | ContentPart.Text text -> ExactText.value text
+            | ContentPart.Media reference
+            | ContentPart.Reference reference ->
+                let preview =
+                    ExactContentRef.preview reference
+                    |> Option.map ExactText.value
+                    |> Option.defaultValue ""
+
+                $"[content sha256:%s{ContentDigest.toText (ExactContentRef.digest reference)}; %d{ExactContentRef.byteLength reference} bytes; %s{ExactContentRef.mediaType reference}]\n%s{preview}")
+        |> String.concat "\n"
+
+type Execution(store: Store, settings: ExecutionSettings) =
+    let require =
+        function
+        | Ok value -> value
+        | Error error -> invalidOp error
+
+    let transitionGate = obj ()
+    let running = ConcurrentDictionary<CallId, Call * CancellationTokenSource * Task>()
+    let physical = ConcurrentDictionary<CallId, Call * Task>()
+    let windowEnds = ConcurrentDictionary<SessionId, int64>()
+    let dispatchProblems = ConcurrentDictionary<SessionId, string>()
+    let pulse = new SemaphoreSlim(0, 1)
+
+    let wake () =
+        try
+            pulse.Release() |> ignore
+        with :? SemaphoreFullException ->
+            ()
+
+    let tools =
+        settings.tools
+        |> List.map (fun tool -> tool.declaration.name, tool)
+        |> Map.ofList
+
+    do
+        store.Configure settings.limits
+
+        if tools.Count <> settings.tools.Length then
+            invalidArg "settings" "Duplicate tool names."
+
+        if settings.attemptTimeout <= TimeSpan.Zero then
+            invalidArg "settings" "Attempt timeout must be positive."
+
+    let problem value =
+        let body =
+            match Content.text settings.contentLimits value with
+            | Ok body -> body
+            | Error _ -> Content.text settings.contentLimits "" |> require
+
+        Problem.create body
+
+    let notify value =
+        try
+            settings.notify value
+        with _ ->
+            ()
+
+    let toolBinding id (call: NativeToolCall) =
+        match Map.tryFind call.name tools with
+        | None -> Error "Tool adapter is unavailable."
+        | Some adapter ->
+            adapter.exclusionKey id call
+            |> Result.map (fun key -> adapter.fingerprint, adapter.replayPolicy, key)
+
+    let context (call: Call) (attempt: Attempt) emit =
+        let (Instant now) = settings.clock ()
+
+        { session = call.session
+          binding = call.binding
+          callId = call.id
+          attemptId = attempt.id
+          kind = attempt.kind
+          deadline = Instant(now + int64 settings.attemptTimeout.TotalMilliseconds)
+          observeUsage = fun usage -> store.ObserveUsage(attempt.id, usage) |> require
+          stream =
+            fun delta ->
+                if
+                    delta.session = call.session
+                    && delta.turn = call.id
+                    && delta.attempt = attempt.id
+                then
+                    emit delta }
+
+    let executeTool (call: Call) (attempt: Attempt) cancellation =
+        task {
+            use timeout =
+                CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
+
+            timeout.CancelAfter settings.attemptTimeout
+            let context = context call attempt ignore
+
+            try
+                let pending =
+                    match call.target with
+                    | CallTarget.Reply body -> settings.reply call attempt body timeout.Token
+                    | CallTarget.Tool tool ->
+                        match Map.tryFind tool.name tools with
+                        | Some adapter when adapter.fingerprint = call.adapterFingerprint ->
+                            let current =
+                                store.Session call.session
+                                |> require
+                                |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+
+                            if
+                                attempt.kind = AttemptKind.Execute
+                                && (not (Set.contains tool.name current.binding.tools)
+                                    || (adapter.requiresWrite
+                                        && (call.binding.writeScope.IsEmpty || current.binding.writeScope.IsEmpty)))
+                            then
+                                Task.FromResult(CallOutcome.Refused(problem "Session no longer grants this tool."))
+                            elif attempt.kind = AttemptKind.Reconcile then
+                                match adapter.reconcile with
+                                | Some reconcile -> reconcile context tool timeout.Token
+                                | None ->
+                                    Task.FromResult(
+                                        CallOutcome.Indeterminate(problem "Adapter has no reconciliation method.")
+                                    )
+                            else
+                                adapter.execute context tool timeout.Token
+                        | _ ->
+                            Task.FromResult(
+                                CallOutcome.Refused(problem "Tool binding no longer matches the admitted Call.")
+                            )
+                    | CallTarget.Model ->
+                        Task.FromResult(
+                            CallOutcome.Refused(problem "Model Calls are dispatched through the model adapter.")
+                        )
+
+                physical[call.id] <- call, pending
+                return! pending.WaitAsync timeout.Token
+            with failure ->
+                return CallOutcome.Indeterminate(problem failure.Message)
+        }
+
+    let executeModel (call: Call) (attempt: Attempt) request cancellation =
+        task {
+            use timeout =
+                CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
+
+            timeout.CancelAfter settings.attemptTimeout
+            let streamGate = obj ()
+            let mutable streaming = true
+
+            let context =
+                context call attempt (fun delta ->
+                    lock streamGate (fun () ->
+                        if streaming then
+                            notify (RuntimeEvent.Delta delta)))
+
+            try
+                try
+                    let pending = settings.model.turn context request timeout.Token
+                    physical[call.id] <- call, pending
+                    return! pending.WaitAsync timeout.Token
+                with failure ->
+                    return CallOutcome.Indeterminate(problem failure.Message)
+            finally
+                lock streamGate (fun () -> streaming <- false)
+        }
+
+    let makeRequest (session: Session) inputs =
+        let history, envelopes =
+            store.Conversation(session.id, settings.contentLimits) |> require
+
+        let prefix = settings.prefix session
+
+        let declarations =
+            settings.tools
+            |> List.filter (fun tool ->
+                Set.contains tool.declaration.name session.binding.tools
+                && (not tool.requiresWrite || not session.binding.writeScope.IsEmpty))
+            |> List.map _.declaration
+
+        let mandatory name =
+            List.contains name [ "status"; "recall"; "open"; "tools" ]
+
+        let selection = store.ToolSelection session.id |> require |> Option.map Set.ofList
+
+        let declarations =
+            match selection with
+            | Some selected ->
+                declarations
+                |> List.filter (fun tool -> mandatory tool.name || Set.contains tool.contractKey selected)
+            | None when
+                declarations.Length > 32
+                || declarations
+                   |> List.sumBy (fun tool ->
+                       ExactText.utf8ByteLength tool.inputSchema
+                       + int64 (Utf8.byteCount tool.description)) > 65_536L
+                ->
+                if declarations |> List.exists (fun tool -> tool.name = "tools") then
+                    declarations |> List.filter (fun tool -> mandatory tool.name)
+                else
+                    invalidOp "This tool catalog requires a discovery adapter."
+            | None -> declarations
+
+        let prefixDigest =
+            Serialization.encode (prefix, session.binding.workingDirectory, declarations)
+            |> ContentDigest.compute Int64.MaxValue
+            |> function
+                | Ok value -> ContentDigest.toText value
+                | Error error -> invalidOp (sprintf "%A" error)
+
+        { session = session.id
+          binding = session.binding
+          prefix = prefix
+          prefixDigest = prefixDigest
+          tools = declarations
+          conversation = Transcript.appendInputs history inputs
+          envelopes = envelopes
+          inputs = inputs |> List.map (fun (input: Input) -> input.id) }
+
+    let state (call: Call) =
+        store.CallState call.id
+        |> require
+        |> function
+            | "settled" -> CallState.Settled
+            | "blocked" -> CallState.Blocked
+            | "running" -> CallState.Running
+            | _ -> CallState.Admitted
+
+    let runAttempt (call: Call) (attempt: Attempt) cancellation =
+        task {
+            match call.target with
+            | CallTarget.Model ->
+                let request =
+                    attempt.request
+                    |> Option.defaultWith (fun () -> invalidOp "Model request is missing.")
+
+                let! outcome = executeModel call attempt request cancellation
+
+                lock transitionGate (fun () ->
+                    match outcome with
+                    | CallOutcome.Returned response ->
+                        let completed, admitted =
+                            store.CommitTurn(
+                                settings.contentLimits,
+                                attempt.id,
+                                response,
+                                toolBinding,
+                                settings.clock ()
+                            )
+                            |> require
+
+                        let (Instant now) = settings.clock ()
+                        windowEnds[call.session] <- now + int64 settings.resultWindow.TotalMilliseconds
+                        notify (RuntimeEvent.CallChanged(call, Some completed, state call))
+
+                        for child in admitted do
+                            notify (RuntimeEvent.CallChanged(child, None, CallState.Admitted))
+                    | _ ->
+                        let recorded =
+                            match outcome with
+                            | CallOutcome.Refused detail -> CallOutcome.Refused detail
+                            | CallOutcome.Failed detail -> CallOutcome.Failed detail
+                            | CallOutcome.RetryAt(at, detail) -> CallOutcome.RetryAt(at, detail)
+                            | CallOutcome.Indeterminate detail -> CallOutcome.Indeterminate detail
+                            | CallOutcome.Returned _ -> invalidOp "Unexpected model outcome."
+
+                        let completed = store.FailTurn(attempt.id, recorded, settings.clock ()) |> require
+                        notify (RuntimeEvent.CallChanged(call, Some completed, state call)))
+            | _ ->
+                let! outcome = executeTool call attempt cancellation
+
+                lock transitionGate (fun () ->
+                    let completed, _ =
+                        store.CompleteCall(settings.contentLimits, attempt.id, outcome, settings.clock ())
+                        |> require
+
+                    notify (RuntimeEvent.CallChanged(call, Some completed, state call)))
+
+            wake ()
+        }
+
+    let start call attempt cancellation =
+        notify (RuntimeEvent.CallChanged(call, Some attempt, CallState.Running))
+
+        let cancel =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
+        // Schedule after committing the Attempt. The scheduler itself is the sole dispatcher.
+        let work =
+            Task.Run((fun () -> runAttempt call attempt cancel.Token :> Task), CancellationToken.None)
+
+        running[call.id] <- call, cancel, work
+
+    let bindingMatches (call: Call) =
+        match call.target with
+        | CallTarget.Model -> call.adapterFingerprint = settings.model.adapter
+        | CallTarget.Reply _ -> call.adapterFingerprint = "reply:v1"
+        | CallTarget.Tool tool ->
+            tools
+            |> Map.tryFind tool.name
+            |> Option.exists (fun adapter -> adapter.fingerprint = call.adapterFingerprint)
+
+    let physicallyEligible (call: Call) =
+        physical.Values
+        |> Seq.forall (fun (other, work) ->
+            work.IsCompleted
+            || (other.id <> call.id
+                && (call.exclusionKey.IsNone || call.exclusionKey <> other.exclusionKey)))
+
+    let reportDispatch session error =
+        if error = "Token budget cannot cover the next Attempt." then
+            store.PauseBudget session |> require
+
+        match dispatchProblems.TryGetValue session with
+        | true, previous when previous = error -> ()
+        | _ ->
+            dispatchProblems[session] <- error
+            notify (RuntimeEvent.Problem(session, error))
+
+    member _.Wake() = wake ()
+
+    member _.Recover() =
+        store.AbandonRunning(settings.contentLimits, settings.clock ()) |> require
+
+        for call, state in store.ActiveCalls() |> require do
+            if state = "blocked" && bindingMatches call then
+                store.ReopenRepeatable(call.id, call.adapterFingerprint) |> require
+
+    member _.Step(sessionId, cancellation: CancellationToken) =
+        task {
+            cancellation.ThrowIfCancellationRequested()
+
+            for pair in running.ToArray() do
+                let _, cancel, work = pair.Value
+
+                if work.IsCompleted then
+                    running.TryRemove pair.Key |> ignore
+                    cancel.Dispose()
+                    do! work
+
+            for pair in physical.ToArray() do
+                let _, work = pair.Value
+
+                if work.IsCompleted then
+                    if work.IsFaulted then
+                        work.Exception |> ignore
+
+                    physical.TryRemove pair.Key |> ignore
+
+            let started =
+                lock transitionGate (fun () ->
+                    let controls = store.Controls sessionId |> require
+
+                    for call, cancel, _ in running.Values do
+                        if
+                            call.session = sessionId
+                            && call.target = CallTarget.Model
+                            && (controls.ended || call.position < controls.cancelPosition)
+                        then
+                            cancel.Cancel()
+
+                    let mutable started = false
+
+                    for call, state in store.ActiveCalls() |> require do
+                        if
+                            call.session = sessionId
+                            && state = "blocked"
+                            && running.Count < settings.limits.maxRunningCalls
+                            && physical.Count < settings.limits.maxRunningCalls
+                            && physicallyEligible call
+                        then
+                            match call.target with
+                            | CallTarget.Tool tool ->
+                                match Map.tryFind tool.name tools with
+                                | Some adapter when
+                                    adapter.reconcile.IsSome && adapter.fingerprint = call.adapterFingerprint
+                                    ->
+                                    match
+                                        store.ClaimReconciliation(call.id, adapter.fingerprint, settings.clock ())
+                                    with
+                                    | Ok(call, attempt) ->
+                                        start call attempt cancellation
+                                        started <- true
+                                    | Error _ -> ()
+                                | _ -> ()
+                            | _ -> ()
+
+                    if not controls.ended && not controls.paused && not controls.budgetPaused then
+                        let (Instant now) = settings.clock ()
+
+                        for call in store.EligibleCalls(sessionId, Instant now) |> require do
+                            if not (bindingMatches call) then
+                                store.BlockBinding call.id |> require
+
+                                notify (
+                                    RuntimeEvent.Problem(
+                                        sessionId,
+                                        "Recorded adapter fingerprint does not match the loaded adapter."
+                                    )
+                                )
+                            elif
+                                running.Count < settings.limits.maxRunningCalls
+                                && physical.Count < settings.limits.maxRunningCalls
+                                && physicallyEligible call
+                            then
+                                let retryRequest =
+                                    if call.target = CallTarget.Model then
+                                        let session = store.Session call.session |> require |> Option.get
+                                        Some(makeRequest session (store.PendingInputs call.session |> require))
+                                    else
+                                        None
+
+                                match store.ClaimCall(call.id, settings.clock (), ?retryRequest = retryRequest) with
+                                | Ok(call, attempt) ->
+                                    start call attempt cancellation
+                                    started <- true
+                                | Error reason -> reportDispatch sessionId reason
+
+                        let activeModel =
+                            store.ActiveCalls()
+                            |> require
+                            |> List.exists (fun (call, state) ->
+                                call.session = sessionId && call.target = CallTarget.Model && state <> "settled")
+
+                        if
+                            not activeModel
+                            && running.Count < settings.limits.maxRunningCalls
+                            && physical.Count < settings.limits.maxRunningCalls
+                        then
+                            let inputs = store.PendingInputs sessionId |> require
+
+                            let useful =
+                                inputs
+                                |> List.exists (fun input ->
+                                    match input.kind with
+                                    | InputKind.Control
+                                    | InputKind.PendingResult _ -> false
+                                    | _ -> true)
+
+                            let windowExpired =
+                                match windowEnds.TryGetValue sessionId with
+                                | true, due -> now >= due
+                                | _ -> true
+
+                            if useful || windowExpired then
+                                store.PendingResults(settings.contentLimits, sessionId) |> require
+
+                            if useful then
+                                let session =
+                                    store.Session sessionId
+                                    |> require
+                                    |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+
+                                let request = makeRequest session (store.PendingInputs sessionId |> require)
+
+                                match store.ClaimTurn(request, settings.model.adapter, settings.clock ()) with
+                                | Ok(call, attempt) ->
+                                    dispatchProblems.TryRemove sessionId |> ignore
+                                    start call attempt cancellation
+                                    started <- true
+                                | Error reason -> reportDispatch sessionId reason
+
+                    started)
+
+            return started
+        }
+
+    member this.RunUntilIdle(session, cancellation) =
+        task {
+            let mutable active = true
+
+            while active do
+                let! started = this.Step(session, cancellation)
+
+                active <-
+                    started
+                    || (running.Values |> Seq.exists (fun (call, _, _) -> call.session = session))
+
+                if active then
+                    let! _ = pulse.WaitAsync(20, cancellation)
+                    ()
+        }
+
+    member this.Run(cancellation: CancellationToken) =
+        task {
+            while not cancellation.IsCancellationRequested do
+                for session in store.Sessions() |> require do
+                    let! _ = this.Step(session.id, cancellation)
+                    ()
+
+                let! _ = pulse.WaitAsync(20, cancellation)
+                ()
+        }
+
+    member _.IsBusy =
+        not running.IsEmpty
+        || (store.Sessions()
+            |> require
+            |> List.exists (fun session ->
+                let state = store.SessionState session.id |> require
+                let controls = store.Controls session.id |> require
+
+                state = "runnable"
+                || state = "running"
+                || (not controls.paused
+                    && not controls.budgetPaused
+                    && not controls.ended
+                    && (store.ActiveCalls()
+                        |> require
+                        |> List.exists (fun (call, state) -> call.session = session.id && state = "admitted")))))
+
+    member _.Drain() =
+        task {
+            let active = running.Values |> Seq.toArray
+
+            for _, cancel, _ in active do
+                cancel.Cancel()
+
+            do! active |> Array.map (fun (_, _, work) -> work) |> Task.WhenAll
+        }

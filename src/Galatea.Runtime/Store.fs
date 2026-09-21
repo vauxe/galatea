@@ -1,0 +1,117 @@
+namespace Galatea.Runtime
+
+open System
+open System.IO
+open Microsoft.Data.Sqlite
+open Galatea.Core
+
+type MessageReceipt =
+    { input: InputId
+      session: SessionId
+      position: int64
+      duplicate: bool }
+
+type MessageAdmission =
+    { requestId: string
+      selector: string
+      requestedWorkdir: string option
+      source: InputSource
+      binding: SessionBinding
+      content: AgentContent }
+
+type Store internal (connection: SqliteConnection, ownership: FileStream) =
+    let gate = obj ()
+    let mutable executionLimits = ExecutionLimits.defaults
+
+    member internal _.Directory =
+        Path.GetDirectoryName(connection.DataSource)
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> invalidOp "Store path has no directory.")
+
+    member internal _.Transact(body) =
+        lock gate (fun () ->
+            try
+                use transaction = connection.BeginTransaction()
+
+                let result =
+                    body
+                        { connection = connection
+                          transaction = transaction
+                          limits = executionLimits }
+
+                transaction.Commit()
+                Ok result
+            with
+            | :? SqliteException as failure -> Error failure.Message
+            | :? InvalidOperationException as failure -> Error failure.Message
+            | :? System.Text.Json.JsonException as failure -> Error failure.Message)
+
+    member _.Configure(value) =
+        if
+            value.maxRunningCalls < 1
+            || value.maxProviderTurns < 1
+            || value.maxAttempts < 1
+            || value.maxPendingInputs < 1
+            || value.maxRootSessions < 1
+            || value.maxOutputRepairs < 1
+            || value.maxOutputTokens < 1L
+        then
+            invalidArg "value" "Execution limits must be positive."
+
+        executionLimits <- value
+
+    interface IDisposable with
+        member _.Dispose() =
+            lock gate (fun () ->
+                connection.Dispose()
+                ownership.Dispose())
+
+module Store =
+    let openDirectory directory =
+        try
+            Directory.CreateDirectory directory |> ignore
+
+            let ownership =
+                new FileStream(
+                    Path.Combine(directory, "agent.lock"),
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None
+                )
+
+            let database = Path.Combine(directory, "agent.sqlite")
+
+            let connection =
+                new SqliteConnection(SqliteConnectionStringBuilder(DataSource = database, Pooling = false).ToString())
+
+            try
+                if not (File.Exists database) then
+                    let staging = database + "." + Guid.NewGuid().ToString("N") + ".tmp"
+
+                    try
+                        do
+                            use initial =
+                                new SqliteConnection(
+                                    SqliteConnectionStringBuilder(DataSource = staging, Pooling = false).ToString()
+                                )
+
+                            initial.Open()
+                            Schema.create initial
+
+                        File.Move(staging, database)
+                    finally
+                        if File.Exists staging then
+                            File.Delete staging
+
+                connection.Open()
+                Schema.validate connection |> Database.require |> ignore
+                use command = connection.CreateCommand()
+                command.CommandText <- "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;"
+                command.ExecuteNonQuery() |> ignore
+                Ok(new Store(connection, ownership))
+            with failure ->
+                connection.Dispose()
+                ownership.Dispose()
+                Error failure.Message
+        with failure ->
+            Error failure.Message

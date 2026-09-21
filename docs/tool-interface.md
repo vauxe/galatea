@@ -379,7 +379,7 @@ pending calls and terminates its process tree.
 
 Streamable HTTP sends one POST per JSON-RPC request. It accepts bounded JSON or
 SSE responses, sends `MCP-Protocol-Version`, and retains one validated
-`Mcp-Session-Id`. `tools.mcp[].auth` names an environment variable or token
+`Mcp-Session-Id`. `mcp[].auth` names an environment variable or token
 file whose value is sent as a bearer token. Redirects and cookies are disabled.
 Supported reverse requests receive a protocol response; unsupported requests
 receive a JSON-RPC error.

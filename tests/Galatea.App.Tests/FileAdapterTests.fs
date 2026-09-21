@@ -1,0 +1,182 @@
+module Galatea.App.FileAdapterTests
+
+open System
+open System.IO
+open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
+open Expecto
+open Galatea.Core
+open Galatea.Runtime
+
+let private ok =
+    function
+    | Ok value -> value
+    | Error error -> failtestf "%A" error
+
+let private limits =
+    { maxParts = 16
+      maxInlineUtf8Bytes = 65_536L
+      maxReferencedBytes = 1_048_576L
+      maxPreviewUtf8Bytes = 4096L }
+
+let private temporary action =
+    let root =
+        Path.Combine(Path.GetTempPath(), "galatea-files-" + Guid.NewGuid().ToString("N"))
+
+    Directory.CreateDirectory root |> ignore
+
+    try
+        use store = Store.openDirectory (Path.Combine(root, "store")) |> ok
+        let work = Path.Combine(root, "work")
+        Directory.CreateDirectory work |> ignore
+        let authority = LocalAuthority.tryCreate work [] |> ok
+        let tools = FileTools.create limits store (Some authority)
+
+        let binding =
+            { model = "test"
+              dialect = "test"
+              workingDirectory = work
+              readScope = [ work ]
+              writeScope = [ work ]
+              tools = tools |> List.map _.declaration.name |> Set.ofList }
+
+        let source =
+            { principal = "owner"
+              channel = "test"
+              origin = InputOrigin.Principal }
+
+        let receipt =
+            store.AdmitMessage(
+                limits,
+                { requestId = "first"
+                  selector = "main"
+                  source = source
+                  requestedWorkdir = None
+                  binding = binding
+                  content = Content.text limits "edit" |> ok }
+            )
+            |> ok
+
+        let context =
+            { session = receipt.session
+              binding = binding
+              callId = CallId.derive [ "test" ] |> ok
+              attemptId = AttemptId.derive [ "test" ] |> ok
+              kind = AttemptKind.Execute
+              deadline = Instant Int64.MaxValue
+              stream = ignore
+              observeUsage = ignore }
+
+        let invoke name value =
+            let tool = tools |> List.find (fun tool -> tool.declaration.name = name)
+
+            tool.execute
+                context
+                { providerCallId = "call"
+                  name = name
+                  arguments = ExactText.tryCreate 65_536L (JsonSerializer.Serialize value) |> ok }
+                CancellationToken.None
+
+        action work store source context invoke
+    finally
+        Directory.Delete(root, true)
+
+let tests =
+    testList
+        "file adapters"
+        [ testList
+              "integration"
+              [ testCase "concurrent patches do not overwrite a newly changed version"
+                <| fun () ->
+                    temporary (fun work _ _ _ invoke ->
+                        let path = Path.Combine(work, "file.txt")
+                        File.WriteAllText(path, "old tail")
+
+                        let digest =
+                            File.ReadAllBytes path
+                            |> ContentDigest.compute 1024L
+                            |> ok
+                            |> ContentDigest.toText
+
+                        let patch oldText newText =
+                            {| changes =
+                                [ {| kind = "update"
+                                     path = "file.txt"
+                                     expected_digest = digest
+                                     old_text = oldText
+                                     new_text = newText |} ] |}
+
+                        use start = new ManualResetEventSlim(false)
+
+                        let launch oldText newText =
+                            Task.Run<CallOutcome<AgentContent option>>(fun () ->
+                                task {
+                                    start.Wait()
+                                    return! invoke "apply_patch" (box (patch oldText newText))
+                                })
+
+                        let first = launch "old" "first"
+                        let second = launch "tail" "second"
+                        start.Set()
+                        let outcomes = Task.WhenAll(first, second).GetAwaiter().GetResult()
+
+                        Expect.equal
+                            (outcomes
+                             |> Array.filter (function
+                                 | CallOutcome.Returned _ -> true
+                                 | _ -> false)
+                             |> Array.length)
+                            1
+                            "one version wins"
+
+                        Expect.equal
+                            (outcomes
+                             |> Array.filter (function
+                                 | CallOutcome.Refused _ -> true
+                                 | _ -> false)
+                             |> Array.length)
+                            1
+                            "stale precondition refuses the other"
+
+                        Expect.isTrue
+                            ([ "first tail"; "old second" ] |> List.contains (File.ReadAllText path))
+                            "no mixed overwrite")
+                testCase "dispatch intersects current and admitted scopes"
+                <| fun () ->
+                    temporary (fun work store source context invoke ->
+                        File.WriteAllText(Path.Combine(work, "file.txt"), "before")
+
+                        store.ApplyControl(
+                            limits,
+                            context.session,
+                            "narrow",
+                            source,
+                            SessionControl.Bind { context.binding with writeScope = [] },
+                            Instant 1L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let outcome =
+                            invoke
+                                "apply_patch"
+                                (box
+                                    {| changes =
+                                        [ {| kind = "create"
+                                             path = "new.txt"
+                                             content = "after" |} ] |})
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                        match outcome with
+                        | CallOutcome.Refused _ -> ()
+                        | value -> failtestf "Expected narrowed-scope refusal: %A" value
+
+                        Expect.isFalse (File.Exists(Path.Combine(work, "new.txt"))) "narrowing prevents writes")
+                testCase "root directory scope includes its descendants"
+                <| fun () ->
+                    Expect.isTrue
+                        (LocalFilePath.within
+                            (Path.GetPathRoot(Environment.CurrentDirectory) |> Option.ofObj |> Option.get)
+                            Environment.CurrentDirectory)
+                        "filesystem root is a valid scope" ] ]

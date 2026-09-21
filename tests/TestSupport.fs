@@ -47,23 +47,6 @@ let validateKnownTestFilter (argv: string[]) : int option =
 
 let expectoDefaults = [ Sequenced; No_Spinner; Colours 0 ]
 
-let attemptContext identity =
-    let operation =
-        match OperationId.tryParse identity with
-        | Ok value -> value
-        | Error _ ->
-            OperationId.derive [ identity ]
-            |> Result.defaultWith (fun error -> invalidOp (sprintf "invalid test operation identity: %A" error))
-
-    let attempt =
-        AttemptId.derive operation 1L
-        |> Result.defaultWith (fun error -> invalidOp (sprintf "invalid test attempt identity: %A" error))
-
-    { operationId = operation
-      attemptId = attempt
-      kind = AttemptKind.Execute
-      deadline = Instant Int64.MaxValue }
-
 // --- FsCheck ---
 // FsCheck is a .NET boundary and may emit a CLR null despite the non-null F# annotation. Keep those values out of
 // properties whose inputs represent already validated domain strings.

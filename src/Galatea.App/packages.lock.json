@@ -57,6 +57,9 @@
       "galatea.core": {
         "type": "Project"
       },
+      "galatea.protocol": {
+        "type": "Project"
+      },
       "galatea.runtime": {
         "type": "Project",
         "dependencies": {

@@ -6,7 +6,7 @@ open System.Net.Http
 open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
-open Galatea.App.ProviderProtocol
+open Galatea.Runtime
 
 module ProviderHttp =
 
@@ -29,30 +29,46 @@ module ProviderHttp =
     exception ProviderUnauthorized of string
 
     exception private ProviderHttpRefused of string
+    exception private ProviderTooLarge of string
     exception private ProviderHttpRetryAfter of TimeSpan * string
 
     let captureOutcome
+        (limits: ContentLimits)
         (cancellation: Threading.CancellationToken)
-        (call: unit -> Task<ModelResponse>)
-        : Task<ModelCallOutcome> =
+        (call: unit -> Task<TurnResponse>)
+        : Task<CallOutcome<TurnResponse>> =
+        let problem value =
+            Problem.create (
+                Content.text limits (UnicodeText.prefixScalars 300 value)
+                |> ProviderJson.require
+            )
+
         task {
             try
                 let! response = call ()
-                return ModelCallOutcome.Returned response
+                return CallOutcome.Returned response
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                 return raise (OperationCanceledException cancellation)
-            | ProviderUnauthorized detail -> return ModelCallOutcome.Refused detail
-            | ProviderHttpRefused detail -> return ModelCallOutcome.Refused detail
-            | ProviderHttpRetryAfter(delay, detail) -> return ModelCallOutcome.RetryAfter(delay, detail)
-            | ProviderFailure.InvalidResponse detail -> return ModelCallOutcome.Failed detail
-            | :? JsonException as failure -> return ModelCallOutcome.Failed failure.Message
-            | :? InvalidDataException as failure -> return ModelCallOutcome.Failed failure.Message
-            | :? HttpRequestException as failure -> return ModelCallOutcome.Indeterminate failure.Message
-            | :? Net.WebSockets.WebSocketException as failure -> return ModelCallOutcome.Indeterminate failure.Message
-            | :? IOException as failure -> return ModelCallOutcome.Indeterminate failure.Message
-            | :? TimeoutException as failure -> return ModelCallOutcome.Indeterminate failure.Message
-            | :? OperationCanceledException as failure -> return ModelCallOutcome.Indeterminate failure.Message
+            | ProviderTooLarge detail ->
+                return CallOutcome.Refused(Problem.tooLarge (Content.text limits detail |> ProviderJson.require))
+            | ProviderUnauthorized detail -> return CallOutcome.Refused(problem detail)
+            | ProviderHttpRefused detail -> return CallOutcome.Refused(problem detail)
+            | ProviderHttpRetryAfter(delay, detail) ->
+                return
+                    CallOutcome.RetryAt(
+                        Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + int64 delay.TotalMilliseconds),
+                        problem detail
+                    )
+            | ProviderJson.InvalidResponse detail -> return CallOutcome.Failed(problem detail)
+            | :? JsonException as failure -> return CallOutcome.Failed(problem failure.Message)
+            | :? InvalidDataException as failure -> return CallOutcome.Failed(problem failure.Message)
+            | :? HttpRequestException as failure -> return CallOutcome.Indeterminate(problem failure.Message)
+            | :? Net.WebSockets.WebSocketException as failure ->
+                return CallOutcome.Indeterminate(problem failure.Message)
+            | :? IOException as failure -> return CallOutcome.Indeterminate(problem failure.Message)
+            | :? TimeoutException as failure -> return CallOutcome.Indeterminate(problem failure.Message)
+            | :? OperationCanceledException as failure -> return CallOutcome.Indeterminate(problem failure.Message)
         }
 
     type UnauthorizedAction =
@@ -106,7 +122,9 @@ module ProviderHttp =
 
                 sprintf "provider HTTP %d: %s" code bounded
 
-        if code = 408 || code = 425 || code = 429 || (code >= 500 && code <= 599) then
+        if code = 413 then
+            ProviderTooLarge message
+        elif code = 408 || code = 425 || code = 429 || (code >= 500 && code <= 599) then
             ProviderHttpRetryAfter(retryDelay response, message)
         else
             ProviderHttpRefused message
@@ -197,7 +215,12 @@ module ProviderHttp =
                     cancellation
 
             onHeaders response.Headers
-            do! HttpBody.readSse maxResponseBytes response.Content onData cancellation
+
+            match response.Content.Headers.ContentType |> Option.ofObj with
+            | Some contentType when contentType.MediaType = "application/json" ->
+                let! body = HttpBody.readUtf8 maxResponseBytes response.Content cancellation
+                onData body |> ignore
+            | _ -> do! HttpBody.readSse maxResponseBytes response.Content onData cancellation
         }
 
     let readSse maxResponseBytes url authorize body compress onData cancellation =

@@ -8,6 +8,11 @@ open System.Text
 open System.Text.Json
 open Galatea.Core
 
+type DockerSandboxConfig =
+    { cli: string
+      name: string
+      workspace: string }
+
 type DockerSandboxProcessResult =
     { exitCode: int
       stdout: string
@@ -33,7 +38,7 @@ type DockerSandboxBinding =
           workspaceValue: string
           runnerValue: DockerSandboxRunner
           policyDigestValue: ContentDigest
-          fingerprintValue: CapabilityFingerprint }
+          fingerprintValue: string }
 
 module DockerSandbox =
 
@@ -51,7 +56,13 @@ module DockerSandbox =
 
     let private within parent candidate =
         samePath parent candidate
-        || candidate.StartsWith(parent + Path.DirectorySeparatorChar.ToString(), pathComparison)
+        || candidate.StartsWith(
+            (if Path.EndsInDirectorySeparator parent then
+                 parent
+             else
+                 parent + Path.DirectorySeparatorChar.ToString()),
+            pathComparison
+        )
 
     let private normalizedDirectory path =
         try
@@ -255,7 +266,7 @@ module DockerSandbox =
         | :? JsonException
         | :? Text.EncoderFallbackException -> Error(DockerSandboxFailure.InvalidOutput command)
 
-    let activateWith runner agentDirectory config =
+    let activateWith runner agentDirectory (config: DockerSandboxConfig) =
         let wslDistribution = currentWslDistribution ()
 
         let cli =
@@ -291,7 +302,7 @@ module DockerSandbox =
                                   runnerValue = runner
                                   policyDigestValue = policyDigest
                                   fingerprintValue =
-                                    CapabilityFingerprint.derive
+                                    BuiltinTools.fingerprint
                                         [ "docker-sandbox"
                                           "cli=" + cli
                                           "version=" + version.Trim()

@@ -44,12 +44,7 @@ module ShellAuthority =
         match authority.targetValue with
         | ShellTarget.Host(program, arguments) ->
             "host" :: program :: (arguments |> List.map (fun value -> "arg=" + value))
-        | ShellTarget.DockerSandbox binding ->
-            [ "docker-sandbox"
-              binding
-              |> DockerSandbox.fingerprint
-              |> CapabilityFingerprint.digest
-              |> ContentDigest.toText ]
+        | ShellTarget.DockerSandbox binding -> [ "docker-sandbox"; binding |> DockerSandbox.fingerprint ]
 
     let internal plan workingDirectory command authority =
         match authority.targetValue with
@@ -220,8 +215,7 @@ module Shell =
             | _, Error failure -> Error failure
 
     let private parse input =
-        ToolJson.singleText "shell" input
-        |> Result.bind (MachineJson.parseObject "shell arguments")
+        MachineJson.parseObject "shell arguments" (ExactText.value input)
         |> Result.bind (fun root ->
             match required "operation" root |> Result.bind (nonBlank "operation") with
             | Ok "run" -> parseRun root
@@ -267,7 +261,7 @@ module Shell =
         root["output_delivery"] <- JsonValue.Create delivery
         root.ToJsonString()
 
-    let private resultContent (limits: ContentLimits) clock store (snapshot: ShellSnapshot) =
+    let private resultContent (limits: ContentLimits) (store: Store) (snapshot: ShellSnapshot) =
         let output = ShellSnapshot.output snapshot
 
         if output.Length = 0 then
@@ -290,7 +284,7 @@ module Shell =
             match inlineResult with
             | Some(Ok content) -> Ok content
             | _ ->
-                AgentContentStore.publish limits.maxReferencedBytes (clock ()) store "application/octet-stream" output
+                Ok(store.CaptureContent(limits, "application/octet-stream", output))
                 |> Result.mapError (sprintf "shell output publication failed: %A")
                 |> Result.bind (fun reference ->
                     ExactText.tryCreate limits.maxInlineUtf8Bytes (metadata snapshot "content_ref")
@@ -299,29 +293,24 @@ module Shell =
                         AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Reference reference ]
                         |> Result.mapError (sprintf "%A")))
 
-    let private workingDirectory localLimits authority store operationId requested =
-        AgentOperation.workingDirectory store operationId
-        |> Result.map (NonBlankText.text >> ExactText.value)
-        |> Result.mapError (sprintf "%A")
-        |> Result.bind (fun recorded ->
-            LocalFiles.resolve
-                localLimits
-                (ShellAuthority.local authority)
-                recorded
-                (Option.defaultValue "." requested)
-            |> Result.mapError (fun failure -> sprintf "%A" failure.reason))
-        |> Result.bind (fun resolved ->
-            if Directory.Exists resolved then
-                Ok resolved
+    let private workingDirectory localLimits authority (context: AttemptContext) requested =
+        LocalFiles.resolve
+            localLimits
+            (ShellAuthority.local authority)
+            context.binding.workingDirectory
+            (Option.defaultValue "." requested)
+        |> Result.mapError (fun failure -> sprintf "%A" failure.reason)
+        |> Result.bind (fun path ->
+            if Directory.Exists path then
+                Ok path
             else
-                Error "shell working directory does not exist")
+                Error "Shell working directory does not exist.")
 
     let private handler
         (localLimits: LocalFileLimits)
         (contentLimits: ContentLimits)
         (authority: ShellAuthority)
-        clock
-        (store: AgentStore)
+        (store: Store)
         (backend: ShellWorker.Backend)
         =
         let complete result =
@@ -331,16 +320,16 @@ module Shell =
             | Error(ShellBackendFailure.Indeterminate failure) ->
                 CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
             | Ok snapshot ->
-                match resultContent contentLimits clock store snapshot with
+                match resultContent contentLimits store snapshot with
                 | Ok content -> CallOutcome.Returned(Some content)
                 | Error failure -> CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
 
-        let invoke operationId action input cancellation =
+        let invoke context action input cancellation =
             task {
                 let! result =
                     match input with
                     | Run(command, requested, wait, false) ->
-                        match workingDirectory localLimits authority store operationId requested with
+                        match workingDirectory localLimits authority context requested with
                         | Ok directory -> backend.StartAsync(action, directory, command, wait, cancellation)
                         | Error failure ->
                             System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Refused failure))
@@ -355,7 +344,7 @@ module Shell =
                 return complete result
             }
 
-        let recover operationId action input cancellation =
+        let recover context action input cancellation =
             task {
                 let! result =
                     match input with
@@ -365,7 +354,7 @@ module Shell =
                         if backend.SessionExists session then
                             backend.SnapshotAsync(action, session, wait, cancellation)
                         else
-                            match workingDirectory localLimits authority store operationId requested with
+                            match workingDirectory localLimits authority context requested with
                             | Ok directory -> backend.StartAsync(action, directory, command, wait, cancellation)
                             | Error failure ->
                                 System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Refused failure))
@@ -404,84 +393,82 @@ module Shell =
                 return complete result
             }
 
-        let parsed operationId call =
-            match call with
-            | CapabilityCall.Tool request ->
-                match OperationId.tryParse operationId, parse (ToolRequest.input request) with
-                | Error _, _ ->
-                    Error(
-                        CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" "invalid operation identity")
-                    )
-                | _, Error failure -> Error(CallOutcome.Refused(diagnostic contentLimits "refused" failure))
-                | Ok action, Ok input -> Ok(action, input)
-            | _ -> Error(CallOutcome.Refused(diagnostic contentLimits "refused" "shell handles only tool calls"))
+        let declaration =
+            BuiltinTools.declaration
+                "shell"
+                ("Run, interact with, or terminate a durable command session through "
+                 + ShellAuthority.description authority
+                 + ". Commands use pipes; terminal mode is unavailable. A running session remains addressable across turns and host restart.")
+                """{"type":"object","properties":{"operation":{"type":"string","enum":["run","interact","terminate"]},"command":{"type":"string"},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000},"terminal":{"type":"boolean"},"session":{"type":"string"},"input":{"type":"string"},"eof":{"type":"boolean"}},"required":["operation"],"additionalProperties":false}"""
 
-        let exclusionKey operationId call =
-            let session =
-                match call with
-                | CapabilityCall.Tool request ->
-                    parse (ToolRequest.input request)
-                    |> Result.map (function
-                        | Run _ -> ShellWorker.deriveSession operationId
-                        | Interact(session, _, _, _)
-                        | Terminate(session, _) -> session)
-                | _ -> Error "shell handles only tool calls"
+        let validate (context: AttemptContext) input =
+            let current =
+                store.Session context.session
+                |> Result.defaultWith invalidOp
+                |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
-            session
-            |> Result.mapError (fun failure -> diagnostic contentLimits "refused" failure)
-            |> Result.map (fun value ->
-                let text =
-                    ExactText.tryCreate 128L ("shell:" + value)
-                    |> Result.defaultWith (fun failure ->
-                        invalidOp (sprintf "invalid shell exclusion text: %A" failure))
+            let root = LocalAuthority.root (ShellAuthority.local authority)
 
-                text
-                |> NonBlankText.tryCreate
-                |> Result.map (ExclusionKey.create >> Some)
-                |> Result.defaultWith (fun failure -> invalidOp (sprintf "invalid shell exclusion key: %A" failure)))
+            let fullScope binding =
+                binding.readScope |> List.exists (fun scope -> LocalFilePath.within scope root)
+                && binding.writeScope |> List.exists (fun scope -> LocalFilePath.within scope root)
 
-        { adapter = "local:shell"
+            if not (fullScope context.binding && fullScope current.binding) then
+                Error
+                    "The shell requires its entire sandbox workspace scope; it cannot enforce a narrower Session scope."
+            else
+                match input with
+                | Run _ -> Ok()
+                | Interact(session, _, _, _)
+                | Terminate(session, _) ->
+                    match backend.LaunchCall session with
+                    | None -> Error "Shell session is unavailable."
+                    | Some launch ->
+                        match store.Call launch with
+                        | Ok call when call.session = context.session -> Ok()
+                        | _ -> Error "The shell session belongs to another Session."
+
+        let dispatch recovering context call cancellation =
+            task {
+                match
+                    parse call.arguments
+                    |> Result.bind (fun input -> validate context input |> Result.map (fun () -> input))
+                with
+                | Error reason -> return CallOutcome.Refused(diagnostic contentLimits "refused" reason)
+                | Ok input ->
+                    if recovering then
+                        return! recover context context.callId input cancellation
+                    else
+                        return! invoke context context.callId input cancellation
+            }
+
+        { declaration = declaration
           fingerprint =
-            CapabilityFingerprint.derive (
-                [ "local:shell"
+            BuiltinTools.fingerprint (
+                [ declaration.contractKey
                   "root=" + LocalAuthority.root (ShellAuthority.local authority) ]
                 @ ShellAuthority.fingerprintMaterial authority
-                @ (ShellAuthority.local authority
-                   |> LocalAuthority.excluded
-                   |> List.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
-                   |> List.map (fun path -> "exclude=" + path))
+                @ LocalAuthority.excluded (ShellAuthority.local authority)
             )
+          requiresWrite = true
           replayPolicy = ReplayPolicy.AtMostOnce
-          createsResultEvent = true
-          exclusionKey = exclusionKey
-          reconcile =
-            Some(fun context call cancellation ->
-                task {
-                    let operationId = OperationId.toText context.operationId
-
-                    match parsed operationId call with
-                    | Error result -> return result
-                    | Ok(action, input) ->
-                        let! result = recover operationId action input cancellation
-                        return result
-                })
-          execute =
-            fun context call cancellation ->
-                task {
-                    let operationId = OperationId.toText context.operationId
-
-                    match parsed operationId call with
-                    | Error result -> return result
-                    | Ok(action, input) -> return! invoke operationId action input cancellation
-                } }
+          exclusionKey =
+            fun callId call ->
+                parse call.arguments
+                |> Result.map (function
+                    | Run _ -> ShellWorker.deriveSession callId
+                    | Interact(session, _, _, _)
+                    | Terminate(session, _) -> session)
+                |> Result.map (fun session -> Some("shell:" + session))
+          reconcile = Some(dispatch true)
+          execute = dispatch false }
 
     let create
         (workerLimits: ShellWorkerLimits)
         (localLimits: LocalFileLimits)
         (contentLimits: ContentLimits)
         (authority: ShellAuthority)
-        clock
-        (store: AgentStore)
+        (store: Store)
         =
         if
             not (OperatingSystem.IsLinux() || OperatingSystem.IsAndroid())
@@ -493,14 +480,7 @@ module Shell =
         elif int64 (ShellWorkerLimits.maximumObservationBytes workerLimits) > contentLimits.maxReferencedBytes then
             Error ShellFailure.InvalidObservationLimit
         else
-            let root =
-                let databaseDirectory =
-                    AgentStore.databasePath store
-                    |> Path.GetDirectoryName
-                    |> Option.ofObj
-                    |> Option.defaultWith (fun () -> invalidOp "agent store path has no parent directory")
-
-                Path.Combine(databaseDirectory, "shell-sessions")
+            let root = Path.Combine(store.Directory, "shell-sessions")
 
             let backend =
                 ShellWorker.Backend(
@@ -510,12 +490,4 @@ module Shell =
                     store
                 )
 
-            Ok
-                { name = "shell"
-                  description =
-                    "Run, interact with, or terminate a durable command session through "
-                    + ShellAuthority.description authority
-                    + ". Input is exact UTF-8; terminal mode is unavailable."
-                  inputSchema =
-                    """{"oneOf":[{"type":"object","additionalProperties":false,"required":["operation","command"],"properties":{"operation":{"const":"run"},"command":{"type":"string","minLength":1},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0},"terminal":{"type":"boolean"}}},{"type":"object","additionalProperties":false,"required":["operation","session"],"properties":{"operation":{"const":"interact"},"session":{"type":"string","minLength":1},"input":{"type":"string"},"eof":{"type":"boolean"},"wait_ms":{"type":"integer","minimum":0}}},{"type":"object","additionalProperties":false,"required":["operation","session"],"properties":{"operation":{"const":"terminate"},"session":{"type":"string","minLength":1},"wait_ms":{"type":"integer","minimum":0}}}]}"""
-                  handler = handler localLimits contentLimits authority clock store backend }
+            Ok(handler localLimits contentLimits authority store backend)

@@ -1,0 +1,570 @@
+module Galatea.Runtime.SchedulingTests
+
+open System
+open System.IO
+open System.Threading
+open System.Threading.Tasks
+open Expecto
+open Galatea.Core
+open Galatea.Runtime
+
+let private ok =
+    function
+    | Ok value -> value
+    | Error error -> failtestf "%A" error
+
+let private contentLimits =
+    { maxParts = 32
+      maxInlineUtf8Bytes = 4096L
+      maxReferencedBytes = 4096L
+      maxPreviewUtf8Bytes = 256L }
+
+let private body value = Content.text contentLimits value |> ok
+let private exact value = ExactText.tryCreate 4096L value |> ok
+
+let private source =
+    { principal = "operator"
+      channel = "local"
+      origin = InputOrigin.Principal }
+
+let private now () =
+    Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+
+let private declaration =
+    { name = "work"
+      description = "Controlled test work"
+      inputSchema = exact "{}"
+      contractKey = "work-v1" }
+
+let private binding directory =
+    { model = "test"
+      dialect = "test"
+      workingDirectory = directory
+      tools = set [ "work" ]
+      readScope = []
+      writeScope = [] }
+
+let private message directory id text =
+    { requestId = id
+      selector = "main"
+      requestedWorkdir = None
+      source = source
+      binding = binding directory
+      content = body text }
+
+let private response items =
+    { items = items
+      envelope = None
+      stopReason = StopReason.Natural
+      usage =
+        { ModelUsage.unknown with
+            inputTokens = Some 10L
+            outputTokens = Some 5L } }
+
+let private request directory (receipt: MessageReceipt) =
+    { session = receipt.session
+      binding = binding directory
+      prefix = body "instructions"
+      prefixDigest = "prefix"
+      tools = [ declaration ]
+      conversation = []
+      envelopes = []
+      inputs = [ receipt.input ] }
+
+let private temporary action =
+    let directory =
+        Path.Combine(Path.GetTempPath(), "galatea-scheduling-" + Guid.NewGuid().ToString("N"))
+
+    Directory.CreateDirectory directory |> ignore
+
+    try
+        action directory
+    finally
+        Directory.Delete(directory, true)
+
+let private toolCall id =
+    ModelItem.ToolCall
+        { providerCallId = id
+          name = "work"
+          arguments = exact "{}" }
+
+let private gates () =
+    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+let private pump (execution: Execution) session predicate =
+    task {
+        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 3.0)
+
+        while not (predicate ()) do
+            let! _ = execution.Step(session, deadline.Token)
+            do! Task.Delay(5, deadline.Token)
+    }
+
+let private settings tools model =
+    { contentLimits = contentLimits
+      model = model
+      tools = tools
+      prefix = fun _ -> body "instructions"
+      reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
+      notify = ignore
+      clock = now
+      attemptTimeout = TimeSpan.FromSeconds 5.0
+      inlineResultBytes = 2048L
+      resultWindow = TimeSpan.FromSeconds 1.0
+      limits = ExecutionLimits.defaults }
+
+let private emptyModel =
+    { adapter = "model-v1"
+      turn = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(response [])) }
+
+let private tool policy key execute =
+    { declaration = declaration
+      fingerprint = "work-v1"
+      requiresWrite = false
+      replayPolicy = policy
+      exclusionKey = key
+      reconcile = None
+      execute = execute }
+
+let private prepare (store: Store) directory items policy key =
+    let receipt =
+        store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+    let _, attempt =
+        store.ClaimTurn(request directory receipt, "model-v1", now ()) |> ok
+
+    let _, calls =
+        store.CommitTurn(contentLimits, attempt.id, response items, (fun _ _ -> Ok("work-v1", policy, key)), now ())
+        |> ok
+
+    receipt.session, calls
+
+let tests =
+    testList
+        "scheduling"
+        [ testList
+              "e2e"
+              [ testCase "independent work overlaps while work sharing an exclusion key waits"
+                <| fun () ->
+                    for key in [ None; Some "resource" ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+
+                            let session, _ =
+                                prepare store directory [ toolCall "a"; toolCall "b" ] ReplayPolicy.AtMostOnce key
+
+                            let release = gates ()
+                            let mutable entered = 0
+
+                            let adapter =
+                                tool ReplayPolicy.AtMostOnce (fun _ _ -> Ok key) (fun _ _ token ->
+                                    task {
+                                        Interlocked.Increment(&entered) |> ignore
+                                        do! release.Task.WaitAsync token
+                                        return CallOutcome.Returned(Some(body "done"))
+                                    })
+
+                            let execution = Execution(store, settings [ adapter ] emptyModel)
+                            let expected = if key.IsNone then 2 else 1
+
+                            pump execution session (fun () -> Volatile.Read(&entered) >= expected)
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                            for _ in 1..3 do
+                                execution.Step(session, CancellationToken.None).GetAwaiter().GetResult()
+                                |> ignore
+
+                            Expect.equal
+                                entered
+                                expected
+                                "the second shared-key action cannot enter before the first returns"
+
+                            release.SetResult()
+                            execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+                            Expect.equal entered 2 "both actions eventually execute")
+                testCase "new guidance reaches the next request while a slow tool remains pending"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let session, _ =
+                            prepare store directory [ toolCall "slow" ] ReplayPolicy.AtMostOnce None
+
+                        let entered = gates ()
+                        let release = gates ()
+                        let requests = Collections.Concurrent.ConcurrentQueue<TurnRequest>()
+
+                        let adapter =
+                            tool ReplayPolicy.AtMostOnce (fun _ _ -> Ok None) (fun _ _ token ->
+                                task {
+                                    entered.TrySetResult() |> ignore
+                                    do! release.Task.WaitAsync token
+                                    return CallOutcome.Returned(Some(body "completed later"))
+                                })
+
+                        let model =
+                            { emptyModel with
+                                turn =
+                                    fun _ request _ ->
+                                        requests.Enqueue request
+                                        Task.FromResult(CallOutcome.Returned(response [])) }
+
+                        let execution = Execution(store, settings [ adapter ] model)
+
+                        pump execution session (fun () -> entered.Task.IsCompleted)
+                        |> fun task -> task.GetAwaiter().GetResult()
+
+                        store.AdmitMessage(contentLimits, message directory "during" "new guidance")
+                        |> ok
+                        |> ignore
+
+                        pump execution session (fun () -> requests.Count = 1)
+                        |> fun task -> task.GetAwaiter().GetResult()
+
+                        let first = requests.ToArray().[0]
+
+                        match first.conversation with
+                        | [ TranscriptItem.ToolCall call
+                            TranscriptItem.ToolResult(id, pending)
+                            TranscriptItem.UserInput(_, guidance) ] ->
+                            Expect.equal
+                                id
+                                call.providerCallId
+                                "pending acknowledgment pairs with the original native call"
+
+                            Expect.stringContains
+                                (Content.preview pending)
+                                "Pending Call"
+                                "pending is not reported as completed"
+
+                            Expect.equal
+                                (Content.preview guidance)
+                                "new guidance"
+                                "guidance follows complete native pairs"
+                        | _ -> failtestf "Unexpected transcript %A" first.conversation
+
+                        release.SetResult()
+                        execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.equal requests.Count 2 "a deferred completion wakes the conversation once"
+
+                        let nativeResults =
+                            requests.ToArray().[1].conversation
+                            |> List.filter (function
+                                | TranscriptItem.ToolResult _ -> true
+                                | _ -> false)
+
+                        Expect.equal
+                            nativeResults.Length
+                            1
+                            "completion does not duplicate a provider tool-result identity") ]
+          testList
+              "integration"
+              [ testCase "unknown effects require reconciliation or sourced resolution"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let session, calls =
+                            prepare store directory [ toolCall "effect" ] ReplayPolicy.AtMostOnce None
+
+                        let _, attempt = store.ClaimCall(calls.Head.id, now ()) |> ok
+
+                        store.CompleteCall(
+                            contentLimits,
+                            attempt.id,
+                            CallOutcome.Indeterminate(Problem.create (body "effect may have happened")),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        store.ReopenRepeatable(calls.Head.id, "work-v1") |> ok
+
+                        Expect.equal
+                            ((store.Calls() |> ok |> List.find (fun (call, _) -> call.id = calls.Head.id))
+                             |> snd)
+                            "blocked"
+                            "at-most-once work is not blindly repeated"
+
+                        let outsider =
+                            { source with
+                                principal = "another user" }
+
+                        Expect.isError
+                            (store.Resolve(
+                                contentLimits,
+                                calls.Head.id,
+                                "resolve",
+                                outsider,
+                                BlockedCallResolution.Returned(Some(body "receipt")),
+                                now ()
+                            ))
+                            "unrelated principal cannot invent evidence"
+
+                        let receipt =
+                            store.Resolve(
+                                contentLimits,
+                                calls.Head.id,
+                                "resolve",
+                                source,
+                                BlockedCallResolution.Returned(Some(body "external receipt #42")),
+                                now ()
+                            )
+                            |> ok
+
+                        let duplicate =
+                            store.Resolve(
+                                contentLimits,
+                                calls.Head.id,
+                                "resolve",
+                                source,
+                                BlockedCallResolution.Returned(Some(body "external receipt #42")),
+                                now ()
+                            )
+                            |> ok
+
+                        Expect.equal receipt.position duplicate.position "resolution redelivery is idempotent"
+
+                        let results =
+                            store.PendingInputs session
+                            |> ok
+                            |> List.filter (fun input -> input.kind = InputKind.Completion)
+
+                        Expect.equal results.Length 1 "exactly one later completion follows the unknown result"
+
+                        Expect.equal
+                            (Content.preview results.Head.content)
+                            "external receipt #42"
+                            "resolution preserves the evidence"
+
+                        Expect.equal
+                            ((store.Attempts() |> ok |> List.last).kind)
+                            AttemptKind.Reconcile
+                            "evidence is recorded as reconciliation")
+                testCase "recovery checks an external effect without executing it again"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let session, calls =
+                            prepare store directory [ toolCall "effect" ] ReplayPolicy.AtMostOnce None
+
+                        store.ClaimCall(calls.Head.id, now ()) |> ok |> ignore
+                        let mutable reconciliations = 0
+
+                        let adapter =
+                            { tool ReplayPolicy.AtMostOnce (fun _ _ -> Ok None) (fun _ _ _ ->
+                                  failtest "External action must not run again") with
+                                reconcile =
+                                    Some(fun context _ _ ->
+                                        Expect.equal
+                                            context.kind
+                                            AttemptKind.Reconcile
+                                            "adapter knows it is checking evidence"
+
+                                        reconciliations <- reconciliations + 1
+                                        Task.FromResult(CallOutcome.Returned(Some(body "confirmed effect")))) }
+
+                        let execution = Execution(store, settings [ adapter ] emptyModel)
+                        execution.Recover()
+                        execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.equal reconciliations 1 "one reconciliation establishes the result"
+
+                        Expect.isTrue
+                            (store.Calls() |> ok |> List.forall (fun (_, state) -> state = "settled"))
+                            "reconciled work settles")
+                testCase "interrupted reconciliation can resume but inconclusive evidence cannot loop"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let _, calls =
+                            prepare store directory [ toolCall "effect" ] ReplayPolicy.AtMostOnce None
+
+                        store.ClaimCall(calls.Head.id, now ()) |> ok |> ignore
+                        store.AbandonRunning(contentLimits, now ()) |> ok
+                        store.ClaimReconciliation(calls.Head.id, "work-v1", now ()) |> ok |> ignore
+                        store.AbandonRunning(contentLimits, now ()) |> ok
+                        let _, attempt = store.ClaimReconciliation(calls.Head.id, "work-v1", now ()) |> ok
+
+                        store.CompleteCall(
+                            contentLimits,
+                            attempt.id,
+                            CallOutcome.Indeterminate(Problem.create (body "external evidence is still unknown")),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.isError
+                            (store.ClaimReconciliation(calls.Head.id, "work-v1", now ()))
+                            "an actual unknown result requires new evidence")
+                testCase "cancelled reads do not reopen into an undispatchable queue on restart"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let session, calls =
+                            prepare store directory [ toolCall "read" ] ReplayPolicy.Repeatable None
+
+                        store.ClaimCall(calls.Head.id, now ()) |> ok |> ignore
+
+                        store.ApplyControl(contentLimits, session, "cancel", source, SessionControl.Cancel, now ())
+                        |> ok
+                        |> ignore
+
+                        store.AbandonRunning(contentLimits, now ()) |> ok
+                        store.ReopenRepeatable(calls.Head.id, "work-v1") |> ok
+
+                        Expect.equal
+                            (store.CallState calls.Head.id |> ok)
+                            "blocked"
+                            "uncertainty is retained without restarting cancelled work")
+                testCase "cancelled model output retains usage and cannot create actions"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let receipt =
+                            store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                        let call, attempt =
+                            store.ClaimTurn(request directory receipt, "model-v1", now ()) |> ok
+
+                        let boundary =
+                            store.ApplyControl(
+                                contentLimits,
+                                receipt.session,
+                                "cancel",
+                                source,
+                                SessionControl.Cancel,
+                                now ()
+                            )
+                            |> ok
+
+                        let completed, children =
+                            store.CommitTurn(
+                                contentLimits,
+                                attempt.id,
+                                response [ toolCall "forbidden"; ModelItem.Text(body "late reply") ],
+                                (fun _ _ -> failtest "cancelled response must not bind a tool"),
+                                now ()
+                            )
+                            |> ok
+
+                        Expect.isGreaterThan
+                            completed.position
+                            boundary.position
+                            "known response is recorded after the boundary"
+
+                        Expect.isEmpty children "no late action is admitted"
+
+                        Expect.equal
+                            (store.Calls() |> ok)
+                            [ call, "settled" ]
+                            "cancelled model is settled rather than blocked"
+
+                        Expect.equal (store.BudgetUsage receipt.session |> ok) 15L "known usage remains charged"
+
+                        Expect.equal
+                            (store.SessionState receipt.session |> ok)
+                            "idle"
+                            "control notices alone do not make new task work"
+
+                        let history, _ = store.Conversation(receipt.session, contentLimits) |> ok
+                        Expect.isEmpty history "cancelled output cannot leave an unpaired native tool call"
+
+                        store.AdmitMessage(contentLimits, message directory "later" "new task")
+                        |> ok
+                        |> ignore
+
+                        Expect.equal
+                            (store.SessionState receipt.session |> ok)
+                            "runnable"
+                            "a later message can start fresh work")
+                testCase "budget reservations are atomic and missing usage remains charged"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let receipt =
+                            store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                        store.ApplyControl(
+                            contentLimits,
+                            receipt.session,
+                            "budget",
+                            source,
+                            SessionControl.Budget 1L,
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.isError
+                            (store.ClaimTurn(request directory receipt, "model-v1", now ()))
+                            "insufficient budget prevents provider IO"
+
+                        Expect.isEmpty (store.Attempts() |> ok) "failed reservation leaves no running attempt"
+
+                        store.ApplyControl(
+                            contentLimits,
+                            receipt.session,
+                            "raise",
+                            source,
+                            SessionControl.Budget 100_000L,
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let call, attempt =
+                            store.ClaimTurn(request directory receipt, "model-v1", now ()) |> ok
+
+                        let reserved = store.BudgetUsage receipt.session |> ok
+                        Expect.isGreaterThan reserved 8192L "reservation includes prompt and output allowance"
+
+                        store.FailTurn(
+                            attempt.id,
+                            CallOutcome.Indeterminate(Problem.create (body "connection lost")),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.equal
+                            (store.BudgetUsage receipt.session |> ok)
+                            reserved
+                            "unknown usage retains the reservation"
+
+                        let retried, retry = store.ClaimCall(call.id, now ()) |> ok
+                        Expect.equal retried.id call.id "retry keeps its Call identity"
+                        Expect.equal retry.number 2L "retry gets another Attempt"
+
+                        Expect.equal
+                            (store.BudgetUsage receipt.session |> ok)
+                            (2L * reserved)
+                            "a retry reserves additional capacity")
+                testCase "recovery replays only matching repeatable work"
+                <| fun () ->
+                    temporary (fun directory ->
+                        let store = Store.openDirectory directory |> ok
+
+                        let _, calls =
+                            prepare store directory [ toolCall "repeat"; toolCall "once" ] ReplayPolicy.Repeatable None
+
+                        store.ClaimCall(calls[0].id, now ()) |> ok |> ignore
+                        (store :> IDisposable).Dispose()
+                        use reopened = Store.openDirectory directory |> ok
+                        reopened.AbandonRunning(contentLimits, now ()) |> ok
+                        reopened.ReopenRepeatable(calls[0].id, "different") |> ok
+
+                        Expect.equal
+                            ((reopened.Calls() |> ok |> List.find (fun (call, _) -> call.id = calls[0].id))
+                             |> snd)
+                            "blocked"
+                            "changed meaning cannot be retried"
+
+                        reopened.ReopenRepeatable(calls[0].id, "work-v1") |> ok
+                        let _, retry = reopened.ClaimCall(calls[0].id, now ()) |> ok
+                        Expect.equal retry.number 2L "recovery records a new execution attempt") ] ]

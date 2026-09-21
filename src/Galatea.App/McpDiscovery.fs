@@ -24,10 +24,20 @@ module internal McpDiscovery =
                 Error(sprintf "%s contained invalid base64" label)
 
     let internal decodeImage maximumBytes label mediaType encoded =
-        decodeMedia maximumBytes label ProviderFormat.isImageMediaType mediaType encoded
+        decodeMedia
+            maximumBytes
+            label
+            (fun media -> List.contains media [ "image/png"; "image/jpeg"; "image/gif"; "image/webp" ])
+            mediaType
+            encoded
 
     let internal decodeAudio maximumBytes label mediaType encoded =
-        decodeMedia maximumBytes label ProviderFormat.isAudioMediaType mediaType encoded
+        decodeMedia
+            maximumBytes
+            label
+            (fun media -> List.contains media [ "audio/wav"; "audio/mpeg"; "audio/ogg"; "audio/flac" ])
+            mediaType
+            encoded
 
     type internal MountedDeclaration =
         { publicName: string
@@ -102,7 +112,14 @@ module internal McpDiscovery =
     let private namespaced prefix serverName =
         let publicName = prefix + "_" + serverName
 
-        if not (ProviderFormat.isValidToolName publicName) then
+        if
+            not (
+                (publicName.Length > 0
+                 && publicName.Length <= 64
+                 && publicName
+                    |> Seq.forall (fun value -> Char.IsAsciiLetterOrDigit value || value = '_' || value = '-'))
+            )
+        then
             invalidOp (
                 sprintf
                     "MCP tool name '%s' cannot be published: model-facing names must match [a-zA-Z0-9_-]{1,64}"

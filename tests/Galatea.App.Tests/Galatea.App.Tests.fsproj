@@ -8,25 +8,19 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="..\TestSupport.fs">
-      <Link>TestSupport.fs</Link>
-    </Compile>
-    <Compile Include="CliTests.fs" />
-    <Compile Include="ConfigTests.fs" />
-    <Compile Include="DockerSandboxTests.fs" />
-    <Compile Include="AgentPluginsTests.fs" />
-    <Compile Include="AgentActivationTests.fs" />
-    <Compile Include="ToolRegistryTests.fs" />
-    <Compile Include="SkillsTests.fs" />
-    <Compile Include="StateToolsTests.fs" />
+    <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
+    <Compile Include="NativeTests.fs" />
     <Compile Include="LocalFileToolTests.fs" />
-    <Compile Include="ShellTests.fs" />
-    <Compile Include="SubagentTests.fs" />
-    <Compile Include="DecisionProjectionTests.fs" />
-    <Compile Include="ProviderBoundaryTests.fs" />
+    <Compile Include="ProviderTests.fs" />
+    <Compile Include="CodexTransportTests.fs" />
+    <Compile Include="FileAdapterTests.fs" />
     <Compile Include="McpTests.fs" />
-    <Compile Include="AgentHostTests.fs" />
-    <Compile Include="TestSuites.fs" />
+    <Compile Include="DockerSandboxTests.fs" />
+    <Compile Include="ShellTests.fs" />
+    <Compile Include="SkillsTests.fs" />
+    <Compile Include="AgentPluginsTests.fs" />
+    <Compile Include="ToolDiscoveryTests.fs" />
+    <Compile Include="McpHttpTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

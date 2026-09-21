@@ -3,612 +3,406 @@ namespace Galatea.App
 open System
 open System.IO
 open System.Text.Json
+open Galatea.Core
 
-[<RequireQualifiedAccess>]
-type ConfiguredProviderKind =
-    | Stub
-    | OpenAiChat
-    | OpenAiResponses
-    | Anthropic
-    | OpenAiChatGpt
-    | OpenAiChatGptLite
+type HostConfiguration =
+    { model: ProviderConfiguration
+      limits: ExecutionLimits
+      attemptTimeout: TimeSpan
+      resultWindow: TimeSpan
+      localRoot: string option
+      localEnabled: bool
+      localExcluded: string list
+      mcp: McpMountOptions list
+      sandbox: DockerSandboxConfig option
+      plugins: string list }
 
-type ConfiguredModel =
-    { kind: ConfiguredProviderKind
-      model: string
-      baseUrl: string option
-      keyEnvironment: string option
-      authenticationFile: string option
-      maximumTokens: int option
-      reasoningEffort: string option }
-
-[<RequireQualifiedAccess>]
-type ConfiguredMcpTransport =
-    | Stdio of maximumMessageBytes: int * command: string * arguments: string list
-    | Http of maximumResponseBytes: int * url: string
-
-type ConfiguredMcp =
-    { prefix: string
-      discoveryTimeoutMilliseconds: int
-      callTimeoutMilliseconds: int
-      transport: ConfiguredMcpTransport }
-
-type ConfiguredSandbox =
-    { cli: string
-      name: string
-      workspace: string }
-
-type ConfiguredLocal =
-    { root: string
-      excluded: string list
-      files: bool
-      shell: bool }
-
-type ConfiguredSubagents =
-    { environment: string
-      workingDirectory: string
-      tools: string list }
-
-type ConfiguredTools =
-    { skills: bool
-      local: ConfiguredLocal option
-      subagents: ConfiguredSubagents option
-      mcp: ConfiguredMcp list }
-
-type LimitSettings =
-    { maximumInlineUtf8Bytes: int64
-      maximumReferencedBytes: int64
-      maximumInputUtf8Bytes: int
-      maximumProviderResponseBytes: int
-      maximumModelEnvelopeBytes: int64
-      modelAttemptMilliseconds: int
-      operationAttemptMilliseconds: int
-      maximumPendingEvents: int
-      maximumActiveOperations: int
-      maximumReminders: int
-      maximumSubagents: int
-      maximumConcurrentCalls: int
-      maximumTools: int
-      maximumCadenceSteps: int
-      maximumContextUtf8Bytes: int64
-      maximumHistoryFacts: int
-      maximumHistoryBytes: int64 option
-      maximumActions: int
-      maximumGoals: int
-      maximumMemories: int }
-
-type HostConfig =
-    { model: ConfiguredModel
-      sandbox: ConfiguredSandbox option
-      plugins: string list
-      tools: ConfiguredTools
-      limits: LimitSettings }
-
-module HostConfig =
-
-    let defaults =
-        { maximumInlineUtf8Bytes = 64L * 1024L
-          maximumReferencedBytes = 64L * 1024L * 1024L
-          maximumInputUtf8Bytes = 64 * 1024
-          maximumProviderResponseBytes = 8 * 1024 * 1024
-          maximumModelEnvelopeBytes = 16L * 1024L * 1024L
-          modelAttemptMilliseconds = 10 * 60 * 1000
-          operationAttemptMilliseconds = 10 * 60 * 1000
-          maximumPendingEvents = 128
-          maximumActiveOperations = 512
-          maximumReminders = 64
-          maximumSubagents = 8
-          maximumConcurrentCalls = 8
-          maximumTools = 256
-          maximumCadenceSteps = 256
-          maximumContextUtf8Bytes = 8L * 1024L * 1024L
-          maximumHistoryFacts = 256
-          maximumHistoryBytes = None
-          maximumActions = 64
-          maximumGoals = 64
-          maximumMemories = 256 }
-
-    let private invalid path expected =
-        raise (FormatException(sprintf "configuration field '%s' must be %s" path expected))
-
-    let private objectValue path (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.Object then
-            invalid path "an object"
-
-        value
-
-    let private known path accepted (value: JsonElement) =
-        value
-        |> objectValue path
-        |> _.EnumerateObject()
-        |> Seq.tryFind (fun property -> not (Set.contains property.Name accepted))
-        |> Option.iter (fun property -> invalid (path + "." + property.Name) "a recognized field")
-
-    let private required path (name: string) (value: JsonElement) =
-        match value.TryGetProperty name with
-        | true, field -> field
-        | false, _ -> invalid (path + "." + name) "present"
-
-    let private stringValue path (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.String then
-            invalid path "a string"
-
-        value.GetString()
-        |> Option.ofObj
-        |> Option.defaultWith (fun () -> invalid path "a string")
-
-    let private nonBlank path value =
-        let text = stringValue path value
-
-        if String.IsNullOrWhiteSpace text then
-            invalid path "a non-blank string"
-
-        text
-
-    let private optionalString path (name: string) (value: JsonElement) =
-        match value.TryGetProperty name with
-        | false, _ -> None
-        | true, field -> Some(nonBlank (path + "." + name) field)
-
-    let private positiveInt64 path (value: JsonElement) =
-        let mutable parsed = 0L
-
-        if not (value.TryGetInt64(&parsed)) || parsed <= 0L then
-            invalid path "a positive whole number"
-
-        parsed
-
-    let private positiveInt path value =
-        let parsed = positiveInt64 path value
-
-        if parsed > int64 Int32.MaxValue then
-            invalid path "a positive whole number no greater than 2147483647"
-
-        int parsed
-
-    let private optionalPositiveInt64 path (name: string) fallback (value: JsonElement) =
-        match value.TryGetProperty name with
-        | false, _ -> fallback
-        | true, field -> positiveInt64 (path + "." + name) field
-
-    let private optionalPositiveInt64Value path (name: string) (value: JsonElement) =
-        match value.TryGetProperty name with
-        | false, _ -> None
-        | true, field -> Some(positiveInt64 (path + "." + name) field)
-
-    let private optionalPositiveInt path (name: string) fallback (value: JsonElement) =
-        match value.TryGetProperty name with
-        | false, _ -> fallback
-        | true, field -> positiveInt (path + "." + name) field
-
-    let private optionalBoolean path (name: string) fallback (value: JsonElement) =
-        match value.TryGetProperty name with
-        | false, _ -> fallback
-        | true, field when field.ValueKind = JsonValueKind.True -> true
-        | true, field when field.ValueKind = JsonValueKind.False -> false
-        | true, _ -> invalid (path + "." + name) "a boolean"
-
-    let private absolutePath path value =
-        let text = nonBlank path value
-
-        if not (Path.IsPathFullyQualified text) then
-            invalid path "an absolute path"
-
-        try
-            Path.GetFullPath text
-        with
-        | :? ArgumentException
-        | :? NotSupportedException
-        | :? PathTooLongException -> invalid path "a valid absolute path"
-
-    let private absolutePaths path maximum (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.Array then
-            invalid path "an array"
-
-        let items = value.EnumerateArray() |> Seq.toList
-
-        if items.Length > maximum then
-            invalid path (sprintf "an array of at most %d absolute paths" maximum)
-
-        items
-        |> List.mapi (fun index item -> absolutePath (sprintf "%s[%d]" path index) item)
-
-    let private url path value =
-        let text = nonBlank path value
-
-        match Uri.TryCreate(text, UriKind.Absolute) with
-        | true, uri ->
-            match Option.ofObj uri with
-            | Some uri when
-                (uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps)
-                && not (String.IsNullOrWhiteSpace uri.Host)
-                ->
-                text
-            | _ -> invalid path "an absolute HTTP or HTTPS URL"
-        | false, _ -> invalid path "an absolute HTTP or HTTPS URL"
-
-    let private strings path maximum (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.Array then
-            invalid path "an array"
-
-        let items = value.EnumerateArray() |> Seq.toList
-
-        if items.Length > maximum then
-            invalid path (sprintf "an array of at most %d strings" maximum)
-
-        items
-        |> List.mapi (fun index item -> nonBlank (sprintf "%s[%d]" path index) item)
-
-    let private providerKind path =
+module Config =
+    let private require =
         function
-        | "stub" -> ConfiguredProviderKind.Stub
-        | "openai-chat" -> ConfiguredProviderKind.OpenAiChat
-        | "openai-responses" -> ConfiguredProviderKind.OpenAiResponses
-        | "anthropic" -> ConfiguredProviderKind.Anthropic
-        | "openai-chatgpt" -> ConfiguredProviderKind.OpenAiChatGpt
-        | "openai-chatgpt-lite" -> ConfiguredProviderKind.OpenAiChatGptLite
-        | _ ->
-            invalid path "one of stub, openai-chat, openai-responses, anthropic, openai-chatgpt, or openai-chatgpt-lite"
+        | Ok value -> value
+        | Error error -> invalidOp (sprintf "%A" error)
 
-    let private parseModel root =
-        let path = "model"
-        let value = required "$" path root |> objectValue path
+    let private fields names (value: JsonElement) =
+        if value.ValueKind <> JsonValueKind.Object then
+            invalidOp "Configuration section must be an object."
 
-        let kind =
-            required path "kind" value
-            |> nonBlank (path + ".kind")
-            |> providerKind (path + ".kind")
+        for field in value.EnumerateObject() do
+            if not (List.contains field.Name names) then
+                invalidOp ("Unknown configuration field: " + field.Name)
 
-        match kind with
-        | ConfiguredProviderKind.Stub ->
-            known path (set [ "kind" ]) value
+    let private optional root name = ProviderJson.field root name
+    let private text root name = ProviderJson.optionalString root name
 
-            { kind = kind
-              model = "deterministic-stub"
-              baseUrl = None
-              keyEnvironment = None
-              authenticationFile = None
-              maximumTokens = None
-              reasoningEffort = None }
-        | ConfiguredProviderKind.OpenAiChat
-        | ConfiguredProviderKind.OpenAiResponses
-        | ConfiguredProviderKind.Anthropic ->
-            known path (set [ "kind"; "model"; "base_url"; "key_env"; "max_tokens"; "reasoning_effort" ]) value
+    let private number root name fallback =
+        match optional root name with
+        | None -> fallback
+        | Some value ->
+            match value.TryGetInt64() with
+            | true, number when number > 0L -> number
+            | _ -> invalidOp (name + " must be a positive integer.")
 
-            let maximumTokens =
-                match value.TryGetProperty "max_tokens" with
-                | false, _ -> None
-                | true, field -> Some(positiveInt (path + ".max_tokens") field)
+    let private integer root name fallback =
+        let number = number root name (int64 fallback)
 
-            if kind = ConfiguredProviderKind.Anthropic && maximumTokens.IsNone then
-                invalid (path + ".max_tokens") "present for Anthropic"
+        if number > int64 Int32.MaxValue then
+            invalidOp (name + " exceeds the supported integer range.")
 
-            let keyEnvironment = required path "key_env" value |> nonBlank (path + ".key_env")
+        int number
+
+    let private flag root name fallback =
+        optional root name |> Option.map _.GetBoolean() |> Option.defaultValue fallback
+
+    let private required root name =
+        text root name
+        |> Option.filter (String.IsNullOrWhiteSpace >> not)
+        |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
+
+    let parse raw =
+        try
+            let root = MachineJson.parseObject "configuration" raw |> require
+            fields [ "model"; "limits"; "tools"; "mcp"; "sandbox"; "plugins" ] root
+            let model = root.GetProperty("model")
+
+            fields
+                [ "kind"
+                  "model"
+                  "base_url"
+                  "key_env"
+                  "auth_file"
+                  "max_tokens"
+                  "context_window"
+                  "reasoning_effort"
+                  "max_concurrent_turns"
+                  "capabilities" ]
+                model
+
+            let kind = required model "kind"
 
             if
-                keyEnvironment
-                |> Seq.exists (fun character -> not (Char.IsAsciiLetterOrDigit character || character = '_'))
+                not (
+                    List.contains
+                        kind
+                        [ "stub"
+                          "openai-responses"
+                          "openai-chat"
+                          "anthropic"
+                          "openai-chatgpt"
+                          "openai-chatgpt-lite" ]
+                )
             then
-                invalid (path + ".key_env") "an environment-variable name"
+                invalidOp "Unknown model dialect."
 
-            { kind = kind
-              model = required path "model" value |> nonBlank (path + ".model")
-              baseUrl =
-                match value.TryGetProperty "base_url" with
-                | false, _ -> None
-                | true, field -> Some(url (path + ".base_url") field)
-              keyEnvironment = Some keyEnvironment
-              authenticationFile = None
-              maximumTokens = maximumTokens
-              reasoningEffort = optionalString path "reasoning_effort" value }
-        | ConfiguredProviderKind.OpenAiChatGpt
-        | ConfiguredProviderKind.OpenAiChatGptLite ->
-            known path (set [ "kind"; "model"; "auth_file"; "reasoning_effort" ]) value
+            let stub = kind = "stub"
+            let subscription = kind = "openai-chatgpt" || kind = "openai-chatgpt-lite"
 
-            { kind = kind
-              model = required path "model" value |> nonBlank (path + ".model")
-              baseUrl = None
-              keyEnvironment = None
-              authenticationFile =
-                match value.TryGetProperty "auth_file" with
-                | false, _ -> None
-                | true, field -> Some(absolutePath (path + ".auth_file") field)
-              maximumTokens = None
-              reasoningEffort = optionalString path "reasoning_effort" value }
+            let key =
+                if stub || subscription then
+                    None
+                else
+                    Some(required model "key_env")
 
-    let private parseMcp index value =
-        let path = sprintf "tools.mcp[%d]" index
-        let value = objectValue path value
+            key
+            |> Option.iter (fun name ->
+                if
+                    name
+                    |> Seq.exists (fun character -> not (Char.IsAsciiLetterOrDigit character || character = '_'))
+                then
+                    invalidOp "key_env must name an environment variable.")
 
-        known path (set [ "prefix"; "discovery_timeout_ms"; "call_timeout_ms"; "transport" ]) value
+            let auth =
+                if subscription then
+                    Some(text model "auth_file" |> Option.defaultWith CodexAuth.defaultAuthPath)
+                else
+                    None
 
-        let transportPath = path + ".transport"
-        let transport = required path "transport" value |> objectValue transportPath
+            auth
+            |> Option.iter (fun path ->
+                if not (Path.IsPathFullyQualified path) then
+                    invalidOp "auth_file must be absolute.")
 
-        let kind =
-            required transportPath "kind" transport |> nonBlank (transportPath + ".kind")
+            if (stub || subscription) && (optional model "key_env").IsSome then
+                invalidOp "This model does not use key_env."
 
-        let configuredTransport =
-            match kind with
-            | "stdio" ->
-                known transportPath (set [ "kind"; "command"; "arguments"; "max_message_bytes" ]) transport
+            if not subscription && (optional model "auth_file").IsSome then
+                invalidOp "This model does not use auth_file."
 
-                ConfiguredMcpTransport.Stdio(
-                    required transportPath "max_message_bytes" transport
-                    |> positiveInt (transportPath + ".max_message_bytes"),
-                    required transportPath "command" transport
-                    |> nonBlank (transportPath + ".command"),
-                    match transport.TryGetProperty "arguments" with
-                    | false, _ -> []
-                    | true, arguments -> strings (transportPath + ".arguments") 64 arguments
-                )
-            | "http" ->
-                known transportPath (set [ "kind"; "url"; "max_response_bytes" ]) transport
+            let defaultUrl =
+                if subscription then "https://chatgpt.com/backend-api/codex"
+                elif kind = "anthropic" then "https://api.anthropic.com/v1"
+                else "https://api.openai.com/v1"
 
-                ConfiguredMcpTransport.Http(
-                    required transportPath "max_response_bytes" transport
-                    |> positiveInt (transportPath + ".max_response_bytes"),
-                    required transportPath "url" transport |> url (transportPath + ".url")
-                )
-            | _ -> invalid (transportPath + ".kind") "stdio or http"
+            let baseUrl = text model "base_url" |> Option.defaultValue defaultUrl
+            let uri = Uri(baseUrl, UriKind.Absolute)
 
-        { prefix = required path "prefix" value |> nonBlank (path + ".prefix")
-          discoveryTimeoutMilliseconds =
-            required path "discovery_timeout_ms" value
-            |> positiveInt (path + ".discovery_timeout_ms")
-          callTimeoutMilliseconds = required path "call_timeout_ms" value |> positiveInt (path + ".call_timeout_ms")
-          transport = configuredTransport }
+            if
+                (uri.Scheme <> "http" && uri.Scheme <> "https")
+                || uri.UserInfo <> ""
+                || uri.Query <> ""
+                || uri.Fragment <> ""
+            then
+                invalidOp "base_url must be an HTTP(S) endpoint without credentials, query, or fragment."
 
-    let private parseShell value =
-        let path = "tools.local.shell"
-        let value = objectValue path value
-        known path (set [ "kind" ]) value
+            let chat = kind = "openai-chat"
 
-        match required path "kind" value |> nonBlank (path + ".kind") with
-        | "docker-sandbox" -> true
-        | _ -> invalid (path + ".kind") "docker-sandbox"
-
-    let private parseLocal value =
-        let path = "tools.local"
-        let value = objectValue path value
-        known path (set [ "root"; "exclude"; "files"; "shell" ]) value
-
-        { root = required path "root" value |> absolutePath (path + ".root")
-          excluded =
-            match value.TryGetProperty "exclude" with
-            | false, _ -> []
-            | true, excluded -> absolutePaths (path + ".exclude") 64 excluded
-          files = optionalBoolean path "files" true value
-          shell =
-            match value.TryGetProperty "shell" with
-            | false, _ -> false
-            | true, shell -> parseShell shell }
-
-    let private parseSubagents value =
-        let path = "tools.subagents"
-        let value = objectValue path value
-        known path (set [ "environment"; "working_directory"; "tools" ]) value
-
-        let selected =
-            match value.TryGetProperty "tools" with
-            | false, _ -> []
-            | true, tools -> strings (path + ".tools") 128 tools
-
-        if selected.Length <> (selected |> List.distinct |> List.length) then
-            invalid (path + ".tools") "an array without duplicate names"
-
-        { environment = required path "environment" value |> nonBlank (path + ".environment")
-          workingDirectory =
-            required path "working_directory" value
-            |> absolutePath (path + ".working_directory")
-          tools = selected }
-
-    let private parseTools (root: JsonElement) =
-        match root.TryGetProperty "tools" with
-        | false, _ ->
-            { skills = true
-              local = None
-              subagents = None
-              mcp = [] }
-        | true, raw ->
-            let path = "tools"
-            let value = objectValue path raw
-            known path (set [ "skills"; "local"; "subagents"; "mcp" ]) value
-
-            { skills = optionalBoolean path "skills" true value
-              local =
-                match value.TryGetProperty "local" with
-                | false, _ -> None
-                | true, local -> Some(parseLocal local)
-              subagents =
-                match value.TryGetProperty "subagents" with
-                | false, _ -> None
-                | true, subagents -> Some(parseSubagents subagents)
-              mcp =
-                match value.TryGetProperty "mcp" with
-                | false, _ -> []
-                | true, mounts when mounts.ValueKind = JsonValueKind.Array ->
-                    mounts.EnumerateArray() |> Seq.mapi parseMcp |> Seq.toList
-                | true, _ -> invalid (path + ".mcp") "an array" }
-
-    let private validPluginName path (value: string) =
-        if
-            value.Length < 1
-            || value.Length > 64
-            || not (Char.IsAsciiLetterOrDigit value[0])
-            || not (Char.IsAsciiLetterOrDigit value[value.Length - 1])
-            || value.Contains("--", StringComparison.Ordinal)
-            || value.Contains("..", StringComparison.Ordinal)
-            || (value
-                |> Seq.exists (fun character ->
-                    not (
-                        Char.IsAsciiLetterLower character
-                        || Char.IsAsciiDigit character
-                        || character = '-'
-                        || character = '.'
-                    )))
-        then
-            invalid path "a valid Agent Plugins package name"
-
-        value
-
-    let private parsePlugins (root: JsonElement) =
-        match root.TryGetProperty "plugins" with
-        | false, _ -> []
-        | true, value ->
-            let selected =
-                strings "plugins" 128 value
-                |> List.mapi (fun index -> validPluginName (sprintf "plugins[%d]" index))
-
-            if selected.Length <> (selected |> List.distinct |> List.length) then
-                invalid "plugins" "an array without duplicate names"
-
-            selected
-
-    let private validSandboxName path (value: string) =
-        if
-            value.Length < 2
-            || value.Length > 64
-            || String.Equals(value, "default", StringComparison.Ordinal)
-            || not (Char.IsAsciiLetterOrDigit value[0])
-            || (value
-                |> Seq.exists (fun character ->
-                    not (Char.IsAsciiLetterOrDigit character || character = '-' || character = '.')))
-        then
-            invalid path "a valid Docker Sandbox name"
-
-        value
-
-    let private parseSandbox (root: JsonElement) =
-        match root.TryGetProperty "sandbox" with
-        | false, _ -> None
-        | true, raw ->
-            let path = "sandbox"
-            let value = objectValue path raw
-            known path (set [ "cli"; "name"; "workspace" ]) value
-
-            Some
-                { cli = required path "cli" value |> absolutePath (path + ".cli")
-                  name =
-                    required path "name" value
-                    |> nonBlank (path + ".name")
-                    |> validSandboxName (path + ".name")
-                  workspace = required path "workspace" value |> absolutePath (path + ".workspace") }
-
-    let private parseLimits (root: JsonElement) =
-        match root.TryGetProperty "limits" with
-        | false, _ -> defaults
-        | true, raw ->
-            let path = "limits"
-            let value = objectValue path raw
-
-            known
-                path
-                (set
-                    [ "max_inline_bytes"
-                      "max_referenced_bytes"
-                      "max_input_bytes"
-                      "max_provider_response_bytes"
-                      "max_model_envelope_bytes"
-                      "model_attempt_ms"
-                      "operation_attempt_ms"
-                      "max_pending_events"
-                      "max_active_operations"
-                      "max_reminders"
-                      "max_subagents"
-                      "max_concurrent_calls"
-                      "max_tools"
-                      "max_cadence_steps"
-                      "max_context_bytes"
-                      "max_history_facts"
-                      "max_history_bytes"
-                      "max_actions"
-                      "max_goals"
-                      "max_memories" ])
-                value
-
-            { maximumInlineUtf8Bytes =
-                optionalPositiveInt64 path "max_inline_bytes" defaults.maximumInlineUtf8Bytes value
-              maximumReferencedBytes =
-                optionalPositiveInt64 path "max_referenced_bytes" defaults.maximumReferencedBytes value
-              maximumInputUtf8Bytes = optionalPositiveInt path "max_input_bytes" defaults.maximumInputUtf8Bytes value
-              maximumProviderResponseBytes =
-                optionalPositiveInt path "max_provider_response_bytes" defaults.maximumProviderResponseBytes value
-              maximumModelEnvelopeBytes =
-                optionalPositiveInt64 path "max_model_envelope_bytes" defaults.maximumModelEnvelopeBytes value
-              modelAttemptMilliseconds =
-                optionalPositiveInt path "model_attempt_ms" defaults.modelAttemptMilliseconds value
-              operationAttemptMilliseconds =
-                optionalPositiveInt path "operation_attempt_ms" defaults.operationAttemptMilliseconds value
-              maximumPendingEvents = optionalPositiveInt path "max_pending_events" defaults.maximumPendingEvents value
-              maximumActiveOperations =
-                optionalPositiveInt path "max_active_operations" defaults.maximumActiveOperations value
-              maximumReminders = optionalPositiveInt path "max_reminders" defaults.maximumReminders value
-              maximumSubagents = optionalPositiveInt path "max_subagents" defaults.maximumSubagents value
-              maximumConcurrentCalls =
-                optionalPositiveInt path "max_concurrent_calls" defaults.maximumConcurrentCalls value
-              maximumTools = optionalPositiveInt path "max_tools" defaults.maximumTools value
-              maximumCadenceSteps = optionalPositiveInt path "max_cadence_steps" defaults.maximumCadenceSteps value
-              maximumContextUtf8Bytes =
-                optionalPositiveInt64 path "max_context_bytes" defaults.maximumContextUtf8Bytes value
-              maximumHistoryFacts = optionalPositiveInt path "max_history_facts" defaults.maximumHistoryFacts value
-              maximumHistoryBytes = optionalPositiveInt64Value path "max_history_bytes" value
-              maximumActions = optionalPositiveInt path "max_actions" defaults.maximumActions value
-              maximumGoals = optionalPositiveInt path "max_goals" defaults.maximumGoals value
-              maximumMemories = optionalPositiveInt path "max_memories" defaults.maximumMemories value }
-
-    let parse config =
-        try
-            let root = AgentConfig.json config
-            known "$" (set [ "model"; "sandbox"; "plugins"; "tools"; "limits" ]) root
-
-            let parsed =
-                { model = parseModel root
-                  sandbox = parseSandbox root
-                  plugins = parsePlugins root
-                  tools = parseTools root
-                  limits = parseLimits root }
-
-            if parsed.limits.maximumInlineUtf8Bytes > int64 Array.MaxLength then
-                invalid "limits.max_inline_bytes" "no greater than the runtime array limit"
-
-            if int64 parsed.limits.maximumInputUtf8Bytes > parsed.limits.maximumInlineUtf8Bytes then
-                invalid "limits.max_input_bytes" "no greater than max_inline_bytes"
-
-            if parsed.limits.maximumProviderResponseBytes > Array.MaxLength then
-                invalid "limits.max_provider_response_bytes" "no greater than the runtime array limit"
-
-            if parsed.limits.maximumModelEnvelopeBytes > int64 Array.MaxLength then
-                invalid "limits.max_model_envelope_bytes" "no greater than the runtime array limit"
-
-            if parsed.limits.maximumReminders > parsed.limits.maximumActiveOperations then
-                invalid "limits.max_reminders" "no greater than max_active_operations"
-
-            if parsed.tools.mcp.Length > parsed.limits.maximumTools then
-                invalid "tools.mcp" "within max_tools"
-
-            let sandboxShell = parsed.tools.local |> Option.exists _.shell
-
-            if sandboxShell && parsed.sandbox.IsNone then
-                invalid "sandbox" "present when tools.local.shell is enabled"
-
-            match parsed.tools.local, parsed.sandbox with
-            | Some local, Some sandbox when sandboxShell ->
-                let comparison =
-                    if OperatingSystem.IsWindows() then
-                        StringComparison.OrdinalIgnoreCase
+            let defaults =
+                { parallelTools = not chat
+                  strictSchema = not chat
+                  reasoningReplay =
+                    if chat || stub then
+                        ReasoningReplay.None
                     else
-                        StringComparison.Ordinal
+                        ReasoningReplay.SameModel
+                  reasoningField = None
+                  reasoningSummary = if chat || stub then None else Some "summary" }
 
-                if not (String.Equals(local.root, sandbox.workspace, comparison)) then
-                    invalid "sandbox.workspace" "the same path as tools.local.root"
-            | _ -> ()
+            let capabilities =
+                match optional model "capabilities" with
+                | None -> defaults
+                | Some value ->
+                    fields
+                        [ "parallel_tool_calls"
+                          "strict_schema"
+                          "reasoning_replay"
+                          "reasoning_field"
+                          "reasoning_summary" ]
+                        value
 
-            parsed.tools.mcp
-            |> List.countBy _.prefix
-            |> List.tryFind (fun (_, count) -> count > 1)
-            |> Option.iter (fun (prefix, _) -> invalid "tools.mcp" (sprintf "unique prefixes; '%s' repeats" prefix))
+                    let replay =
+                        match text value "reasoning_replay" with
+                        | None -> defaults.reasoningReplay
+                        | Some "none" -> ReasoningReplay.None
+                        | Some "same_model" -> ReasoningReplay.SameModel
+                        | Some "always" -> ReasoningReplay.Always
+                        | _ -> invalidOp "Unknown reasoning replay rule."
 
-            Ok parsed
-        with :? FormatException as failure ->
+                    let summary =
+                        match text value "reasoning_summary" with
+                        | Some "none" -> None
+                        | Some value -> Some value
+                        | None -> defaults.reasoningSummary
+
+                    let field = text value "reasoning_field"
+
+                    field
+                    |> Option.iter (fun value ->
+                        if not (List.contains value [ "reasoning"; "reasoning_content" ]) then
+                            invalidOp "Unsupported Chat reasoning field.")
+
+                    if chat && replay <> ReasoningReplay.None && field.IsNone then
+                        invalidOp "Chat reasoning replay requires its field name."
+
+                    { parallelTools = flag value "parallel_tool_calls" defaults.parallelTools
+                      strictSchema = flag value "strict_schema" defaults.strictSchema
+                      reasoningReplay = replay
+                      reasoningField = field
+                      reasoningSummary = summary }
+
+            use emptyDocument = JsonDocument.Parse "{}"
+            let limits = optional root "limits" |> Option.defaultValue emptyDocument.RootElement
+
+            fields
+                [ "max_running_calls"
+                  "max_attempts"
+                  "max_pending_inputs"
+                  "max_root_sessions"
+                  "max_output_repairs"
+                  "attempt_timeout_ms"
+                  "max_provider_response_bytes"
+                  "max_model_envelope_bytes" ]
+                limits
+
+            let execution = ExecutionLimits.defaults
+            let outputTokens = number model "max_tokens" 8192L
+
+            let execution =
+                { execution with
+                    maxRunningCalls = integer limits "max_running_calls" execution.maxRunningCalls
+                    maxProviderTurns = integer model "max_concurrent_turns" execution.maxProviderTurns
+                    maxAttempts = integer limits "max_attempts" execution.maxAttempts
+                    maxPendingInputs = integer limits "max_pending_inputs" execution.maxPendingInputs
+                    maxRootSessions = integer limits "max_root_sessions" execution.maxRootSessions
+                    maxOutputRepairs = integer limits "max_output_repairs" execution.maxOutputRepairs
+                    maxOutputTokens = outputTokens }
+
+            let tools = optional root "tools" |> Option.defaultValue emptyDocument.RootElement
+            fields [ "result_window_ms"; "local" ] tools
+            let local = optional tools "local" |> Option.defaultValue emptyDocument.RootElement
+            fields [ "enabled"; "root"; "excluded" ] local
+            let localRoot = text local "root"
+
+            localRoot
+            |> Option.iter (fun path ->
+                if not (Path.IsPathFullyQualified path) then
+                    invalidOp "tools.local.root must be absolute.")
+
+            let localExcluded =
+                optional local "excluded"
+                |> Option.map (fun value ->
+                    value.EnumerateArray()
+                    |> Seq.map (fun item ->
+                        item.GetString()
+                        |> Option.ofObj
+                        |> Option.defaultWith (fun () -> invalidOp "Excluded paths must be strings."))
+                    |> Seq.toList)
+                |> Option.defaultValue []
+
+            localExcluded
+            |> List.iter (fun path ->
+                if not (Path.IsPathFullyQualified path) then
+                    invalidOp "Excluded paths must be absolute.")
+
+            let plugins =
+                optional root "plugins"
+                |> Option.map (fun value ->
+                    value.EnumerateArray()
+                    |> Seq.map (fun item ->
+                        item.GetString()
+                        |> Option.ofObj
+                        |> Option.defaultWith (fun () -> invalidOp "Plugin selections must be strings."))
+                    |> Seq.toList)
+                |> Option.defaultValue []
+
+            if plugins.Length > 64 then
+                invalidOp "At most 64 plugins can be selected."
+
+            let sandbox =
+                optional root "sandbox"
+                |> Option.map (fun value ->
+                    fields [ "cli"; "name"; "workspace" ] value
+                    let cli = required value "cli"
+                    let workspace = required value "workspace"
+
+                    if not (Path.IsPathFullyQualified cli && Path.IsPathFullyQualified workspace) then
+                        invalidOp "Sandbox CLI and workspace must be absolute."
+
+                    { cli = cli
+                      name = required value "name"
+                      workspace = workspace })
+
+            let mounts =
+                optional root "mcp"
+                |> Option.map (fun value -> value.EnumerateArray() |> Seq.toList)
+                |> Option.defaultValue []
+
+            if mounts.Length > 32 then
+                invalidOp "At most 32 MCP mounts can be activated."
+
+            let mounts =
+                mounts
+                |> List.map (fun mount ->
+                    fields
+                        [ "prefix"
+                          "writes"
+                          "auth"
+                          "command"
+                          "args"
+                          "url"
+                          "max_message_bytes"
+                          "discovery_timeout_ms"
+                          "call_timeout_ms" ]
+                        mount
+
+                    let prefix = required mount "prefix"
+
+                    if
+                        prefix.Length > 32
+                        || prefix
+                           |> Seq.exists (fun value -> not (Char.IsAsciiLetterOrDigit value || value = '_'))
+                    then
+                        invalidOp "MCP prefix must use 1 to 32 ASCII letters, digits, or underscores."
+
+                    let maximum = integer mount "max_message_bytes" 4_194_304
+
+                    let transport =
+                        match text mount "command", text mount "url" with
+                        | Some command, None ->
+                            let args =
+                                optional mount "args"
+                                |> Option.map (fun value ->
+                                    value.EnumerateArray()
+                                    |> Seq.map (fun item ->
+                                        item.GetString()
+                                        |> Option.ofObj
+                                        |> Option.defaultWith (fun () -> invalidOp "MCP args must be strings."))
+                                    |> Seq.toList)
+                                |> Option.defaultValue []
+
+                            McpMountTransport.Stdio(maximum, command, args)
+                        | None, Some url ->
+                            if (optional mount "args").IsSome then
+                                invalidOp "HTTP MCP does not accept args."
+
+                            let uri = Uri(url, UriKind.Absolute)
+
+                            if
+                                (uri.Scheme <> "http" && uri.Scheme <> "https")
+                                || uri.UserInfo <> ""
+                                || uri.Fragment <> ""
+                            then
+                                invalidOp "MCP URL must be HTTP(S) without embedded credentials or a fragment."
+
+                            McpMountTransport.Http(maximum, url)
+                        | _ -> invalidOp "Each MCP mount needs exactly one of command or url."
+
+                    let auth =
+                        optional mount "auth"
+                        |> Option.map (fun value ->
+                            fields [ "env"; "file" ] value
+
+                            match text value "env", text value "file" with
+                            | Some name, None when not (String.IsNullOrWhiteSpace name) -> McpAuth.Environment name
+                            | None, Some path when Path.IsPathFullyQualified path -> McpAuth.File path
+                            | _ -> invalidOp "MCP auth needs one environment name or absolute token-file path.")
+
+                    match transport, auth with
+                    | McpMountTransport.Stdio _, Some _ -> invalidOp "MCP bearer auth is only supported for HTTP."
+                    | _ -> ()
+
+                    { prefix = prefix
+                      writes = flag mount "writes" true
+                      auth = auth
+                      transport = transport
+                      discoveryTimeout = TimeSpan.FromMilliseconds(float (integer mount "discovery_timeout_ms" 30_000))
+                      callTimeout = TimeSpan.FromMilliseconds(float (integer mount "call_timeout_ms" 120_000)) })
+
+            if (mounts |> List.map _.prefix |> Set.ofList |> Set.count) <> mounts.Length then
+                invalidOp "MCP mount prefixes must be unique."
+
+            let provider =
+                { kind = kind
+                  model = if stub then "stub" else required model "model"
+                  baseUrl = baseUrl.TrimEnd('/')
+                  keyEnvironment = key
+                  authFile = auth
+                  maxOutputTokens = outputTokens
+                  contextWindow = number model "context_window" 128_000L
+                  reasoningEffort = text model "reasoning_effort"
+                  capabilities = capabilities
+                  maxResponseBytes = integer limits "max_provider_response_bytes" 4_194_304
+                  maxEnvelopeBytes = integer limits "max_model_envelope_bytes" 262_144 }
+
+            if provider.maxOutputTokens >= provider.contextWindow then
+                invalidOp "max_tokens must leave room for input within context_window."
+
+            Ok
+                { model = provider
+                  limits = execution
+                  plugins = plugins
+                  sandbox = sandbox
+                  mcp = mounts
+                  localRoot = localRoot
+                  localEnabled = flag local "enabled" true
+                  localExcluded = localExcluded
+                  attemptTimeout = TimeSpan.FromMilliseconds(float (integer limits "attempt_timeout_ms" 120_000))
+                  resultWindow = TimeSpan.FromMilliseconds(float (integer tools "result_window_ms" 1000)) }
+        with failure ->
+            Error failure.Message
+
+    let load directory =
+        try
+            BoundedIO.readFile 1_048_576 "configuration" (Path.Combine(directory, "config.json"))
+            |> Utf8.decode
+            |> parse
+        with failure ->
             Error failure.Message

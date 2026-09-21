@@ -5,7 +5,23 @@ open Galatea.TestSupport
 
 [<EntryPoint>]
 let main argv =
-    // Sequenced: some tests share process-global state and one measures wall-clock time, so the suite runs serially.
     match validateKnownTestFilter argv with
     | Some code -> code
-    | None -> runTestsWithCLIArgs expectoDefaults argv (testList "Galatea.App" [ TestSuites.tests ])
+    | None ->
+        runTestsWithCLIArgs
+            expectoDefaults
+            argv
+            (testList
+                "Galatea.App"
+                [ NativeTests.tests
+                  LocalFileToolTests.tests
+                  ProviderTests.tests
+                  CodexTransportTests.tests
+                  FileAdapterTests.tests
+                  McpTests.tests
+                  DockerSandboxTests.tests
+                  ShellTests.tests
+                  SkillsTests.tests
+                  AgentPluginsTests.tests
+                  ToolDiscoveryTests.tests
+                  McpHttpTests.tests ])

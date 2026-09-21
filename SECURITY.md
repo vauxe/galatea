@@ -57,23 +57,22 @@ write it while Galatea runs. Configuration stores credential names and paths,
 not credential values.
 
 Provider clients disable redirects and cookies. The selected provider receives
-the bounded profile, goals, history, memories, triggering Event, tool
-definitions, and referenced content required for one model call. Provider
+the instructions, conversation, selected tool definitions, and content
+required for one model request. Provider
 retention, training, and access policies determine how it handles that data.
 
 ## Stored data
 
 The application data directory can contain:
 
-- current profile, goals, memories, and thread state;
-- retained Event, Operation, and Attempt history;
-- provider evidence, tool arguments, tool results, and reminder content;
-- referenced content files and generated views;
+- identity instructions and Session state;
+- retained Input, Call, and Attempt history;
+- provider envelopes, tool arguments, and tool results;
+- referenced content files;
 - durable shell-session records.
 
 Protect the application data directory and backups with appropriate filesystem
-and storage controls. Generated views are readable exports, not a second
-source of truth.
+and storage controls.
 
 One file lock selects the process that owns the store and runs scheduling and
 recovery. SQLite constraints and exact schema validation protect structural

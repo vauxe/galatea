@@ -10,7 +10,7 @@ open Galatea.Core
 open Galatea.Runtime
 
 type MountedTools =
-    { registrations: ToolRegistration list
+    { registrations: ToolAdapter list
       close: unit -> unit }
 
 module McpTools =
@@ -98,61 +98,13 @@ module McpTools =
 
                 convert [] items
 
-    let private stateContent (limits: ContentLimits) (clock: unit -> int64) (store: AgentStore) parts =
-        let values = ResizeArray<ContentPart>()
-
-        let publish mediaType bytes kind =
-            AgentContentStore.publish limits.maxReferencedBytes (clock ()) store mediaType bytes
-            |> Result.mapError (sprintf "MCP content publication failed: %A")
-            |> Result.map kind
-
-        let rec textFitsInline remaining =
-            function
-            | [] -> Ok true
-            | Media _ :: tail -> textFitsInline remaining tail
-            | Text value :: tail ->
-                try
-                    let length = int64 (Utf8.byteCount value)
-
-                    if length > remaining then
-                        Ok false
-                    else
-                        textFitsInline (remaining - length) tail
-                with :? EncoderFallbackException ->
-                    Error "MCP text result is not valid UTF-8"
-
-        textFitsInline limits.maxInlineUtf8Bytes parts
-        |> Result.bind (fun keepTextInline ->
-            let rec addParts =
-                function
-                | [] -> Ok()
-                | Text value :: tail when keepTextInline ->
-                    ExactText.tryCreate limits.maxInlineUtf8Bytes value
-                    |> Result.mapError (sprintf "MCP text result is invalid: %A")
-                    |> Result.bind (fun content ->
-                        values.Add(ContentPart.Text content)
-                        addParts tail)
-                | Text value :: tail ->
-                    try
-                        publish "text/plain; charset=utf-8" (Utf8.encode value) ContentPart.Reference
-                        |> Result.bind (fun content ->
-                            values.Add content
-                            addParts tail)
-                    with :? EncoderFallbackException ->
-                        Error "MCP text result is not valid UTF-8"
-                | Media(mediaType, bytes) :: tail ->
-                    publish mediaType bytes ContentPart.Media
-                    |> Result.bind (fun content ->
-                        values.Add content
-                        addParts tail)
-
-            addParts parts)
-        |> Result.bind (fun () ->
-            AgentContent.tryCreate limits (List.ofSeq values)
-            |> Result.mapError (sprintf "MCP result is invalid: %A"))
-
     let private mountIdentity (options: McpMountOptions) =
         [ yield "prefix=" + options.prefix
+          yield "writes=" + string (options.writes: bool)
+          match options.auth with
+          | Some(McpAuth.Environment name) -> yield "auth-env=" + name
+          | Some(McpAuth.File path) -> yield "auth-file=" + path
+          | None -> ()
           yield
               "discovery-ms="
               + options.discoveryTimeout.TotalMilliseconds.ToString("R", CultureInfo.InvariantCulture)
@@ -172,56 +124,98 @@ module McpTools =
               yield "maximum=" + maximum.ToString(CultureInfo.InvariantCulture)
               yield "url=" + url ]
 
-    let private handler (limits: ContentLimits) clock store (client: McpClient) mountIdentity serverName =
-        { adapter = "mcp:" + serverName
-          fingerprint = CapabilityFingerprint.derive ("mcp" :: serverName :: mountIdentity)
+    let private handler
+        (limits: ContentLimits)
+        (store: Store)
+        (client: McpClient)
+        (options: McpMountOptions)
+        (declaration: McpDiscovery.MountedDeclaration)
+        =
+        let definition =
+            BuiltinTools.declaration declaration.publicName declaration.description declaration.schema
+
+        { declaration = definition
+          fingerprint =
+            BuiltinTools.fingerprint (definition.contractKey :: declaration.serverName :: mountIdentity options)
+          requiresWrite = options.writes
           replayPolicy = ReplayPolicy.AtMostOnce
-          createsResultEvent = true
           exclusionKey = fun _ _ -> Ok None
           reconcile = None
           execute =
             fun _ call cancellation ->
                 task {
-                    match call with
-                    | CapabilityCall.Tool request ->
-                        match ToolJson.singleText "MCP tool" (ToolRequest.input request) with
-                        | Error failure -> return CallOutcome.Refused(diagnostic limits failure)
-                        | Ok raw ->
-                            match MachineJson.parseObject "MCP tool arguments" raw with
-                            | Error failure -> return CallOutcome.Refused(diagnostic limits failure)
-                            | Ok arguments ->
-                                cancellation.ThrowIfCancellationRequested()
+                    match MachineJson.parseObject "MCP tool arguments" (ExactText.value call.arguments) with
+                    | Error reason -> return CallOutcome.Refused(diagnostic limits reason)
+                    | Ok arguments ->
+                        cancellation.ThrowIfCancellationRequested()
 
-                                try
-                                    let! response =
-                                        client.call
-                                            "tools/call"
-                                            {| name = serverName
-                                               arguments = arguments |}
+                        try
+                            let! response =
+                                client.call
+                                    "tools/call"
+                                    {| name = declaration.serverName
+                                       arguments = arguments |}
 
-                                    match resultParts limits.maxReferencedBytes response with
-                                    | Error failure -> return CallOutcome.Indeterminate(diagnostic limits failure)
-                                    | Ok(failed, parts) ->
-                                        match stateContent limits clock store parts with
-                                        | Error failure -> return CallOutcome.Indeterminate(diagnostic limits failure)
-                                        | Ok content when failed -> return CallOutcome.Failed(Problem.create content)
-                                        | Ok content -> return CallOutcome.Returned(Some content)
-                                with :? McpSessionExpiredException as failure ->
-                                    return CallOutcome.Refused(diagnostic limits failure.Message)
-                    | _ -> return CallOutcome.Refused(diagnostic limits "MCP handles tool calls")
+                            match resultParts limits.maxReferencedBytes response with
+                            | Error reason -> return CallOutcome.Indeterminate(diagnostic limits reason)
+                            | Ok(failed, parts) ->
+                                let count = max 1 parts.Length
+
+                                let partLimits =
+                                    { limits with
+                                        maxPreviewUtf8Bytes = limits.maxPreviewUtf8Bytes / int64 count }
+
+                                let content =
+                                    parts
+                                    |> List.map (function
+                                        | Text text ->
+                                            match
+                                                ExactText.tryCreate (limits.maxInlineUtf8Bytes / int64 count) text
+                                            with
+                                            | Ok text -> ContentPart.Text text
+                                            | Error _ ->
+                                                ContentPart.Reference(
+                                                    store.CaptureContent(
+                                                        partLimits,
+                                                        "text/plain; charset=utf-8",
+                                                        Utf8.encode text
+                                                    )
+                                                )
+                                        | Media(mediaType, bytes) ->
+                                            ContentPart.Media(store.CaptureContent(partLimits, mediaType, bytes)))
+
+                                match AgentContent.tryCreate limits content with
+                                | Ok content when failed -> return CallOutcome.Failed(Problem.create content)
+                                | Ok content -> return CallOutcome.Returned(Some content)
+                                | Error _ ->
+                                    // Keep the returned payload identifiable even when its part structure exceeds presentation limits.
+                                    let reference =
+                                        store.CaptureContent(
+                                            limits,
+                                            "application/json",
+                                            Utf8.encode (response.GetRawText())
+                                        )
+
+                                    let content =
+                                        AgentContent.tryCreate
+                                            { limits with
+                                                maxReferencedBytes = Int64.MaxValue }
+                                            [ ContentPart.Reference reference ]
+                                        |> Result.defaultWith (fun error -> invalidOp (sprintf "%A" error))
+
+                                    if failed then
+                                        return CallOutcome.Failed(Problem.create content)
+                                    else
+                                        return CallOutcome.Returned(Some content)
+                        with :? McpSessionExpiredException as failure ->
+                            return CallOutcome.Refused(diagnostic limits failure.Message)
                 } }
 
-    let internal mountClient limits clock store (options: McpMountOptions) (connected: McpClient) =
+    let internal mountClient limits store (options: McpMountOptions) (connected: McpClient) =
         task {
             let! declarations, mounted = McpDiscovery.discoverClient options.prefix options.discoveryTimeout connected
 
-            let registrations =
-                declarations
-                |> List.map (fun declaration ->
-                    { name = declaration.publicName
-                      description = declaration.description
-                      inputSchema = declaration.schema
-                      handler = handler limits clock store mounted (mountIdentity options) declaration.serverName })
+            let registrations = declarations |> List.map (handler limits store mounted options)
 
             let mutable closed = 0
 
@@ -233,7 +227,7 @@ module McpTools =
                             mounted.dispose () }
         }
 
-    let mount limits clock store (options: McpMountOptions) : Task<Result<MountedTools, string>> =
+    let mount limits store (options: McpMountOptions) : Task<Result<MountedTools, string>> =
         task {
             let mutable client: McpClient option = None
 
@@ -243,10 +237,20 @@ module McpTools =
                     | McpMountTransport.Stdio(maximum, command, arguments) ->
                         McpStdioTransport.stdioTransport maximum command arguments
                         |> McpJsonRpcClient.connect options.callTimeout
-                    | McpMountTransport.Http(maximum, url) -> McpHttpClient.connectHttp options.callTimeout maximum url
+                    | McpMountTransport.Http(maximum, url) ->
+                        McpHttpClient.connectHttp options.callTimeout maximum url (fun () ->
+                            options.auth
+                            |> Option.map (function
+                                | McpAuth.Environment name ->
+                                    Environment.GetEnvironmentVariable name
+                                    |> Option.ofObj
+                                    |> Option.defaultWith (fun () ->
+                                        invalidOp "MCP credential environment variable is missing.")
+                                | McpAuth.File path ->
+                                    BoundedIO.readFile 16_384 "MCP credential file" path |> Utf8.decode |> _.Trim()))
 
                 client <- Some connected
-                let! mounted = mountClient limits clock store options connected
+                let! mounted = mountClient limits store options connected
                 return Ok mounted
             with failure ->
                 client
