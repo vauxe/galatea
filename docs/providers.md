@@ -62,7 +62,7 @@ after the response commits; results enter a later request. Core reads:
 
 Rules:
 
-- Complete items before an output-limit stop are admitted. An incomplete
+- Complete items before an output or context-limit stop are admitted. An incomplete
   trailing item is discarded and reported to the model as a result item. The
   whole response is not refused.
 - A malformed call is never admitted. Two calls in one turn with the same
@@ -76,9 +76,10 @@ Rules:
 - A natural stop is a candidate stopping point, not proof of goal completion.
   Text follows [Replies](tool-interface.md#replies); Runtime separately applies
   [goal policy](../ARCHITECTURE.md#goals) when a goal is active. An ordinary
-  child returns through [Report](subagents.md#report). Tool-use and output-limit
+  child returns through [Report](subagents.md#report). Tool-use and limit
   stops are not final responses; bounded continuation repairs interrupted
-  output, whether or not the Session has a goal.
+  output, whether or not the Session has a goal. A context-limit stop preserves
+  generated work and requests compaction before continuation.
 
 For a Call that has not been cancelled, outcomes determine the next step:
 

@@ -29,7 +29,7 @@ The refactor is in progress. The coordinated record/store/loop replacement is
 working; scheduler and provider conformance are being completed before the
 remaining integrations are connected.
 
-- Complete media presentation and provider conformance, including native context-limit error classification.
+- Complete media presentation and the remaining provider conformance cases.
 - Materialize selected Skills for sandbox use and exercise integrations through artifact regressions.
 - Add isolated execution environments for delegation presets, checks, review children, and verified goals.
 - Complete protocol snapshots and queries, the socket server, HTTP input, and TUI.
@@ -53,7 +53,8 @@ New deterministic tests cover native tool cycles, rollback, input redelivery,
 causal ordering, concurrent and serialized tools, input during slow work,
 cancellation, reservations, restart, unknown effects, and sourced resolution.
 Provider tests cover native request shapes, reasoning replay, malformed items,
-stream assembly, HTTP response classification, and Codex WebSocket frames.
+stream assembly, native context-limit classification over HTTP and streaming,
+continuation after context-limited output, and Codex WebSocket frames.
 Tool tests cover exact retained bytes and corruption, retention failure,
 overlapped patches, narrowed authority, Skills and plugin boundaries, MCP
 pagination and bearer headers, catalog selection after restart, and a shell
@@ -78,7 +79,7 @@ and owed reports. Cancellation tests preserve native tool pairs for later
 guidance without waking cancelled work.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-9 tests, Runtime 58, and App 47. Evaluation-runner checks passed; the package
+9 tests, Runtime 59, and App 50. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.

@@ -653,7 +653,8 @@ let tests =
                             store.CommitTurn(
                                 contentLimits,
                                 attempt.id,
-                                response [ toolCall "forbidden"; ModelItem.Text(body "late reply") ],
+                                { response [ toolCall "forbidden"; ModelItem.Text(body "late reply") ] with
+                                    stopReason = StopReason.ContextLimit },
                                 (fun _ _ -> failtest "cancelled response must not bind a tool"),
                                 now ()
                             )
@@ -665,6 +666,13 @@ let tests =
                             "known response is recorded after the boundary"
 
                         Expect.isEmpty children "no late action is admitted"
+                        let controls = store.Controls receipt.session |> ok
+                        Expect.isFalse controls.compactRequested "cancelled context stop cannot request compaction"
+
+                        Expect.equal
+                            controls.outputRepairs
+                            0
+                            "cancelled response cannot charge the next task's repair cap"
 
                         Expect.equal
                             (store.Calls() |> ok)

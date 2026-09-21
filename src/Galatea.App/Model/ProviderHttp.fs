@@ -32,6 +32,60 @@ module ProviderHttp =
     exception private ProviderTooLarge of string
     exception private ProviderHttpRetryAfter of TimeSpan * string
 
+    let private errorObject (root: JsonElement) =
+        let field name (value: JsonElement) =
+            if value.ValueKind <> JsonValueKind.Object then
+                None
+            else
+                match value.TryGetProperty(name: string) with
+                | true, found when found.ValueKind = JsonValueKind.Object -> Some found
+                | _ -> None
+
+        field "error" root
+        |> Option.orElseWith (fun () -> field "response" root |> Option.bind (field "error"))
+        |> Option.orElseWith (fun () ->
+            if
+                root.ValueKind = JsonValueKind.Object
+                && ProviderJson.optionalString root "type" = Some "error"
+            then
+                Some root
+            else
+                None)
+
+    // Match native error fields, never a diagnostic that merely mentions a limit.
+    // Messages shape: https://platform.claude.com/docs/en/build-with-claude/context-windows
+    let private contextError error =
+        let text name = ProviderJson.optionalString error name
+
+        text "code" = Some "context_length_exceeded"
+        || (text "type" = Some "invalid_request_error"
+            && (text "message"
+                |> Option.exists (fun message ->
+                    message.Equals("prompt is too long", StringComparison.OrdinalIgnoreCase)
+                    || message.StartsWith("prompt is too long:", StringComparison.OrdinalIgnoreCase))))
+
+    let checkResponseError root =
+        errorObject root
+        |> Option.iter (fun error ->
+            let detail =
+                ProviderJson.optionalString error "message"
+                |> Option.defaultValue "Provider returned an error."
+                |> UnicodeText.prefixScalars 300
+
+            if contextError error then
+                raise (ProviderTooLarge detail)
+            else
+                raise (ProviderJson.InvalidResponse detail))
+
+    let private isContextFailure details =
+        try
+            use parsed = JsonDocument.Parse(details: string)
+            errorObject parsed.RootElement |> Option.exists contextError
+        with
+        | :? JsonException
+        | :? InvalidOperationException
+        | ProviderJson.InvalidResponse _ -> false
+
     let captureOutcome
         (limits: ContentLimits)
         (cancellation: Threading.CancellationToken)
@@ -122,7 +176,7 @@ module ProviderHttp =
 
                 sprintf "provider HTTP %d: %s" code bounded
 
-        if code = 413 then
+        if code = 413 || (code = 400 && isContextFailure details) then
             ProviderTooLarge message
         elif code = 408 || code = 425 || code = 429 || (code >= 500 && code <= 599) then
             ProviderHttpRetryAfter(retryDelay response, message)

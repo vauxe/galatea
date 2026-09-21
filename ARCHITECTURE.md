@@ -128,8 +128,8 @@ receive input -> call model -> commit response -> execute actions
    [Tool interface](docs/tool-interface.md#result-window).
 
 Derived Inputs return to step 2. A control Input changes what step 2 may do.
-A response interrupted by its output limit admits a continuation tied to that
-turn, even without a goal. Consecutive output-limit repairs are bounded and
+A response interrupted by its output or context limit admits a continuation
+tied to that turn, even without a goal. Consecutive repairs are bounded and
 pause with a problem at the cap. Recovery deduplicates these continuations by
 source turn, just as it does other derived Inputs.
 
