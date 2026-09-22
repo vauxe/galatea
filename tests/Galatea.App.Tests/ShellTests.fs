@@ -68,7 +68,7 @@ let tests =
                         use store = Store.openDirectory data |> ok
 
                         let adapter =
-                            Shell.create workerLimits FileTools.limits limits authority store |> ok
+                            Shell.create workerLimits FileTools.limits limits authority store |> ok |> fst
 
                         let receipt =
                             store.AdmitMessage(

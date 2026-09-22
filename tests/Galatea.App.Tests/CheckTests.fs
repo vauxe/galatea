@@ -33,10 +33,7 @@ let private receipt verdict =
     |> body
 
 let private configuration =
-    Map.ofList
-        [ "tests",
-          { tool = "verify"
-            arguments = text """{"suite":"fixed"}""" } ]
+    Map.ofList [ "tests", CheckConfiguration.Tool("verify", text """{"suite":"fixed"}""") ]
 
 let private native =
     { name = "check"
@@ -119,7 +116,9 @@ let tests =
                             """{"model":{"kind":"stub"},"tools":{"checks":{"tests":{"tool":"ci_verify","arguments":{"suite":"unit"}}}}}"""
                         |> ok
 
-                    Expect.equal config.checks["tests"].tool "ci_verify" "configured target"
+                    match config.checks["tests"] with
+                    | CheckConfiguration.Tool(name, _) -> Expect.equal name "ci_verify" "configured target"
+                    | _ -> failtest "Expected tool check"
 
                     for entry in
                         [ """{"tool":"ci_verify"}"""
@@ -149,12 +148,9 @@ let tests =
 
                         let config =
                             configuration
-                            |> Map.add
-                                "other"
-                                { tool = "publish-test"
-                                  arguments = text "{}" }
+                            |> Map.add "other" (CheckConfiguration.Tool("publish-test", text "{}"))
 
-                        let tool = CheckTool.create limits store [ repeatable; oneShot ] config
+                        let tool = CheckTool.create None limits store [ repeatable; oneShot ] config
                         let _, policy, key = tool.bind context.callId call |> ok
 
                         Expect.equal
@@ -190,14 +186,11 @@ let tests =
 
                         let changed =
                             CheckTool.create
+                                None
                                 limits
                                 store
                                 [ repeatable ]
-                                (configuration
-                                 |> Map.add
-                                     "tests"
-                                     { tool = "verify"
-                                       arguments = text "{}" })
+                                (configuration |> Map.add "tests" (CheckConfiguration.Tool("verify", text "{}")))
 
                         Expect.notEqual
                             (changed.bind context.callId call)
@@ -224,7 +217,7 @@ let tests =
                                     Task.FromResult(CallOutcome.Returned returned))
 
                             let report =
-                                result (CheckTool.create limits store [ adapter ] configuration) context
+                                result (CheckTool.create None limits store [ adapter ] configuration) context
 
                             Expect.equal report.verdict CheckVerdict.Unknown "no invented pass"
                             Expect.isNone report.version "no invented input version")
@@ -239,7 +232,7 @@ let tests =
                                 Task.FromResult(CallOutcome.Returned(Some returned)))
 
                         let report =
-                            result (CheckTool.create limits store [ adapter ] configuration) context
+                            result (CheckTool.create None limits store [ adapter ] configuration) context
 
                         Expect.equal report.verdict CheckVerdict.Pass "equivalent representations are unambiguous"
                         Expect.equal report.version (Some version) "same checked version")
@@ -265,7 +258,7 @@ let tests =
                                 Task.FromResult(CallOutcome.Returned(Some returned)))
 
                         let report =
-                            result (CheckTool.create limits store [ adapter ] configuration) context
+                            result (CheckTool.create None limits store [ adapter ] configuration) context
 
                         Expect.equal report.verdict CheckVerdict.Pass "large details do not erase a valid check"
 
@@ -289,7 +282,7 @@ let tests =
                             checker true ReplayPolicy.AtMostOnce (fun _ _ _ ->
                                 failtest "unauthorized checker executed")
 
-                        let tool = CheckTool.create limits store [ adapter ] configuration
+                        let tool = CheckTool.create None limits store [ adapter ] configuration
 
                         for binding in
                             [ { context.binding with
@@ -333,12 +326,12 @@ let tests =
 
                                         Expect.equal
                                             request.arguments
-                                            configuration["tests"].arguments
+                                            (text """{"suite":"fixed"}""")
                                             "same configured arguments"
 
                                         Task.FromResult(CallOutcome.Returned(Some(receipt "pass")))) }
 
-                        let tool = CheckTool.create limits store [ adapter ] configuration
+                        let tool = CheckTool.create None limits store [ adapter ] configuration
                         let reconcile = tool.reconcile |> Option.get
 
                         let (CallOutcome.Returned(Some content)) =
@@ -357,7 +350,7 @@ let tests =
                     fixture (fun store _ context ->
                         let adapter =
                             checker false ReplayPolicy.Repeatable (fun actual request _ ->
-                                Expect.equal request.arguments configuration["tests"].arguments "fixed arguments"
+                                Expect.equal request.arguments (text """{"suite":"fixed"}""") "fixed arguments"
 
                                 Expect.isTrue
                                     (store.Calls()
@@ -368,7 +361,7 @@ let tests =
 
                                 Task.FromResult(CallOutcome.Returned(Some(receipt "pass"))))
 
-                        let tool = CheckTool.create limits store [ adapter ] configuration
+                        let tool = CheckTool.create None limits store [ adapter ] configuration
                         let mutable turns = 0
 
                         let model =

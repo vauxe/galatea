@@ -12,7 +12,7 @@ module internal CheckTool =
         | Ok value -> value
         | Error error -> invalidOp (sprintf "%A" error)
 
-    let private select (checks: Map<string, CheckConfiguration * ToolAdapter>) (call: ToolRequest) =
+    let private select (checks: Map<string, ToolRequest * ToolAdapter>) (call: ToolRequest) =
         let arguments =
             MachineJson.parseObject "check arguments" (ExactText.value call.arguments)
             |> require
@@ -22,16 +22,12 @@ module internal CheckTool =
 
         let name = arguments.GetProperty "name" |> ProviderJson.asString
 
-        let configuration, adapter =
+        let request, adapter =
             checks
             |> Map.tryFind name
             |> Option.defaultWith (fun () -> invalidOp "Unknown configured check.")
 
-        name,
-        adapter,
-        { call with
-            name = configuration.tool
-            arguments = configuration.arguments }
+        name, adapter, request
 
     let private observation name body =
         let candidates =
@@ -75,19 +71,43 @@ module internal CheckTool =
         | [ observation ] -> observation
         | _ -> invalidOp "The checker must return a consistent verdict and input version."
 
-    let create limits (store: Store) (tools: ToolAdapter list) (configuration: Map<string, CheckConfiguration>) =
+    let create
+        commandCheck
+        limits
+        (store: Store)
+        (tools: ToolAdapter list)
+        (configuration: Map<string, CheckConfiguration>)
+        =
         let registry =
             tools |> List.map (fun tool -> tool.declaration.name, tool) |> Map.ofList
 
         let checks =
             configuration
             |> Map.map (fun _ config ->
-                let adapter =
-                    registry
-                    |> Map.tryFind config.tool
-                    |> Option.defaultWith (fun () -> invalidOp ("Configured checker is unavailable: " + config.tool))
+                match config with
+                | CheckConfiguration.Tool(name, arguments) ->
+                    let adapter =
+                        registry
+                        |> Map.tryFind name
+                        |> Option.defaultWith (fun () -> invalidOp ("Configured checker is unavailable: " + name))
 
-                config, adapter)
+                    { name = name; arguments = arguments }, adapter
+                | CheckConfiguration.Command(command, workdir) ->
+                    let adapter =
+                        commandCheck
+                        |> Option.defaultWith (fun () ->
+                            invalidOp "Command checks require a configured Docker Sandbox.")
+
+                    let arguments = System.Text.Json.Nodes.JsonObject()
+                    arguments.Add("command", System.Text.Json.Nodes.JsonValue.Create(ExactText.value command))
+
+                    workdir
+                    |> Option.iter (fun value ->
+                        arguments.Add("workdir", System.Text.Json.Nodes.JsonValue.Create value))
+
+                    { name = "shell"
+                      arguments = ExactText.tryCreate 65_536L (arguments.ToJsonString()) |> require },
+                    adapter)
 
         let declaration =
             BuiltinTools.declaration

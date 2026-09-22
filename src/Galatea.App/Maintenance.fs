@@ -22,6 +22,7 @@ module internal Maintenance =
 
             if Directory.Exists shells then
                 for path in Directory.EnumerateDirectories shells do
+                    ShellWorker.reconcileConsumption store path
                     let state = ShellWorkerStore.readState path
 
                     if
