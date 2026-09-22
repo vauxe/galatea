@@ -8,6 +8,7 @@ open System.Threading
 open Expecto
 open Galatea.Protocol
 open Galatea.Core
+open Galatea.Runtime
 
 let private ok =
     function
@@ -226,6 +227,90 @@ let tests =
                                 .GetString())
                             "failed"
                             "reconnection query includes recorded goal"
+                    finally
+                        Directory.Delete(directory, true)
+                testCase "reconnect snapshots expose execution state and queries do not schedule work"
+                <| fun () ->
+                    let directory =
+                        Path.Combine(Path.GetTempPath(), "galatea-snapshot-" + Guid.NewGuid().ToString("N"))
+
+                    Directory.CreateDirectory directory |> ignore
+
+                    try
+                        let first =
+                            run directory ("""{"kind":"message","id":"start","session":"main","text":"hello"}""" + "\n")
+
+                        let settled =
+                            first |> Array.filter (fun item -> kind item = "session") |> Array.last
+
+                        Expect.equal
+                            (settled.GetProperty("state").GetString())
+                            "idle"
+                            "live snapshot reaches idle after reply delivery"
+
+                        Expect.equal (settled.GetProperty("running_calls").GetInt32()) 0 "no running Calls remain"
+
+                        Expect.equal
+                            (settled.GetProperty("binding").GetProperty("model").GetString())
+                            "stub"
+                            "binding is visible"
+
+                        Expect.isTrue
+                            (settled.GetProperty("context").GetProperty("estimated_tokens").GetInt64() > 0L)
+                            "next-request estimate is available"
+
+                        let budget =
+                            """{"kind":"control","id":"budget","session":"main","control":"budget","tokens":1000}"""
+
+                        run directory (budget + "\n") |> ignore
+
+                        let records () =
+                            use store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
+                            let session = store.Sessions() |> ok |> List.exactlyOne
+
+                            (store.Calls() |> ok).Length,
+                            (store.Attempts() |> ok).Length,
+                            store.PendingInputs session.id
+                            |> ok
+                            |> List.map (fun (input: Input) -> input.id)
+
+                        let before = records ()
+
+                        let replies =
+                            run
+                                directory
+                                ("""{"kind":"sessions","id":"list"}"""
+                                 + "\n"
+                                 + """{"kind":"recall","id":"history","session":"main","page_size":2}"""
+                                 + "\n")
+
+                        let snapshot = replies |> Array.find (fun item -> kind item = "session")
+
+                        Expect.equal
+                            (snapshot.GetProperty("balance").GetInt64())
+                            1000L
+                            "reconnect includes remaining budget"
+
+                        Expect.equal (snapshot.GetProperty("blocked_calls").GetArrayLength()) 0 "blockers are explicit"
+                        let listed = replies |> Array.find (fun item -> kind item = "sessions")
+
+                        Expect.equal
+                            (listed.GetProperty("id").GetString())
+                            "list"
+                            "query correlation survives reconnect"
+
+                        let recalled = replies |> Array.find (fun item -> kind item = "recall")
+
+                        Expect.equal
+                            (recalled.GetProperty("id").GetString())
+                            "history"
+                            "selector-based recall is correlated"
+
+                        Expect.equal (records ()) before "queries do not write Inputs, Calls, or Attempts"
+
+                        Expect.isFalse
+                            (replies |> Array.exists (fun item -> kind item = "reply" || kind item = "delta"))
+                            "queries never invoke the model"
                     finally
                         Directory.Delete(directory, true)
                 testCase "stdio redelivery returns one durable receipt and one reply"
