@@ -20,7 +20,7 @@ The `delegate` tool has three operations: `start`, `steer`, and `cancel`.
 | `write_scope` | optional writable paths within inherited authority; defaults to the preset or parent's |
 | `preset` | optional configured defaults, including model and execution environment |
 | `requirements` | optional checks for the returned work; verdicts accompany the report |
-| `goal` | optional continued pursuit of the objective under [Goals](../ARCHITECTURE.md#goals); absent for ordinary delegation |
+| `goal` | `true` enables continued pursuit of the objective under [Goals](../ARCHITECTURE.md#goals); defaults to `false` |
 | `deadline` | optional earlier deadline within the parent's deadline |
 
 The `start` Call identity is the child's handle. It determines the child Session

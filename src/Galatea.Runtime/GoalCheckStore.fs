@@ -4,6 +4,50 @@ open Galatea.Core
 open StoreRecords
 
 module internal GoalChecks =
+    let admit transaction session (parent: Call) identity (requirements: Set<string>) allowNew bind =
+        let binding = effectiveSessionIn transaction session |> Option.get |> _.binding
+
+        requirements
+        |> Set.toList
+        |> List.choose (fun name ->
+            let id = CallId.derive (identity @ [ name ]) |> Database.require
+
+            match
+                query
+                    transaction
+                    "SELECT payload, state FROM calls WHERE id = @id;"
+                    [ "@id", box (CallId.toText id) ]
+                    (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
+                |> List.tryHead
+            with
+            | Some existing -> Some existing
+            | None when not allowNew -> None
+            | None ->
+                if not (Set.contains "check" binding.tools) then
+                    invalidOp "This Session does not grant the check tool."
+
+                let request =
+                    { name = "check"
+                      arguments =
+                        ExactText.tryCreate 4096L (System.Text.Json.JsonSerializer.Serialize {| name = name |})
+                        |> Database.require }
+
+                let fingerprint, policy, key = bind id request |> Database.require
+
+                let call =
+                    { id = id
+                      session = session
+                      position = nextPosition transaction
+                      parent = Some parent.id
+                      target = CallTarget.Tool(request, None)
+                      binding = binding
+                      adapterFingerprint = fingerprint
+                      replayPolicy = policy
+                      exclusionKey = key }
+
+                appendCall transaction call
+                Some(call, "admitted"))
+
     let request transaction session (stop: AttemptId) bind =
         let goal =
             GoalRecords.read transaction session
@@ -40,52 +84,14 @@ module internal GoalChecks =
         then
             invalidOp "The stopping point does not belong to this goal revision."
 
-        let binding = effectiveSessionIn transaction session |> Option.get |> _.binding
-
-        if
-            not goal.definition.requirements.IsEmpty
-            && not (Set.contains "check" binding.tools)
-        then
-            invalidOp "This Session does not grant the check tool."
-
-        goal.definition.requirements
-        |> Set.toList
-        |> List.map (fun name ->
-            let id =
-                CallId.derive [ "goal-check"; InputId.toText goal.source; AttemptId.toText stop; name ]
-                |> Database.require
-
-            match
-                query
-                    transaction
-                    "SELECT payload, state FROM calls WHERE id = @id;"
-                    [ "@id", box (CallId.toText id) ]
-                    (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
-                |> List.tryHead
-            with
-            | Some existing -> existing
-            | None ->
-                let request =
-                    { name = "check"
-                      arguments =
-                        ExactText.tryCreate 4096L (System.Text.Json.JsonSerializer.Serialize {| name = name |})
-                        |> Database.require }
-
-                let fingerprint, policy, key = bind id request |> Database.require
-
-                let call =
-                    { id = id
-                      session = session
-                      position = nextPosition transaction
-                      parent = Some parent.id
-                      target = CallTarget.Tool(request, None)
-                      binding = binding
-                      adapterFingerprint = fingerprint
-                      replayPolicy = policy
-                      exclusionKey = key }
-
-                appendCall transaction call
-                call, "admitted")
+        admit
+            transaction
+            session
+            parent
+            [ "goal-check"; InputId.toText goal.source; AttemptId.toText stop ]
+            goal.definition.requirements
+            true
+            bind
 
 [<AutoOpen>]
 module GoalCheckStore =

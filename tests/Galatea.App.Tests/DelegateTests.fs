@@ -84,8 +84,14 @@ let tests =
 
                                         let! items =
                                             task {
-                                                match session.assignment with
-                                                | Some assignment ->
+                                                match request.purpose, session.assignment with
+                                                | ModelPurpose.Assess _, Some _ ->
+                                                    return
+                                                        [ ModelItem.Text(
+                                                              body
+                                                                  """{"action":"complete","reason":"The child supplied its artifact; no checks were configured.","versions":{},"evidence":[],"progress":[],"relevant":[]}"""
+                                                          ) ]
+                                                | _, Some assignment ->
                                                     children.Add session.id
 
                                                     lock gate (fun () ->
@@ -102,7 +108,7 @@ let tests =
                                                                   ExactText.value assignment.brief.objective + " result"
                                                               )
                                                           ) ]
-                                                | None when not parentStarted ->
+                                                | _, None when not parentStarted ->
                                                     parentStarted <- true
 
                                                     return
@@ -116,9 +122,11 @@ let tests =
                                                                               4096L
                                                                               ("{\"operation\":\"start\",\"objective\":\""
                                                                                + name
-                                                                               + "\",\"preset\":\"review\",\"inputs\":\"Selected evidence\",\"write_scope\":[]}")
+                                                                               + "\",\"preset\":\"review\",\"inputs\":\"Selected evidence\",\"write_scope\":[],\"goal\":"
+                                                                               + (if name = "A" then "true" else "false")
+                                                                               + "}")
                                                                           |> ok } ]
-                                                | None ->
+                                                | _, None ->
                                                     for item in request.conversation do
                                                         match item with
                                                         | TranscriptItem.UserInput({ origin = InputOrigin.Session child },
@@ -211,6 +219,16 @@ let tests =
                             Expect.isEmpty
                                 (store.DeferredResults receipt.session |> ok)
                                 "reports were durably delivered"
+
+                            let goals =
+                                children |> Seq.choose (fun child -> store.Goal child |> ok) |> Seq.toList
+
+                            Expect.equal goals.Length 1 "only one child requested continued pursuit"
+
+                            Expect.equal
+                                goals.Head.state
+                                GoalState.Completed
+                                "delegated goal completed through assessment"
 
                             Expect.isFalse execution.IsBusy "the family reaches idle without a finish tool"
                         finally

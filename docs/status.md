@@ -20,7 +20,7 @@ removed. An incompatible store fails without migration or reset.
 | providers | Responses, Messages, Chat Completions codecs; HTTP/SSE adapters; Codex credentials and WebSocket transport with local fixture qualification |
 | tools | ordinary child Sessions, progress and terminal reports, model presets, atomic brief revisions, steering, cancellation, inherited authority and deadlines, status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
 | context | stable operating/profile/workspace instructions, recorded notes presentations, conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, recovery on the original Call, optional summary model, message batching, and durable oversized-input refusal |
-| goals | authorized root goals, natural-stop checks and isolated assessments, exact-version completion validation, continuation and waiting, no-progress pause, deadlines, cancellation, and durable outcomes; configured MCP checks use ordinary Calls without fabricated native messages |
+| goals | authorized root and child goals, natural-stop checks and isolated assessments, exact-version completion validation, continuation and waiting, no-progress pause, deadlines, cancellation, and durable outcomes; configured MCP checks use ordinary Calls without fabricated native messages |
 | clients | bounded JSONL stdio, receipts, Attempt-scoped streams, lifecycle and goal controls, resolution, structured goal updates, and Session listing with goal snapshots |
 | evaluation | isolated process runner, three artifact-graded tasks, bounded logs, deadlines, and recorded baseline |
 
@@ -33,7 +33,7 @@ remaining integrations are connected.
 - Complete media presentation and the remaining provider conformance cases.
 - Materialize selected Skills for sandbox use and exercise integrations through artifact regressions.
 - Add isolated execution environments for delegation presets.
-- Add command checks, review children, and goal-bearing child briefs and reports.
+- Add command checks and configured review children.
 - Complete protocol snapshots and queries, the socket server, HTTP input, and TUI.
 - Run the integrated recovery and artifact regressions, then qualify real
   terminals and separately authorized provider deployments.
@@ -94,12 +94,15 @@ delegation Call. Scripted goal-loop tests cover required-check completion,
 no-progress pause and resume, waiting across restart, resuming after an internal
 result, rejected-assessment feedback and bounded retries, obsolete failures and
 restart recovery, and outcome delivery after pause, close, or deadline expiry.
-Client tests cover goal admission, rejected ambiguous controls, durable structured
+Delegation tests also cover goal-bearing briefs, waiting questions, atomic goal
+revision, preserved requirements, ordinary check failures in reports, and parent
+access to check logs. A scripted App test runs an ordinary child alongside a
+child goal and waits for both reports. Client tests cover goal admission, rejected ambiguous controls, durable structured
 outcomes, redelivery, and reconnect snapshots. They do not establish real-model
 planning or judgment quality.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-13 tests, Runtime 78, and App 59. Evaluation-runner checks passed; the package
+13 tests, Runtime 81, and App 59. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.

@@ -12,7 +12,7 @@ module internal GoalRecords =
             (fun reader -> Serialization.decode<Goal> (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
 
-    let private state =
+    let state =
         function
         | GoalState.Active -> "active"
         | GoalState.Waiting -> "waiting"
@@ -48,23 +48,35 @@ module internal GoalRecords =
     let notice transaction limits session parent (goal: Goal) =
         let current = effectiveSessionIn transaction session |> Option.get
 
-        let call =
-            { id = CallId.derive [ "goal-outcome"; InputId.toText goal.source ] |> Database.require
-              session = session
-              position = nextPosition transaction
-              parent = parent
-              target = CallTarget.Reply(content limits (ExactText.value goal.reason), Some goal)
-              binding = current.binding
-              adapterFingerprint = "reply:v1"
-              replayPolicy =
-                if current.assignment.IsSome then
-                    ReplayPolicy.Repeatable
-                else
-                    ReplayPolicy.AtMostOnce
-              exclusionKey = Some("reply:" + SessionId.toText session) }
+        if current.assignment.IsSome && goal.state <> GoalState.Waiting then
+            None
+        else
+            let call =
+                { id =
+                    (if goal.state = GoalState.Waiting then
+                         CallId.derive
+                             [ "goal-wait"
+                               goal.lastAssessment
+                               |> Option.map AttemptId.toText
+                               |> Option.defaultWith (fun () -> invalidOp "Waiting requires an assessment.") ]
+                     else
+                         CallId.derive [ "goal-outcome"; InputId.toText goal.source ])
+                    |> Database.require
+                  session = session
+                  position = nextPosition transaction
+                  parent = parent
+                  target = CallTarget.Reply(content limits (ExactText.value goal.reason), Some goal)
+                  binding = current.binding
+                  adapterFingerprint = "reply:v1"
+                  replayPolicy =
+                    if current.assignment.IsSome then
+                        ReplayPolicy.Repeatable
+                    else
+                        ReplayPolicy.AtMostOnce
+                  exclusionKey = Some("reply:" + SessionId.toText session) }
 
-        appendCall transaction call
-        call
+            appendCall transaction call
+            Some call
 
     let cancel transaction limits session reason =
         match read transaction session with
@@ -85,6 +97,19 @@ module internal GoalRecords =
         | None -> cancel transaction limits source.session "Automatic pursuit was cleared."
         | Some definition ->
             Goals.validateDefinition transaction.checks definition |> Database.require
+            let session = sessionIn transaction source.session |> Option.get
+
+            match session.assignment with
+            | Some assignment ->
+                if not (Set.isSubset assignment.brief.requirements definition.requirements) then
+                    invalidOp "A child goal cannot remove assigned requirements."
+
+                match assignment.brief.deadline, definition.deadline with
+                | Some bound, Some due when due <= bound -> ()
+                | Some _, _ -> invalidOp "A child goal cannot extend its assignment deadline."
+                | _ -> ()
+            | None -> ()
+
             let previous = read transaction source.session
             retireContinuation transaction source.session
 

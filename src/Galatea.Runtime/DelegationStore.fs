@@ -32,6 +32,27 @@ module internal Delegation =
         | Some _, _ -> invalidOp "A child must retain or shorten its inherited deadline."
         | _ -> ()
 
+    let deadline transaction (session: Session) =
+        [ session.assignment |> Option.bind (fun assignment -> assignment.brief.deadline)
+          GoalRecords.read transaction session.id
+          |> Option.filter Goals.isOpen
+          |> Option.bind (fun goal -> goal.definition.deadline) ]
+        |> List.choose id
+        |> List.sort
+        |> List.tryHead
+
+    let goalDefinition (brief: DelegationBrief) : GoalDefinition =
+        { objective = brief.objective
+          requirements = brief.requirements
+          deadline = brief.deadline }
+
+    let validateBrief transaction (brief: DelegationBrief) =
+        Goals.validateDefinition transaction.checks (goalDefinition brief)
+        |> Database.require
+
+        if not brief.requirements.IsEmpty && not (Set.contains "check" brief.binding.tools) then
+            invalidOp "Required checks need the check tool in the child's scope."
+
     let validateReferences transaction parent body =
         for reference in AgentContent.references body do
             let granted =
@@ -172,7 +193,7 @@ module DelegationStore =
 
                     completed)
 
-        member this.AdvanceChildren(limits, (Instant now as instant)) =
+        member this.AdvanceChildren(limits, (Instant now as instant), bind) =
             this.Transact(fun transaction ->
                 let children =
                     query
@@ -223,10 +244,12 @@ module DelegationStore =
                     let latest =
                         query
                             transaction
-                            "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
+                            "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.purpose = 'respond' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
                             [ "@session", box (SessionId.toText child.id) ]
                             (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
                         |> List.tryHead
+
+                    let goal = GoalRecords.read transaction child.id
 
                     let final =
                         match latest with
@@ -242,14 +265,90 @@ module DelegationStore =
                             true
                         | _ -> false
 
+                    let canCheck =
+                        effectiveSessionIn transaction child.id
+                        |> Option.exists (fun session -> Set.contains "check" session.binding.tools)
+
+                    let checks =
+                        if
+                            goal.IsNone
+                            && final
+                            && not cancelled
+                            && not expired
+                            && pending = 0L
+                            && owed = 0L
+                        then
+                            let stopped = latest.Value
+                            let parent, _ = callIn transaction stopped.call
+
+                            GoalChecks.admit
+                                transaction
+                                child.id
+                                parent
+                                [ "child-check"
+                                  CallId.toText assignment.call
+                                  string assignment.revision
+                                  AttemptId.toText stopped.id ]
+                                assignment.brief.requirements
+                                (canCheck && not controls.paused && not controls.budgetPaused)
+                                bind
+                        else
+                            []
+
+                    let checkerIds = checks |> List.map (fst >> _.id >> CallId.toText) |> Set.ofList
+
+                    let checksSettled =
+                        not canCheck
+                        || (checks.Length = assignment.brief.requirements.Count
+                            && (checks |> List.forall (fun (_, state) -> state = "settled" || state = "blocked")))
+
+                    let workSettled =
+                        active
+                        |> List.forall (fun (id, _, state) -> state = "blocked" && Set.contains id checkerIds)
+
                     if
-                        (cancelled || expired || (final && active.IsEmpty && pending = 0L && owed = 0L))
+                        (cancelled
+                         || expired
+                         || (goal |> Option.exists (Goals.isOpen >> not))
+                         || (goal.IsNone
+                             && final
+                             && workSettled
+                             && checksSettled
+                             && pending = 0L
+                             && owed = 0L))
                         && (cancelled || (sourceState = "settled" && initial = 1L))
                     then
+                        if cancelled then
+                            GoalRecords.cancel transaction limits child.id "Assignment was cancelled."
+                        elif expired then
+                            match goal |> Option.filter Goals.isOpen with
+                            | Some active ->
+                                GoalRecords.retireContinuation transaction child.id
+
+                                GoalRecords.save
+                                    transaction
+                                    child.id
+                                    { active with
+                                        state = GoalState.Failed
+                                        reason =
+                                            ExactText.tryCreate
+                                                limits.maxInlineUtf8Bytes
+                                                "Assignment deadline expired."
+                                            |> Database.require }
+                            | _ -> ()
+
+                        let goal = GoalRecords.read transaction child.id
+
                         let status =
-                            if cancelled then "cancelled"
-                            elif expired then "failed"
-                            else "returned"
+                            if
+                                cancelled
+                                || (goal |> Option.exists (fun goal -> goal.state = GoalState.Cancelled))
+                            then
+                                "cancelled"
+                            elif expired || (goal |> Option.exists (fun goal -> goal.state = GoalState.Failed)) then
+                                "failed"
+                            else
+                                "returned"
 
                         let replies =
                             match latest with
@@ -261,12 +360,42 @@ module DelegationStore =
                                     [ "@call", box (CallId.toText attempt.call) ]
                                     (fun reader -> reader.GetString 0)
 
+                        let evidence = GoalSnapshots.evidence transaction child.id bind
+
+                        let checks =
+                            assignment.brief.requirements
+                            |> Set.toList
+                            |> List.map (fun name ->
+                                let latest =
+                                    evidence
+                                    |> List.filter (fun item -> item.requirement = name)
+                                    |> List.sortByDescending _.position
+                                    |> List.tryHead
+
+                                {| requirement = name
+                                   call = latest |> Option.map (fun item -> CallId.toText item.call)
+                                   verdict =
+                                    latest
+                                    |> Option.map (fun item -> CheckResults.verdict item.verdict)
+                                    |> Option.defaultValue "unknown"
+                                   version = latest |> Option.bind _.version |> Option.map ContentDigest.toText |})
+
                         let report =
                             System.Text.Json.JsonSerializer.Serialize
                                 {| status = status
                                    handle = CallId.toText assignment.call
                                    child = SessionId.toText child.id
                                    replies = replies
+                                   checks = checks
+                                   goal =
+                                    goal
+                                    |> Option.map (fun goal ->
+                                        {| revision = goal.revision
+                                           state = GoalRecords.state goal.state
+                                           reason = ExactText.value goal.reason
+                                           versions =
+                                            goal.versions |> Map.map (fun _ digest -> ContentDigest.toText digest)
+                                           evidence = goal.evidence |> List.map CallId.toText |})
                                    reason =
                                     if expired && not cancelled then
                                         Some "Assignment deadline expired."
@@ -305,6 +434,25 @@ module DelegationStore =
                               content = report }
 
                         appendInput transaction input "child-report"
+
+                        let checkContent =
+                            evidence
+                            |> List.filter (fun item -> Set.contains item.requirement assignment.brief.requirements)
+                            |> List.collect (fun item ->
+                                query
+                                    transaction
+                                    "SELECT payload FROM attempts WHERE position = @position AND payload IS NOT NULL;"
+                                    [ "@position", box item.position ]
+                                    (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0)))
+                            |> List.choose (fun attempt ->
+                                match attempt.outcome with
+                                | Some(CallOutcome.Returned(AttemptOutput.Content body)) -> body
+                                | _ -> None)
+
+                        for body in checkContent do
+                            grantContent transaction assignment.parent input.position body
+
+                        rememberContent transaction "input" (InputId.toText input.id) (report :: checkContent)
 
                         if sourceCancelled then
                             execute
@@ -355,10 +503,8 @@ module DelegationStore =
                     if String.IsNullOrWhiteSpace(ExactText.value brief.objective) then
                         invalidOp "A child requires an objective."
 
-                    let parentDeadline =
-                        parent.assignment |> Option.bind (fun assignment -> assignment.brief.deadline)
-
-                    Delegation.validateDeadline parentDeadline brief.deadline
+                    Delegation.validateBrief transaction brief
+                    Delegation.validateDeadline (Delegation.deadline transaction parent) brief.deadline
 
                     let count =
                         scalar transaction "SELECT COUNT(*) FROM sessions WHERE root_id <> id AND ended = 0;" []
@@ -410,6 +556,10 @@ module DelegationStore =
                           content = content limits "Begin the recorded assignment." }
 
                     appendInput transaction input "assignment"
+
+                    if brief.goal then
+                        GoalRecords.set transaction limits input (Some(Delegation.goalDefinition brief))
+
                     rememberContent transaction "assignment" (SessionId.toText id) [ presentation ]
 
                     let meaning = Delegation.meaning brief
@@ -494,10 +644,17 @@ module DelegationStore =
                                 objective = revision.objective |> Option.defaultValue previous.objective
                                 inputs = revision.inputs |> Option.defaultValue previous.inputs
                                 binding = binding
+                                requirements = revision.requirements |> Option.defaultValue previous.requirements
+                                goal = revision.goal |> Option.defaultValue previous.goal
                                 deadline = revision.deadline |> Option.orElse previous.deadline }
 
                         if String.IsNullOrWhiteSpace(ExactText.value brief.objective) then
                             invalidOp "A child requires an objective."
+
+                        Delegation.validateBrief transaction brief
+
+                        if not (Set.isSubset previous.requirements brief.requirements) then
+                            invalidOp "A revision cannot remove assigned requirements."
 
                         let caller = Delegation.admittedSource transaction sourceCall
                         Authority.validateChild previous.binding binding
@@ -564,4 +721,12 @@ module DelegationStore =
                           kind = InputKind.Message
                           content = body }
 
-                    appendInput transaction input meaning)
+                    appendInput transaction input meaning
+
+                    if revision.IsSome then
+                        let brief = (sessionIn transaction child.id |> Option.get).assignment.Value.brief
+
+                        if brief.goal then
+                            GoalRecords.set transaction limits input (Some(Delegation.goalDefinition brief))
+                        elif GoalRecords.read transaction child.id |> Option.exists Goals.isOpen then
+                            GoalRecords.set transaction limits input None)
