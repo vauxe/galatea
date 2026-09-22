@@ -1,0 +1,261 @@
+module Galatea.App.TuiTests
+
+open System
+open System.IO
+open System.Diagnostics
+open System.Net.Sockets
+open System.Text
+open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
+open Expecto
+open Galatea.Protocol
+open Galatea.Tui
+open Galatea.Runtime
+
+let private ok =
+    function
+    | Ok value -> value
+    | Error error -> failtestf "%A" error
+
+let private session =
+    { session = "s"
+      selector = "main"
+      parent = None
+      state = "ready"
+      goal = None
+      binding =
+        { model = "echo"
+          reasoning_effort = Some "high"
+          workdir = "/tmp"
+          tools = []
+          read_scope = [ "/tmp" ]
+          write_scope = [] }
+      balance = Some 100L
+      tokens_charged = 3L
+      blocked_calls = []
+      running_calls = 1
+      context =
+        { estimated_tokens = Some 20L
+          window_tokens = 1000L } }
+
+let private call state attempt sequence =
+    { session = "s"
+      call = "turn"
+      target = "model"
+      state = state
+      sequence = sequence
+      attempt = Some attempt
+      arguments = None
+      result = None
+      problem = None
+      retry_at = None }
+
+let tests =
+    testList
+        "terminal client"
+        [ testList
+              "unit"
+              [ testCase "protocol round trips typed snapshots and correlated messages"
+                <| fun _ ->
+                    let notifications =
+                        [ Notification.Session session
+                          Notification.Call(call "running" "a" 1L)
+                          Notification.Accepted("id", "s", "i", 1L)
+                          Notification.Reply("s", "r", 2L, "中文", Some "turn", Some "a")
+                          Notification.Delta("s", "turn", "a", false, "中文")
+                          Notification.Problem { id = Some "id"; text = "refused" }
+                          Notification.Goal(
+                              "s",
+                              3L,
+                              { revision = 1L
+                                state = "active"
+                                objective = "task"
+                                requirements = []
+                                deadline = None
+                                reason = ""
+                                versions = Map.empty
+                                evidence = []
+                                waiting_for = [] }
+                          ) ]
+
+                    for notification in notifications do
+                        let line = Protocol.encode notification
+                        Expect.equal (ClientProtocol.decode 65536 line |> ok) notification "same wire meaning"
+
+                    let message =
+                        Request.Message
+                            { id = "m"
+                              session = "main"
+                              text = "hello"
+                              attachments = []
+                              workdir = None }
+
+                    Expect.equal
+                        (ClientProtocol.encode message |> Protocol.decode 65536 |> ok)
+                        message
+                        "omitted optional workdir"
+
+                    Expect.isError (ClientProtocol.decode 4 "{}") "missing kind"
+                    Expect.isError (ClientProtocol.decode 65536 "{\"kind\":\"delta\",\"kind\":\"reply\"}") "duplicates"
+                testCase "ended and older attempts cannot repopulate provisional text"
+                <| fun _ ->
+                    let receive packet state =
+                        ClientState.update (ClientEvent.Received packet) state |> fst
+
+                    let initial = ClientState.create "/tmp" "main"
+
+                    let running =
+                        initial
+                        |> receive (Notification.Call(call "running" "a" 1L))
+                        |> receive (Notification.Delta("s", "turn", "a", false, "draft"))
+
+                    Expect.equal running.streams.Count 1 "stream present"
+
+                    let ended =
+                        running
+                        |> receive (Notification.Call(call "failed" "a" 2L))
+                        |> receive (Notification.Delta("s", "turn", "a", false, "late"))
+
+                    Expect.isEmpty ended.streams "late delta ignored"
+
+                    let retry =
+                        ended
+                        |> receive (Notification.Call(call "running" "b" 3L))
+                        |> receive (Notification.Delta("s", "turn", "a", false, "older"))
+                        |> receive (Notification.Delta("s", "turn", "b", false, "new"))
+
+                    Expect.equal retry.streams["s", "turn", "b"].text "new" "retry separate"
+                    let stale = retry |> receive (Notification.Call(call "failed" "a" 2L))
+                    Expect.equal stale retry "older call update ignored"
+                testCase "late query answers retain source and cannot switch sessions"
+                <| fun _ ->
+                    let initial = ClientState.create "/tmp" "main"
+
+                    let state, _ =
+                        ClientState.update (ClientEvent.Submitted("inspect", "/inspect")) initial
+
+                    let switched, _ =
+                        ClientState.update (ClientEvent.Submitted("switch", "/session other")) state
+
+                    use document = JsonDocument.Parse "[]"
+
+                    let answered, effects =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("recall", "inspect", document.RootElement)))
+                            switched
+
+                    Expect.equal answered.selected "other" "selection remains local"
+                    Expect.equal effects [ ClientEffect.Print "recall [main]\n[]" ] "old answer attributed"
+
+                    let requested, _ =
+                        ClientState.update (ClientEvent.Submitted("cancel", "/cancel")) answered
+
+                    Expect.equal requested.sessions answered.sessions "request does not invent runtime state" ]
+          testList
+              "integration"
+              [ testCase "missing service starts open and EOF preserves admitted work"
+                <| fun _ ->
+                    if OperatingSystem.IsLinux() then
+                        let root =
+                            Path.Combine(Path.GetTempPath(), "galatea-tui-open-" + Guid.NewGuid().ToString("N"))
+
+                        Directory.CreateDirectory root |> ignore
+                        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+
+                        try
+                            let start () =
+                                let info = ProcessStartInfo("dotnet")
+                                info.ArgumentList.Add(typeof<HostConfiguration>.Assembly.Location)
+                                info.ArgumentList.Add "open"
+                                info.Environment["XDG_DATA_HOME"] <- root
+                                info.WorkingDirectory <- root
+                                info
+
+                            let path = Path.Combine(root, "galatea", "clients.socket")
+                            let client = Connection.Connect(path, start, timeout.Token).GetAwaiter().GetResult()
+
+                            let response =
+                                TerminalClient.request
+                                    client
+                                    1024
+                                    "{\"kind\":\"message\",\"id\":\"one\",\"session\":\"main\",\"text\":\"hello\"}"
+                                    timeout.Token
+
+                            use receipt = JsonDocument.Parse(response.GetAwaiter().GetResult() |> ok)
+
+                            Expect.equal
+                                (receipt.RootElement.GetProperty("kind").GetString())
+                                "accepted"
+                                "durable admission"
+
+                            client.Close().WaitAsync(timeout.Token).GetAwaiter().GetResult()
+
+                            use store =
+                                Galatea.Runtime.Store.openDirectory (Path.Combine(root, "galatea", "store"))
+                                |> ok
+
+                            Expect.isGreaterThan ((store.Sessions() |> ok).Length) 0 "store survives client exit"
+
+                            let replies =
+                                store.Calls()
+                                |> ok
+                                |> List.filter (fun (call, _) ->
+                                    match call.target with
+                                    | Galatea.Core.CallTarget.Reply _ -> true
+                                    | _ -> false)
+
+                            Expect.equal replies.Length 1 "admitted message reached durable reply before child exited"
+                        finally
+                            Directory.Delete(root, true)
+                testCase "one-shot client correlates responses over local socket"
+                <| fun _ ->
+                    if not (OperatingSystem.IsWindows()) then
+                        let path =
+                            Path.Combine(Path.GetTempPath(), "galatea-tui-" + Guid.NewGuid().ToString("N") + ".socket")
+
+                        use listener =
+                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                        listener.Bind(UnixDomainSocketEndPoint path)
+                        listener.Listen 1
+                        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                        try
+                            let client =
+                                Connection
+                                    .Connect(path, (fun () -> failtest "must connect existing server"), timeout.Token)
+                                    .GetAwaiter()
+                                    .GetResult()
+
+                            use peer = listener.Accept()
+                            use stream = new NetworkStream(peer, false)
+
+                            let pending =
+                                TerminalClient.request
+                                    client
+                                    1024
+                                    "{\"kind\":\"sessions\",\"id\":\"mine\"}"
+                                    timeout.Token
+
+                            let reader = LineReader(stream, 1024)
+                            let line = reader.Read(timeout.Token).GetAwaiter().GetResult() |> Option.get |> ok
+                            Expect.equal (Protocol.decode 1024 line |> ok) (Request.Sessions "mine") "request arrived"
+
+                            let bytes =
+                                Encoding.UTF8.GetBytes(
+                                    "{\"kind\":\"problem\",\"id\":\"other\",\"text\":\"ignore\"}\n{\"kind\":\"sessions\",\"id\":\"mine\",\"items\":[]}\n"
+                                )
+
+                            stream.Write bytes
+                            let result = pending.GetAwaiter().GetResult() |> ok
+                            use document = JsonDocument.Parse result
+
+                            Expect.equal
+                                (document.RootElement.GetProperty("id").GetString())
+                                "mine"
+                                "response correlated"
+
+                            client.Close().GetAwaiter().GetResult()
+                        finally
+                            File.Delete path ] ]

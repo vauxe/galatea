@@ -78,6 +78,7 @@
     <ProjectReference Include="..\Galatea.Core\Galatea.Core.fsproj" />
     <ProjectReference Include="..\Galatea.Runtime\Galatea.Runtime.fsproj" />
     <ProjectReference Include="..\Galatea.Protocol\Galatea.Protocol.fsproj" />
+    <ProjectReference Include="..\Galatea.Tui\Galatea.Tui.fsproj" />
   </ItemGroup>
 
   <ItemGroup>
