@@ -403,7 +403,10 @@ type Execution(store: Store, settings: ExecutionSettings) =
                             notify (RuntimeEvent.CallChanged(reply, None, CallState.Admitted))
 
                         match goal with
-                        | Some goal when Goals.isOpen goal ->
+                        | Some goal when
+                            Goals.isOpen goal
+                            || (store.Session call.session |> require |> Option.bind _.assignment).IsSome
+                            ->
                             notify (RuntimeEvent.GoalChanged(call.session, completed.position, goal))
                         | _ -> ()
 
@@ -558,7 +561,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
             store.RetireObsoleteAssessments sessionId |> require
 
-            store.AdvanceChildren(settings.contentLimits, settings.clock ())
+            store.AdvanceChildren(settings.contentLimits, settings.clock (), toolBinding)
             |> require
             |> ignore
 

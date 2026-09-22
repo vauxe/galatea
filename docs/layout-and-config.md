@@ -203,6 +203,13 @@ Presets use the activated execution environment. Choosing a workdir does not
 create an isolated copy or change the sandbox boundary. Changing defaults
 applies to new children; existing assignments retain their recorded binding.
 
+Optional `requirements` names configured checks for the returned work. The child
+must have `check` and the selected checker's authority. Ordinary children run
+these checks before reporting their results, including failed or missing checks.
+With `goal: true`, the child instead pursues the brief through the same goal
+loop as a root Session. Its report includes the goal outcome. A waiting child
+sends the parent what it needs; waiting does not finish the assignment.
+
 Start returns a Call `handle` and child Session identity immediately. Use that
 handle with `steer` and `message`, or with `cancel`. Child replies become sourced
 messages on the parent. The final report arrives separately and refers to
@@ -211,8 +218,10 @@ when no guidance or work remains. Deadlines and cancellation produce terminal
 reports; neither claims verified success.
 
 `steer` may include a `brief` object with updated `objective`, `inputs`, `tools`,
-`workdir`, `read_scope`, `write_scope`, or `deadline`. Omitted fields stay as
-recorded. Scope can only narrow and a deadline can only shorten. The message and
+`workdir`, `read_scope`, `write_scope`, `requirements`, `goal`, or `deadline`.
+Omitted fields stay as recorded. Scope can only narrow, assigned requirements
+cannot be removed, and a deadline can only shorten. Revising a continued brief
+also revises its goal; `goal: false` clears it and returns a cancelled outcome. The message and
 revision commit together; the next request presents the revised assignment.
 A retried Call neither creates another child nor reapplies an old revision.
 

@@ -13,7 +13,7 @@ module internal DelegateTool =
                 "delegate"
                 ("Start a child task, steer it, or cancel it. Give a clear objective and selected context. The handle identifies the start Call; progress and a final report arrive later. Children share the root budget and can only narrow inherited access. Configured presets: "
                  + (presets |> Map.toList |> List.map fst |> String.concat ", "))
-                """{"type":"object","properties":{"operation":{"type":"string","enum":["start","steer","cancel"]},"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"preset":{"type":"string"},"deadline":{"type":"string"},"handle":{"type":"string"},"message":{"type":"string"},"brief":{"type":"object","properties":{"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"deadline":{"type":"string"}},"additionalProperties":false}},"required":["operation"],"additionalProperties":false}"""
+                """{"type":"object","properties":{"operation":{"type":"string","enum":["start","steer","cancel"]},"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"preset":{"type":"string"},"requirements":{"type":"array","items":{"type":"string"}},"goal":{"type":"boolean"},"deadline":{"type":"string"},"handle":{"type":"string"},"message":{"type":"string"},"brief":{"type":"object","properties":{"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"requirements":{"type":"array","items":{"type":"string"}},"goal":{"type":"boolean"},"deadline":{"type":"string"}},"additionalProperties":false}},"required":["operation"],"additionalProperties":false}"""
 
         let require =
             function
@@ -120,6 +120,8 @@ module internal DelegateTool =
                                   "workdir"
                                   "read_scope"
                                   "write_scope"
+                                  "requirements"
+                                  "goal"
                                   "deadline"
                                   "preset" ]
                             | "steer" -> [ "operation"; "handle"; "message"; "brief" ]
@@ -188,8 +190,12 @@ module internal DelegateTool =
                                             optional "deadline"
                                             |> Option.map deadline
                                             |> Option.orElse (
-                                                parent.assignment
-                                                |> Option.bind (fun assignment -> assignment.brief.deadline)
+                                                [ parent.assignment
+                                                  |> Option.bind (fun assignment -> assignment.brief.deadline)
+                                                  store.GoalDeadline context.callId |> require ]
+                                                |> List.choose id
+                                                |> List.sort
+                                                |> List.tryHead
                                             )
 
                                         let brief =
@@ -198,6 +204,11 @@ module internal DelegateTool =
                                                 |> require
                                               inputs = inputs
                                               binding = binding
+                                              requirements = strings "requirements" [] |> Set.ofList
+                                              goal =
+                                                ProviderJson.field arguments "goal"
+                                                |> Option.map (fun value -> value.GetBoolean())
+                                                |> Option.defaultValue false
                                               deadline = deadline }
 
                                         store.StartChild(limits, context.callId, brief) |> require
@@ -228,6 +239,8 @@ module internal DelegateTool =
                                                               "workdir"
                                                               "read_scope"
                                                               "write_scope"
+                                                              "requirements"
+                                                              "goal"
                                                               "deadline" ]
                                                     )
                                                 then
@@ -252,6 +265,10 @@ module internal DelegateTool =
                                               workingDirectory = ProviderJson.optionalString value "workdir"
                                               readScope = strings "read_scope"
                                               writeScope = write
+                                              requirements = strings "requirements" |> Option.map Set.ofList
+                                              goal =
+                                                ProviderJson.field value "goal"
+                                                |> Option.map (fun item -> item.GetBoolean())
                                               deadline =
                                                 ProviderJson.optionalString value "deadline" |> Option.map deadline })
 

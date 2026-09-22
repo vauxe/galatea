@@ -121,6 +121,7 @@ module internal GoalSnapshots =
                     row_number() OVER (ORDER BY a.position DESC) AS global_recent
                 FROM check_results r JOIN attempts a ON a.id = r.attempt_id JOIN calls c ON c.id = a.call_id
                 WHERE c.session_id = @session AND c.payload IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM check_results newer JOIN attempts n ON n.id = newer.attempt_id WHERE n.call_id = a.call_id AND n.position > a.position)
             ) SELECT call_id, position, requirement, version, verdict, payload FROM latest WHERE recent = 1 AND (required_recent = 1 OR version IS NULL OR global_recent <= 128) ORDER BY position DESC;
             """ [ "@session", box (SessionId.toText session) ] (fun reader ->
             let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 5)
@@ -221,7 +222,7 @@ module GoalStore =
                                 |> Database.require }
 
                     GoalRecords.save transaction session ended
-                    Some(GoalRecords.notice transaction limits session None ended)
+                    GoalRecords.notice transaction limits session None ended
                 | _ -> None)
 
         member this.HasGoalWork(session) =
@@ -260,7 +261,7 @@ module GoalStore =
                         let existing =
                             scalar
                                 transaction
-                                "SELECT COUNT(*) FROM calls WHERE session_id = @session AND kind = 'model' AND state <> 'settled';"
+                                "SELECT COUNT(*) FROM calls WHERE session_id = @session AND ((kind = 'model' AND state <> 'settled') OR (kind = 'reply' AND state IN ('admitted', 'running') AND EXISTS (SELECT 1 FROM sessions WHERE id = @session AND assignment_call IS NOT NULL)));"
                                 [ "@session", box (SessionId.toText session) ]
                             |> unbox<int64>
 
@@ -566,11 +567,20 @@ module GoalStore =
 
                                 goal, []
                             | GoalAction.Wait needs ->
-                                { goal with
-                                    state = GoalState.Waiting
-                                    waitingFor = decision.relevant
-                                    reason = needs },
-                                []
+                                let waiting =
+                                    { goal with
+                                        state = GoalState.Waiting
+                                        waitingFor = decision.relevant
+                                        reason = needs }
+
+                                let replies =
+                                    if (sessionIn transaction call.session |> Option.bind _.assignment).IsSome then
+                                        GoalRecords.notice transaction limits call.session (Some call.id) waiting
+                                        |> Option.toList
+                                    else
+                                        []
+
+                                waiting, replies
                             | GoalAction.Complete(versions, selected) ->
                                 let ended =
                                     { goal with
@@ -578,11 +588,16 @@ module GoalStore =
                                         versions = versions
                                         evidence = selected }
 
-                                ended, [ GoalRecords.notice transaction limits call.session (Some call.id) ended ]
+                                ended,
+                                GoalRecords.notice transaction limits call.session (Some call.id) ended
+                                |> Option.toList
                             | GoalAction.Fail ->
                                 cancelCalls transaction limits call.session now (Some goal.revision)
                                 let ended = { goal with state = GoalState.Failed }
-                                ended, [ GoalRecords.notice transaction limits call.session (Some call.id) ended ]
+
+                                ended,
+                                GoalRecords.notice transaction limits call.session (Some call.id) ended
+                                |> Option.toList
 
                         GoalRecords.save transaction call.session goal
                         completed, Some goal, replies)

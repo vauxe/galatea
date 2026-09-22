@@ -24,6 +24,8 @@ type DelegationBrief =
     { objective: ExactText
       inputs: AgentContent
       binding: SessionBinding
+      requirements: Set<string>
+      goal: bool
       deadline: Instant option }
 
 type DelegationRevision =
@@ -33,6 +35,8 @@ type DelegationRevision =
       workingDirectory: string option
       readScope: string list option
       writeScope: string list option
+      requirements: Set<string> option
+      goal: bool option
       deadline: Instant option }
 
 type ChildAssignment =
