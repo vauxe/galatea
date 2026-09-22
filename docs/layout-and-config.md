@@ -342,6 +342,12 @@ Direct Skills under `skills/` are discovered at startup. Each has a UTF-8
 `SKILL.md` with YAML `name` and `description`. The `skill` tool lists, loads,
 and reads confined resources. Changed instructions require reactivation.
 Invalid discovered Skills produce notices; duplicate names keep the first.
+Set `tools.skills.materialize` to `true` to copy packages into the workspace for
+shell use. Each package is limited to 1,024 entries, 32 directory levels,
+1 MiB per file, and 16 MiB total. Copies contain no links. Resource changes
+produce a new version; old copies remain until the operator removes them after
+related shell work ends. The default is `false`; loading instructions needs no
+workspace copy. See [Packages](tool-interface.md#packages).
 
 `plugins: ["package-name"]` explicitly selects packages under `plugins/`.
 Selected manifests must satisfy the supported Agent Plugins format. Galatea

@@ -133,7 +133,14 @@ module internal AgentHost =
                     )
 
                 let skills =
-                    Skills.activate (Path.Combine(directory, "skills") :: plugins.skillDirectories) limits store
+                    Skills.activate
+                        (Path.Combine(directory, "skills") :: plugins.skillDirectories)
+                        (if config.materializeSkills then
+                             Some(Path.Combine(config.localRoot |> Option.defaultValue workdir, ".galatea", "skills"))
+                         else
+                             None)
+                        limits
+                        store
                     |> Result.mapError (sprintf "%A")
                     |> require
 
