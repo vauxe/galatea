@@ -58,6 +58,14 @@ module RetentionStore =
                                             UNION
                                             SELECT assignment_call FROM sessions WHERE ended = 0 AND assignment_call IS NOT NULL
                                             UNION
+                                            SELECT a.call_id FROM sessions s JOIN calls c ON c.session_id = s.id JOIN attempts a ON a.call_id = c.id
+                                            WHERE s.assignment_call IS NOT NULL AND s.ended = 0 AND a.purpose = 'respond' AND a.context_committed = 1
+                                            AND a.position = (SELECT MAX(x.position) FROM attempts x JOIN calls y ON y.id = x.call_id WHERE y.session_id = s.id AND x.purpose = 'respond' AND x.context_committed = 1)
+                                            UNION
+                                            SELECT a.call_id FROM sessions s JOIN calls c ON c.session_id = s.id JOIN attempts a ON a.call_id = c.id
+                                            JOIN check_results r ON r.attempt_id = a.id WHERE s.assignment_call IS NOT NULL AND s.ended = 0
+                                            AND NOT EXISTS (SELECT 1 FROM check_results newer JOIN attempts n ON n.id = newer.attempt_id JOIN calls nc ON nc.id = n.call_id WHERE nc.session_id = s.id AND newer.requirement = r.requirement AND newer.version IS r.version AND newer.adapter = r.adapter AND n.position > a.position)
+                                            UNION
                                             SELECT json_extract(metadata, '$.parent') FROM inputs WHERE consumed_by IS NULL AND retired = 0
                                             UNION
                                             SELECT c.parent_id FROM calls c JOIN protected p ON c.id = p.id WHERE c.parent_id IS NOT NULL
