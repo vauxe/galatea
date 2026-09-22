@@ -200,7 +200,7 @@ module internal AgentHost =
                     BuiltinTools.create limits store
                     @ [ RecallTool.create limits store; TimerTool.create limits store ]
                     @ FileTools.create limits store fileAuthorities
-                    @ Option.toList shell
+                    @ (shell |> Option.map fst |> Option.toList)
                     @ Option.toList skills.registration
                     @ (mounted |> Seq.collect _.registrations |> Seq.toList)
 
@@ -209,6 +209,7 @@ module internal AgentHost =
                         []
                     else
                         [ CheckTool.create
+                              (shell |> Option.map snd)
                               limits
                               store
                               (mounted |> Seq.collect _.registrations |> Seq.toList)
