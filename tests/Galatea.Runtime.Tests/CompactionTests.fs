@@ -32,6 +32,7 @@ let private now () =
 let private binding root =
     { model = "test"
       dialect = "test"
+      reasoningEffort = None
       workingDirectory = root
       tools = Set.empty
       readScope = []
@@ -534,6 +535,11 @@ let tests =
                                         "summary-model"
                                         "selected model is recorded in the request"
 
+                                    Expect.equal
+                                        request.binding.reasoningEffort
+                                        (Some "low")
+                                        "summary effort is saved with its request"
+
                                     Expect.isEmpty request.tools "summary has no actions"
                                     compacted <- true
                                     Task.FromResult(CallOutcome.Returned(response "Earlier work completed.")) }
@@ -545,6 +551,7 @@ let tests =
                                     compactionModel =
                                         Some
                                             { model = "summary-model"
+                                              reasoningEffort = Some "low"
                                               windowTokens = 30000L
                                               adapter = summarizer } }
                             )

@@ -15,10 +15,37 @@ type InputSource =
 type SessionBinding =
     { model: string
       dialect: string
+      reasoningEffort: string option
       workingDirectory: string
       tools: Set<string>
       readScope: string list
       writeScope: string list }
+
+type BindingChange =
+    { model: string option
+      reasoningEffort: string option option
+      workingDirectory: string option
+      tools: Set<string> option
+      readScope: string list option
+      writeScope: string list option }
+
+module BindingChange =
+    let empty =
+        { model = None
+          reasoningEffort = None
+          workingDirectory = None
+          tools = None
+          readScope = None
+          writeScope = None }
+
+    let apply (binding: SessionBinding) (change: BindingChange) =
+        { binding with
+            model = change.model |> Option.defaultValue binding.model
+            reasoningEffort = change.reasoningEffort |> Option.defaultValue binding.reasoningEffort
+            workingDirectory = change.workingDirectory |> Option.defaultValue binding.workingDirectory
+            tools = change.tools |> Option.defaultValue binding.tools
+            readScope = change.readScope |> Option.defaultValue binding.readScope
+            writeScope = change.writeScope |> Option.defaultValue binding.writeScope }
 
 type DelegationBrief =
     { objective: ExactText
@@ -291,7 +318,7 @@ type SessionControl =
     | Cancel
     | Close
     | Budget of int64
-    | Bind of SessionBinding
+    | Bind of BindingChange
     | Goal of GoalDefinition option
 
 type ControlState =

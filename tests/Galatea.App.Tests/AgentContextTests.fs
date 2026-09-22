@@ -51,6 +51,7 @@ let private admit (store: Store) work notes =
           binding =
             { model = "test"
               dialect = "test"
+              reasoningEffort = None
               workingDirectory = work
               tools = set [ "open"; "search"; "apply_patch" ]
               readScope = [ work; LocalAuthority.root notes ]

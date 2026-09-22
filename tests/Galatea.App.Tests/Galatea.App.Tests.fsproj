@@ -28,6 +28,7 @@
     <Compile Include="CheckTests.fs" />
     <Compile Include="CommandCheckTests.fs" />
     <Compile Include="ReviewTests.fs" />
+    <Compile Include="BindingTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

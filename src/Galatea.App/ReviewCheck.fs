@@ -158,6 +158,10 @@ module internal ReviewCheck =
                                     { parent.binding with
                                         model =
                                             preset |> Option.bind _.model |> Option.defaultValue parent.binding.model
+                                        reasoningEffort =
+                                            preset
+                                            |> Option.bind _.reasoningEffort
+                                            |> Option.orElse parent.binding.reasoningEffort
                                         tools = offered
                                         readScope = []
                                         writeScope = [] }

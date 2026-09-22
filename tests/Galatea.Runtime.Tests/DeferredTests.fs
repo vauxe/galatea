@@ -39,6 +39,7 @@ let private timer (store: Store) selector identity =
     let binding =
         { model = "test"
           dialect = "test"
+          reasoningEffort = None
           workingDirectory = "/tmp"
           tools = set [ "timer" ]
           readScope = []

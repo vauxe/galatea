@@ -53,6 +53,7 @@
     <Compile Include="CheckTool.fs" />
     <Compile Include="RecallTool.fs" />
     <Compile Include="ToolDiscovery.fs" />
+    <Compile Include="ClientBinding.fs" />
     <Compile Include="ClientControl.fs" />
     <Compile Include="AgentContext.fs" />
     <Compile Include="AgentHost.fs" />

@@ -21,7 +21,7 @@ removed. An incompatible store fails without migration or reset.
 | tools | ordinary child Sessions, progress and terminal reports, model presets, atomic brief revisions, steering, cancellation, inherited authority and deadlines, status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
 | context | stable operating/profile/workspace instructions, recorded notes presentations, conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, recovery on the original Call, optional summary model, message batching, and durable oversized-input refusal |
 | goals | authorized root and child goals, natural-stop checks and isolated assessments, exact-version completion validation, continuation and waiting, no-progress pause, deadlines, cancellation, and durable outcomes; configured MCP, sandbox command, and snapshot review checks use ordinary Calls without fabricated native messages |
-| clients | bounded JSONL stdio, receipts, Attempt-scoped streams, lifecycle and goal controls, resolution, structured goal updates, and Session listing with goal snapshots |
+| clients | bounded JSONL stdio, receipts, Attempt-scoped streams, lifecycle and goal controls, resolution, structured goal updates, partial execution bindings with saved reasoning effort, and Session listing with goal snapshots |
 | evaluation | isolated process runner, three artifact-graded tasks, bounded logs, deadlines, and recorded baseline |
 
 ## Remaining work
@@ -106,10 +106,14 @@ the configured Docker Sandbox. Review tests cover fixed configuration,
 immutable file capture, omitted producer context, content reads through the
 native tool loop, a single shared execution slot, goal assessment without extra
 producer turns, restart and deduplication, and malformed verdicts remaining
-unknown. Deferred check evidence retains the original Call identity.
+unknown. Deferred check evidence retains the original Call identity. Binding tests cover
+partial updates, redelivery after newer updates and restart, changes refused
+during a running request, excluded paths, and notes-only access not granting
+external writes. The provider fixture verifies the saved reasoning effort on
+the outgoing request.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-13 tests, Runtime 81, and App 65. Evaluation-runner checks passed; the package
+13 tests, Runtime 81, and App 68. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.

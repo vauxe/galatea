@@ -224,18 +224,22 @@ module internal AgentHost =
                 let tools = tools @ [ DelegateTool.create limits store tools config.presets ]
                 let tools = tools @ [ ToolDiscovery.create limits store tools ]
 
+                let validateBinding =
+                    ClientBinding.validate config.model localAuthority fileAuthorities tools
+
                 let execution =
                     Execution(
                         store,
                         { context = config.context
                           contentLimits = limits
-                          model = fun binding -> model binding.model
+                          model = model
                           compactionModel =
                             config.compactionModel
                             |> Option.map (fun selected ->
                                 { model = selected.model
+                                  reasoningEffort = selected.reasoningEffort
                                   windowTokens = selected.contextWindow
-                                  adapter = model selected.model })
+                                  adapter = ProviderFactory.create limits selected })
                           tools = tools
                           prefix = prefix
                           presentation = AgentContext.presentation limits store notes
@@ -347,6 +351,7 @@ module internal AgentHost =
                                                   binding =
                                                     { model = config.model.model
                                                       dialect = ProviderJson.dialect config.model
+                                                      reasoningEffort = config.model.reasoningEffort
                                                       workingDirectory = Path.GetFullPath workingDirectory
                                                       tools =
                                                         tools
@@ -397,7 +402,7 @@ module internal AgentHost =
                                           channel = "local"
                                           origin = InputOrigin.Principal }
 
-                                    match ClientControl.admit limits store source true id request with
+                                    match ClientControl.admit limits store source true validateBinding id request with
                                     | Error detail -> send (Notification.Problem { id = Some id; text = detail })
                                     | Ok receipt ->
                                         send (
@@ -450,18 +455,15 @@ module internal AgentHost =
                                 | Ok(Request.Recall(id, request)) ->
                                     let result =
                                         try
-                                            let sessionId =
-                                                request.GetProperty("session").GetString()
-                                                |> Option.ofObj
-                                                |> Option.defaultWith (fun () -> invalidOp "session is required.")
-                                                |> SessionId.tryParse
-                                                |> Result.mapError (sprintf "%A")
-                                                |> require
+                                            let selected = ProviderJson.stringField request "session"
 
                                             let session =
-                                                store.Session sessionId
-                                                |> require
-                                                |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
+                                                ClientControl.resolveSession
+                                                    store
+                                                    { principal = "operator"
+                                                      channel = "local"
+                                                      origin = InputOrigin.Principal }
+                                                    selected
 
                                             RecallTool.query store session.id request
                                         with failure ->

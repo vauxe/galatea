@@ -77,6 +77,7 @@ let private admit (store: Store) work (tool: ToolAdapter) =
               binding =
                 { model = "test"
                   dialect = "test"
+                  reasoningEffort = None
                   workingDirectory = work
                   tools = set [ "check"; "shell" ]
                   readScope = [ work ]

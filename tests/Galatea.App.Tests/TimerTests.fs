@@ -48,6 +48,7 @@ let tests =
                                   binding =
                                     { model = "test"
                                       dialect = "test"
+                                      reasoningEffort = None
                                       workingDirectory = directory
                                       tools = set [ "timer" ]
                                       readScope = []

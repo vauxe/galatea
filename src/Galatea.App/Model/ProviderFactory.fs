@@ -214,4 +214,10 @@ module internal ProviderFactory =
     let family limits configuration =
         let authorize = createAuthorizer configuration
 
-        fun (name: string) -> bind limits { configuration with model = name } authorize
+        fun (binding: SessionBinding) ->
+            bind
+                limits
+                { configuration with
+                    model = binding.model
+                    reasoningEffort = binding.reasoningEffort }
+                authorize

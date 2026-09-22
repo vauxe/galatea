@@ -34,6 +34,7 @@ let private temporary action =
         let binding =
             { model = "test"
               dialect = "test"
+              reasoningEffort = None
               workingDirectory = root
               tools = set [ "work" ]
               readScope = []
