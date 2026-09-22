@@ -138,3 +138,7 @@ copying, or scrollback behavior across terminal emulators. Run
 At the terminal checkpoint, the solution graph build, 78 App tests, the PTY
 regression, formatting, required string-analyzer rules, and package audit pass.
 The final query-display adjustment also passed the 33-test App unit suite.
+
+The terminal follow-up verifies two messages on the same real `open` Session
+and a rejected creation retried with the original working directory. Only a
+new Session receives `workdir`; normal guidance keeps the stored binding.
