@@ -69,7 +69,7 @@ inside the configured workspace root when workspace access is enabled. See the
 
 `config.json` is a UTF-8 JSON object, at most 1 MiB. Duplicate and unknown
 fields are rejected. `model` is required; `limits`, `tools`, `sandbox`, `mcp`,
-`plugins`, `presets`, and `compaction` are optional. Restart after changing configuration.
+`plugins`, `presets`, `compaction`, and `inputs` are optional. Restart after changing configuration.
 
 ```json
 {"model":{"kind":"stub"}}
@@ -461,3 +461,23 @@ Pausing still permits adapter reconciliation of existing effects.
 Runtime callers can use `Backup.create` and `Backup.restore` directly. The App
 command additionally enforces the shell preconditions. Neither backup path
 replaces a filesystem backup of the workspace.
+
+## HTTP input
+
+`serve` enables HTTP only when `inputs.http` is configured:
+
+```json
+{"inputs":{"http":{"listen":"http://127.0.0.1:7341/","principals":{"automation":"GALATEA_AUTOMATION_TOKEN"}}}}
+```
+
+`principals` maps 1–64 identity names to environment variable names, never raw
+tokens. Values must be distinct and nonempty; restart to rotate credentials.
+These principals may use the configured tools and control their own Sessions.
+They have no operator authority. The listener accepts only a loopback IP and
+root path; place a TLS reverse proxy in front for remote access.
+
+Requests are limited to 1 MiB and 10 seconds; responses and event queues to
+8 MiB. `limits.max_clients` also bounds concurrent HTTP requests and event
+streams, independently of local socket clients. `open` does not start HTTP.
+The [HTTP protocol](client.md#http-input) uses the same durable admission and
+history as local clients.

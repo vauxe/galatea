@@ -131,9 +131,10 @@ whose usage is not yet known; descendants share their root's balance.
 - On connect, the server sends one `session` object per unended Session,
   roots and children alike, then streams changes. Older facts are read through
   `recall`; a connection does not replay history.
-- Live record notifications follow `position` order. Repeated receipts and
-  query responses may refer to older records. Streamed deltas have no position
-  and appear as they arrive. Each object is flushed after writing.
+- Notifications can arrive out of order as concurrent work completes. Use
+  `position` to compare recorded facts, not delivery order; ignore older Call
+  snapshots. Repeated receipts and queries may refer to older records. Streamed
+  deltas have no position and appear as they arrive. Each object is flushed.
 
 ## Principal
 
@@ -143,6 +144,30 @@ operator, with authority for every control. They create
 Sessions attributed to that operator. Remote requests use `inputs.http`, which
 maps a token to a principal without granting operator authority. Configuration
 and filesystem permissions establish these identities; request text cannot.
+
+## HTTP input
+
+When configured, `serve` also accepts authenticated HTTP requests. Bearer tokens
+map to fixed principals on the `http` channel. A request cannot choose its
+principal or gain operator authority. The principal can use configured tools
+and controls on its own Sessions; it cannot inspect another principal's history
+or name local files as attachments.
+
+`POST /request` accepts one protocol object and returns its receipt, query
+response, or problem as JSON. A receipt confirms durable admission, not task
+completion. HTTP 401 means authentication failed; 400 and 413 reject malformed
+and oversized bodies. Accepted protocol requests use HTTP 200, including a
+protocol `problem` that refuses an action.
+
+`GET /events` streams the principal's Session snapshots followed by live
+notifications as newline-delimited JSON. Ignore blank lines. Each connection
+ends after 25 seconds; reconnect for current snapshots and use `recall` to read
+missed committed history. Streams are bounded and do not keep task execution
+alive or cancel it when disconnected. Both endpoints count against the HTTP
+connection limit. The local socket keeps its own limit.
+
+See [HTTP configuration](layout-and-config.md#http-input) for credentials and
+listener setup.
 
 ## Terminal client
 
