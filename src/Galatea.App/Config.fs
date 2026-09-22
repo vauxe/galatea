@@ -13,11 +13,14 @@ type DelegationPreset =
       readScope: string list option
       writeScope: string list option }
 
+type CheckConfiguration = { tool: string; arguments: ExactText }
+
 type HostConfiguration =
     { context: ContextPolicy
       model: ProviderConfiguration
       compactionModel: ProviderConfiguration option
       presets: Map<string, DelegationPreset>
+      checks: Map<string, CheckConfiguration>
       limits: ExecutionLimits
       historyBytes: int64 option
       attemptTimeout: TimeSpan
@@ -263,7 +266,31 @@ module Config =
                     maxOutputTokens = outputTokens }
 
             let tools = optional root "tools" |> Option.defaultValue emptyDocument.RootElement
-            fields [ "result_window_ms"; "local" ] tools
+            fields [ "result_window_ms"; "local"; "checks" ] tools
+
+            let checks =
+                optional tools "checks"
+                |> Option.map (fun value ->
+                    if value.ValueKind <> JsonValueKind.Object then
+                        invalidOp "tools.checks must be an object of named checks."
+
+                    value.EnumerateObject()
+                    |> Seq.map (fun entry ->
+                        if String.IsNullOrWhiteSpace entry.Name || entry.Name.Length > 256 then
+                            invalidOp "Check names must contain 1 to 256 characters."
+
+                        fields [ "tool"; "arguments" ] entry.Value
+                        let arguments = entry.Value.GetProperty "arguments"
+
+                        if arguments.ValueKind <> JsonValueKind.Object then
+                            invalidOp "Check arguments must be an object."
+
+                        entry.Name,
+                        { tool = required entry.Value "tool"
+                          arguments = ExactText.tryCreate 65_536L (arguments.GetRawText()) |> require })
+                    |> Map.ofSeq)
+                |> Option.defaultValue Map.empty
+
             let local = optional tools "local" |> Option.defaultValue emptyDocument.RootElement
             fields [ "enabled"; "root"; "excluded"; "notes" ] local
             let localRoot = text local "root"
@@ -537,6 +564,7 @@ module Config =
                   model = provider
                   compactionModel = compactionModel
                   presets = presets
+                  checks = checks
                   limits = execution
                   plugins = plugins
                   sandbox = sandbox

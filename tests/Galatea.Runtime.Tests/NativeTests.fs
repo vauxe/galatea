@@ -243,11 +243,9 @@ let tests =
 
                         let tool =
                             { declaration = declaration
-                              fingerprint = "sum-v1"
                               requiresWrite = false
-                              replayPolicy = ReplayPolicy.Repeatable
+                              bind = ToolAdapter.binding ("sum-v1") ReplayPolicy.Repeatable (fun _ _ -> Ok None)
                               reconcile = None
-                              exclusionKey = fun _ _ -> Ok None
                               execute =
                                 fun context _ _ ->
                                     let recorded =

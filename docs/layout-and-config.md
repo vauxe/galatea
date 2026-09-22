@@ -156,6 +156,29 @@ host-file scope. See [Durable shell](shell.md).
 `tools.result_window_ms` defaults to 1,000. It controls how long Runtime waits
 for tool results before allowing a useful Input to continue the model loop.
 
+## Named checks
+
+`tools.checks` maps requirement names to activated MCP tools and fixed
+arguments. Activation fails if a target is unavailable. A Session must have
+both `check` and the underlying tool, including any required write authority.
+
+```json
+"checks": {
+  "tests": {"tool":"ci_verify", "arguments":{"suite":"unit"}}
+}
+```
+
+Place this object inside `tools`. The model calls `check` with
+`{"name":"tests"}`. The checker returns a JSON object with
+`verdict` (`pass`, `fail`, or `unknown`) and `version` (the SHA-256 digest of the
+checked input). It can put the object in MCP `structuredContent` or a text
+part. Equivalent receipts in both representations are accepted. Other output is
+retained as evidence. The checker establishes the input
+version; Galatea does not infer it from an exit code or the current workspace.
+A missing version cannot pass. Missing, malformed, or conflicting receipts
+produce `unknown`. Check execution and uncertainty follow the underlying
+tool's recorded retry and reconciliation conditions.
+
 ## Delegation
 
 `delegate` accepts `start`, `steer`, and `cancel`. Start requires `objective`.

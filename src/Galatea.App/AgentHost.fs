@@ -191,6 +191,18 @@ module internal AgentHost =
                     @ Option.toList skills.registration
                     @ (mounted |> Seq.collect _.registrations |> Seq.toList)
 
+                let checks =
+                    if config.checks.IsEmpty then
+                        []
+                    else
+                        [ CheckTool.create
+                              limits
+                              store
+                              (mounted |> Seq.collect _.registrations |> Seq.toList)
+                              config.checks ]
+
+                store.ConfigureChecks(config.checks |> Map.keys |> Set.ofSeq)
+                let tools = tools @ checks
                 let tools = tools @ [ DelegateTool.create limits store tools config.presets ]
                 let tools = tools @ [ ToolDiscovery.create limits store tools ]
 

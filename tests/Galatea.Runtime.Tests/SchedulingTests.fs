@@ -127,10 +127,8 @@ let private emptyModel =
 
 let private tool policy key execute =
     { declaration = declaration
-      fingerprint = "work-v1"
       requiresWrite = false
-      replayPolicy = policy
-      exclusionKey = key
+      bind = ToolAdapter.binding ("work-v1") policy (key)
       reconcile = None
       execute = execute }
 
@@ -270,7 +268,42 @@ let tests =
                             "completion does not duplicate a provider tool-result identity") ]
           testList
               "integration"
-              [ testCase "unknown effects require reconciliation or sourced resolution"
+              [ testCase "changed per-call execution conditions block dispatch and reconciliation"
+                <| fun () ->
+                    for interrupted in [ false; true ] do
+                        for change in [ "fingerprint"; "policy"; "key"; "exception" ] do
+                            temporary (fun directory ->
+                                use store = Store.openDirectory directory |> ok
+
+                                let session, calls =
+                                    prepare store directory [ toolCall "effect" ] ReplayPolicy.AtMostOnce None
+
+                                if interrupted then
+                                    store.ClaimCall(calls.Head.id, now ()) |> ok |> ignore
+
+                                let adapter =
+                                    { tool ReplayPolicy.AtMostOnce (fun _ _ -> Ok None) (fun _ _ _ ->
+                                          failtest "A changed execution contract cannot execute") with
+                                        bind =
+                                            fun _ _ ->
+                                                match change with
+                                                | "fingerprint" -> Ok("changed", ReplayPolicy.AtMostOnce, None)
+                                                | "policy" -> Ok("work-v1", ReplayPolicy.Repeatable, None)
+                                                | "key" -> Ok("work-v1", ReplayPolicy.AtMostOnce, Some "new-resource")
+                                                | _ -> invalidOp "Binding parser failed"
+                                        reconcile = Some(fun _ _ _ -> failtest "A changed contract cannot reconcile") }
+
+                                let execution = Execution(store, settings [ adapter ] emptyModel)
+                                execution.Recover()
+
+                                execution.Step(session, CancellationToken.None).GetAwaiter().GetResult()
+                                |> ignore
+
+                                let _, state =
+                                    store.Calls() |> ok |> List.find (fun (call, _) -> call.id = calls.Head.id)
+
+                                Expect.equal state "blocked" "the recorded binding remains authoritative")
+                testCase "unknown effects require reconciliation or sourced resolution"
                 <| fun () ->
                     temporary (fun directory ->
                         use store = Store.openDirectory directory |> ok

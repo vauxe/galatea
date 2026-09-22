@@ -21,14 +21,15 @@ module internal ToolDiscovery =
         let body value = Content.text limits value |> ok
 
         { declaration = declaration
-          fingerprint =
-            BuiltinTools.fingerprint (
-                declaration.contractKey
-                :: (tools |> List.map _.declaration.contractKey |> List.sort)
-            )
           requiresWrite = false
-          replayPolicy = ReplayPolicy.Repeatable
-          exclusionKey = fun _ _ -> Ok None
+          bind =
+            ToolAdapter.binding
+                (BuiltinTools.fingerprint (
+                    declaration.contractKey
+                    :: (tools |> List.map _.declaration.contractKey |> List.sort)
+                ))
+                ReplayPolicy.Repeatable
+                (fun _ _ -> Ok None)
           reconcile = None
           execute =
             fun context call cancellation ->

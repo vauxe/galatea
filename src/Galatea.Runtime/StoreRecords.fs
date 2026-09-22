@@ -266,7 +266,7 @@ module internal StoreRecords =
                   "@digest", box (ExactContentRef.digest reference |> ContentDigest.toText) ]
             |> ignore
 
-    let rememberAttemptContent transaction (attempt: Attempt) =
+    let recordAttemptEvidence transaction (attempt: Attempt) =
         let transcript =
             List.choose (function
                 | TranscriptItem.UserInput(_, body)
@@ -300,6 +300,48 @@ module internal StoreRecords =
             | None -> []
 
         rememberContent transaction "attempt" (AttemptId.toText attempt.id) (request @ outcome)
+
+        if attempt.outcome.IsSome then
+            let call, _ = callIn transaction attempt.call
+
+            match call.target with
+            | CallTarget.Tool tool when tool.name = "check" ->
+                let name =
+                    try
+                        use arguments = System.Text.Json.JsonDocument.Parse(ExactText.value tool.arguments)
+
+                        match arguments.RootElement.TryGetProperty "name" with
+                        | true, value -> value.GetString() |> Option.ofObj
+                        | _ -> None
+                    with _ ->
+                        None
+
+                let result =
+                    match attempt.outcome with
+                    | Some(CallOutcome.Returned(AttemptOutput.Content(Some content))) ->
+                        let requirement, version, verdict = CheckResults.receipt content
+
+                        if name <> Some requirement || not (Set.contains requirement transaction.checks) then
+                            invalidOp "The result does not match a configured check requested by this Call."
+
+                        Some(requirement, version, verdict)
+                    | Some(CallOutcome.Returned _) ->
+                        invalidOp "A check must return its observed verdict and input version."
+                    | Some(CallOutcome.Refused _ | CallOutcome.Failed _ | CallOutcome.Indeterminate _) ->
+                        name |> Option.map (fun name -> name, None, CheckVerdict.Unknown)
+                    | _ -> None
+
+                for requirement, version, verdict in Option.toList result do
+                    execute
+                        transaction
+                        "INSERT INTO check_results(attempt_id, requirement, version, verdict, adapter) VALUES (@attempt, @requirement, @version, @verdict, @adapter);"
+                        [ "@attempt", box (AttemptId.toText attempt.id)
+                          "@requirement", box requirement
+                          "@version", version |> Option.map ContentDigest.toText |> Database.optionalText
+                          "@verdict", box (CheckResults.verdict verdict)
+                          "@adapter", box call.adapterFingerprint ]
+                    |> ignore
+            | _ -> ()
 
     let grantContent transaction session position content =
         for reference in AgentContent.references content do
@@ -538,7 +580,7 @@ module internal StoreRecords =
               "@payload", Database.blob attempt ]
         |> ignore
 
-        rememberAttemptContent transaction attempt
+        recordAttemptEvidence transaction attempt
         attempt
 
     let completeIn transaction attemptId outcome state now =
@@ -598,7 +640,7 @@ module internal StoreRecords =
             [ "@state", box state; "@id", box (CallId.toText call.id) ]
         |> ignore
 
-        rememberAttemptContent transaction completed
+        recordAttemptEvidence transaction completed
         call, completed
 
     let content limits text =
@@ -714,7 +756,7 @@ module internal StoreRecords =
                       "@payload", Database.blob attempt ]
                 |> ignore
 
-                rememberAttemptContent transaction attempt
+                recordAttemptEvidence transaction attempt
 
             if state <> "blocked" || call.target = CallTarget.Model then
                 execute

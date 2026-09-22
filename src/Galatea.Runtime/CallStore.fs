@@ -331,36 +331,12 @@ module CallStore =
                         (if repeatable then "admitted" else "blocked"),
                         0L
 
-                let call, completed = completeIn transaction attemptId recorded state now
-
                 match call.target, outcome with
-                | CallTarget.Tool tool, CallOutcome.Returned(Some body) when tool.name = "check" ->
-                    let report = CheckResults.decode contentLimits body
-                    use arguments = System.Text.Json.JsonDocument.Parse(ExactText.value tool.arguments)
-
-                    let name =
-                        match arguments.RootElement.TryGetProperty "name" with
-                        | true, value -> value.GetString()
-                        | _ -> invalidOp "The check Call must name its requirement."
-
-                    if
-                        name <> report.requirement
-                        || not (Set.contains report.requirement transaction.checks)
-                    then
-                        invalidOp "The result does not match a configured check requested by this Call."
-
-                    execute
-                        transaction
-                        "INSERT INTO check_results(attempt_id, requirement, version, verdict, adapter) VALUES (@attempt, @requirement, @version, @verdict, @adapter);"
-                        [ "@attempt", box (AttemptId.toText attemptId)
-                          "@requirement", box report.requirement
-                          "@version", report.version |> Option.map ContentDigest.toText |> Database.optionalText
-                          "@verdict", box (CheckResults.verdict report.verdict)
-                          "@adapter", box call.adapterFingerprint ]
-                    |> ignore
-                | CallTarget.Tool tool, CallOutcome.Returned None when tool.name = "check" ->
-                    invalidOp "A check must return its observed verdict and input version."
+                | CallTarget.Tool tool, CallOutcome.Returned(Some content) when tool.name = "check" ->
+                    CheckResults.decode contentLimits content |> ignore
                 | _ -> ()
+
+                let call, completed = completeIn transaction attemptId recorded state now
 
                 execute
                     transaction

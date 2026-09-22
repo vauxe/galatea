@@ -488,16 +488,17 @@ module Skills =
 
                         Some
                             { declaration = declaration
-                              fingerprint =
-                                BuiltinTools.fingerprint (
-                                    declaration.contractKey
-                                    :: (skills
-                                        |> List.collect (fun skill ->
-                                            [ skill.name; skill.directory; ContentDigest.toText skill.digest ]))
-                                )
                               requiresWrite = false
-                              replayPolicy = ReplayPolicy.Repeatable
-                              exclusionKey = fun _ _ -> Ok None
+                              bind =
+                                ToolAdapter.binding
+                                    (BuiltinTools.fingerprint (
+                                        declaration.contractKey
+                                        :: (skills
+                                            |> List.collect (fun skill ->
+                                                [ skill.name; skill.directory; ContentDigest.toText skill.digest ]))
+                                    ))
+                                    ReplayPolicy.Repeatable
+                                    (fun _ _ -> Ok None)
                               reconcile = None
                               execute =
                                 fun _ call cancellation ->

@@ -389,6 +389,100 @@ let tests =
                             "resume does not recreate cancelled goals"
 
                         Expect.isEmpty (ready store session) "old goal stays stopped")
+                testCase "failed refused and unknown checker executions supersede an earlier pass"
+                <| fun () ->
+                    for outcome in
+                        [ CallOutcome.Failed(Problem.create (body "checker crashed"))
+                          CallOutcome.Refused(Problem.create (body "authority removed"))
+                          CallOutcome.Indeterminate(Problem.create (body "connection lost")) ] do
+                        temporary (fun root ->
+                            use store = Store.openDirectory root |> ok
+                            let session, calls = checkCalls store root [ "check"; "check" ]
+                            let version = ContentDigest.compute 4096L (Utf8.encode "artifact") |> ok
+                            let _, first = store.ClaimCall(calls[0].id, Instant 3L) |> ok
+
+                            let report =
+                                CheckResults.content
+                                    limits
+                                    { requirement = "tests"
+                                      version = Some version
+                                      verdict = CheckVerdict.Pass
+                                      details = body "passed" }
+
+                            store.CompleteCall(limits, first.id, CallOutcome.Returned(Some report), Instant 4L)
+                            |> ok
+                            |> ignore
+
+                            let _, second = store.ClaimCall(calls[1].id, Instant 5L) |> ok
+                            store.CompleteCall(limits, second.id, outcome, Instant 6L) |> ok |> ignore
+
+                            let evidence =
+                                store.CheckEvidence(session, "check-v1", version) |> ok |> List.exactlyOne
+
+                            Expect.equal evidence.call calls[1].id "latest execution owns the evidence"
+
+                            Expect.equal
+                                evidence.verdict
+                                CheckVerdict.Unknown
+                                "old pass cannot hide failed observation"
+
+                            Expect.isNone evidence.version "no version is invented")
+                testCase "restart and sourced resolution update check evidence through the same attempt boundary"
+                <| fun () ->
+                    temporary (fun root ->
+                        let version = ContentDigest.compute 4096L (Utf8.encode "artifact") |> ok
+
+                        let report =
+                            CheckResults.content
+                                limits
+                                { requirement = "tests"
+                                  version = Some version
+                                  verdict = CheckVerdict.Pass
+                                  details = body "Observed passing tests." }
+
+                        let session, pending =
+                            use store = Store.openDirectory root |> ok
+                            let session, calls = checkCalls store root [ "check"; "check" ]
+                            let _, first = store.ClaimCall(calls[0].id, Instant 3L) |> ok
+
+                            store.CompleteCall(limits, first.id, CallOutcome.Returned(Some report), Instant 4L)
+                            |> ok
+                            |> ignore
+
+                            store.ClaimCall(calls[1].id, Instant 5L) |> ok |> ignore
+                            session, calls[1].id
+
+                        use store = Store.openDirectory root |> ok
+                        store.AbandonRunning(limits, Instant 6L) |> ok |> ignore
+
+                        let interrupted =
+                            store.CheckEvidence(session, "check-v1", version) |> ok |> List.exactlyOne
+
+                        Expect.equal interrupted.call pending "interruption belongs to the latest checker"
+
+                        Expect.equal
+                            interrupted.verdict
+                            CheckVerdict.Unknown
+                            "even before adapters activate, interruption invalidates old pass"
+
+                        store.ConfigureChecks(set [ "tests" ])
+
+                        store.Resolve(
+                            limits,
+                            pending,
+                            "confirmed",
+                            owner,
+                            BlockedCallResolution.Returned(Some report),
+                            Instant 7L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let resolved =
+                            store.CheckEvidence(session, "check-v1", version) |> ok |> List.exactlyOne
+
+                        Expect.equal resolved.verdict CheckVerdict.Pass "sourced receipt resolves the actual check"
+                        Expect.isGreaterThan resolved.position interrupted.position "confirmation is new evidence")
                 testCase "check receipts commit with their result and keep the latest verdict for exact input"
                 <| fun () ->
                     temporary (fun root ->

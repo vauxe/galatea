@@ -90,24 +90,14 @@ defined in [Process and network boundary](sandbox.md).
 
 ## Adapter contract
 
-```fsharp
-type CapabilityAdapter =
-    { adapter: string
-      fingerprint: CapabilityFingerprint
-      replayPolicy: ReplayPolicy
-      exclusionKey:
-        CallId -> CapabilityCall -> Result<ExclusionKey option, Problem>
-      reconcile:
-        (AttemptContext
-          -> CapabilityCall
-          -> CancellationToken
-          -> Task<CallOutcome<AgentContent option>>) option
-      execute:
-        AttemptContext
-          -> CapabilityCall
-          -> CancellationToken
-          -> Task<CallOutcome<AgentContent option>> }
-```
+A tool adapter publishes its declaration and binds each proposed Call before
+execution. Binding is a pure operation: it validates arguments and returns the
+contract fingerprint, replay policy, and optional exclusion key for that exact
+request. Runtime saves those values with the Call and requires them to match
+before execution or reconciliation after restart. A named check can therefore
+use its selected checker's execution conditions.
+
+The implementation is [`ToolAdapter`](../src/Galatea.Runtime/Execution.fs).
 
 The adapter receives the Call and Attempt identifiers, attempt kind, deadline,
 arguments, and cancellation token. It reports one of these outcomes:
