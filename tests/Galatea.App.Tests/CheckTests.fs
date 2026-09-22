@@ -150,7 +150,7 @@ let tests =
                             configuration
                             |> Map.add "other" (CheckConfiguration.Tool("publish-test", text "{}"))
 
-                        let tool = CheckTool.create None limits store [ repeatable; oneShot ] config
+                        let tool = CheckTool.create None None limits store [ repeatable; oneShot ] config
                         let _, policy, key = tool.bind context.callId call |> ok
 
                         Expect.equal
@@ -187,6 +187,7 @@ let tests =
                         let changed =
                             CheckTool.create
                                 None
+                                None
                                 limits
                                 store
                                 [ repeatable ]
@@ -217,7 +218,7 @@ let tests =
                                     Task.FromResult(CallOutcome.Returned returned))
 
                             let report =
-                                result (CheckTool.create None limits store [ adapter ] configuration) context
+                                result (CheckTool.create None None limits store [ adapter ] configuration) context
 
                             Expect.equal report.verdict CheckVerdict.Unknown "no invented pass"
                             Expect.isNone report.version "no invented input version")
@@ -232,7 +233,7 @@ let tests =
                                 Task.FromResult(CallOutcome.Returned(Some returned)))
 
                         let report =
-                            result (CheckTool.create None limits store [ adapter ] configuration) context
+                            result (CheckTool.create None None limits store [ adapter ] configuration) context
 
                         Expect.equal report.verdict CheckVerdict.Pass "equivalent representations are unambiguous"
                         Expect.equal report.version (Some version) "same checked version")
@@ -258,7 +259,7 @@ let tests =
                                 Task.FromResult(CallOutcome.Returned(Some returned)))
 
                         let report =
-                            result (CheckTool.create None limits store [ adapter ] configuration) context
+                            result (CheckTool.create None None limits store [ adapter ] configuration) context
 
                         Expect.equal report.verdict CheckVerdict.Pass "large details do not erase a valid check"
 
@@ -282,7 +283,7 @@ let tests =
                             checker true ReplayPolicy.AtMostOnce (fun _ _ _ ->
                                 failtest "unauthorized checker executed")
 
-                        let tool = CheckTool.create None limits store [ adapter ] configuration
+                        let tool = CheckTool.create None None limits store [ adapter ] configuration
 
                         for binding in
                             [ { context.binding with
@@ -331,7 +332,7 @@ let tests =
 
                                         Task.FromResult(CallOutcome.Returned(Some(receipt "pass")))) }
 
-                        let tool = CheckTool.create None limits store [ adapter ] configuration
+                        let tool = CheckTool.create None None limits store [ adapter ] configuration
                         let reconcile = tool.reconcile |> Option.get
 
                         let (CallOutcome.Returned(Some content)) =
@@ -361,7 +362,7 @@ let tests =
 
                                 Task.FromResult(CallOutcome.Returned(Some(receipt "pass"))))
 
-                        let tool = CheckTool.create None limits store [ adapter ] configuration
+                        let tool = CheckTool.create None None limits store [ adapter ] configuration
                         let mutable turns = 0
 
                         let model =

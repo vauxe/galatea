@@ -52,9 +52,9 @@ module RetentionStore =
                                             JOIN attempts a ON a.call_id = c.id WHERE g.state IN ('active', 'waiting') AND a.purpose = 'respond'
                                             AND a.position = (SELECT MAX(x.position) FROM attempts x JOIN calls y ON y.id = x.call_id WHERE y.session_id = g.session_id AND y.goal_revision = g.revision AND x.purpose = 'respond' AND x.context_committed = 1)
                                             UNION
-                                            SELECT a.call_id FROM goals g JOIN calls c ON c.session_id = g.session_id JOIN attempts a ON a.call_id = c.id
-                                            JOIN check_results r ON r.attempt_id = a.id WHERE g.state IN ('active', 'waiting')
-                                            AND NOT EXISTS (SELECT 1 FROM check_results newer JOIN attempts n ON n.id = newer.attempt_id JOIN calls nc ON nc.id = n.call_id WHERE nc.session_id = g.session_id AND newer.requirement = r.requirement AND newer.version IS r.version AND newer.adapter = r.adapter AND n.position > a.position)
+                                            SELECT r.call_id FROM goals g JOIN calls c ON c.session_id = g.session_id
+                                            JOIN check_observations r ON r.call_id = c.id WHERE g.state IN ('active', 'waiting')
+                                            AND NOT EXISTS (SELECT 1 FROM check_observations newer JOIN calls nc ON nc.id = newer.call_id WHERE nc.session_id = g.session_id AND newer.requirement = r.requirement AND newer.version IS r.version AND newer.adapter = r.adapter AND newer.position > r.position)
                                             UNION
                                             SELECT assignment_call FROM sessions WHERE ended = 0 AND assignment_call IS NOT NULL
                                             UNION
@@ -62,9 +62,9 @@ module RetentionStore =
                                             WHERE s.assignment_call IS NOT NULL AND s.ended = 0 AND a.purpose = 'respond' AND a.context_committed = 1
                                             AND a.position = (SELECT MAX(x.position) FROM attempts x JOIN calls y ON y.id = x.call_id WHERE y.session_id = s.id AND x.purpose = 'respond' AND x.context_committed = 1)
                                             UNION
-                                            SELECT a.call_id FROM sessions s JOIN calls c ON c.session_id = s.id JOIN attempts a ON a.call_id = c.id
-                                            JOIN check_results r ON r.attempt_id = a.id WHERE s.assignment_call IS NOT NULL AND s.ended = 0
-                                            AND NOT EXISTS (SELECT 1 FROM check_results newer JOIN attempts n ON n.id = newer.attempt_id JOIN calls nc ON nc.id = n.call_id WHERE nc.session_id = s.id AND newer.requirement = r.requirement AND newer.version IS r.version AND newer.adapter = r.adapter AND n.position > a.position)
+                                            SELECT r.call_id FROM sessions s JOIN calls c ON c.session_id = s.id
+                                            JOIN check_observations r ON r.call_id = c.id WHERE s.assignment_call IS NOT NULL AND s.ended = 0
+                                            AND NOT EXISTS (SELECT 1 FROM check_observations newer JOIN calls nc ON nc.id = newer.call_id WHERE nc.session_id = s.id AND newer.requirement = r.requirement AND newer.version IS r.version AND newer.adapter = r.adapter AND newer.position > r.position)
                                             UNION
                                             SELECT json_extract(metadata, '$.parent') FROM inputs WHERE consumed_by IS NULL AND retired = 0
                                             UNION
@@ -75,6 +75,7 @@ module RetentionStore =
                                             AND (i.consumed_by IS NOT NULL OR i.retired = 1)
                                             AND NOT EXISTS (SELECT 1 FROM goals g WHERE g.source_input = i.id AND g.state IN ('active', 'waiting'))
                                             AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = i.consumed_by OR p.id = json_extract(i.metadata, '$.parent'))
+                                            AND NOT EXISTS (SELECT 1 FROM check_observations r JOIN protected p ON p.id = r.call_id WHERE r.input_id = i.id)
                                             UNION ALL
                                             SELECT 'call', c.id, c.position, length(c.payload) FROM calls c JOIN boundaries b ON b.session_id = c.session_id
                                             WHERE c.payload IS NOT NULL AND c.position <= b.cut AND c.state = 'settled'

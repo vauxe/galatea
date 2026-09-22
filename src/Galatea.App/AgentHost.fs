@@ -210,6 +210,10 @@ module internal AgentHost =
                     else
                         [ CheckTool.create
                               (shell |> Option.map snd)
+                              (if fileAuthorities.IsEmpty then
+                                   None
+                               else
+                                   Some(ReviewCheck.create limits store fileAuthorities config.presets))
                               limits
                               store
                               (mounted |> Seq.collect _.registrations |> Seq.toList)

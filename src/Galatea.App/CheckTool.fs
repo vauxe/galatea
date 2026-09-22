@@ -73,6 +73,7 @@ module internal CheckTool =
 
     let create
         commandCheck
+        reviewCheck
         limits
         (store: Store)
         (tools: ToolAdapter list)
@@ -83,7 +84,7 @@ module internal CheckTool =
 
         let checks =
             configuration
-            |> Map.map (fun _ config ->
+            |> Map.map (fun name config ->
                 match config with
                 | CheckConfiguration.Tool(name, arguments) ->
                     let adapter =
@@ -92,6 +93,21 @@ module internal CheckTool =
                         |> Option.defaultWith (fun () -> invalidOp ("Configured checker is unavailable: " + name))
 
                     { name = name; arguments = arguments }, adapter
+                | CheckConfiguration.Review(rubric, files, preset) ->
+                    let adapter =
+                        reviewCheck
+                        |> Option.defaultWith (fun () -> invalidOp "Review checks require local file authority.")
+
+                    let arguments =
+                        System.Text.Json.JsonSerializer.Serialize
+                            {| requirement = name
+                               rubric = ExactText.value rubric
+                               files = files
+                               preset = preset |}
+
+                    { name = "delegate"
+                      arguments = ExactText.tryCreate 65_536L arguments |> require },
+                    adapter
                 | CheckConfiguration.Command(command, workdir) ->
                     let adapter =
                         commandCheck

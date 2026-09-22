@@ -20,7 +20,7 @@ removed. An incompatible store fails without migration or reset.
 | providers | Responses, Messages, Chat Completions codecs; HTTP/SSE adapters; Codex credentials and WebSocket transport with local fixture qualification |
 | tools | ordinary child Sessions, progress and terminal reports, model presets, atomic brief revisions, steering, cancellation, inherited authority and deadlines, status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
 | context | stable operating/profile/workspace instructions, recorded notes presentations, conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, recovery on the original Call, optional summary model, message batching, and durable oversized-input refusal |
-| goals | authorized root and child goals, natural-stop checks and isolated assessments, exact-version completion validation, continuation and waiting, no-progress pause, deadlines, cancellation, and durable outcomes; configured MCP and sandbox command checks use ordinary Calls without fabricated native messages |
+| goals | authorized root and child goals, natural-stop checks and isolated assessments, exact-version completion validation, continuation and waiting, no-progress pause, deadlines, cancellation, and durable outcomes; configured MCP, sandbox command, and snapshot review checks use ordinary Calls without fabricated native messages |
 | clients | bounded JSONL stdio, receipts, Attempt-scoped streams, lifecycle and goal controls, resolution, structured goal updates, and Session listing with goal snapshots |
 | evaluation | isolated process runner, three artifact-graded tasks, bounded logs, deadlines, and recorded baseline |
 
@@ -33,7 +33,6 @@ remaining integrations are connected.
 - Complete media presentation and the remaining provider conformance cases.
 - Materialize selected Skills for sandbox use and exercise integrations through artifact regressions.
 - Add isolated execution environments for delegation presets.
-- Add configured review children.
 - Complete protocol snapshots and queries, the socket server, HTTP input, and TUI.
 - Run the integrated recovery and artifact regressions, then qualify real
   terminals and separately authorized provider deployments.
@@ -103,10 +102,14 @@ planning or judgment quality. Command-check tests use a real local test process
 to verify exact receipts and retained logs, ambiguous and contradictory output,
 interruption and process reconnection without duplicate launch, and superseding
 unknown evidence with its confirmed result. Production commands still require
-the configured Docker Sandbox.
+the configured Docker Sandbox. Review tests cover fixed configuration,
+immutable file capture, omitted producer context, content reads through the
+native tool loop, a single shared execution slot, goal assessment without extra
+producer turns, restart and deduplication, and malformed verdicts remaining
+unknown. Deferred check evidence retains the original Call identity.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-13 tests, Runtime 81, and App 62. Evaluation-runner checks passed; the package
+13 tests, Runtime 81, and App 65. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.
