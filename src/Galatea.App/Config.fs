@@ -33,6 +33,7 @@ type HostConfiguration =
       resultWindow: TimeSpan
       notesRoot: string option
       localRoot: string option
+      materializeSkills: bool
       localEnabled: bool
       localExcluded: string list
       mcp: McpMountOptions list
@@ -275,7 +276,23 @@ module Config =
                     maxOutputTokens = outputTokens }
 
             let tools = optional root "tools" |> Option.defaultValue emptyDocument.RootElement
-            fields [ "result_window_ms"; "local"; "checks" ] tools
+            fields [ "result_window_ms"; "local"; "checks"; "skills" ] tools
+
+            let skills =
+                optional tools "skills" |> Option.defaultValue emptyDocument.RootElement
+
+            fields [ "materialize" ] skills
+            let materializeSkills = flag skills "materialize" false
+
+            if
+                materializeSkills
+                && not (
+                    optional tools "local"
+                    |> Option.map (fun local -> flag local "enabled" true)
+                    |> Option.defaultValue true
+                )
+            then
+                invalidOp "Skill materialization requires local workspace access."
 
             let checks =
                 optional tools "checks"
@@ -618,6 +635,7 @@ module Config =
                   mcp = mounts
                   notesRoot = notesRoot
                   localRoot = localRoot
+                  materializeSkills = materializeSkills
                   localEnabled = flag local "enabled" true
                   localExcluded = localExcluded
                   historyBytes = historyBytes

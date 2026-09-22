@@ -22,7 +22,9 @@ type private ActivatedSkill =
       description: string
       directory: string
       instructions: string
-      digest: ContentDigest }
+      digest: ContentDigest
+      packageDigest: ContentDigest option
+      resourceDigests: Map<string, ContentDigest> }
 
 type SkillNotice = { source: string; reason: string }
 
@@ -242,7 +244,9 @@ module Skills =
                                                description = description
                                                directory = skillDirectory
                                                instructions = source
-                                               digest = digest }
+                                               digest = digest
+                                               packageDigest = None
+                                               resourceDigests = Map.empty }
                                              :: activated)
                                             notices
                                             tail
@@ -398,6 +402,17 @@ module Skills =
                         else
                             let bytes = BoundedIO.readDirectFile maximumResourceBytes "skill resource" path
 
+                            let resourceDigest =
+                                ContentDigest.compute bytes.LongLength bytes
+                                |> Result.defaultWith (fun failure -> invalidOp (sprintf "%A" failure))
+
+                            if
+                                not skill.resourceDigests.IsEmpty
+                                && Map.tryFind (Path.GetRelativePath(skill.directory, path)) skill.resourceDigests
+                                   <> Some resourceDigest
+                            then
+                                invalidOp "The saved Skill resource was modified."
+
                             let inlineText =
                                 try
                                     Some(UTF8Encoding(false, true).GetString bytes)
@@ -425,6 +440,7 @@ module Skills =
                                     AgentContent.tryCreate limits [ ContentPart.Reference reference ]
                                     |> Result.mapError (sprintf "%A"))
                     with
+                    | :? InvalidOperationException as failure -> Error failure.Message
                     | :? InvalidDataException as failure -> Error failure.Message
                     | :? IOException as failure -> Error failure.Message
                     | :? UnauthorizedAccessException as failure -> Error failure.Message)
@@ -441,7 +457,7 @@ module Skills =
                 | "resource" -> resource limits store skills root
                 | _ -> Error "skill operation must be catalog, load, or resource"))
 
-    let activate directories limits store =
+    let activate directories materializeRoot limits store =
         if
             limits.maxInlineUtf8Bytes < 1024L
             || limits.maxInlineUtf8Bytes > int64 Int32.MaxValue
@@ -474,7 +490,35 @@ module Skills =
                                 skill :: accepted, skipped, Set.add skill.name names)
                         ([], [], Set.empty)
 
-                let skills = List.rev activated
+                let skills, materializationNotices =
+                    List.rev activated
+                    |> List.map (fun skill ->
+                        match materializeRoot with
+                        | None -> Some skill, None
+                        | Some root ->
+                            try
+                                let directory, digest, resources =
+                                    SkillMaterialization.create root skill.name skill.directory
+
+                                if Map.tryFind "SKILL.md" resources <> Some skill.digest then
+                                    invalidOp "Skill instructions changed during activation."
+
+                                let copied =
+                                    { skill with
+                                        directory = directory
+                                        instructions = Path.Combine(directory, "SKILL.md")
+                                        packageDigest = Some digest
+                                        resourceDigests = resources }
+
+                                Some copied, None
+                            with failure ->
+                                None,
+                                Some
+                                    { source = skill.instructions
+                                      reason = "Skill materialization failed: " + failure.Message })
+                    |> List.unzip
+
+                let skills = List.choose id skills
 
                 { registration =
                     match skills with
@@ -495,7 +539,12 @@ module Skills =
                                         declaration.contractKey
                                         :: (skills
                                             |> List.collect (fun skill ->
-                                                [ skill.name; skill.directory; ContentDigest.toText skill.digest ]))
+                                                [ skill.name
+                                                  skill.directory
+                                                  ContentDigest.toText skill.digest
+                                                  skill.packageDigest
+                                                  |> Option.map ContentDigest.toText
+                                                  |> Option.defaultValue "" ]))
                                     ))
                                     ReplayPolicy.Repeatable
                                     (fun _ _ -> Ok None)
@@ -510,7 +559,10 @@ module Skills =
                                         | Error reason -> return CallOutcome.Refused(diagnostic limits reason)
                                     } }
                   names = skills |> List.map _.name
-                  notices = discoveryNotices @ List.rev duplicateNotices })
+                  notices =
+                    discoveryNotices
+                    @ List.rev duplicateNotices
+                    @ List.choose id materializationNotices })
 
     let create directory limits store =
-        activate [ directory ] limits store |> Result.map _.registration
+        activate [ directory ] None limits store |> Result.map _.registration

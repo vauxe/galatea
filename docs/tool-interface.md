@@ -389,9 +389,12 @@ execute code or grant authority. Workspace instructions enter the request
 under [Context and memory](memory.md#request).
 
 When `tools.skills.materialize` is set, activation copies selected Skills
-read-only into `<tools.local.root>/.galatea/skills/<name>/`. The copy's digest
-is part of the Skill fingerprint. The model may run its scripts through `shell`
-under the normal sandbox permissions.
+into `<tools.local.root>/.galatea/skills/<name>/<digest>/`. Files are read-only;
+executable scripts keep their execute permission. The digest covers every file
+and is part of the Skill fingerprint. New versions leave old copies in place,
+so an already running script keeps its resources. Links and oversized packages
+are refused with a notice. The model may run scripts through `shell` under the
+normal sandbox permissions; the copy is not a security boundary.
 
 Tools and MCP mounts, named checks, and delegation presets use explicit
 configuration. Other plugin components produce an unsupported-component notice.
