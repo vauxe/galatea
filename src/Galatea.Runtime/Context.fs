@@ -19,7 +19,25 @@ module Context =
     // One UTF-8 byte per token deliberately overestimates ordinary text. Include
     // schema and framing overhead; provider-specific tokenizers may refine this.
     let estimate (request: TurnRequest) =
+        let media content =
+            AgentContent.content content
+            |> List.sumBy (function
+                | ContentPart.Media _ -> 8192L
+                | _ -> 0L)
+
+        let imageAllowance =
+            media request.prefix
+            + (request.conversation
+               |> List.sumBy (function
+                   | TranscriptItem.UserInput(_, content)
+                   | TranscriptItem.AssistantText content
+                   | TranscriptItem.ToolResult(_, content) -> media content
+                   | TranscriptItem.ToolCall _ -> 0L))
+        // Media cost depends on the model and dimensions. This allowance keeps
+        // image-bearing turns out of the text-only estimate; observed usage still
+        // replaces it, including any excess. It is not a provider spending cap.
         int64 (Serialization.encode (request.prefix, request.tools, request.conversation, request.envelopes)).LongLength
+        + imageAllowance
 
     // Native results and recorded presentations must stay with their context.
     // Ordinary messages can wait for another turn, but cannot be silently cut.

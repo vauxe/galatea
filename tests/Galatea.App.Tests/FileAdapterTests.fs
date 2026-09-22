@@ -87,7 +87,65 @@ let tests =
         "file adapters"
         [ testList
               "integration"
-              [ testCase "concurrent patches do not overwrite a newly changed version"
+              [ testCase "opening a complete image exposes media while byte ranges remain references"
+                <| fun () ->
+                    temporary (fun work store _ _ invoke ->
+                        let bytes =
+                            Convert.FromBase64String
+                                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+
+                        File.WriteAllBytes(Path.Combine(work, "image.dat"), bytes)
+
+                        let read count =
+                            match
+                                invoke
+                                    "open"
+                                    (box
+                                        {| path = "image.dat"
+                                           max_bytes = count |})
+                                |> fun pending -> pending.GetAwaiter().GetResult()
+                            with
+                            | CallOutcome.Returned(Some content) -> AgentContent.content content
+                            | value -> failtestf "Expected retained image: %A" value
+
+                        let complete = read 256
+
+                        let reference =
+                            complete
+                            |> List.choose (function
+                                | ContentPart.Media reference -> Some reference
+                                | _ -> None)
+                            |> List.exactlyOne
+
+                        Expect.equal
+                            (ExactContentRef.mediaType reference)
+                            "image/png"
+                            "signature is independent of extension"
+
+                        Expect.equal
+                            (store.ReadContent(reference, 0L, 256, 256) |> ok)
+                            bytes
+                            "exact image bytes retained"
+
+                        let partial = read 8
+
+                        Expect.isFalse
+                            (partial
+                             |> List.exists (function
+                                 | ContentPart.Media _ -> true
+                                 | _ -> false))
+                            "partial image cannot enter native image input"
+
+                        Expect.equal
+                            (partial
+                             |> List.choose (function
+                                 | ContentPart.Reference reference -> Some reference
+                                 | _ -> None)
+                             |> List.exactlyOne
+                             |> ExactContentRef.byteLength)
+                            8L
+                            "requested range retained")
+                testCase "concurrent patches do not overwrite a newly changed version"
                 <| fun () ->
                     temporary (fun work _ _ _ invoke ->
                         let path = Path.Combine(work, "file.txt")

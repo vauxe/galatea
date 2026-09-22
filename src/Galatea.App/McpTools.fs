@@ -183,7 +183,11 @@ module McpTools =
                                                     )
                                                 )
                                         | Media(mediaType, bytes) ->
-                                            ContentPart.Media(store.CaptureContent(partLimits, mediaType, bytes)))
+                                            let reference = store.CaptureContent(partLimits, mediaType, bytes)
+
+                                            match store.ContentReference(ExactContentRef.digest reference) with
+                                            | Ok(Some _) -> ContentPart.Media reference
+                                            | _ -> ContentPart.Reference reference)
 
                                 match AgentContent.tryCreate limits content with
                                 | Ok content when failed -> return CallOutcome.Failed(Problem.create content)

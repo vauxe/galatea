@@ -37,7 +37,18 @@ module internal AgentHost =
                 store.AbandonRunning(limits, Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
                 |> require
 
-                let model = ProviderFactory.family limits config.model
+                let resolveMedia session reference =
+                    match store.CanReadContent(session, ExactContentRef.digest reference) with
+                    | Ok true when ExactContentRef.byteLength reference <= limits.maxReferencedBytes ->
+                        store.ReadContent(
+                            reference,
+                            0L,
+                            int (max 1L (ExactContentRef.byteLength reference)),
+                            int limits.maxReferencedBytes
+                        )
+                    | _ -> Error "Media is unavailable or outside this Session's content access."
+
+                let model = ProviderFactory.family limits resolveMedia config.model
 
                 let mutable publishSession: SessionId -> unit = ignore
 
@@ -214,7 +225,7 @@ module internal AgentHost =
                                 { model = selected.model
                                   reasoningEffort = selected.reasoningEffort
                                   windowTokens = selected.contextWindow
-                                  adapter = ProviderFactory.create limits selected })
+                                  adapter = ProviderFactory.create limits resolveMedia selected })
                           tools = tools
                           prefix = prefix
                           presentation = AgentContext.presentation limits store notes
@@ -312,33 +323,12 @@ module internal AgentHost =
                                 | Ok(Request.Message message) ->
                                     let admitted =
                                         try
-                                            if not message.attachments.IsEmpty then
-                                                invalidOp "Attachments have not been ported yet."
-
                                             let workingDirectory = message.workdir |> Option.defaultValue workdir
-
-                                            if
-                                                not (Path.IsPathFullyQualified workingDirectory)
-                                                || not (Directory.Exists workingDirectory)
-                                            then
-                                                invalidOp "workdir must be an existing absolute directory."
 
                                             let target =
                                                 SessionId.derive [ "operator"; "local"; message.session ]
                                                 |> Result.mapError (sprintf "%A")
                                                 |> require
-
-                                            if (store.Session target |> require).IsNone then
-                                                match localAuthority with
-                                                | Some authority when
-                                                    not (
-                                                        LocalFilePath.within
-                                                            (LocalAuthority.root authority)
-                                                            (Path.GetFullPath workingDirectory)
-                                                    )
-                                                    ->
-                                                    invalidOp "workdir must be within the configured workspace root."
-                                                | _ -> ()
 
                                             let body = Content.text limits message.text |> require
 
@@ -362,7 +352,42 @@ module internal AgentHost =
                                                         |> Set.ofList
                                                       readScope = scope
                                                       writeScope = scope }
-                                                  content = body }
+                                                  content = body },
+                                                attachments = message.attachments,
+                                                capture =
+                                                    (fun () ->
+                                                        if (store.Session target |> require).IsNone then
+                                                            if
+                                                                not (Path.IsPathFullyQualified workingDirectory)
+                                                                || not (Directory.Exists workingDirectory)
+                                                            then
+                                                                invalidOp
+                                                                    "workdir must be an existing absolute directory."
+
+                                                            match localAuthority with
+                                                            | Some authority when
+                                                                not (
+                                                                    LocalFilePath.within
+                                                                        (LocalAuthority.root authority)
+                                                                        (Path.GetFullPath workingDirectory)
+                                                                )
+                                                                ->
+                                                                invalidOp
+                                                                    "workdir must be within the configured workspace root."
+                                                            | _ -> ()
+
+                                                        let attachmentDirectory =
+                                                            store.Session target
+                                                            |> require
+                                                            |> Option.map _.binding.workingDirectory
+                                                            |> Option.defaultValue workingDirectory
+
+                                                        Attachments.capture
+                                                            limits
+                                                            store
+                                                            attachmentDirectory
+                                                            body
+                                                            message.attachments)
                                             )
                                         with failure ->
                                             Error failure.Message

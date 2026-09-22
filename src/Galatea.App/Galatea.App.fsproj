@@ -11,6 +11,7 @@
     <Compile Include="BoundedIO.fs" />
     <Compile Include="LocalFileContracts.fs" />
     <Compile Include="LocalFilePath.fs" />
+    <Compile Include="ContentMedia.fs" />
     <Compile Include="LocalFileOpen.fs" />
     <Compile Include="LocalFileSearch.fs" />
     <Compile Include="LocalFilePatch.fs" />
@@ -19,6 +20,7 @@
     <Compile Include="HttpBody.fs" />
     <Compile Include="Model/ProviderTypes.fs" />
     <Compile Include="Model/ProviderHttp.fs" />
+    <Compile Include="Model/ProviderMedia.fs" />
     <Compile Include="Model/ResponsesCodec.fs" />
     <Compile Include="Model/MessagesCodec.fs" />
     <Compile Include="Model/ChatCodec.fs" />
@@ -58,6 +60,7 @@
     <Compile Include="ClientPresentation.fs" />
     <Compile Include="AgentContext.fs" />
     <Compile Include="ClientTransport.fs" />
+    <Compile Include="Attachments.fs" />
     <Compile Include="AgentHost.fs" />
     <Compile Include="Maintenance.fs" />
     <Compile Include="Program.fs" />

@@ -9,10 +9,17 @@ open Galatea.Runtime
 open ProviderJson
 
 module internal ChatCodec =
-    let render (configuration: ProviderConfiguration) (request: TurnRequest) =
+    let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let messages = JsonArray()
         messages.Add(node [ "role", text "system"; "content", text (Content.preview request.prefix) ])
         let mutable assistant: JsonObject option = None
+        let images = ResizeArray<JsonObject>()
+
+        let flushImages () =
+            for image in images do
+                messages.Add image
+
+            images.Clear()
 
         let beginAssistant index =
             match assistant with
@@ -34,6 +41,10 @@ module internal ChatCodec =
 
         request.conversation
         |> List.iteri (fun index item ->
+            match item with
+            | TranscriptItem.ToolResult _ -> ()
+            | _ -> flushImages ()
+
             match item with
             | TranscriptItem.AssistantText body ->
                 let message = beginAssistant index
@@ -66,9 +77,24 @@ module internal ChatCodec =
                           "tool_call_id", text id
                           "content", text (Content.preview body) ]
                 )
+
+                if ProviderMedia.hasMedia body then
+                    let imageBlocks =
+                        ProviderMedia.blocks "chat" resolve (Some("Images from tool call " + id + ":")) body
+                        |> List.map (fun value -> value :> JsonNode)
+                        |> array
+
+                    images.Add(node [ "role", text "user"; "content", imageBlocks ])
             | TranscriptItem.UserInput(source, body) ->
                 assistant <- None
-                messages.Add(node [ "role", text "user"; "content", text (sourceText source body) ]))
+
+                messages.Add(
+                    node
+                        [ "role", text "user"
+                          "content", ProviderMedia.value "chat" resolve (Some source) body ]
+                ))
+
+        flushImages ()
 
         let tools =
             request.tools

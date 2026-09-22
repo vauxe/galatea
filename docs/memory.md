@@ -163,7 +163,9 @@ type ContentPart =
 `ExactText` validates UTF-8 and records its byte length. An exact content
 reference carries a SHA-256 digest, media type, byte length, and optional
 bounded preview. Content limits bound part count, inline bytes, referenced
-bytes, and preview bytes.
+bytes, and preview bytes. Context and budget estimates add an 8,192-token
+allowance per image occurrence. This is a heuristic, not exact image tokenization
+or a spending cap; reported usage replaces the estimate.
 
 A **content object** is a saved copy of referenced bytes, such as an image or
 text returned by a tool. Its SHA-256 digest identifies the bytes; it is not a

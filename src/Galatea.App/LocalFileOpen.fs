@@ -11,23 +11,6 @@ module internal LocalFileOpen =
 
     open LocalFilePath
 
-    let private mediaType (path: string) text =
-        match text with
-        | Some _ -> "text/plain; charset=utf-8"
-        | None ->
-            match
-                Path.GetExtension(path)
-                |> Option.ofObj
-                |> Option.defaultValue ""
-                |> _.ToLowerInvariant()
-            with
-            | ".png" -> "image/png"
-            | ".jpg"
-            | ".jpeg" -> "image/jpeg"
-            | ".gif" -> "image/gif"
-            | ".webp" -> "image/webp"
-            | _ -> "application/octet-stream"
-
     let private textView bytes =
         try
             Some(Utf8.decode bytes)
@@ -71,7 +54,7 @@ module internal LocalFileOpen =
                             Ok
                                 { pathValue = path
                                   digestValue = digest
-                                  mediaTypeValue = mediaType path text
+                                  mediaTypeValue = ContentMedia.detect snapshot
                                   fileByteLengthValue = fileLength
                                   rangeStartValue = request.offset
                                   bytesValue = snapshot

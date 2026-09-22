@@ -11,7 +11,7 @@ module internal ProviderFactory =
         let capabilities = configuration.capabilities
 
         Canonical.fields
-            [ "native-provider-v1"
+            [ "native-provider-v2-media"
               configuration.kind
               configuration.model
               configuration.baseUrl
@@ -81,7 +81,7 @@ module internal ProviderFactory =
                           onUnauthorized = None }
                 }
 
-    let private createAdapter limits (configuration: ProviderConfiguration) authorize =
+    let private createAdapter limits resolve (configuration: ProviderConfiguration) authorize =
         if configuration.kind = "stub" then
             { adapter = fingerprint configuration
               turn =
@@ -122,12 +122,15 @@ module internal ProviderFactory =
                 fun context request cancellation ->
                     ProviderHttp.captureOutcome limits cancellation (fun () ->
                         task {
+                            let media =
+                                ProviderMedia.bounded limits.maxReferencedBytes (resolve request.session)
+
                             let body, endpoint, receive, finish, decode =
                                 match configuration.kind with
                                 | "anthropic" ->
                                     let stream = MessagesCodec.Stream(limits, configuration, request, context)
 
-                                    MessagesCodec.render configuration request,
+                                    MessagesCodec.render configuration media request,
                                     "/messages",
                                     stream.Receive,
                                     stream.Finish,
@@ -135,7 +138,7 @@ module internal ProviderFactory =
                                 | "openai-chat" ->
                                     let stream = ChatCodec.Stream(limits, configuration, request, context)
 
-                                    ChatCodec.render configuration request,
+                                    ChatCodec.render configuration media request,
                                     "/chat/completions",
                                     stream.Receive,
                                     stream.Finish,
@@ -143,7 +146,7 @@ module internal ProviderFactory =
                                 | _ ->
                                     let stream = ResponsesCodec.Stream(limits, configuration, request, context)
 
-                                    ResponsesCodec.render configuration request,
+                                    ResponsesCodec.render configuration media request,
                                     "/responses",
                                     stream.Receive,
                                     stream.Finish,
@@ -186,8 +189,8 @@ module internal ProviderFactory =
                             return complete |> Option.defaultWith finish
                         }) }
 
-    let private bind limits configuration authorize =
-        let adapter = createAdapter limits configuration authorize
+    let private bind limits resolve configuration authorize =
+        let adapter = createAdapter limits resolve configuration authorize
 
         { adapter with
             turn =
@@ -208,15 +211,16 @@ module internal ProviderFactory =
                     else
                         adapter.turn context request cancellation }
 
-    let create limits configuration =
-        bind limits configuration (createAuthorizer configuration)
+    let create limits resolve configuration =
+        bind limits resolve configuration (createAuthorizer configuration)
 
-    let family limits configuration =
+    let family limits resolve configuration =
         let authorize = createAuthorizer configuration
 
         fun (binding: SessionBinding) ->
             bind
                 limits
+                resolve
                 { configuration with
                     model = binding.model
                     reasoningEffort = binding.reasoningEffort }
