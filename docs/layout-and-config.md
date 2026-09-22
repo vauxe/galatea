@@ -158,9 +158,10 @@ for tool results before allowing a useful Input to continue the model loop.
 
 ## Named checks
 
-`tools.checks` maps requirement names to activated MCP tools and fixed
-arguments. Activation fails if a target is unavailable. A Session must have
-both `check` and the underlying tool, including any required write authority.
+`tools.checks` maps requirement names to MCP tools with fixed arguments or
+commands in the configured Docker Sandbox. Activation fails if the target or
+sandbox is unavailable. A Session needs `check` and the underlying tool's
+authority; command checks require `shell` access to the whole sandbox workspace.
 
 ```json
 "checks": {
@@ -178,6 +179,24 @@ version; Galatea does not infer it from an exit code or the current workspace.
 A missing version cannot pass. Missing, malformed, or conflicting receipts
 produce `unknown`. Check execution and uncertainty follow the underlying
 tool's recorded retry and reconciliation conditions.
+
+A command entry uses `command` and optional `workdir` instead of `tool` and
+`arguments`:
+
+```json
+"checks": {"tests": {"command":"./verify", "workdir":"."}}
+```
+
+The command prints its receipt as one JSON line among its output. Galatea
+retains the full bounded log. Conflicting receipts, malformed JSON lines,
+incomplete capture, and a passing receipt with a nonzero exit code cannot pass.
+The command must identify the input version it actually checked. A zero exit
+code by itself is insufficient.
+
+Command checks use the durable shell worker and the original Call identity.
+After interruption, reconciliation observes the same process and output; it
+does not start the command again. An expired Attempt leaves an unknown result
+for reconciliation and does not prove that the command stopped.
 
 ## Delegation
 

@@ -40,6 +40,8 @@
     <Compile Include="ShellWorkerStore.fs" />
     <Compile Include="ShellWorkerProcess.fs" />
     <Compile Include="ShellWorker.fs" />
+    <Compile Include="ShellAuthority.fs" />
+    <Compile Include="ShellCommandCheck.fs" />
     <Compile Include="Shell.fs" />
     <Compile Include="Config.fs" />
     <Compile Include="DelegateTool.fs" />

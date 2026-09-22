@@ -13,7 +13,10 @@ type DelegationPreset =
       readScope: string list option
       writeScope: string list option }
 
-type CheckConfiguration = { tool: string; arguments: ExactText }
+[<RequireQualifiedAccess>]
+type CheckConfiguration =
+    | Tool of tool: string * arguments: ExactText
+    | Command of command: ExactText * workingDirectory: string option
 
 type HostConfiguration =
     { context: ContextPolicy
@@ -281,15 +284,27 @@ module Config =
                         if String.IsNullOrWhiteSpace entry.Name || entry.Name.Length > 256 then
                             invalidOp "Check names must contain 1 to 256 characters."
 
-                        fields [ "tool"; "arguments" ] entry.Value
-                        let arguments = entry.Value.GetProperty "arguments"
+                        let check =
+                            if optional entry.Value "command" |> Option.isSome then
+                                fields [ "command"; "workdir" ] entry.Value
 
-                        if arguments.ValueKind <> JsonValueKind.Object then
-                            invalidOp "Check arguments must be an object."
+                                CheckConfiguration.Command(
+                                    ExactText.tryCreate 65_536L (required entry.Value "command") |> require,
+                                    text entry.Value "workdir"
+                                )
+                            else
+                                fields [ "tool"; "arguments" ] entry.Value
+                                let arguments = entry.Value.GetProperty "arguments"
 
-                        entry.Name,
-                        { tool = required entry.Value "tool"
-                          arguments = ExactText.tryCreate 65_536L (arguments.GetRawText()) |> require })
+                                if arguments.ValueKind <> JsonValueKind.Object then
+                                    invalidOp "Check arguments must be an object."
+
+                                CheckConfiguration.Tool(
+                                    required entry.Value "tool",
+                                    ExactText.tryCreate 65_536L (arguments.GetRawText()) |> require
+                                )
+
+                        entry.Name, check)
                     |> Map.ofSeq)
                 |> Option.defaultValue Map.empty
 

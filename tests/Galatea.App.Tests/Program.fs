@@ -14,6 +14,7 @@ let main argv =
             (testList
                 "Galatea.App"
                 [ CheckTests.tests
+                  CommandCheckTests.tests
                   DelegateTests.tests
                   TimerTests.tests
                   MaintenanceTests.tests

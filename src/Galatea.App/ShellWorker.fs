@@ -188,7 +188,7 @@ module internal ShellWorker =
                 |> Option.defaultWith (fun () -> raise (TimeoutException "shell session is busy"))
         }
 
-    let private reconcileConsumption (store: Store) directory =
+    let reconcileConsumption (store: Store) directory =
         let mutable consumed = readConsumed directory
 
         let observations =
@@ -616,6 +616,52 @@ module internal ShellWorker =
                     try
                         let! observed = snapshot cancellation directory actionId waitMs true
                         return Ok observed
+                    with failure ->
+                        return Error(ShellBackendFailure.Indeterminate failure.Message)
+            }
+
+        member _.CompletionAsync(actionId: CallId, session: string, cancellation: CancellationToken) =
+            task {
+                match requireSession session with
+                | Error failure -> return Error failure
+                | Ok directory ->
+                    try
+                        use! _sessionLock = acquireClientLock cancellation directory
+
+                        if (readLaunch directory).actionId <> actionId then
+                            invalidOp "Only the launch Call can collect a command check."
+
+                        if
+                            (store.HasReturnedAttempt actionId
+                             |> function
+                                 | Ok returned -> returned
+                                 | Error reason -> invalidOp reason)
+                        then
+                            invalidOp "A committed shell observation cannot be replaced."
+
+                        let finished (state: WorkerState) =
+                            state.status = "lost"
+                            || (state.status <> "starting"
+                                && state.status <> "running"
+                                && state.ownershipComplete)
+
+                        let! state =
+                            waitUntil cancellation (ShellWorkerLimits.maximumWaitMilliseconds limits) finished directory
+
+                        if not (finished state) then
+                            return Ok None
+                        else
+                            // StartAsync's provisional slice was never returned by the checker.
+                            // Freeze the full bounded capture before its single result commits.
+                            let observation =
+                                { actionId = actionId
+                                  startOffset = 0L
+                                  endOffset = state.capturedBytes }
+
+                            observationJson observation
+                            |> Durable.writeJsonReplacing (observationPath directory (CallId.toText actionId))
+
+                            return Ok(Some(observationFor limits directory actionId state))
                     with failure ->
                         return Error(ShellBackendFailure.Indeterminate failure.Message)
             }
