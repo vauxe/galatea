@@ -20,6 +20,7 @@ removed. An incompatible store fails without migration or reset.
 | providers | Responses, Messages, Chat Completions codecs; HTTP/SSE adapters; Codex credentials and WebSocket transport with local fixture qualification |
 | tools | ordinary child Sessions, progress and terminal reports, model presets, atomic brief revisions, steering, cancellation, inherited authority and deadlines, status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
 | context | stable operating/profile/workspace instructions, recorded notes presentations, conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, recovery on the original Call, optional summary model, message batching, and durable oversized-input refusal |
+| goal foundations | authorized admission, revision, clearing, and cancellation; atomic check receipts and exact-version completion validation; orchestration is not connected yet |
 | clients | bounded JSONL stdio, receipts, Attempt-scoped streams, lifecycle controls, resolution, and Session listing |
 | evaluation | isolated process runner, three artifact-graded tasks, bounded logs, deadlines, and recorded baseline |
 
@@ -31,7 +32,8 @@ remaining integrations are connected.
 
 - Complete media presentation and the remaining provider conformance cases.
 - Materialize selected Skills for sandbox use and exercise integrations through artifact regressions.
-- Add isolated execution environments for delegation presets, checks, review children, and verified goals.
+- Add isolated execution environments for delegation presets.
+- Connect configured checks, review children, assessments, and goal continuation.
 - Complete protocol snapshots and queries, the socket server, HTTP input, and TUI.
 - Run the integrated recovery and artifact regressions, then qualify real
   terminals and separately authorized provider deployments.
@@ -76,10 +78,13 @@ shared reservations, per-Session model dispatch, durable and deduplicated brief
 revisions, inherited controls and authority, deadlines, queue
 backpressure, atomic local reply receipts, and backup with both active children
 and owed reports. Cancellation tests preserve native tool pairs for later
-guidance without waking cancelled work.
+guidance without waking cancelled work. Goal foundation tests cover authorized
+revision, continuation deduplication, restart, cancellation, frozen Call revisions,
+atomic check receipts, and rejection of missing, stale, failed, or superseded
+evidence. They do not yet qualify end-to-end goal pursuit.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-9 tests, Runtime 59, and App 50. Evaluation-runner checks passed; the package
+13 tests, Runtime 65, and App 50. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.

@@ -21,4 +21,5 @@ let main argv =
                   RetentionTests.tests
                   BackupTests.tests
                   DeferredTests.tests
-                  DelegationTests.tests ])
+                  DelegationTests.tests
+                  GoalTests.tests ])

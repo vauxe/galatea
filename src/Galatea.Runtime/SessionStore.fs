@@ -121,6 +121,9 @@ module SessionStore =
         member this.Session(id) =
             this.Transact(fun transaction -> effectiveSessionIn transaction id)
 
+        member this.Goal(id) =
+            this.Transact(fun transaction -> GoalRecords.read transaction id)
+
         member this.Sessions() =
             this.Transact(fun transaction ->
                 query transaction "SELECT id FROM sessions WHERE ended = 0 ORDER BY id;" [] (fun reader ->
@@ -371,6 +374,7 @@ module SessionStore =
                             { controls with
                                 budget = Some amount
                                 budgetPaused = false }
+                        | SessionControl.Goal _ -> controls
                         | SessionControl.Bind binding ->
                             match session.assignment with
                             | Some assignment ->
@@ -414,6 +418,18 @@ module SessionStore =
                           content = content contentLimits (sprintf "%A" control) }
 
                     appendInput transaction input meaning
+
+                    match control with
+                    | SessionControl.Goal definition -> GoalRecords.set transaction contentLimits input definition
+                    | SessionControl.Cancel
+                    | SessionControl.Close ->
+                        GoalRecords.cancel transaction contentLimits sessionId "Work was cancelled."
+                    | SessionControl.Resume ->
+                        GoalRecords.read transaction sessionId
+                        |> Option.filter Goals.isOpen
+                        |> Option.iter (fun goal ->
+                            GoalRecords.save transaction sessionId { goal with noProgress = 0 })
+                    | _ -> ()
 
                     { input = id
                       session = sessionId
