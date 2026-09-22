@@ -274,12 +274,22 @@ An optional `presets` object supplies named defaults for `delegate.start`:
 ```
 
 Each preset accepts `model`, `reasoning_effort`, `tools`, `workdir`, `read_scope`,
-and `write_scope`.
+`write_scope`, and `isolated` (default `false`).
 Models use the configured provider endpoint, credentials, output cap, and context
 window; choose a window supported by every selected model. Paths are absolute.
 Explicit brief fields override defaults, but cannot exceed parent authority.
-Presets use the activated execution environment. Choosing a workdir does not
-create an isolated copy or change the sandbox boundary. Changing defaults
+With `isolated: true`, delegation copies readable workspace files into
+`<workdir>/.galatea/delegates/<call-id>/work/` and maps the child's file scopes
+there. It omits `.git`, delegation copies, and configured excluded paths;
+links are refused. A copy is limited to 1 GiB, 100,000 entries, and 64 directory
+levels, and stops on cancellation. The parent must have permission to read the
+source and create the copy. Other granted resources, such as notes, remain
+under their inherited scope.
+
+The current shell grants the original whole workspace and is withheld from
+an isolated child. Copying does not create a process sandbox. Completed copies
+remain for retries and artifact integration; remove them only after associated
+work ends. Backups do not include workspace files. Changing preset defaults
 applies to new children; existing assignments retain their recorded binding.
 
 Optional `requirements` names configured checks for the returned work. The child

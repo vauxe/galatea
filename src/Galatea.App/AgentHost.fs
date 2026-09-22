@@ -242,7 +242,10 @@ module internal AgentHost =
 
                 store.ConfigureChecks(config.checks |> Map.keys |> Set.ofSeq)
                 let tools = tools @ checks
-                let tools = tools @ [ DelegateTool.create limits store tools config.presets ]
+
+                let tools =
+                    tools @ [ DelegateTool.create limits store tools config.presets localAuthority ]
+
                 let tools = tools @ [ ToolDiscovery.create limits store tools ]
 
                 let validateBinding =

@@ -24,6 +24,7 @@
     <Compile Include="AgentContextTests.fs" />
     <Compile Include="MaintenanceTests.fs" />
     <Compile Include="TimerTests.fs" />
+    <Compile Include="WorkspaceCopyTests.fs" />
     <Compile Include="DelegateTests.fs" />
     <Compile Include="CheckTests.fs" />
     <Compile Include="CommandCheckTests.fs" />
