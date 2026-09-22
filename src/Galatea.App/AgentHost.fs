@@ -40,8 +40,11 @@ module internal AgentHost =
 
                 let model = ProviderFactory.family limits config.model
 
+                let mutable publishSession: SessionId -> unit = ignore
+
                 let notify =
                     function
+                    | RuntimeEvent.SessionChanged session -> publishSession session
                     | RuntimeEvent.Problem(_, detail) -> send (Notification.Problem { id = None; text = detail })
                     | RuntimeEvent.GoalChanged(session, position, goal) ->
                         send (Notification.Goal(SessionId.toText session, position, GoalPresentation.snapshot goal))
@@ -56,35 +59,8 @@ module internal AgentHost =
                             )
                         )
                     | RuntimeEvent.CallChanged(call, attempt, state) ->
-                        let target =
-                            match call.target with
-                            | CallTarget.Model ->
-                                match attempt |> Option.bind _.request |> Option.map _.purpose with
-                                | Some(ModelPurpose.Compact _) -> "compact"
-                                | Some(ModelPurpose.Assess _) -> "assessment"
-                                | _ -> "model"
-                            | CallTarget.Reply _ -> "reply"
-                            | CallTarget.Tool(tool, _) -> tool.name
-
-                        let state =
-                            match state with
-                            | CallState.Admitted -> "admitted"
-                            | CallState.Running -> "running"
-                            | CallState.Settled -> "settled"
-                            | CallState.Blocked -> "blocked"
-
-                        let sequence = attempt |> Option.map _.position |> Option.defaultValue call.position
-
-                        send (
-                            Notification.Call(
-                                SessionId.toText call.session,
-                                CallId.toText call.id,
-                                target,
-                                state,
-                                sequence,
-                                attempt |> Option.map (fun value -> AttemptId.toText value.id)
-                            )
-                        )
+                        send (Notification.Call(ClientPresentation.call limits call attempt state))
+                        publishSession call.session
 
                 let reply (call: Call) (attempt: Attempt) body _ =
                     task {
@@ -252,6 +228,39 @@ module internal AgentHost =
                           limits = config.limits }
                     )
 
+                let presented =
+                    Collections.Concurrent.ConcurrentDictionary<SessionId, SessionSnapshot * InputId list>()
+
+                let snapshot session =
+                    let basic = ClientPresentation.session store config.context.windowTokens session
+
+                    { basic with
+                        context =
+                            { basic.context with
+                                estimated_tokens = execution.EstimateContext session.id } }
+
+                publishSession <-
+                    fun id ->
+                        match store.Session id |> require with
+                        | None -> ()
+                        | Some session ->
+                            let basic = ClientPresentation.session store config.context.windowTokens session
+
+                            let inputs =
+                                store.PendingInputs id |> require |> List.map (fun (input: Input) -> input.id)
+
+                            let key = basic, inputs
+
+                            match presented.TryGetValue id with
+                            | true, prior when prior = key -> ()
+                            | _ ->
+                                if basic.state = "ended" then
+                                    presented.TryRemove id |> ignore
+                                else
+                                    presented[id] <- key
+
+                                send (Notification.Session(snapshot session))
+
                 let cleanHistory () =
                     config.historyBytes
                     |> Option.iter (fun maximum ->
@@ -272,13 +281,7 @@ module internal AgentHost =
                 let processInput () =
                     task {
                         for session in store.Sessions() |> require do
-                            send (
-                                Notification.Session(
-                                    SessionId.toText session.id,
-                                    session.selector,
-                                    store.SessionState session.id |> require
-                                )
-                            )
+                            publishSession session.id
 
                         let reader = LineReader(input, 1_048_576)
                         let selector = Guid.NewGuid().ToString("N")
@@ -379,23 +382,11 @@ module internal AgentHost =
 
                                         let session = store.Session receipt.session |> require |> Option.get
 
-                                        send (
-                                            Notification.Session(
-                                                SessionId.toText session.id,
-                                                session.selector,
-                                                store.SessionState session.id |> require
-                                            )
-                                        )
+                                        publishSession session.id
 
                                         execution.Wake()
 
-                                        send (
-                                            Notification.Session(
-                                                SessionId.toText session.id,
-                                                session.selector,
-                                                store.SessionState session.id |> require
-                                            )
-                                        )
+                                        publishSession session.id
                                 | Ok(Request.Control(id, request)) ->
                                     let source =
                                         { principal = "operator"
@@ -416,13 +407,7 @@ module internal AgentHost =
 
                                         let session = store.Session receipt.session |> require |> Option.get
 
-                                        send (
-                                            Notification.Session(
-                                                SessionId.toText session.id,
-                                                session.selector,
-                                                store.SessionState session.id |> require
-                                            )
-                                        )
+                                        publishSession session.id
 
                                         match store.Goal session.id |> require with
                                         | Some goal when Goals.isOpen goal && not receipt.duplicate ->
@@ -440,14 +425,8 @@ module internal AgentHost =
                                     let sessions =
                                         store.Sessions()
                                         |> require
-                                        |> List.map (fun session ->
-                                            {| session = SessionId.toText session.id
-                                               selector = session.selector
-                                               state = store.SessionState session.id |> require
-                                               goal =
-                                                store.Goal session.id
-                                                |> require
-                                                |> Option.map GoalPresentation.snapshot |})
+                                        |> List.filter (fun session -> session.assignment.IsNone)
+                                        |> List.map snapshot
 
                                     send (
                                         Notification.Query("sessions", id, JsonSerializer.SerializeToElement sessions)
