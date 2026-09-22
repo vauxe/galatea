@@ -19,6 +19,19 @@ real application data directory. Runner checks work across platforms:
 dotnet fsi --warnaserror+ eval/tests.fsx
 ```
 
+Run the native loop with a scripted local provider and independent artifact
+graders:
+
+```sh
+dotnet fsi eval/run.fsx -- --executor eval/executors/scripted.json --output artifacts/eval/scripted --trials 5
+```
+
+This Linux executor needs Python 3 and local HTTP access. It drives tool
+discovery, reads, version-checked edits, pending results, and artifact rereads
+through the real application. The fixture computes answers from tool results;
+only Galatea's tools write task files. Passing these tasks verifies the harness,
+not model reasoning quality. No real provider or credential is used.
+
 ## Tasks and executors
 
 Each directory in `eval/tasks/` contains `task.json`, an optional `workspace/`,
