@@ -135,11 +135,12 @@ module McpTools =
             BuiltinTools.declaration declaration.publicName declaration.description declaration.schema
 
         { declaration = definition
-          fingerprint =
-            BuiltinTools.fingerprint (definition.contractKey :: declaration.serverName :: mountIdentity options)
           requiresWrite = options.writes
-          replayPolicy = ReplayPolicy.AtMostOnce
-          exclusionKey = fun _ _ -> Ok None
+          bind =
+            ToolAdapter.binding
+                (BuiltinTools.fingerprint (definition.contractKey :: declaration.serverName :: mountIdentity options))
+                ReplayPolicy.AtMostOnce
+                (fun _ _ -> Ok None)
           reconcile = None
           execute =
             fun _ call cancellation ->

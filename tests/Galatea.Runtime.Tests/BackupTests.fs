@@ -245,10 +245,8 @@ let tests =
 
                         let adapter =
                             { declaration = declaration
-                              fingerprint = "tool"
                               requiresWrite = false
-                              replayPolicy = ReplayPolicy.AtMostOnce
-                              exclusionKey = fun _ _ -> Ok None
+                              bind = ToolAdapter.binding ("tool") ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
                               execute = fun _ _ _ -> failwith "unexpected execution"
                               reconcile =
                                 Some(fun _ _ _ ->

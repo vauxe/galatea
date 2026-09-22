@@ -167,10 +167,8 @@ module internal FileTools =
                 |> ContentDigest.toText
 
             { declaration = declaration
-              fingerprint = identity
               requiresWrite = name = "apply_patch"
-              replayPolicy = policy
-              exclusionKey = (fun _ _ -> Ok None)
+              bind = ToolAdapter.binding (identity) policy ((fun _ _ -> Ok None))
               reconcile = None
               execute =
                 fun context call cancellation ->

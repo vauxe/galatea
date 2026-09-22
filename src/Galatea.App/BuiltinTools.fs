@@ -40,10 +40,8 @@ module internal BuiltinTools =
                 "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 
         [ { declaration = status
-            fingerprint = status.contractKey
             requiresWrite = false
-            replayPolicy = ReplayPolicy.Repeatable
-            exclusionKey = fun _ _ -> Ok None
+            bind = ToolAdapter.binding (status.contractKey) ReplayPolicy.Repeatable (fun _ _ -> Ok None)
             reconcile = None
             execute =
               fun context call _ ->
