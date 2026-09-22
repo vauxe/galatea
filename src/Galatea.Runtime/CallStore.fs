@@ -165,9 +165,14 @@ module CallStore =
                                 CallId.derive [ CallId.toText call.id; "tool:" + tool.providerCallId ]
                                 |> Database.require
 
-                            match toolBinding toolId tool with
+                            match toolBinding toolId (ToolRequest.ofNative tool) with
                             | Ok(fingerprint, policy, key) ->
-                                create ("tool:" + tool.providerCallId) (CallTarget.Tool tool) fingerprint policy key
+                                create
+                                    ("tool:" + tool.providerCallId)
+                                    (CallTarget.nativeTool tool)
+                                    fingerprint
+                                    policy
+                                    key
                             | Error reason ->
                                 derivedInput
                                     transaction
@@ -277,13 +282,13 @@ module CallStore =
 
                 for call in calls do
                     match call.target with
-                    | CallTarget.Tool tool ->
+                    | CallTarget.Tool(_, Some providerCallId) ->
                         derivedInput
                             transaction
                             session
                             call.id
                             "initial"
-                            (InputKind.PendingResult tool.providerCallId)
+                            (InputKind.PendingResult providerCallId)
                             (content
                                 contentLimits
                                 ("Pending Call " + CallId.toText call.id + ". Its completion will arrive later."))
@@ -332,7 +337,7 @@ module CallStore =
                         0L
 
                 match call.target, outcome with
-                | CallTarget.Tool tool, CallOutcome.Returned(Some content) when tool.name = "check" ->
+                | CallTarget.Tool(tool, _), CallOutcome.Returned(Some content) when tool.name = "check" ->
                     CheckResults.decode contentLimits content |> ignore
                 | _ -> ()
 
@@ -346,7 +351,7 @@ module CallStore =
 
                 let result =
                     match call.target with
-                    | CallTarget.Tool tool when state <> "admitted" ->
+                    | CallTarget.Tool(_, Some providerCallId) when state <> "admitted" ->
                         let initial =
                             scalar
                                 transaction
@@ -356,7 +361,7 @@ module CallStore =
 
                         let kind, suffix =
                             if initial = 0L then
-                                InputKind.ToolResult tool.providerCallId, "initial"
+                                InputKind.ToolResult providerCallId, "initial"
                             else
                                 InputKind.Completion, "completion:" + string (attempt.number: int64)
 
@@ -376,7 +381,7 @@ module CallStore =
                             else
                                 let kind =
                                     if deferred then
-                                        InputKind.PendingResult tool.providerCallId
+                                        InputKind.PendingResult providerCallId
                                     else
                                         kind
 

@@ -12,7 +12,7 @@ module internal CheckTool =
         | Ok value -> value
         | Error error -> invalidOp (sprintf "%A" error)
 
-    let private select (checks: Map<string, CheckConfiguration * ToolAdapter>) (call: NativeToolCall) =
+    let private select (checks: Map<string, CheckConfiguration * ToolAdapter>) (call: ToolRequest) =
         let arguments =
             MachineJson.parseObject "check arguments" (ExactText.value call.arguments)
             |> require
