@@ -178,3 +178,38 @@ module internal BoundedIO =
             raise (IOException "the file length changed while it was read")
 
         fileLength, bytes
+
+    let copyDirectFile maximumBytes source destination (cancellation: System.Threading.CancellationToken) =
+        if maximumBytes < 0L then
+            invalidArg (nameof maximumBytes) "copy limit must be nonnegative"
+
+        use input = openBoundedFile true source
+        let length = input.Length
+
+        if length > maximumBytes then
+            raise (InvalidDataException "Workspace copy exceeds its byte limit.")
+
+        use output =
+            new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+
+        let buffer = Array.zeroCreate<byte> 65_536
+        let mutable copied = 0L
+        let mutable reading = true
+
+        while reading do
+            cancellation.ThrowIfCancellationRequested()
+            let count = input.Read(buffer, 0, buffer.Length)
+
+            if count = 0 then
+                reading <- false
+            elif int64 count > maximumBytes - copied then
+                raise (InvalidDataException "Workspace copy exceeds its byte limit.")
+            else
+                output.Write(buffer, 0, count)
+                copied <- copied + int64 count
+
+        if copied <> length || input.Length <> length then
+            raise (IOException "Source file changed while copying.")
+
+        output.Flush true
+        copied

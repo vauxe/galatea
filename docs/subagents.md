@@ -42,11 +42,16 @@ directory does not restrict its filesystem access. Read-only children receive
 no writing tools or MCP mounts marked `writes`, except the explicitly granted
 plan-file access under [Notes](memory.md#notes).
 
-A configured environment may provide a shared workspace or an isolated copy,
-such as a git worktree, within the parent's authorized resources. Mapping a
-copy does not grant access to new source resources. A worktree separates edits;
-it is not a security boundary. A preset that supplies a shell must also supply
-an execution boundary compatible with the brief.
+A preset can select a shared workspace or an isolated file copy within the
+parent's authorized resources. The copy captures readable files at delegation
+and maps their scopes to the new directory. The same start Call reuses its
+completed copy after interruption; another Call gets a separate copy. It does
+not grant access to new source resources or automatically merge edits.
+
+An independent directory is not a security boundary. Tool and process adapters
+must still enforce the child's scope; a whole-workspace shell is unavailable
+when it cannot enforce the narrower copy. See [Delegation configuration](layout-and-config.md#delegation)
+for paths, bounds, and cleanup.
 
 For shared work, the parent assigns write ownership and avoids overlapping
 edits. This is coordination, not a directory lease. For isolated work, the
