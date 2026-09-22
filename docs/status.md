@@ -17,11 +17,11 @@ removed. An incompatible store fails without migration or reset.
 | scheduling | durable timers and exactly-once local deferred delivery, concurrent tools, exclusion keys, result windows, pending acknowledgements, and input admission while work runs |
 | controls and recovery | pause, resume, cancel, close, budget, and evidence-based resolution; recorded cancellation boundary, bounded retries, matching fingerprints, and adapter reconciliation |
 | budgets | atomic shared root reservations and usage across descendants; unknown usage retains its reservation |
-| providers | Responses, Messages, Chat Completions codecs; HTTP/SSE adapters; Codex credentials and WebSocket transport with local fixture qualification |
+| providers | retained image input and tool results; Responses, Messages, Chat Completions codecs; HTTP/SSE adapters; Codex credentials and WebSocket transport with local fixture qualification |
 | tools | ordinary child Sessions, progress and terminal reports, model presets, atomic brief revisions, steering, cancellation, inherited authority and deadlines, status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
 | context | stable operating/profile/workspace instructions, recorded notes presentations, conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, recovery on the original Call, optional summary model, message batching, and durable oversized-input refusal |
 | goals | authorized root and child goals, natural-stop checks and isolated assessments, exact-version completion validation, continuation and waiting, no-progress pause, deadlines, cancellation, and durable outcomes; configured MCP, sandbox command, and snapshot review checks use ordinary Calls without fabricated native messages |
-| clients | bounded JSONL stdio and multi-client Unix socket serve, receipts, Attempt-scoped streams, lifecycle and goal controls, resolution, structured goal updates, partial execution bindings with saved reasoning effort, live Session snapshots with goals, binding, budget and context estimates, bounded Call previews, and selector-based recall queries; Hex1b terminal editing, persistent inline app, per-Session drafts, commands, normal scrollback, bounded previews, service attachment and stdio fallback |
+| clients | durable local file attachments, bounded JSONL stdio and multi-client Unix socket serve, receipts, Attempt-scoped streams, lifecycle and goal controls, resolution, structured goal updates, partial execution bindings with saved reasoning effort, live Session snapshots with goals, binding, budget and context estimates, bounded Call previews, and selector-based recall queries; Hex1b terminal editing, persistent inline app, per-Session drafts, commands, normal scrollback, bounded previews, service attachment and stdio fallback |
 | evaluation | isolated process runner, three artifact-graded tasks, bounded logs, deadlines, and recorded baseline |
 
 ## Remaining work
@@ -30,10 +30,10 @@ The refactor is in progress. The coordinated record/store/loop replacement is
 working; scheduler and provider conformance are being completed before the
 remaining integrations are connected.
 
-- Complete media presentation and the remaining provider conformance cases.
+- Complete the remaining provider conformance cases.
 - Materialize selected Skills for sandbox use and exercise integrations through artifact regressions.
 - Add isolated execution environments for delegation presets.
-- Complete client attachments and HTTP input; finish terminal usability qualification.
+- Add HTTP input and finish terminal usability qualification.
 - Run the integrated recovery and artifact regressions, then qualify real
   terminals and separately authorized provider deployments.
 
@@ -142,3 +142,9 @@ The final query-display adjustment also passed the 33-test App unit suite.
 The terminal follow-up verifies two messages on the same real `open` Session
 and a rejected creation retried with the original working directory. Only a
 new Session receives `workdir`; normal guidance keeps the stored binding.
+
+The attachment checkpoint passes the solution graph build, Core 13, Runtime 81,
+and App 83 tests. Tests cover immutable local uploads through the real `open`
+process, redelivery after file removal and restart, complete versus partial
+image reads, native image shapes in all three dialects, digest validation, and
+Chat tool-result ordering. Schema 10 opens only fresh or matching stores.

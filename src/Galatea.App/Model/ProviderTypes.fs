@@ -34,6 +34,7 @@ type ProviderConfiguration =
 
 module internal ProviderJson =
     exception InvalidResponse of string
+    exception InvalidRequest of string
 
     let require =
         function
@@ -112,14 +113,17 @@ module internal ProviderJson =
 
     let content limits value = Content.text limits value |> require
 
-    let sourceText (source: InputSource) body =
+    let sourceHeader (source: InputSource) =
         let attribution =
             JsonSerializer.Serialize
                 {| principal = source.principal
                    channel = source.channel
                    origin = sprintf "%A" source.origin |}
 
-        "Source: " + attribution + "\n" + Content.preview body
+        "Source: " + attribution
+
+    let sourceText source body =
+        sourceHeader source + "\n" + Content.preview body
 
     // Strict mode may only constrain generation when it preserves the declared contract.
     // In particular, do not invent null semantics for optional fields on external tools.

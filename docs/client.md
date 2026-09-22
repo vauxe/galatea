@@ -44,8 +44,11 @@ and `recall`, not replay of provisional deltas or automatic resending of actions
 
 A new selector creates a root Session in `workdir`, which must lie under
 `tools.local.root`, or in the default working directory when omitted. Each
-attachment is a local path; the adapter reads it into a content object and
-presents a media or reference part.
+attachment is an explicit local upload, resolved against the Session's working
+directory. The adapter saves the complete file before acknowledging admission;
+redelivery returns the receipt without rereading the file. Images become media;
+other files become references. Uploading a file grants access to those bytes,
+not to its directory. HTTP requests cannot supply local paths.
 
 A `goal` control sets or revises `objective`, optional `requirements` (configured
 check names), and optional `deadline` (an ISO 8601 UTC instant ending in `Z`).

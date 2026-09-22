@@ -143,7 +143,18 @@ module internal FileTools =
                 | Ok reference -> reference
                 | Error _ -> store.CaptureContent(contentLimits, mediaType, bytes)
 
-            AgentContent.tryCreate contentLimits (AgentContent.content metadata @ [ ContentPart.Reference reference ])
+            let part =
+                if
+                    rangeStart = 0L
+                    && bytes.LongLength = fileLength
+                    && mediaType.StartsWith("image/", StringComparison.Ordinal)
+                    && Result.isOk retained
+                then
+                    ContentPart.Media reference
+                else
+                    ContentPart.Reference reference
+
+            AgentContent.tryCreate contentLimits (AgentContent.content metadata @ [ part ])
             |> require
             |> Some
             |> CallOutcome.Returned
@@ -152,7 +163,7 @@ module internal FileTools =
             let declaration = BuiltinTools.declaration name description schema
 
             let identity =
-                [ "files-v1"
+                [ "files-v2-media"
                   declaration.contractKey
                   authorities
                   |> List.map (fun authority ->

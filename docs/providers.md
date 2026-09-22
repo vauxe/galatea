@@ -48,6 +48,17 @@ propagates through the token. Runtime records the observed outcome separately
 from the [cancellation decision](../ARCHITECTURE.md#session-state); an already
 started request is not `Refused` merely because it was cancelled.
 
+## Images
+
+The adapter reads retained PNG, JPEG, GIF, and WebP bytes through the Session's
+content grants and verifies their digest before sending native image blocks.
+Responses and Messages carry images within user input or tool results. Chat
+Completions carries tool-result images in a sourced user message after all
+results for that tool-call group. Digests and previews remain alongside images.
+MCP audio and other non-image files remain readable references; these adapters
+do not send native audio input. Endpoint and model image support still requires
+separate qualification.
+
 ## Turn
 
 One turn can return text, several tool calls, or both. Tool execution happens
