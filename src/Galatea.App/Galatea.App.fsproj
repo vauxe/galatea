@@ -46,8 +46,9 @@
     <Compile Include="ShellCommandCheck.fs" />
     <Compile Include="Shell.fs" />
     <Compile Include="Config.fs" />
-    <Compile Include="DelegateTool.fs" />
     <Compile Include="FileTools.fs" />
+    <Compile Include="WorkspaceCopy.fs" />
+    <Compile Include="DelegateTool.fs" />
     <Compile Include="AgentPlugins.fs" />
     <Compile Include="SkillMaterialization.fs" />
     <Compile Include="Skills.fs" />

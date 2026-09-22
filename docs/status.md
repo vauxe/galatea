@@ -18,7 +18,7 @@ removed. An incompatible store fails without migration or reset.
 | controls and recovery | pause, resume, cancel, close, budget, and evidence-based resolution; recorded cancellation boundary, bounded retries, matching fingerprints, and adapter reconciliation |
 | budgets | atomic shared root reservations and usage across descendants; unknown usage retains its reservation |
 | providers | retained image input and tool results; Responses, Messages, Chat Completions codecs; HTTP/SSE adapters; Codex credentials and WebSocket transport with local fixture qualification |
-| tools | ordinary child Sessions, progress and terminal reports, model presets, atomic brief revisions, steering, cancellation, inherited authority and deadlines, status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills with versioned workspace copies, selected plugin Skills, MCP transports, and bounded tool discovery |
+| tools | independent file workspace copies for delegation, ordinary child Sessions, progress and terminal reports, model presets, atomic brief revisions, steering, cancellation, inherited authority and deadlines, status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills with versioned workspace copies, selected plugin Skills, MCP transports, and bounded tool discovery |
 | context | stable operating/profile/workspace instructions, recorded notes presentations, conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, recovery on the original Call, optional summary model, message batching, and durable oversized-input refusal |
 | goals | authorized root and child goals, natural-stop checks and isolated assessments, exact-version completion validation, continuation and waiting, no-progress pause, deadlines, cancellation, and durable outcomes; configured MCP, sandbox command, and snapshot review checks use ordinary Calls without fabricated native messages |
 | clients | authenticated HTTP requests and origin-scoped event streams, durable local file attachments, bounded JSONL stdio and multi-client Unix socket serve, receipts, Attempt-scoped streams, lifecycle and goal controls, resolution, structured goal updates, partial execution bindings with saved reasoning effort, live Session snapshots with goals, binding, budget and context estimates, bounded Call previews, and selector-based recall queries; Hex1b terminal editing, persistent inline app, per-Session drafts, commands, normal scrollback, bounded previews, service attachment and stdio fallback |
@@ -32,7 +32,6 @@ remaining integrations are connected.
 
 - Complete the remaining provider conformance cases.
 - Exercise tool and package integrations through artifact regressions.
-- Add isolated execution environments for delegation presets.
 - Finish terminal usability qualification.
 - Run the integrated recovery and artifact regressions, then qualify real
   terminals and separately authorized provider deployments.
@@ -159,3 +158,9 @@ the real-client PTY regression. Tests verify two principals sharing selectors
 and request IDs, private live replies, foreign-history and control refusal,
 local-attachment refusal, bounded malformed requests, and receipt recovery
 after restarting the server. HTTP deployment behind a TLS proxy is unqualified.
+
+The workspace-copy checkpoint passes the solution graph build and all 88 App
+tests. Concurrent native delegation uses two independent read-only copies;
+tests also cover preserved edits on redelivery, separate snapshots for new
+Calls, narrowed authority, excluded resources, links, and cancellation cleanup.
+The existing Docker shell is withheld from these narrower file scopes.

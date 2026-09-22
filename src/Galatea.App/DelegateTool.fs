@@ -7,7 +7,13 @@ open Galatea.Core
 open Galatea.Runtime
 
 module internal DelegateTool =
-    let create limits (store: Store) (tools: ToolAdapter list) (presets: Map<string, DelegationPreset>) =
+    let create
+        limits
+        (store: Store)
+        (tools: ToolAdapter list)
+        (presets: Map<string, DelegationPreset>)
+        (workspace: LocalAuthority option)
+        =
         let declaration =
             BuiltinTools.declaration
                 "delegate"
@@ -68,11 +74,16 @@ module internal DelegateTool =
 
         let fingerprint =
             [ declaration.contractKey
+              workspace
+              |> Option.map (fun authority ->
+                  Canonical.fields (LocalAuthority.root authority :: LocalAuthority.excluded authority))
+              |> Option.defaultValue ""
               presets
               |> Map.toList
               |> List.map (fun (name, preset) ->
                   Canonical.fields
                       [ name
+                        (if preset.isolated then "copy-v1" else "shared")
                         Canonical.optional preset.model
                         Canonical.optional preset.reasoningEffort
                         Canonical.optional (preset.tools |> Option.map Canonical.fields)
@@ -92,8 +103,10 @@ module internal DelegateTool =
           bind = ToolAdapter.binding (fingerprint) ReplayPolicy.Repeatable (fun _ _ -> Ok None)
           reconcile = None
           execute =
-            fun context call _ ->
+            fun context call cancellation ->
                 task {
+                    do! System.Threading.Tasks.Task.Yield()
+
                     try
                         let arguments =
                             MachineJson.parseObject "delegate arguments" (ExactText.value call.arguments)
@@ -185,6 +198,23 @@ module internal DelegateTool =
                                                 readScope =
                                                     strings "read_scope" (defaults _.readScope parent.binding.readScope)
                                                 writeScope = write }
+
+                                        let binding =
+                                            if preset |> Option.exists _.isolated then
+                                                let authority =
+                                                    workspace
+                                                    |> Option.defaultWith (fun () ->
+                                                        invalidOp
+                                                            "Isolated delegation needs local workspace authority.")
+
+                                                WorkspaceCopy.create
+                                                    authority
+                                                    context
+                                                    parent.binding
+                                                    binding
+                                                    cancellation
+                                            else
+                                                binding
 
                                         let inputs =
                                             ProviderJson.field arguments "inputs"

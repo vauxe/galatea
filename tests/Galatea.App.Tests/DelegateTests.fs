@@ -25,6 +25,10 @@ let tests =
 
                     try
                         use store = Store.openDirectory root |> ok
+                        let work = Path.Combine(root, "work")
+                        Directory.CreateDirectory work |> ignore
+                        File.WriteAllText(Path.Combine(work, "source.txt"), "snapshot input")
+                        let authority = LocalAuthority.tryCreate work [] |> ok
 
                         let limits =
                             { maxParts = 32
@@ -37,14 +41,15 @@ let tests =
                         let presets: Map<string, DelegationPreset> =
                             Map.ofList
                                 [ "review",
-                                  { model = Some "review-model"
+                                  { isolated = true
+                                    model = Some "review-model"
                                     reasoningEffort = None
                                     tools = None
                                     workingDirectory = None
                                     readScope = None
                                     writeScope = Some [] } ]
 
-                        let delegateTool = DelegateTool.create limits store [] presets
+                        let delegateTool = DelegateTool.create limits store [] presets (Some authority)
 
                         let receipt =
                             store.AdmitMessage(
@@ -60,10 +65,10 @@ let tests =
                                     { model = "test"
                                       dialect = "test"
                                       reasoningEffort = None
-                                      workingDirectory = root
+                                      workingDirectory = work
                                       tools = set [ "delegate" ]
-                                      readScope = [ root ]
-                                      writeScope = [] }
+                                      readScope = [ work ]
+                                      writeScope = [ work ] }
                                   content = body "Use two independent children." }
                             )
                             |> ok
@@ -202,10 +207,20 @@ let tests =
                             Expect.equal children.Count 2 "both child model requests overlapped"
 
                             for child in children do
+                                let binding = (store.Session child |> ok |> Option.get).binding
+                                Expect.notEqual binding.workingDirectory work "each child has an independent workspace"
+
                                 Expect.equal
-                                    (store.Session child |> ok |> Option.get).binding.model
-                                    "review-model"
-                                    "configured preset selected the child model"
+                                    (File.ReadAllText(Path.Combine(binding.workingDirectory, "source.txt")))
+                                    "snapshot input"
+                                    "child receives captured files"
+
+                                Expect.equal
+                                    binding.readScope
+                                    [ binding.workingDirectory ]
+                                    "child scope stays on its copy"
+
+                                Expect.equal binding.model "review-model" "configured preset selected the child model"
 
                             Expect.equal
                                 (progress |> Seq.distinct |> Seq.length)

@@ -7,7 +7,8 @@ open Galatea.Core
 open Galatea.Runtime
 
 type DelegationPreset =
-    { model: string option
+    { isolated: bool
+      model: string option
       reasoningEffort: string option
       tools: string list option
       workingDirectory: string option
@@ -587,7 +588,13 @@ module Config =
                             invalidOp "Preset names cannot be empty."
 
                         fields
-                            [ "model"; "reasoning_effort"; "tools"; "workdir"; "read_scope"; "write_scope" ]
+                            [ "model"
+                              "reasoning_effort"
+                              "tools"
+                              "workdir"
+                              "read_scope"
+                              "write_scope"
+                              "isolated" ]
                             entry.Value
 
                         let model = text entry.Value "model"
@@ -619,7 +626,8 @@ module Config =
                                 invalidOp "Preset workdir must be absolute.")
 
                         entry.Name,
-                        { model = model
+                        { isolated = flag entry.Value "isolated" false
+                          model = model
                           reasoningEffort = text entry.Value "reasoning_effort"
                           tools = strings "tools"
                           workingDirectory = workdir

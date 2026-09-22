@@ -96,9 +96,10 @@ let tests =
                 <| fun () ->
                     let config =
                         Config.parse
-                            """{"model":{"kind":"openai-responses","model":"main","key_env":"TEST_KEY"},"presets":{"review":{"model":"review","tools":["open"],"write_scope":[]}}}"""
+                            """{"model":{"kind":"openai-responses","model":"main","key_env":"TEST_KEY"},"presets":{"review":{"model":"review","tools":["open"],"write_scope":[],"isolated":true}}}"""
                         |> ok
 
+                    Expect.isTrue config.presets["review"].isolated "workspace copy is explicit"
                     Expect.equal config.presets["review"].model (Some "review") "model default"
                     Expect.equal config.presets["review"].writeScope (Some []) "empty is explicitly read only"
 
