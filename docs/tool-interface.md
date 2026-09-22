@@ -244,6 +244,8 @@ A **check** runs a configured command, tool, or review against specified input.
 Its result names the requirement, checked input, verdict (`pass`, `fail`, or
 `unknown`), and evidence. The Call already records the adapter's contract
 fingerprint. A successfully executed test runner may still report failing tests.
+For the same check and input version, the latest verdict supersedes earlier
+results; an old pass cannot hide a newer failure or unknown result.
 
 - Executable checks use normal tool authority, deadlines, and replay policy.
   An inconclusive observation produces `unknown`.

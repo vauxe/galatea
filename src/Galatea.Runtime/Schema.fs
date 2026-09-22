@@ -3,7 +3,7 @@ namespace Galatea.Runtime
 open Microsoft.Data.Sqlite
 
 module internal Schema =
-    let version = 2L
+    let version = 3L
 
     let statements =
         [ """
@@ -49,6 +49,7 @@ module internal Schema =
               position INTEGER NOT NULL UNIQUE CHECK (position > 0),
               recorded_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
               parent_id TEXT REFERENCES calls(id),
+              goal_revision INTEGER,
               exclusion_key TEXT,
               eligible_at INTEGER NOT NULL DEFAULT 0,
               context_wait INTEGER NOT NULL DEFAULT 0 CHECK (context_wait IN (0, 1)),
@@ -132,6 +133,26 @@ module internal Schema =
           ) STRICT;
           """
           "CREATE INDEX deferred_results_due ON deferred_results(session_id, due_at) WHERE state = 'pending';"
+          """
+          CREATE TABLE goals (
+              session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),
+              revision INTEGER NOT NULL CHECK (revision > 0),
+              source_input TEXT NOT NULL REFERENCES inputs(id),
+              state TEXT NOT NULL CHECK (state IN ('active', 'waiting', 'completed', 'failed', 'cancelled')),
+              continuation_id TEXT REFERENCES inputs(id),
+              payload BLOB NOT NULL
+          ) STRICT;
+          """
+          """
+          CREATE TABLE check_results (
+              attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES attempts(id),
+              requirement TEXT NOT NULL,
+              version TEXT,
+              verdict TEXT NOT NULL CHECK (verdict IN ('pass', 'fail', 'unknown')),
+              adapter TEXT NOT NULL,
+              CHECK (verdict <> 'pass' OR version IS NOT NULL)
+          ) STRICT;
+          """
           "CREATE INDEX inputs_kind ON inputs(session_id, kind, position DESC);"
           "CREATE INDEX sessions_root ON sessions(root_id);"
           "CREATE INDEX inputs_ready ON inputs(session_id, position) WHERE consumed_by IS NULL AND retired = 0;"

@@ -16,6 +16,7 @@
     <Compile Include="BackupTests.fs" />
     <Compile Include="DeferredTests.fs" />
     <Compile Include="DelegationTests.fs" />
+    <Compile Include="GoalTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
