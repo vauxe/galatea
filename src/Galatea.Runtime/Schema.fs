@@ -3,7 +3,7 @@ namespace Galatea.Runtime
 open Microsoft.Data.Sqlite
 
 module internal Schema =
-    let version = 5L
+    let version = 6L
 
     let statements =
         [ """
@@ -71,7 +71,7 @@ module internal Schema =
               completed INTEGER NOT NULL CHECK (completed IN (0, 1)),
               charge INTEGER NOT NULL DEFAULT 0 CHECK (charge >= 0),
               context_committed INTEGER NOT NULL DEFAULT 0 CHECK (context_committed IN (0, 1)),
-              has_request INTEGER NOT NULL DEFAULT 0 CHECK (has_request IN (0, 1)),
+              purpose TEXT CHECK (purpose IN ('respond', 'compact', 'assess')),
               metadata BLOB NOT NULL,
               payload BLOB,
               UNIQUE (call_id, number)
@@ -141,6 +141,7 @@ module internal Schema =
               source_input TEXT NOT NULL REFERENCES inputs(id),
               state TEXT NOT NULL CHECK (state IN ('active', 'waiting', 'completed', 'failed', 'cancelled')),
               continuation_id TEXT REFERENCES inputs(id),
+              assessment_id TEXT REFERENCES attempts(id),
               payload BLOB NOT NULL
           ) STRICT;
           """

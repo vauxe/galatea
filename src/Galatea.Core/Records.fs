@@ -111,6 +111,7 @@ type CompactionCut =
 type ModelPurpose =
     | Respond
     | Compact of CompactionCut
+    | Assess of GoalAssessment
 
 type TurnRequest =
     { session: SessionId
@@ -189,7 +190,7 @@ type AttemptKind =
 type CallTarget =
     | Model
     | Tool of ToolRequest * providerCallId: string option
-    | Reply of AgentContent
+    | Reply of AgentContent * goal: Goal option
 
 module CallTarget =
     let nativeTool (call: NativeToolCall) =
@@ -262,6 +263,7 @@ type ExecutionLimits =
       maxRootSessions: int
       maxSubagents: int
       maxOutputRepairs: int
+      maxGoalContinuations: int
       maxOutputTokens: int64 }
 
 module ExecutionLimits =
@@ -273,6 +275,7 @@ module ExecutionLimits =
           maxRootSessions = 128
           maxSubagents = 8
           maxOutputRepairs = 3
+          maxGoalContinuations = 5
           maxOutputTokens = 8192L }
 
 [<RequireQualifiedAccess>]

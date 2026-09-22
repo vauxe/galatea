@@ -94,7 +94,11 @@ module DelegationStore =
                 let sourceCall = attempt.call
                 let call, _ = callIn transaction sourceCall
 
-                if call.target <> CallTarget.Reply body then
+                if
+                    (match call.target with
+                     | CallTarget.Reply(content, _) -> content <> body
+                     | _ -> true)
+                then
                     invalidOp "Reply content must match its recorded Call."
 
                 let child = sessionIn transaction call.session |> Option.get

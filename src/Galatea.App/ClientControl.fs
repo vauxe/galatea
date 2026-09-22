@@ -29,6 +29,7 @@ module internal ClientControl =
                 match control with
                 | "resolve" -> [ "call"; "resolution"; "text" ]
                 | "budget" -> [ "session"; "tokens" ]
+                | "goal" -> [ "session"; "objective"; "requirements"; "deadline"; "clear" ]
                 | _ -> [ "session" ]
 
             let allowed = set ([ "kind"; "id"; "control" ] @ fields)
@@ -63,6 +64,64 @@ module internal ClientControl =
                     | "resume" -> SessionControl.Resume
                     | "cancel" -> SessionControl.Cancel
                     | "close" -> SessionControl.Close
+                    | "goal" ->
+                        match request.TryGetProperty "clear" with
+                        | true, clear ->
+                            if
+                                clear.ValueKind <> JsonValueKind.True
+                                || [ "objective"; "requirements"; "deadline" ]
+                                   |> List.exists (fun name -> fst (request.TryGetProperty name))
+                            then
+                                invalidOp
+                                    "Clearing a goal requires clear:true and no objective, requirements, or deadline."
+
+                            SessionControl.Goal None
+                        | _ ->
+                            let objective =
+                                text request "objective"
+                                |> ExactText.tryCreate limits.maxInlineUtf8Bytes
+                                |> require
+
+                            let requirements =
+                                match request.TryGetProperty "requirements" with
+                                | false, _ -> Set.empty
+                                | true, value when value.ValueKind = JsonValueKind.Array ->
+                                    value.EnumerateArray()
+                                    |> Seq.map (fun item ->
+                                        if item.ValueKind <> JsonValueKind.String then
+                                            invalidOp "A requirement must be text."
+
+                                        let name = item.GetString() |> Option.ofObj |> Option.defaultValue ""
+
+                                        if String.IsNullOrWhiteSpace name || Utf8.byteCount name > 256 then
+                                            invalidOp "A requirement must be nonempty and at most 256 UTF-8 bytes."
+
+                                        name)
+                                    |> Set.ofSeq
+                                | _ -> invalidOp "requirements must be an array."
+
+                            let deadline =
+                                match request.TryGetProperty "deadline" with
+                                | false, _ -> None
+                                | true, _ ->
+                                    match
+                                        DateTimeOffset.TryParseExact(
+                                            text request "deadline",
+                                            [| "yyyy-MM-dd'T'HH:mm:ss'Z'"; "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'" |],
+                                            Globalization.CultureInfo.InvariantCulture,
+                                            Globalization.DateTimeStyles.AssumeUniversal
+                                            ||| Globalization.DateTimeStyles.AdjustToUniversal
+                                        )
+                                    with
+                                    | true, instant -> Some(Instant(instant.ToUnixTimeMilliseconds()))
+                                    | _ -> invalidOp "deadline must be an ISO 8601 UTC instant ending in Z."
+
+                            SessionControl.Goal(
+                                Some
+                                    { objective = objective
+                                      requirements = requirements
+                                      deadline = deadline }
+                            )
                     | "budget" -> SessionControl.Budget(request.GetProperty("tokens").GetInt64())
                     | _ -> invalidOp "Unsupported control."
 

@@ -205,7 +205,7 @@ these rules:
   goal continuations without recorded progress, then pauses with a reason.
   Output-limit repairs have their own bounded retry count, including without
   a goal. `resume` permits another bounded run. Assessment failures retry under
-  `limits.max_turn_attempts`, then block.
+  `limits.max_attempts`, then block.
 
 Completion or clearing removes queued continuations. Clearing records
 `cancelled` but leaves admitted actions alone. Failure or explicit cancellation

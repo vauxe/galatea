@@ -99,8 +99,8 @@ module CompactionStore =
         member this.ClaimCompaction(request: TurnRequest, fingerprint, now) =
             this.Transact(fun transaction ->
                 match request.purpose with
-                | ModelPurpose.Respond -> invalidOp "Expected a compaction request."
                 | ModelPurpose.Compact _ -> ()
+                | _ -> invalidOp "Expected a compaction request."
 
                 if not request.inputs.IsEmpty then
                     validateTurnInputs transaction request
@@ -147,7 +147,7 @@ module CompactionStore =
             this.Transact(fun transaction ->
                 query
                     transaction
-                    "SELECT payload FROM attempts WHERE call_id = @call AND has_request = 1 ORDER BY number DESC LIMIT 1;"
+                    "SELECT payload FROM attempts WHERE call_id = @call AND purpose IS NOT NULL ORDER BY number DESC LIMIT 1;"
                     [ "@call", box (CallId.toText call) ]
                     (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
                 |> List.tryPick _.request)

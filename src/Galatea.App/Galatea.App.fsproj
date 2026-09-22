@@ -32,6 +32,7 @@
     <Compile Include="McpHandshake.fs" />
     <Compile Include="McpHttpClient.fs" />
     <Compile Include="McpDiscovery.fs" />
+    <Compile Include="GoalPresentation.fs" />
     <Compile Include="BuiltinTools.fs" />
     <Compile Include="TimerTool.fs" />
     <Compile Include="DockerSandbox.fs" />

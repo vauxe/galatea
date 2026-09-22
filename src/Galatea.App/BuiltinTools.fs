@@ -62,6 +62,7 @@ module internal BuiltinTools =
 
                           let value =
                               {| state = store.SessionState context.session |> require
+                                 goal = store.Goal context.session |> require |> Option.map GoalPresentation.snapshot
                                  tokens_charged = store.BudgetUsage context.session |> require
                                  pending_completions = store.DeferredResults context.session |> require
                                  calls =

@@ -153,7 +153,7 @@ module CallStore =
 
                             create
                                 ("reply:" + string (index: int))
-                                (CallTarget.Reply body)
+                                (CallTarget.Reply(body, None))
                                 "reply:v1"
                                 (if child then
                                      ReplayPolicy.Repeatable
@@ -245,7 +245,7 @@ module CallStore =
                     [ "@session", box (SessionId.toText session); "@now", box now ]
                     (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)))
 
-        member this.ClaimCall(id, now, ?retryRequest: TurnRequest) =
+        member this.ClaimCall(contentLimits, id, now, ?retryRequest: TurnRequest) =
             this.Transact(fun transaction ->
                 let call, _ = callIn transaction id
 
@@ -266,6 +266,49 @@ module CallStore =
 
                                 validateTurnInputs transaction fresh
                                 fresh
+                            | ModelPurpose.Assess basis, _ ->
+                                if not (GoalSnapshots.current transaction call.session basis) then
+                                    invalidOp "Assessment inputs have changed."
+
+                                let latest =
+                                    query
+                                        transaction
+                                        "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC LIMIT 1;"
+                                        [ "@id", box (CallId.toText id) ]
+                                        (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                                    |> List.exactlyOne
+
+                                let errors =
+                                    match latest.outcome with
+                                    | Some(CallOutcome.Returned(AttemptOutput.Model response)) ->
+                                        response.items
+                                        |> List.choose (function
+                                            | ModelItem.Invalid reason -> Some reason
+                                            | _ -> None)
+                                    | _ -> []
+
+                                if errors.IsEmpty then
+                                    original
+                                else
+                                    let feedback =
+                                        TranscriptItem.UserInput(
+                                            { principal = "runtime"
+                                              channel = "goal"
+                                              origin = InputOrigin.Runtime "assessment-feedback" },
+                                            content
+                                                contentLimits
+                                                ("Previous assessment was rejected: " + String.concat "; " errors)
+                                        )
+
+                                    let conversation =
+                                        original.conversation
+                                        |> List.filter (function
+                                            | TranscriptItem.UserInput({ origin = InputOrigin.Runtime "assessment-feedback" },
+                                                                       _) -> false
+                                            | _ -> true)
+
+                                    { original with
+                                        conversation = conversation @ [ feedback ] }
                             | _ -> original)
                     | _ -> None
 
@@ -403,12 +446,19 @@ module CallStore =
                 let call, _ = callIn transaction attempt.call
 
                 let state, due =
-                    if callCancelled transaction call then
+                    if
+                        callCancelled transaction call
+                        || GoalSnapshots.obsolete transaction call.session attempt
+                    then
                         "settled", 0L
                     else
                         match outcome with
                         | _ when executionCount transaction call.id >= transaction.limits.maxAttempts -> "blocked", 0L
-                        | CallOutcome.Refused problem when Problem.kind problem = ProblemKind.TooLarge ->
+                        | CallOutcome.Refused problem when
+                            Problem.kind problem = ProblemKind.TooLarge
+                            && (attempt.request
+                                |> Option.exists (fun request -> request.purpose = ModelPurpose.Respond))
+                            ->
                             execute
                                 transaction
                                 "UPDATE calls SET context_wait = 1 WHERE id = @id;"

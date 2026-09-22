@@ -46,6 +46,16 @@ module RetentionStore =
                                             UNION
                                             SELECT call_id FROM deferred_results WHERE state = 'pending'
                                             UNION
+                                            SELECT a.call_id FROM goals g JOIN attempts a ON a.id = g.assessment_id WHERE g.state IN ('active', 'waiting')
+                                            UNION
+                                            SELECT a.call_id FROM goals g JOIN calls c ON c.session_id = g.session_id AND c.goal_revision = g.revision
+                                            JOIN attempts a ON a.call_id = c.id WHERE g.state IN ('active', 'waiting') AND a.purpose = 'respond'
+                                            AND a.position = (SELECT MAX(x.position) FROM attempts x JOIN calls y ON y.id = x.call_id WHERE y.session_id = g.session_id AND y.goal_revision = g.revision AND x.purpose = 'respond' AND x.context_committed = 1)
+                                            UNION
+                                            SELECT a.call_id FROM goals g JOIN calls c ON c.session_id = g.session_id JOIN attempts a ON a.call_id = c.id
+                                            JOIN check_results r ON r.attempt_id = a.id WHERE g.state IN ('active', 'waiting')
+                                            AND NOT EXISTS (SELECT 1 FROM check_results newer JOIN attempts n ON n.id = newer.attempt_id JOIN calls nc ON nc.id = n.call_id WHERE nc.session_id = g.session_id AND newer.requirement = r.requirement AND newer.version IS r.version AND newer.adapter = r.adapter AND n.position > a.position)
+                                            UNION
                                             SELECT assignment_call FROM sessions WHERE ended = 0 AND assignment_call IS NOT NULL
                                             UNION
                                             SELECT json_extract(metadata, '$.parent') FROM inputs WHERE consumed_by IS NULL AND retired = 0
@@ -78,7 +88,7 @@ module RetentionStore =
                                         | "input" -> "UPDATE inputs SET payload = NULL WHERE id = @id;"
                                         | "call" -> "UPDATE calls SET payload = NULL WHERE id = @id;"
                                         | "attempt" ->
-                                            "UPDATE attempts SET payload = NULL, has_request = 0, context_committed = 0 WHERE id = @id;"
+                                            "UPDATE attempts SET payload = NULL, purpose = NULL, context_committed = 0 WHERE id = @id;"
                                         | _ -> invalidOp "Unknown retained record kind."
 
                                     execute transaction sql [ "@id", box id ] |> ignore

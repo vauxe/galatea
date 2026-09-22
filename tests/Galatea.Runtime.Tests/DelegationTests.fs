@@ -129,7 +129,7 @@ let private prepareWithGoal (store: Store) root count goal =
 let private prepare store root count = prepareWithGoal store root count None
 
 let private start (store: Store) (call: Call) =
-    let _, attempt = store.ClaimCall(call.id, Instant 3L) |> ok
+    let _, attempt = store.ClaimCall(limits, call.id, Instant 3L) |> ok
 
     let brief =
         { objective = exact "Produce a useful result."
@@ -165,7 +165,7 @@ let tests =
                         let child, finalEpoch =
                             use store = Store.openDirectory root |> ok
                             let _, calls = prepare store root 3
-                            let _, startAttempt = store.ClaimCall(calls[0].id, Instant 3L) |> ok
+                            let _, startAttempt = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
 
                             let original: DelegationBrief =
                                 { objective = exact "Original"
@@ -176,7 +176,7 @@ let tests =
                             let child = store.StartChild(limits, calls[0].id, original) |> ok
                             let originalEpoch = store.PresentationEpoch child |> ok |> Option.get
                             store.RecordPresentation(limits, child, originalEpoch, None) |> ok
-                            let _, first = store.ClaimCall(calls[1].id, Instant 4L) |> ok
+                            let _, first = store.ClaimCall(limits, calls[1].id, Instant 4L) |> ok
 
                             let firstRevision =
                                 Some
@@ -197,7 +197,7 @@ let tests =
                                 "brief revision refreshes the presentation without compaction"
 
                             store.RecordPresentation(limits, child, secondEpoch, None) |> ok
-                            let _, second = store.ClaimCall(calls[2].id, Instant 5L) |> ok
+                            let _, second = store.ClaimCall(limits, calls[2].id, Instant 5L) |> ok
 
                             store.SteerChild(
                                 limits,
@@ -265,7 +265,7 @@ let tests =
                         use store = Store.openDirectory root |> ok
                         let _, calls = prepare store root 3
                         let child, original = start store calls[0]
-                        let _, _ = store.ClaimCall(calls[1].id, Instant 5L) |> ok
+                        let _, _ = store.ClaimCall(limits, calls[1].id, Instant 5L) |> ok
 
                         for revision in
                             [ { noRevision with
@@ -318,7 +318,7 @@ let tests =
                             (store.SteerChild(limits, calls[1].id, calls[0].id, body "different", accepted))
                             "same identity cannot change meaning"
 
-                        store.ClaimCall(calls[2].id, Instant 6L) |> ok |> ignore
+                        store.ClaimCall(limits, calls[2].id, Instant 6L) |> ok |> ignore
 
                         Expect.isError
                             (store.SteerChild(
@@ -349,7 +349,7 @@ let tests =
                         let parent, child, handle =
                             use store = Store.openDirectory root |> ok
                             let parent, calls = prepare store root 1
-                            let _, attempt = store.ClaimCall(calls.Head.id, Instant 3L) |> ok
+                            let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
 
                             let brief =
                                 { objective = exact "Analyze the evidence."
@@ -527,7 +527,7 @@ let tests =
                             |> ok
 
                         let reply = replies.Head
-                        let _, delivery = store.ClaimCall(reply.id, Instant 7L) |> ok
+                        let _, delivery = store.ClaimCall(limits, reply.id, Instant 7L) |> ok
 
                         store.Configure
                             { ExecutionLimits.defaults with
@@ -681,7 +681,7 @@ let tests =
                         let parent, calls = prepare store root 2
                         let notes = Path.Combine(root, "source", "notes")
                         Directory.CreateDirectory notes |> ignore
-                        let _, startAttempt = store.ClaimCall(calls[0].id, Instant 3L) |> ok
+                        let _, startAttempt = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
 
                         let original: DelegationBrief =
                             { objective = exact "Review notes"
@@ -715,7 +715,7 @@ let tests =
                         |> ok
                         |> ignore
 
-                        restored.ClaimCall(calls[1].id, Instant 6L) |> ok |> ignore
+                        restored.ClaimCall(limits, calls[1].id, Instant 6L) |> ok |> ignore
 
                         restored.SteerChild(
                             limits,
@@ -737,7 +737,7 @@ let tests =
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
                         let _, calls = prepare store root 1
-                        store.ClaimCall(calls.Head.id, Instant 3L) |> ok |> ignore
+                        store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok |> ignore
                         let original = calls.Head.binding
 
                         let brief binding =
@@ -842,7 +842,7 @@ let tests =
                         use store = Store.openDirectory root |> ok
                         let parent, calls = prepare store root 2
                         let cancelled, _ = start store calls[0]
-                        let _, attempt = store.ClaimCall(calls[1].id, Instant 3L) |> ok
+                        let _, attempt = store.ClaimCall(limits, calls[1].id, Instant 3L) |> ok
 
                         let brief =
                             { objective = exact "Work before the deadline."
