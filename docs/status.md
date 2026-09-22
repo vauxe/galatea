@@ -110,10 +110,11 @@ unknown. Deferred check evidence retains the original Call identity. Binding tes
 partial updates, redelivery after newer updates and restart, changes refused
 during a running request, excluded paths, and notes-only access not granting
 external writes. The provider fixture verifies the saved reasoning effort on
-the outgoing request.
+the outgoing request. EOF tests drain 32 independent conversations; the host
+waits for the scheduling scan that delivers a newly finished child report.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-13 tests, Runtime 81, and App 68. Evaluation-runner checks passed; the package
+13 tests, Runtime 81, and App 69. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.

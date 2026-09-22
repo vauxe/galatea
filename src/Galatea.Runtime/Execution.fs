@@ -87,6 +87,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
         | Error error -> invalidOp error
 
     let transitionGate = obj ()
+    let mutable completionNeedsScan = false
     let running = ConcurrentDictionary<CallId, Call * CancellationTokenSource * Task>()
     let physical = ConcurrentDictionary<CallId, Call * Task>()
     let windowEnds = ConcurrentDictionary<SessionId, int64>()
@@ -500,6 +501,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
                     notify (RuntimeEvent.CallChanged(call, Some completed, state call)))
 
+            // A completion can make a child report ready after this scheduler pass
+            // already checked reports. Keep the host alive until the next scan.
+            lock transitionGate (fun () -> completionNeedsScan <- true)
             wake ()
         }
 
@@ -553,20 +557,22 @@ type Execution(store: Store, settings: ExecutionSettings) =
         task {
             cancellation.ThrowIfCancellationRequested()
 
-            match
-                store.ExpireGoal(sessionId, settings.contentLimits, settings.clock ())
+            lock transitionGate (fun () ->
+                match
+                    store.ExpireGoal(sessionId, settings.contentLimits, settings.clock ())
+                    |> require
+                with
+                | Some call -> notify (RuntimeEvent.CallChanged(call, None, CallState.Admitted))
+                | None -> ()
+
+                store.RetireObsoleteAssessments sessionId |> require
+
+                store.AdvanceChildren(settings.contentLimits, settings.clock (), toolBinding)
                 |> require
-            with
-            | Some call -> notify (RuntimeEvent.CallChanged(call, None, CallState.Admitted))
-            | None -> ()
+                |> ignore
 
-            store.RetireObsoleteAssessments sessionId |> require
-
-            store.AdvanceChildren(settings.contentLimits, settings.clock (), toolBinding)
-            |> require
-            |> ignore
-
-            store.DeliverDueTimers(sessionId, settings.clock ()) |> require |> ignore
+                store.DeliverDueTimers(sessionId, settings.clock ()) |> require |> ignore
+                completionNeedsScan <- false)
 
             for pair in running.ToArray() do
                 let _, cancel, work = pair.Value
@@ -916,26 +922,28 @@ type Execution(store: Store, settings: ExecutionSettings) =
         }
 
     member _.IsBusy =
-        not running.IsEmpty
-        || (store.Sessions()
-            |> require
-            |> List.exists (fun session ->
-                let state = store.SessionState session.id |> require
-                let controls = store.Controls session.id |> require
+        lock transitionGate (fun () ->
+            completionNeedsScan
+            || not running.IsEmpty
+            || (store.Sessions()
+                |> require
+                |> List.exists (fun session ->
+                    let state = store.SessionState session.id |> require
+                    let controls = store.Controls session.id |> require
 
-                (store.EligibleCalls(session.id, settings.clock ())
-                 |> require
-                 |> List.exists (fun call ->
-                     StoreRecords.isGoalNotice call && (store.CanDeliverReply session.id |> require)))
-                || state = "runnable"
-                || state = "running"
-                || (not controls.paused
-                    && not controls.budgetPaused
-                    && not controls.ended
-                    && ((store.HasGoalWork session.id |> require)
-                        || (store.ActiveCalls()
-                            |> require
-                            |> List.exists (fun (call, state) -> call.session = session.id && state = "admitted"))))))
+                    (store.EligibleCalls(session.id, settings.clock ())
+                     |> require
+                     |> List.exists (fun call ->
+                         StoreRecords.isGoalNotice call && (store.CanDeliverReply session.id |> require)))
+                    || state = "runnable"
+                    || state = "running"
+                    || (not controls.paused
+                        && not controls.budgetPaused
+                        && not controls.ended
+                        && ((store.HasGoalWork session.id |> require)
+                            || (store.ActiveCalls()
+                                |> require
+                                |> List.exists (fun (call, state) -> call.session = session.id && state = "admitted")))))))
 
     member _.Drain() =
         task {
