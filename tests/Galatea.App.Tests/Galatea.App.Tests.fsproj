@@ -30,6 +30,7 @@
     <Compile Include="ReviewTests.fs" />
     <Compile Include="BindingTests.fs" />
     <Compile Include="ClientTransportTests.fs" />
+    <Compile Include="TuiTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

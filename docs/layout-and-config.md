@@ -39,8 +39,12 @@ root to the working directory. The combined instruction text is bounded at
 ## Commands
 
 `dotnet run --project src/Galatea.App -- open` reads plain lines or JSONL
-requests from stdin and schedules their work. Omitting `open` has the same
-behavior. EOF drains currently runnable work; Ctrl-C interrupts the host.
+requests from stdin and schedules their work. EOF drains currently runnable
+work; Ctrl-C interrupts the host. With no arguments, an interactive terminal
+opens the TUI. It attaches to `serve` or starts `open` as a child process.
+`--request '<json>'` prints the correlated admission receipt or query response.
+When the client started `open`, exiting closes stdin and waits for that process
+to drain durable work; it does not kill the agent after printing a receipt.
 A live shell process can outlast the host and be reconnected later.
 
 `serve` runs the same scheduler behind a Unix domain socket at `clients.socket`.

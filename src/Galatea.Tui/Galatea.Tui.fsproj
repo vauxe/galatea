@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ClientState.fs" />
+    <Compile Include="Connection.fs" />
+    <Compile Include="InlineTerminal.fs" />
+    <Compile Include="TerminalClient.fs" />
+  </ItemGroup>
+  <ItemGroup><ProjectReference Include="../Galatea.Protocol/Galatea.Protocol.fsproj" /></ItemGroup>
+  <ItemGroup><PackageReference Include="Hex1b" /></ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="G-Research.FSharp.Analyzers">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>analyzers</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+</Project>
