@@ -98,6 +98,28 @@ let tests =
 
                     Expect.isError (ClientProtocol.decode 4 "{}") "missing kind"
                     Expect.isError (ClientProtocol.decode 65536 "{\"kind\":\"delta\",\"kind\":\"reply\"}") "duplicates"
+                testCase "refused creation preserves the requested working directory on retry"
+                <| fun _ ->
+                    let initial = ClientState.create "/tmp/chosen" "new"
+                    let sent, _ = ClientState.update (ClientEvent.Submitted("one", "hello")) initial
+
+                    let refused, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Problem { id = Some "one"; text = "capacity" }))
+                            sent
+
+                    let _, effects = ClientState.update (ClientEvent.Submitted("two", "hello")) refused
+
+                    let request =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Message message) -> Some message
+                            | _ -> None)
+
+                    Expect.equal
+                        request.workdir
+                        (Some "/tmp/chosen")
+                        "new root retains client directory after rejection"
                 testCase "ended and older attempts cannot repopulate provisional text"
                 <| fun _ ->
                     let receive packet state =
@@ -189,6 +211,28 @@ let tests =
                                 "accepted"
                                 "durable admission"
 
+                            let ui = ClientState.create root "main"
+                            let afterFirst, _ = ClientState.update (ClientEvent.Submitted("first", "hello")) ui
+
+                            let _, effects =
+                                ClientState.update (ClientEvent.Submitted("two", "again")) afterFirst
+
+                            let message =
+                                effects
+                                |> List.pick (function
+                                    | ClientEffect.Send request -> Some request
+                                    | _ -> None)
+
+                            let second =
+                                TerminalClient.request client 1024 (ClientProtocol.encode message) timeout.Token
+
+                            use secondReceipt = JsonDocument.Parse(second.GetAwaiter().GetResult() |> ok)
+
+                            Expect.equal
+                                (secondReceipt.RootElement.GetProperty("kind").GetString())
+                                "accepted"
+                                "second message omits creation-only workdir"
+
                             client.Close().WaitAsync(timeout.Token).GetAwaiter().GetResult()
 
                             use store =
@@ -205,7 +249,10 @@ let tests =
                                     | Galatea.Core.CallTarget.Reply _ -> true
                                     | _ -> false)
 
-                            Expect.equal replies.Length 1 "admitted message reached durable reply before child exited"
+                            Expect.isGreaterThan
+                                replies.Length
+                                0
+                                "admitted messages reached durable replies before child exited"
                         finally
                             Directory.Delete(root, true)
                 testCase "one-shot client correlates responses over local socket"

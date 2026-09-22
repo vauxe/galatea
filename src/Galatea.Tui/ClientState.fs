@@ -13,6 +13,8 @@ type ClientState =
       sessions: Map<string, SessionSnapshot>
       calls: Map<string, CallSnapshot>
       streams: Map<string * string * string, StreamText>
+      known: Set<string>
+      creating: Map<string, string>
       pending: Map<string, string>
       connected: bool }
 
@@ -35,6 +37,8 @@ module ClientState =
           sessions = Map.empty
           calls = Map.empty
           streams = Map.empty
+          known = Set.empty
+          creating = Map.empty
           pending = Map.empty
           connected = true }
 
@@ -72,7 +76,13 @@ module ClientState =
         Request.Recall(id, request "recall" id ([ "session", text selector ] @ query))
 
     let private send id target state value =
+        let creating =
+            match value with
+            | Request.Message message when message.workdir.IsSome -> state.creating.Add(id, target)
+            | _ -> state.creating
+
         { state with
+            creating = creating
             pending = state.pending.Add(id, target) },
         [ ClientEffect.Send value ]
 
@@ -211,18 +221,26 @@ module ClientState =
                             { id = id
                               session = state.selected
                               text = body
-                              workdir = Some state.workdir
+                              workdir =
+                                if state.known.Contains state.selected then
+                                    None
+                                else
+                                    Some state.workdir
                               attachments = [] })
 
-                next, ClientEffect.Print("You [" + state.selected + "]: " + body) :: effects
+                { next with
+                    known = next.known.Add state.selected },
+                ClientEffect.Print("You [" + state.selected + "]: " + body) :: effects
         | ClientEvent.Received notification ->
             match notification with
             | Notification.Session snapshot ->
                 { state with
-                    sessions = state.sessions.Add(snapshot.session, snapshot) },
+                    sessions = state.sessions.Add(snapshot.session, snapshot)
+                    known = state.known.Add(snapshot.session).Add(snapshot.selector) },
                 []
             | Notification.Accepted(id, _, _, _) ->
                 { state with
+                    creating = state.creating.Remove id
                     pending = state.pending.Remove id },
                 []
             | Notification.Problem problem ->
@@ -234,7 +252,22 @@ module ClientState =
                     |> Option.map state.pending.Remove
                     |> Option.defaultValue state.pending
 
-                { state with pending = pending }, [ ClientEffect.Print("Problem [" + target + "]: " + problem.text) ]
+                let creating =
+                    problem.id
+                    |> Option.map state.creating.Remove
+                    |> Option.defaultValue state.creating
+
+                let known =
+                    problem.id
+                    |> Option.bind state.creating.TryFind
+                    |> Option.map state.known.Remove
+                    |> Option.defaultValue state.known
+
+                { state with
+                    pending = pending
+                    creating = creating
+                    known = known },
+                [ ClientEffect.Print("Problem [" + target + "]: " + problem.text) ]
             | Notification.Query(kind, id, items) ->
                 match state.pending.TryFind id with
                 | None -> state, []
