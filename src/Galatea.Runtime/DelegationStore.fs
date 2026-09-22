@@ -203,7 +203,7 @@ module DelegationStore =
                     completed)
 
         member this.AdvanceChildren(limits, (Instant now as instant), bind) =
-            this.Transact(fun transaction ->
+            this.TransactWithContent(fun transaction ->
                 let children =
                     query
                         transaction
@@ -434,7 +434,7 @@ module DelegationStore =
                                             Some id
                                         else
                                             None) |}
-                            |> content limits
+                            |> fun value -> this.TextContentIn(transaction, limits, "application/json", value)
 
                         let report =
                             match assignment.review, reviewResult with

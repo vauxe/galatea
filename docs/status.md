@@ -164,3 +164,7 @@ tests. Concurrent native delegation uses two independent read-only copies;
 tests also cover preserved edits on redelivery, separate snapshots for new
 Calls, narrowed authority, excluded resources, links, and cancellation cleanup.
 The existing Docker shell is withheld from these narrower file scopes.
+
+The large-report fix passes the solution graph build, all 82 Runtime tests,
+and all 88 App tests. A report exceeding the inline limit retains its full JSON,
+grants parent access, and survives restart with one committed delivery.
