@@ -16,7 +16,7 @@ module internal ResponsesCodec =
 
         value
 
-    let render (configuration: ProviderConfiguration) (request: TurnRequest) =
+    let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let transcript = JsonArray()
         let envelopes = request.envelopes |> List.filter (reusable configuration request)
 
@@ -45,7 +45,9 @@ module internal ResponsesCodec =
             let rendered =
                 match item with
                 | TranscriptItem.UserInput(source, body) ->
-                    node [ "role", text "user"; "content", text (sourceText source body) ]
+                    node
+                        [ "role", text "user"
+                          "content", ProviderMedia.value "responses" resolve (Some source) body ]
                 | TranscriptItem.AssistantText body ->
                     node [ "role", text "assistant"; "content", text (Content.preview body) ]
                 | TranscriptItem.ToolCall call ->
@@ -58,7 +60,7 @@ module internal ResponsesCodec =
                     node
                         [ "type", text "function_call_output"
                           "call_id", text id
-                          "output", text (Content.preview body) ]
+                          "output", ProviderMedia.value "responses" resolve None body ]
 
             transcript.Add rendered)
 

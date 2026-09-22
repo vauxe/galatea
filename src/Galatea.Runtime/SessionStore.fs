@@ -6,8 +6,48 @@ open StoreRecords
 
 [<AutoOpen>]
 module SessionStore =
+    let private messageIdentity (admission: MessageAdmission) attachments =
+        let session =
+            SessionId.derive [ admission.source.principal; admission.source.channel; admission.selector ]
+            |> Database.require
+
+        let input =
+            InputId.derive [ admission.source.principal; admission.source.channel; admission.requestId ]
+            |> Database.require
+
+        let meaning =
+            Canonical.fields
+                [ Serialization.encode admission.source |> Convert.ToBase64String
+                  admission.selector
+                  Canonical.optional admission.requestedWorkdir
+                  Serialization.encode admission.content |> Convert.ToBase64String
+                  Canonical.fields attachments ]
+            |> Utf8.encode
+            |> ContentDigest.compute Int64.MaxValue
+            |> Database.require
+            |> ContentDigest.toText
+
+        session, input, meaning
+
+    let private receiptIn transaction sessionId inputId meaning =
+        query
+            transaction
+            "SELECT session_id, position, meaning_digest FROM inputs WHERE id = @id;"
+            [ "@id", box (InputId.toText inputId) ]
+            (fun reader ->
+                let session = SessionId.tryParse (reader.GetString 0) |> Database.require
+
+                if reader.GetString 2 <> meaning || session <> sessionId then
+                    invalidOp "Request identity was reused for different content or a different target."
+
+                { input = inputId
+                  session = session
+                  position = reader.GetInt64 1
+                  duplicate = true })
+        |> List.tryHead
+
     type Store with
-        member this.AdmitMessage(limits, admission: MessageAdmission) =
+        member private this.AdmitPreparedMessage(limits, admission: MessageAdmission, sessionId, inputId, meaning) =
             this.Transact(fun transaction ->
                 if
                     String.IsNullOrWhiteSpace admission.requestId
@@ -19,46 +59,8 @@ module SessionStore =
                 |> Database.require
                 |> ignore
 
-                let sessionId =
-                    SessionId.derive [ admission.source.principal; admission.source.channel; admission.selector ]
-                    |> Database.require
-
-                let inputId =
-                    InputId.derive [ admission.source.principal; admission.source.channel; admission.requestId ]
-                    |> Database.require
-
-                let meaning =
-                    Canonical.fields
-                        [ Serialization.encode admission.source |> Convert.ToBase64String
-                          admission.selector
-                          Canonical.optional admission.requestedWorkdir
-                          Serialization.encode admission.content |> Convert.ToBase64String ]
-                    |> Utf8.encode
-                    |> ContentDigest.compute Int64.MaxValue
-                    |> Database.require
-                    |> ContentDigest.toText
-
-                let existing =
-                    query
-                        transaction
-                        "SELECT id, session_id, position, meaning_digest FROM inputs WHERE id = @id;"
-                        [ "@id", box (InputId.toText inputId) ]
-                        (fun reader ->
-                            {| id = InputId.tryParse (reader.GetString 0) |> Database.require
-                               session = SessionId.tryParse (reader.GetString 1) |> Database.require
-                               position = reader.GetInt64 2 |},
-                            reader.GetString 3)
-                    |> List.tryHead
-
-                match existing with
-                | Some(input, savedMeaning) ->
-                    if savedMeaning <> meaning || input.session <> sessionId then
-                        invalidOp "Request identity was reused for different content or a different target."
-
-                    { input = input.id
-                      session = input.session
-                      position = input.position
-                      duplicate = true }
+                match receiptIn transaction sessionId inputId meaning with
+                | Some receipt -> receipt
                 | None ->
                     let pending =
                         scalar
@@ -117,6 +119,46 @@ module SessionStore =
                       session = input.session
                       position = input.position
                       duplicate = false })
+
+        member this.AdmitMessage
+            (
+                limits,
+                admission: MessageAdmission,
+                ?attachments: string list,
+                ?capture: unit -> Result<AgentContent, string>
+            ) =
+            // Keep the usual content-lock -> database-lock order. Capture can retain
+            // bytes through this Store, but runs outside any SQL transaction.
+            this.WithContentLock(fun () ->
+                this.WithConnection(fun _ ->
+                    try
+                        let attachments = defaultArg attachments []
+
+                        if not attachments.IsEmpty && capture.IsNone then
+                            invalidOp "Attachments need a content capture."
+
+                        let sessionId, inputId, meaning = messageIdentity admission attachments
+
+                        match
+                            this.Transact(fun transaction -> receiptIn transaction sessionId inputId meaning)
+                            |> Database.require
+                        with
+                        | Some receipt -> Ok receipt
+                        | None ->
+                            let content =
+                                capture
+                                |> Option.map (fun read -> read () |> Database.require)
+                                |> Option.defaultValue admission.content
+
+                            this.AdmitPreparedMessage(
+                                limits,
+                                { admission with content = content },
+                                sessionId,
+                                inputId,
+                                meaning
+                            )
+                    with :? InvalidOperationException as error ->
+                        Error error.Message))
 
         member this.Session(id) =
             this.Transact(fun transaction -> effectiveSessionIn transaction id)

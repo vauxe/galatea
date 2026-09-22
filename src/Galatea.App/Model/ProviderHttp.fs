@@ -29,7 +29,7 @@ module ProviderHttp =
     exception ProviderUnauthorized of string
 
     exception private ProviderHttpRefused of string
-    exception private ProviderTooLarge of string
+    exception ProviderTooLarge of string
     exception private ProviderHttpRetryAfter of TimeSpan * string
 
     let private errorObject (root: JsonElement) =
@@ -114,6 +114,7 @@ module ProviderHttp =
                         Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + int64 delay.TotalMilliseconds),
                         problem detail
                     )
+            | ProviderJson.InvalidRequest detail -> return CallOutcome.Refused(problem detail)
             | ProviderJson.InvalidResponse detail -> return CallOutcome.Failed(problem detail)
             | :? JsonException as failure -> return CallOutcome.Failed(problem failure.Message)
             | :? InvalidDataException as failure -> return CallOutcome.Failed(problem failure.Message)

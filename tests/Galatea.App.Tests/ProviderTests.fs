@@ -17,6 +17,8 @@ let private ok =
     | Ok value -> value
     | Error error -> failtestf "%A" error
 
+let private noMedia (_: SessionId) (_: ExactContentRef) : Result<byte[], string> = Error "No media in this fixture."
+
 let private limits =
     { maxParts = 32
       maxInlineUtf8Bytes = 16_384L
@@ -136,12 +138,113 @@ let tests =
         "providers"
         [ testList
               "unit"
-              [ testCase "local context capacity changes do not invalidate the provider binding"
+              [ testCase "all dialects send retained image bytes and preserve tool result ordering"
+                <| fun _ ->
+                    let bytes =
+                        Convert.FromBase64String
+                            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+
+                    let digest = ContentDigest.compute 65536L bytes |> ok
+
+                    let reference =
+                        ExactContentRef.tryCreate digest "image/png" bytes.LongLength None |> ok
+
+                    let content =
+                        AgentContent.tryCreate limits [ ContentPart.Text(exact "inspect"); ContentPart.Media reference ]
+                        |> ok
+
+                    let resolve received =
+                        Expect.equal received reference "exact reference requested"
+                        Ok bytes
+
+                    let input dialect =
+                        { request dialect with
+                            conversation = [ TranscriptItem.UserInput(source, content) ] }
+
+                    let responses =
+                        ResponsesCodec.render (configuration "openai-responses") resolve (input "responses")
+                        |> json
+
+                    let image = responses.GetProperty("input").[0].GetProperty("content").[3]
+                    Expect.equal (image.GetProperty("type").GetString()) "input_image" "native image input"
+
+                    Expect.equal
+                        (image.GetProperty("image_url").GetString())
+                        ("data:image/png;base64," + Convert.ToBase64String bytes)
+                        "exact bytes"
+
+                    let messages =
+                        MessagesCodec.render (configuration "anthropic") resolve (input "messages")
+                        |> json
+
+                    let image = messages.GetProperty("messages").[0].GetProperty("content").[3]
+
+                    Expect.equal
+                        (image.GetProperty("source").GetProperty("data").GetString())
+                        (Convert.ToBase64String bytes)
+                        "Messages bytes"
+
+                    let chat =
+                        ChatCodec.render (configuration "openai-chat") resolve (input "chat") |> json
+
+                    Expect.equal
+                        (chat.GetProperty("messages").[1].GetProperty("content").[3].GetProperty("type").GetString())
+                        "image_url"
+                        "Chat image"
+
+                    let call id =
+                        { providerCallId = id
+                          name = "image"
+                          arguments = exact "{}" }
+
+                    let tools =
+                        { request "chat" with
+                            conversation =
+                                [ TranscriptItem.ToolCall(call "a")
+                                  TranscriptItem.ToolCall(call "b")
+                                  TranscriptItem.ToolResult("a", content)
+                                  TranscriptItem.ToolResult("b", body "done") ] }
+
+                    let chat = ChatCodec.render (configuration "openai-chat") resolve tools |> json
+
+                    let roles =
+                        chat.GetProperty("messages").EnumerateArray()
+                        |> Seq.map (fun message -> message.GetProperty("role").GetString())
+                        |> Seq.toList
+
+                    Expect.equal
+                        roles
+                        [ "system"; "assistant"; "tool"; "tool"; "user" ]
+                        "all native results precede sourced tool images"
+
+                    Expect.throws
+                        (fun () ->
+                            ResponsesCodec.render
+                                (configuration "openai-responses")
+                                (fun _ -> Ok [| 0uy |])
+                                (input "responses")
+                            |> ignore)
+                        "corrupt bytes rejected"
+
+                    Expect.throws
+                        (fun () ->
+                            ResponsesCodec.render
+                                (configuration "openai-responses")
+                                (ProviderMedia.bounded 1L resolve)
+                                (input "responses")
+                            |> ignore)
+                        "aggregate media bound"
+
+                    Expect.isGreaterThan
+                        (Context.estimate (input "responses"))
+                        (Context.estimate (request "responses"))
+                        "image allowance participates in reservation"
+                testCase "local context capacity changes do not invalidate the provider binding"
                 <| fun () ->
                     let config = configuration "openai-responses"
 
                     let fingerprint value =
-                        (ProviderFactory.create limits value).adapter
+                        (ProviderFactory.create limits noMedia value).adapter
 
                     Expect.equal
                         (fingerprint
@@ -157,7 +260,7 @@ let tests =
                 testCase "a changed model binding is refused before credential lookup or network access"
                 <| fun () ->
                     let config = configuration "openai-responses"
-                    let model = ProviderFactory.create limits config
+                    let model = ProviderFactory.create limits noMedia config
                     let original = request "responses"
 
                     for binding in
@@ -188,7 +291,11 @@ let tests =
 
                     Expect.equal response.usage.inputTokens (Some 20L) "total prompt usage is retained"
                     Expect.equal response.usage.cacheReadTokens (Some 10L) "cache use is explicit"
-                    let rendered = ResponsesCodec.render configuration (next request response) |> json
+
+                    let rendered =
+                        ResponsesCodec.render configuration (noMedia request.session) (next request response)
+                        |> json
+
                     let input = rendered.GetProperty("input").EnumerateArray() |> Seq.toArray
 
                     Expect.equal
@@ -226,7 +333,10 @@ let tests =
                     let response = MessagesCodec.decode limits configuration request (json messageJson)
                     Expect.equal response.usage.inputTokens (Some 20L) "input includes cached and cache creation tokens"
                     let following = next request response
-                    let rendered = MessagesCodec.render configuration following |> json
+
+                    let rendered =
+                        MessagesCodec.render configuration (noMedia request.session) following |> json
+
                     let messages = rendered.GetProperty("messages").EnumerateArray() |> Seq.toArray
 
                     Expect.equal
@@ -246,6 +356,7 @@ let tests =
                     let changed =
                         MessagesCodec.render
                             configuration
+                            (noMedia request.session)
                             { following with
                                 prefixDigest = "changed" }
                         |> json
@@ -302,7 +413,10 @@ let tests =
                     Expect.equal response.usage.outputTokens (Some 8L) "trailing usage survives"
                     Expect.equal usage.Count 1 "usage reaches the Attempt sink"
                     Expect.equal deltas.Count 2 "text and reasoning have separate deltas"
-                    let rendered = ChatCodec.render configuration (next request response) |> json
+
+                    let rendered =
+                        ChatCodec.render configuration (noMedia request.session) (next request response)
+                        |> json
 
                     Expect.stringContains
                         (rendered.GetRawText())
@@ -399,6 +513,7 @@ let tests =
                                     let model =
                                         ProviderFactory.create
                                             limits
+                                            noMedia
                                             { configuration kind with
                                                 baseUrl = endpoint }
 
@@ -432,6 +547,7 @@ let tests =
                                 let model =
                                     ProviderFactory.create
                                         limits
+                                        noMedia
                                         { configuration "openai-responses" with
                                             baseUrl = endpoint }
 
@@ -454,6 +570,7 @@ let tests =
                                 let family =
                                     ProviderFactory.family
                                         limits
+                                        noMedia
                                         { configuration "openai-responses" with
                                             baseUrl = endpoint }
 
@@ -515,7 +632,7 @@ let tests =
                                         { configuration kind with
                                             baseUrl = endpoint }
 
-                                    let model = ProviderFactory.create limits config
+                                    let model = ProviderFactory.create limits noMedia config
 
                                     model.turn (context ignore ignore) (request (ProviderJson.dialect config)) token
                                     |> fun work -> work.GetAwaiter().GetResult())
@@ -557,7 +674,7 @@ let tests =
                                         { configuration kind with
                                             baseUrl = endpoint }
 
-                                    let model = ProviderFactory.create limits config
+                                    let model = ProviderFactory.create limits noMedia config
 
                                     model.turn (context ignore ignore) (request (ProviderJson.dialect config)) token
                                     |> fun work -> work.GetAwaiter().GetResult())
@@ -583,6 +700,7 @@ let tests =
                                     let model =
                                         ProviderFactory.create
                                             limits
+                                            noMedia
                                             { configuration "openai-responses" with
                                                 baseUrl = endpoint }
 

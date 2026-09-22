@@ -9,7 +9,7 @@ open Galatea.Runtime
 open ProviderJson
 
 module internal MessagesCodec =
-    let render (configuration: ProviderConfiguration) (request: TurnRequest) =
+    let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let messages = JsonArray()
         let mutable previousRole = ""
         let mutable blocks = JsonArray()
@@ -36,7 +36,11 @@ module internal MessagesCodec =
 
             match item with
             | TranscriptItem.UserInput(source, body) ->
-                add "user" (node [ "type", text "text"; "text", text (sourceText source body) ])
+                if ProviderMedia.hasMedia body then
+                    for block in ProviderMedia.blocks "messages" resolve (Some(sourceHeader source)) body do
+                        add "user" block
+                else
+                    add "user" (node [ "type", text "text"; "text", text (sourceText source body) ])
             | TranscriptItem.AssistantText body ->
                 add "assistant" (node [ "type", text "text"; "text", text (Content.preview body) ])
             | TranscriptItem.ToolCall call ->
@@ -53,7 +57,7 @@ module internal MessagesCodec =
                     (node
                         [ "type", text "tool_result"
                           "tool_use_id", text id
-                          "content", text (Content.preview body) ]))
+                          "content", ProviderMedia.value "messages" resolve None body ]))
 
         continuity request.conversation.Length
         let cache () = node [ "type", text "ephemeral" ]

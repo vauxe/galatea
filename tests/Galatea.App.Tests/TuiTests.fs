@@ -197,11 +197,13 @@ let tests =
                             let path = Path.Combine(root, "galatea", "clients.socket")
                             let client = Connection.Connect(path, start, timeout.Token).GetAwaiter().GetResult()
 
+                            File.WriteAllText(Path.Combine(root, "attachment.txt"), "original attachment")
+
                             let response =
                                 TerminalClient.request
                                     client
                                     1024
-                                    "{\"kind\":\"message\",\"id\":\"one\",\"session\":\"main\",\"text\":\"hello\"}"
+                                    "{\"kind\":\"message\",\"id\":\"one\",\"session\":\"main\",\"text\":\"hello\",\"attachments\":[\"attachment.txt\"]}"
                                     timeout.Token
 
                             use receipt = JsonDocument.Parse(response.GetAwaiter().GetResult() |> ok)
@@ -240,6 +242,25 @@ let tests =
                                 |> ok
 
                             Expect.isGreaterThan ((store.Sessions() |> ok).Length) 0 "store survives client exit"
+                            File.Delete(Path.Combine(root, "attachment.txt"))
+                            let session = store.Sessions() |> ok |> List.exactlyOne
+
+                            let digest =
+                                Galatea.Core.ContentDigest.compute
+                                    1024L
+                                    (Galatea.Core.Utf8.encode "original attachment")
+                                |> ok
+
+                            Expect.isTrue
+                                (store.CanReadContent(session.id, digest) |> ok)
+                                "local client attachment is retained and granted"
+
+                            let reference = store.ContentReference digest |> ok |> Option.get
+
+                            Expect.equal
+                                (store.ReadContent(reference, 0L, 1024, 1024) |> ok |> Galatea.Core.Utf8.decode)
+                                "original attachment"
+                                "host captures bytes before acknowledging"
 
                             let replies =
                                 store.Calls()
