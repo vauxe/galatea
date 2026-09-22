@@ -49,6 +49,7 @@
     <Compile Include="DelegateTool.fs" />
     <Compile Include="FileTools.fs" />
     <Compile Include="AgentPlugins.fs" />
+    <Compile Include="SkillMaterialization.fs" />
     <Compile Include="Skills.fs" />
     <Compile Include="McpTools.fs" />
     <Compile Include="ReviewCheck.fs" />
