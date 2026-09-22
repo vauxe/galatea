@@ -185,8 +185,7 @@ module CompactionStore =
                     | _ -> invalidOp "Expected a compaction Attempt."
 
                 let call, _ = callIn transaction attempt.call
-                let controls = dispatchControlsIn transaction call.session
-                let cancelled = controls.ended || call.position < controls.cancelPosition
+                let cancelled = callCancelled transaction call
 
                 let summary =
                     match outcome with
