@@ -92,7 +92,7 @@ Every outbound object carries `kind` and, where it concerns a Session,
 | `reply` | a model reply Call is delivered | `call`, `sequence`, `text`; originating `turn` and `attempt` for model text |
 | `goal` | a goal changes state | `sequence`, `revision`, `state`, `objective`, `requirements`, `reason`, `versions`, `evidence`, `waiting_for`, optional `deadline`, report and unresolved Call references |
 | `call` | a Call changes state | `call`, `target`, `state`, `sequence`, `attempt` when reporting an Attempt, state-specific details below |
-| `session` | a Session's derived state changes, and once on connect for every Session that has not ended | `state`, `selector`, `parent`, current goal and deadline, `balance`, `context` |
+| `session` | a Session's derived state changes, and once on connect for every Session that has not ended | `state`, `selector`, `parent`, `goal`, `binding`, `balance`, `tokens_charged`, `blocked_calls`, `running_calls`, `context` |
 | `delta` | the running turn streams text or a reasoning summary | `turn`, `attempt`, `content_kind` of `text` or `reasoning`, `text`; no `sequence` |
 | `problem` | an inbound object is rejected or a client-visible failure occurs | `text`, optional `id` |
 | `sessions`, `recall` | a request is answered | `id` and the requested session list or search results |
@@ -100,8 +100,13 @@ Every outbound object carries `kind` and, where it concerns a Session,
 For `call`, `sequence` identifies the Attempt or control that changed its
 state. Running adds an `arguments` preview; settling adds a `result` preview
 or `problem`; waiting to retry adds `retry_at`. Previews stay within the content
-preview limit. A Session's `context` contains the next request's estimated
-token count and the model's window size.
+preview limit. A Session's `context` contains `estimated_tokens` and `window_tokens`.
+The estimate is null until pending context presentations have been recorded,
+or when the current request cannot be composed. Reading a snapshot never starts
+a request or records a presentation. `binding` exposes the current model,
+reasoning effort, working directory, tools, and read/write scopes.
+`balance` is null without a token budget. `tokens_charged` includes reservations
+whose usage is not yet known; descendants share their root's balance.
 
 - `reply` carries model text; `goal` carries recorded goal state. A client may
   present them together but never infers goal success from text alone.

@@ -55,6 +55,7 @@
     <Compile Include="ToolDiscovery.fs" />
     <Compile Include="ClientBinding.fs" />
     <Compile Include="ClientControl.fs" />
+    <Compile Include="ClientPresentation.fs" />
     <Compile Include="AgentContext.fs" />
     <Compile Include="AgentHost.fs" />
     <Compile Include="Maintenance.fs" />

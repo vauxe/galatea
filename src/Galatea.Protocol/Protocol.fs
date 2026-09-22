@@ -32,13 +32,50 @@ type GoalSnapshot =
       evidence: string list
       waiting_for: string list }
 
+type BindingSnapshot =
+    { model: string
+      reasoning_effort: string option
+      workdir: string
+      tools: string list
+      read_scope: string list
+      write_scope: string list }
+
+type ContextSnapshot =
+    { estimated_tokens: int64 option
+      window_tokens: int64 }
+
+type SessionSnapshot =
+    { session: string
+      selector: string
+      parent: string option
+      state: string
+      goal: GoalSnapshot option
+      binding: BindingSnapshot
+      balance: int64 option
+      tokens_charged: int64
+      blocked_calls: string list
+      running_calls: int
+      context: ContextSnapshot }
+
+type CallSnapshot =
+    { session: string
+      call: string
+      target: string
+      state: string
+      sequence: int64
+      attempt: string option
+      arguments: string option
+      result: string option
+      problem: string option
+      retry_at: string option }
+
 type ProtocolProblem = { id: string option; text: string }
 
 [<RequireQualifiedAccess>]
 type Notification =
     | Accepted of id: string * session: string * input: string * sequence: int64
-    | Session of session: string * selector: string * state: string
-    | Call of session: string * call: string * target: string * state: string * sequence: int64 * attempt: string option
+    | Session of SessionSnapshot
+    | Call of CallSnapshot
     | Reply of
         session: string *
         call: string *
@@ -169,19 +206,16 @@ module Protocol =
             text "session" session
             text "input" input
             number "sequence" sequence
-        | Notification.Session(session, selector, state) ->
+        | Notification.Session snapshot ->
             text "kind" "session"
-            text "session" session
-            text "selector" selector
-            text "state" state
-        | Notification.Call(session, call, target, state, sequence, attempt) ->
+
+            for field in (JsonSerializer.SerializeToElement snapshot).EnumerateObject() do
+                root.Add(field.Name, JsonNode.Parse(field.Value.GetRawText()))
+        | Notification.Call snapshot ->
             text "kind" "call"
-            text "session" session
-            text "call" call
-            text "target" target
-            text "state" state
-            number "sequence" sequence
-            optional "attempt" attempt
+
+            for field in (JsonSerializer.SerializeToElement snapshot).EnumerateObject() do
+                root.Add(field.Name, JsonNode.Parse(field.Value.GetRawText()))
         | Notification.Reply(session, call, sequence, body, turn, attempt) ->
             text "kind" "reply"
             text "session" session

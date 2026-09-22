@@ -38,6 +38,7 @@ module ToolAdapter =
 
 [<RequireQualifiedAccess>]
 type RuntimeEvent =
+    | SessionChanged of SessionId
     | CallChanged of Call * Attempt option * CallState
     | GoalChanged of SessionId * int64 * Goal
     | Delta of TextDelta
@@ -277,15 +278,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                 lock streamGate (fun () -> streaming <- false)
         }
 
-    let makeRequest (session: Session) =
-        match store.PresentationEpoch session.id |> require with
-        | Some epoch ->
-            let presentation = settings.presentation session
-
-            store.RecordPresentation(settings.contentLimits, session.id, epoch, presentation)
-            |> require
-        | None -> ()
-
+    let composeRequest (session: Session) =
         let inputs = store.PendingInputs session.id |> require
 
         let history, envelopes =
@@ -359,6 +352,15 @@ type Execution(store: Store, settings: ExecutionSettings) =
           conversation = Transcript.appendInputs history inputs
           envelopes = envelopes
           inputs = inputs |> List.map (fun (input: Input) -> input.id) }
+
+    let makeRequest (session: Session) =
+        match store.PresentationEpoch session.id |> require with
+        | Some epoch ->
+            store.RecordPresentation(settings.contentLimits, session.id, epoch, settings.presentation session)
+            |> require
+        | None -> ()
+
+        composeRequest session
 
     let state (call: Call) =
         store.CallState call.id
@@ -884,6 +886,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
                     started)
 
+            notify (RuntimeEvent.SessionChanged sessionId)
             return started
         }
 
@@ -920,6 +923,20 @@ type Execution(store: Store, settings: ExecutionSettings) =
                 let! _ = pulse.WaitAsync(20, cancellation)
                 ()
         }
+
+    member _.EstimateContext(sessionId) =
+        lock transitionGate (fun () ->
+            try
+                // A refreshed notes presentation is recorded only when a real
+                // request starts. A client query never writes that presentation.
+                if (store.PresentationEpoch sessionId |> require).IsSome then
+                    None
+                else
+                    store.Session sessionId
+                    |> require
+                    |> Option.map (composeRequest >> Context.estimate)
+            with _ ->
+                None)
 
     member _.IsBusy =
         lock transitionGate (fun () ->
