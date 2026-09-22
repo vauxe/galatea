@@ -1,0 +1,47 @@
+{
+  "description": "Native-loop scripted harness baseline; not a model-capability measurement.",
+  "run": {
+    "budgetEnforcedByRunner": false,
+    "executorDigest": "f192bd05c6120e47bb2109052f94046386da7bac78d6165dbdbe09b5c898ae6d",
+    "measurement": "harness",
+    "model": "scripted-fixture",
+    "platform": "linux",
+    "reasoning": "none",
+    "revision": "1288626a01cbc538f8968fd68dae62a510820335",
+    "runnerDigest": "97a0e681f74fdf7421b79f34e5500c707c63d8a711367ae4a88917c157f4943b",
+    "sourceDigest": "ae609226c52c0089a9b877a02833c28af5abd93f1f32084660223d320c905880",
+    "startedAt": "2026-09-22T04:51:25.4708853+00:00",
+    "trials": 5
+  },
+  "tasks": [
+    {
+      "id": "csv-to-json",
+      "definitionDigest": "d67aa6478e3f30fb0f8666d4bb5488f9d5a8077f71a468e35ac0b4ea8a0597dd",
+      "outcomes": {
+        "passed": 5
+      }
+    },
+    {
+      "id": "independent-totals",
+      "definitionDigest": "a936dee877200cb73a16b09b3b765e6aa78e761dee71bff98858d1b63668a1f5",
+      "outcomes": {
+        "passed": 5
+      }
+    },
+    {
+      "id": "repository-fix",
+      "definitionDigest": "493b08bd66b93ce74a3e90c62b5eccccbd7ad303ed7067e08a0229b4d6da3c03",
+      "outcomes": {
+        "passed": 5
+      }
+    }
+  ],
+  "executorFailures": 0,
+  "limitations": [
+    "The scripted fixture chooses known tool actions; the stub only echoes input. Neither measures model capability.",
+    "Token usage and cost were not measured; the runner did not enforce task token budgets.",
+    "No live provider was invoked."
+  ],
+  "reproduce": "dotnet fsi eval/run.fsx -- --executor eval/executors/scripted.json --output artifacts/eval/scripted --trials 5",
+  "scriptDigest": "c9ba21f3a109874171ff778d7968871563372a6eef61a90222ef5190de25f805"
+}

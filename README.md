@@ -3,9 +3,9 @@
 Galatea is a self-hosted AI agent that uses tools to complete tasks. It saves
 conversations and action history so it can resume work after a restart.
 
-The implementation is being rebuilt around native model tool calls and a
-durable execution loop. See [implementation status](docs/status.md) for the
-capabilities connected in the current branch and the remaining work.
+Native model tool calls run through a durable execution loop. See
+[implementation status](docs/status.md) for verified capabilities and deployment
+limitations.
 
 ## Quick start
 

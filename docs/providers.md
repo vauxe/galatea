@@ -12,7 +12,6 @@ Runtime depends on one provider-independent adapter:
 ```fsharp
 type ModelAdapter =
     { adapter: string
-      capabilities: ModelCapabilities
       turn:
         AttemptContext
           -> TurnRequest
@@ -174,8 +173,8 @@ turn contract.
 adapter for reasoning continuity; an explicitly selected compatible dialect
 is also valid.
 
-Each adapter declares its capabilities. Runtime branches on the declaration,
-never on `model.kind`:
+App configures each adapter's native capabilities. Runtime consumes the common
+turn contract and does not branch on provider names:
 
 | capability | Responses | Responses over Codex | Messages | Chat Completions |
 |---|---|---|---|---|
