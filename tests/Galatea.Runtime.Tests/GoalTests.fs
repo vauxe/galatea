@@ -2,6 +2,8 @@ module Galatea.Runtime.GoalTests
 
 open System
 open System.IO
+open System.Threading
+open System.Threading.Tasks
 open Expecto
 open Galatea.Core
 
@@ -121,7 +123,162 @@ let tests =
         "goals"
         [ testList
               "integration"
-              [ testCase "goal creation revision and redelivery commit one ready continuation"
+              [ testCase "runtime checks share execution and evidence without inventing native tool messages"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = prepare store root
+
+                        let binding =
+                            { (store.Session session |> ok |> Option.get).binding with
+                                tools = set [ "check" ] }
+
+                        store.ApplyControl(limits, session, "grant", owner, SessionControl.Bind binding, Instant 1L)
+                        |> ok
+                        |> ignore
+
+                        store.ApplyControl(
+                            limits,
+                            session,
+                            "goal",
+                            owner,
+                            SessionControl.Goal(Some(definition "Work")),
+                            Instant 2L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let inputs = store.PendingInputs session |> ok
+
+                        let request: TurnRequest =
+                            { session = session
+                              purpose = ModelPurpose.Respond
+                              binding = binding
+                              prefix = body "instructions"
+                              prefixDigest = "instructions"
+                              tools = []
+                              conversation = Transcript.appendInputs [] inputs
+                              envelopes = []
+                              inputs = inputs |> List.map _.id }
+
+                        let _, attempt = store.ClaimTurn(request, "model", Instant 3L) |> ok
+
+                        let response =
+                            { items = []
+                              envelope = None
+                              stopReason = StopReason.Natural
+                              usage = ModelUsage.unknown }
+
+                        let stop, _ =
+                            store.CommitTurn(
+                                limits,
+                                attempt.id,
+                                response,
+                                (fun _ _ -> failtest "No native tools requested"),
+                                Instant 4L
+                            )
+                            |> ok
+
+                        let version = ContentDigest.compute 4096L (Utf8.encode "artifact") |> ok
+
+                        let reference =
+                            store.RetainContent(4096L, "text/plain", None, Utf8.encode "check log") |> ok
+
+                        let report =
+                            CheckResults.content
+                                limits
+                                { requirement = "tests"
+                                  version = Some version
+                                  verdict = CheckVerdict.Pass
+                                  details = AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok }
+
+                        let adapter =
+                            { declaration =
+                                { name = "check"
+                                  description = "test checker"
+                                  contractKey = "check"
+                                  inputSchema = text "{}" }
+                              requiresWrite = false
+                              bind = ToolAdapter.binding "check-v1" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
+                              reconcile = None
+                              execute = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(Some report)) }
+
+                        let check, _ =
+                            store.RequestGoalChecks(session, stop.id, adapter.bind) |> ok |> List.exactlyOne
+
+                        Expect.equal
+                            (store.RequestGoalChecks(session, stop.id, adapter.bind)
+                             |> ok
+                             |> List.exactlyOne
+                             |> fst)
+                                .id
+                            check.id
+                            "same stopped turn does not duplicate checks"
+
+                        let execution =
+                            Execution(
+                                store,
+                                { context = ContextPolicy.defaults
+                                  contentLimits = limits
+                                  model =
+                                    fun _ ->
+                                        { adapter = "model"
+                                          turn =
+                                            fun _ _ _ -> failtest "Runtime check results cannot wake a normal turn" }
+                                  compactionModel = None
+                                  tools = [ adapter ]
+                                  prefix = fun _ -> body "instructions"
+                                  presentation = fun _ -> None
+                                  reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
+                                  notify = ignore
+                                  clock = fun () -> Instant 5L
+                                  attemptTimeout = TimeSpan.FromSeconds 3.
+                                  inlineResultBytes = 4096L
+                                  resultWindow = TimeSpan.Zero
+                                  limits = ExecutionLimits.defaults }
+                            )
+
+                        execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+
+                        let evidence =
+                            store.CheckEvidence(session, "check-v1", version) |> ok |> List.exactlyOne
+
+                        Expect.equal evidence.call check.id "internal check has an ordinary durable receipt"
+
+                        Expect.isFalse
+                            (store.HasUsefulInput session |> ok)
+                            "policy consumes the result without an extra normal turn"
+
+                        Expect.isTrue
+                            (store.CanReadContent(session, ExactContentRef.digest reference) |> ok)
+                            "the Session can inspect its own internal check log"
+
+                        let conversation, _ = store.Conversation(session, limits) |> ok
+                        Expect.isTrue (Context.closed conversation) "no unmatched native result"
+
+                        Expect.isFalse
+                            (conversation
+                             |> List.exists (function
+                                 | TranscriptItem.ToolCall _
+                                 | TranscriptItem.ToolResult _ -> true
+                                 | _ -> false))
+                            "no fabricated native tool interaction"
+
+                        store.ApplyControl(
+                            limits,
+                            session,
+                            "revision",
+                            owner,
+                            SessionControl.Goal(Some(definition "Changed objective")),
+                            Instant 6L
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.isError
+                            (store.RequestGoalChecks(session, stop.id, adapter.bind))
+                            "an old stop cannot schedule checks for a new revision")
+                testCase "goal creation revision and redelivery commit one ready continuation"
                 <| fun () ->
                     temporary (fun root ->
                         let session, source =

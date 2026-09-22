@@ -45,7 +45,7 @@ module DeferredStore =
                         invalidOp "This Call can no longer schedule work."
 
                     match call.target with
-                    | CallTarget.Tool tool when tool.name = "timer" -> ()
+                    | CallTarget.Tool(tool, _) when tool.name = "timer" -> ()
                     | _ -> invalidOp "A timer must originate from its admitted tool Call."
 
                     if due < 0L then
@@ -69,7 +69,7 @@ module DeferredStore =
                 let controls = dispatchControlsIn transaction source.session
 
                 match source.target with
-                | CallTarget.Tool tool when tool.name = "timer" -> ()
+                | CallTarget.Tool(tool, _) when tool.name = "timer" -> ()
                 | _ -> invalidOp "Timer cancellation requires its admitted tool Call."
 
                 if

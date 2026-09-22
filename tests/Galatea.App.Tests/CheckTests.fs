@@ -38,10 +38,12 @@ let private configuration =
           { tool = "verify"
             arguments = text """{"suite":"fixed"}""" } ]
 
-let private call =
+let private native =
     { name = "check"
       providerCallId = "native"
       arguments = text """{"name":"tests"}""" }
+
+let private call = ToolRequest.ofNative native
 
 let private checker write policy execute =
     { declaration = BuiltinTools.declaration "verify" "Configured checker" "{}"
@@ -394,7 +396,7 @@ let tests =
 
                                     Task.FromResult(
                                         CallOutcome.Returned
-                                            { items = if turns = 1 then [ ModelItem.ToolCall call ] else []
+                                            { items = if turns = 1 then [ ModelItem.ToolCall native ] else []
                                               stopReason = if turns = 1 then StopReason.ToolUse else StopReason.Natural
                                               envelope = None
                                               usage = ModelUsage.unknown }
@@ -426,7 +428,7 @@ let tests =
                             store.Calls()
                             |> ok
                             |> List.map fst
-                            |> List.find (fun recorded -> recorded.target = CallTarget.Tool call)
+                            |> List.find (fun recorded -> recorded.target = CallTarget.nativeTool native)
 
                         let evidence =
                             store.CheckEvidence(context.session, recorded.adapterFingerprint, version)

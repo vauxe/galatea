@@ -53,7 +53,7 @@ module internal Delegation =
             invalidOp "This delegation Call can no longer change work."
 
         match call.target with
-        | CallTarget.Tool tool when tool.name = "delegate" -> call
+        | CallTarget.Tool(tool, _) when tool.name = "delegate" -> call
         | _ -> invalidOp "Delegation requires an admitted delegate Call."
 
     let target transaction source handle =

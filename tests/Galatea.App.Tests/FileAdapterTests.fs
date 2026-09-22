@@ -73,8 +73,7 @@ let private temporary action =
 
             tool.execute
                 context
-                { providerCallId = "call"
-                  name = name
+                { name = name
                   arguments = ExactText.tryCreate 65_536L (JsonSerializer.Serialize value) |> ok }
                 CancellationToken.None
 

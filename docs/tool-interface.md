@@ -30,9 +30,9 @@ separately before accepting it. Rejecting one does not reject the others:
 - Admission checks contract permission, adapter fingerprint, exclusion key,
   and budget. A rejected Call produces a result Input for the next turn. It is
   never a silent drop.
-- Before committing the Call, Runtime resolves the adapter and calls
-  `exclusionKey`. That function may reject input needed to identify a shared
-  resource. The adapter's decoder validates the remaining fields when it runs.
+- Before committing the Call, Runtime resolves the adapter and calls `bind`
+  to establish its execution conditions. The adapter validates execution
+  preconditions when it runs.
 - Independent Calls may run in parallel under the exclusion-key and capacity
   rules. Calls that share a key run in `position` order.
 
@@ -96,6 +96,11 @@ contract fingerprint, replay policy, and optional exclusion key for that exact
 request. Runtime saves those values with the Call and requires them to match
 before execution or reconciliation after restart. A named check can therefore
 use its selected checker's execution conditions.
+
+The adapter receives a `ToolRequest` containing the name and arguments. A
+model-issued Call separately retains the provider's tool-call identity for
+native result pairing. Runtime-issued checks have no provider identity and
+return their evidence to goal policy through the same Call and Attempt records.
 
 The implementation is [`ToolAdapter`](../src/Galatea.Runtime/Execution.fs).
 

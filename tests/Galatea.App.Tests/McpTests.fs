@@ -172,8 +172,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
         let result =
             handler.execute
                 context
-                { providerCallId = "native"
-                  name = handler.declaration.name
+                { name = handler.declaration.name
                   arguments = ExactText.tryCreate 1024L "{}" |> requireOk "arguments" }
                 Threading.CancellationToken.None
             |> _.GetAwaiter().GetResult()

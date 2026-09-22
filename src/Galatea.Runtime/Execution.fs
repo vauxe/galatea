@@ -18,10 +18,9 @@ type CompactionModel =
 type ToolAdapter =
     { declaration: ToolDeclaration
       requiresWrite: bool
-      bind: CallId -> NativeToolCall -> Result<string * ReplayPolicy * string option, string>
-      reconcile:
-          (AttemptContext -> NativeToolCall -> CancellationToken -> Task<CallOutcome<AgentContent option>>) option
-      execute: AttemptContext -> NativeToolCall -> CancellationToken -> Task<CallOutcome<AgentContent option>> }
+      bind: CallId -> ToolRequest -> Result<string * ReplayPolicy * string option, string>
+      reconcile: (AttemptContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<AgentContent option>>) option
+      execute: AttemptContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<AgentContent option>> }
 
 module ToolAdapter =
     let binding fingerprint replayPolicy exclusionKey id call =
@@ -148,7 +147,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
         with _ ->
             ()
 
-    let toolBinding id (call: NativeToolCall) =
+    let toolBinding id (call: ToolRequest) =
         match Map.tryFind call.name tools with
         | None -> Error "Tool adapter is unavailable."
         | Some adapter -> ToolAdapter.bind id call adapter
@@ -195,7 +194,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                 let pending =
                     match call.target with
                     | CallTarget.Reply body -> settings.reply call attempt body timeout.Token
-                    | CallTarget.Tool tool ->
+                    | CallTarget.Tool(tool, _) ->
                         match Map.tryFind tool.name tools with
                         | Some adapter when ToolAdapter.matches call tool adapter ->
                             let current =
@@ -448,7 +447,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
             |> require
             |> Option.exists (fun request -> call.adapterFingerprint = (modelFor request).adapter)
         | CallTarget.Reply _ -> call.adapterFingerprint = "reply:v1"
-        | CallTarget.Tool tool -> tools |> Map.tryFind tool.name |> Option.exists (ToolAdapter.matches call tool)
+        | CallTarget.Tool(tool, _) -> tools |> Map.tryFind tool.name |> Option.exists (ToolAdapter.matches call tool)
 
     let physicallyEligible (call: Call) =
         physical.Values
@@ -526,7 +525,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                             && physicallyEligible call
                         then
                             match call.target with
-                            | CallTarget.Tool tool ->
+                            | CallTarget.Tool(tool, _) ->
                                 match Map.tryFind tool.name tools with
                                 | Some adapter when adapter.reconcile.IsSome && ToolAdapter.matches call tool adapter ->
                                     match

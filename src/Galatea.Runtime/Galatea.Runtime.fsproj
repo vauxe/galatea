@@ -16,6 +16,7 @@
     <Compile Include="SessionStore.fs" />
     <Compile Include="CallStore.fs" />
     <Compile Include="CheckStore.fs" />
+    <Compile Include="GoalCheckStore.fs" />
     <Compile Include="RecoveryStore.fs" />
     <Compile Include="HistoryStore.fs" />
     <Compile Include="CompactionStore.fs" />
