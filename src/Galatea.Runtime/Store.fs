@@ -76,6 +76,9 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
             | :? InvalidOperationException as failure -> Error failure.Message
             | :? System.Text.Json.JsonException as failure -> Error failure.Message)
 
+    member internal this.TransactWithContent(body) =
+        this.WithContentLock(fun () -> this.Transact body)
+
     member _.Configure(value) =
         if
             value.maxRunningCalls < 1

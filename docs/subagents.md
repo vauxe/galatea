@@ -95,11 +95,10 @@ Returning needs no separate model assessment. Configured checks use ordinary
 Calls. Their verdicts accompany the result, including missing or failed
 evidence. A child pursuing a goal returns when that goal ends.
 
-The report is the deferred completion of the parent's `delegate` Call:
-
-```json
-{"status":"returned","handle":"<call-id>","report":"text","evidence":[]}
-```
+The report is the deferred completion of the parent's `delegate` Call. It
+identifies the start Call and child Session. Large reports are saved as exact
+content references that the parent can read with `open`; exceeding the inline
+limit does not prevent terminal delivery.
 
 `returned` means the child supplied a result, not that its objective was proven.
 The report includes any goal outcome, check verdicts, and artifact references.
