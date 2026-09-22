@@ -22,7 +22,7 @@ removed. An incompatible store fails without migration or reset.
 | context | stable operating/profile/workspace instructions, recorded notes presentations, conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, recovery on the original Call, optional summary model, message batching, and durable oversized-input refusal |
 | goals | authorized root and child goals, natural-stop checks and isolated assessments, exact-version completion validation, continuation and waiting, no-progress pause, deadlines, cancellation, and durable outcomes; configured MCP, sandbox command, and snapshot review checks use ordinary Calls without fabricated native messages |
 | clients | authenticated HTTP requests and origin-scoped event streams, durable local file attachments, bounded JSONL stdio and multi-client Unix socket serve, receipts, Attempt-scoped streams, lifecycle and goal controls, resolution, structured goal updates, partial execution bindings with saved reasoning effort, live Session snapshots with goals, binding, budget and context estimates, bounded Call previews, and selector-based recall queries; Hex1b terminal editing, persistent inline app, per-Session drafts, commands, normal scrollback, bounded previews, service attachment and stdio fallback |
-| evaluation | isolated process runner, three artifact-graded tasks, bounded logs, deadlines, and recorded baseline |
+| evaluation | isolated process runner, three artifact-graded tasks, native tool execution through a scripted local provider, bounded logs, deadlines, and recorded baseline |
 
 ## Remaining work
 
@@ -168,3 +168,9 @@ The existing Docker shell is withheld from these narrower file scopes.
 The large-report fix passes the solution graph build, all 82 Runtime tests,
 and all 88 App tests. A report exceeding the inline limit retains its full JSON,
 grants parent access, and survives restart with one committed delivery.
+
+The native artifact screening run passes all three tasks across five trials
+each. The updated echo executor still fails all 15 artifact checks as expected,
+with no executor failures. The scripted fixture handles pending results and
+sourced completions; these results qualify execution and grading, not model
+capability. CI runs one trial per task.

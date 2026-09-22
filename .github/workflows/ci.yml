@@ -112,3 +112,5 @@ jobs:
           dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list e2e
       - name: Terminal PTY regression
         run: python3 tests/terminal/smoke.py
+      - name: Native artifact regressions
+        run: dotnet fsi eval/run.fsx -- --executor eval/executors/scripted.json --output artifacts/eval/scripted --trials 1
