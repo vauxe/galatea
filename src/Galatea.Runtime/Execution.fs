@@ -510,7 +510,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                         if
                             call.session = sessionId
                             && call.target = CallTarget.Model
-                            && (controls.ended || call.position < controls.cancelPosition)
+                            && (store.CallCancelled call.id |> require)
                         then
                             cancel.Cancel()
 

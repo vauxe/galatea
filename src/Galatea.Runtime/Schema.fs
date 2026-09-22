@@ -3,7 +3,7 @@ namespace Galatea.Runtime
 open Microsoft.Data.Sqlite
 
 module internal Schema =
-    let version = 4L
+    let version = 5L
 
     let statements =
         [ """
@@ -50,6 +50,7 @@ module internal Schema =
               recorded_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
               parent_id TEXT REFERENCES calls(id),
               goal_revision INTEGER,
+              cancelled INTEGER NOT NULL DEFAULT 0 CHECK (cancelled IN (0, 1)),
               exclusion_key TEXT,
               eligible_at INTEGER NOT NULL DEFAULT 0,
               context_wait INTEGER NOT NULL DEFAULT 0 CHECK (context_wait IN (0, 1)),

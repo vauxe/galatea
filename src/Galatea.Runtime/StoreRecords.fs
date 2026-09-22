@@ -114,18 +114,19 @@ module internal StoreRecords =
         | Some assignment ->
             let parent = dispatchControlsIn transaction assignment.parent
 
-            let admitted =
-                scalar
+            let admitted, cancelled =
+                query
                     transaction
-                    "SELECT position FROM calls WHERE id = @id;"
+                    "SELECT position, cancelled FROM calls WHERE id = @id;"
                     [ "@id", box (CallId.toText assignment.call) ]
-                |> unbox<int64>
+                    (fun reader -> reader.GetInt64 0, reader.GetInt64 1 <> 0L)
+                |> List.exactlyOne
 
             { own with
                 paused = own.paused || parent.paused
                 budgetPaused = own.budgetPaused || parent.budgetPaused
                 budget = parent.budget
-                ended = own.ended || parent.ended || admitted < parent.cancelPosition
+                ended = own.ended || parent.ended || cancelled || admitted < parent.cancelPosition
                 cancelPosition = max own.cancelPosition parent.cancelPosition }
 
     let callIn transaction id =
@@ -140,6 +141,15 @@ module internal StoreRecords =
                 Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
         |> List.tryHead
         |> Option.defaultWith (fun () -> invalidOp "Call not found.")
+
+    let callCancelled transaction (call: Call) =
+        let controls = dispatchControlsIn transaction call.session
+
+        controls.ended
+        || call.position < controls.cancelPosition
+        || (scalar transaction "SELECT cancelled FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
+            |> unbox<int64>
+            <> 0L)
 
     let attemptIn transaction id =
         query
@@ -480,7 +490,7 @@ module internal StoreRecords =
         then
             invalidOp "The child assignment deadline has expired."
 
-        if controls.ended || controls.paused || call.position < controls.cancelPosition then
+        if controls.paused || callCancelled transaction call then
             invalidOp "Session does not permit dispatch."
 
         if
@@ -689,7 +699,7 @@ module internal StoreRecords =
         let controls = dispatchControlsIn transaction session
         let call, _ = callIn transaction sourceCall
 
-        if call.position < controls.cancelPosition || controls.ended then
+        if callCancelled transaction call then
             let sql =
                 match kind with
                 | InputKind.ToolResult _
@@ -700,10 +710,17 @@ module internal StoreRecords =
 
         input
 
-    let cancelSessionWork transaction contentLimits sessionId now =
+    let cancelCalls transaction contentLimits sessionId now (revision: int64 option) =
         execute
             transaction
-            "UPDATE deferred_results SET state = 'cancelled', payload = NULL WHERE session_id = @session AND state = 'pending';"
+            "UPDATE calls SET cancelled = 1 WHERE session_id = @session AND (@revision IS NULL OR goal_revision = @revision);"
+            [ "@session", box (SessionId.toText sessionId)
+              "@revision", revision |> Option.map box |> Option.defaultValue (box DBNull.Value) ]
+        |> ignore
+
+        execute
+            transaction
+            "UPDATE deferred_results SET state = 'cancelled', payload = NULL WHERE call_id IN (SELECT id FROM calls WHERE session_id = @session AND cancelled = 1) AND state = 'pending';"
             [ "@session", box (SessionId.toText sessionId) ]
         |> ignore
 
@@ -715,21 +732,30 @@ module internal StoreRecords =
 
         execute
             transaction
-            "UPDATE inputs SET retired = CASE WHEN @ended = 0 AND kind IN ('result', 'pending', 'presentation') THEN retired ELSE 1 END, useful = 0 WHERE session_id = @session AND consumed_by IS NULL;"
-            [ "@session", box (SessionId.toText sessionId)
-              "@ended",
-              box (
-                  if (dispatchControlsIn transaction sessionId).ended then
-                      1
-                  else
-                      0
-              ) ]
+            "UPDATE inputs SET useful = 0, retired = CASE WHEN kind IN ('result', 'pending', 'presentation') THEN retired ELSE 1 END WHERE session_id = @session AND consumed_by IS NULL AND json_extract(metadata, '$.parent') IN (SELECT id FROM calls WHERE cancelled = 1);"
+            [ "@session", box (SessionId.toText sessionId) ]
         |> ignore
+
+        let requests =
+            query
+                transaction
+                "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.cancelled = 1 AND c.kind = 'model' AND c.state <> 'settled' AND a.has_request = 1;"
+                [ "@session", box (SessionId.toText sessionId) ]
+                (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+            |> List.choose _.request
+
+        for request in requests do
+            for input in request.inputs do
+                execute
+                    transaction
+                    "UPDATE inputs SET useful = 0 WHERE id = @id AND consumed_by IS NULL;"
+                    [ "@id", box (InputId.toText input) ]
+                |> ignore
 
         let unstarted =
             query
                 transaction
-                "SELECT payload, state FROM calls WHERE session_id = @session AND state IN ('admitted', 'blocked');"
+                "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled = 1 AND state IN ('admitted', 'blocked');"
                 [ "@session", box (SessionId.toText sessionId) ]
                 (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
 
@@ -780,7 +806,7 @@ module internal StoreRecords =
         let unpaired =
             query
                 transaction
-                "SELECT payload, state FROM calls WHERE session_id = @session AND kind = 'tool' AND initial_result = 0;"
+                "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled = 1 AND kind = 'tool' AND initial_result = 0;"
                 [ "@session", box (SessionId.toText sessionId) ]
                 (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
 
@@ -809,3 +835,19 @@ module internal StoreRecords =
                     [ "@id", box (CallId.toText call.id) ]
                 |> ignore
             | _ -> ()
+
+    let cancelSessionWork transaction contentLimits sessionId now =
+        execute
+            transaction
+            "UPDATE inputs SET retired = CASE WHEN @ended = 0 AND kind IN ('result', 'pending', 'presentation') THEN retired ELSE 1 END, useful = 0 WHERE session_id = @session AND consumed_by IS NULL;"
+            [ "@session", box (SessionId.toText sessionId)
+              "@ended",
+              box (
+                  if (dispatchControlsIn transaction sessionId).ended then
+                      1
+                  else
+                      0
+              ) ]
+        |> ignore
+
+        cancelCalls transaction contentLimits sessionId now None

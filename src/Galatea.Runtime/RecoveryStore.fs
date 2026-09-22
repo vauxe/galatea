@@ -18,8 +18,7 @@ module RecoveryStore =
 
                 for attempt in attempts do
                     let call, _ = callIn transaction attempt.call
-                    let controls = dispatchControlsIn transaction call.session
-                    let cancelled = call.position < controls.cancelPosition || controls.ended
+                    let cancelled = callCancelled transaction call
 
                     let state =
                         if cancelled && call.target = CallTarget.Model then
@@ -321,7 +320,7 @@ module RecoveryStore =
 
                 if
                     not controls.ended
-                    && call.position >= controls.cancelPosition
+                    && not (callCancelled transaction call)
                     && state = "blocked"
                     && call.replayPolicy = ReplayPolicy.Repeatable
                     && call.adapterFingerprint = fingerprint

@@ -41,6 +41,9 @@ module HistoryStore =
                           "@keys", box (Serialization.encode contractKeys) ]
                     |> ignore)
 
+        member this.CallCancelled(id) =
+            this.Transact(fun transaction -> callIn transaction id |> fst |> callCancelled transaction)
+
         member this.Call(id) =
             this.Transact(fun transaction -> callIn transaction id |> fst)
 

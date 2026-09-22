@@ -60,7 +60,7 @@ let private request (store: Store) session =
       envelopes = envelopes
       inputs = inputs |> List.map _.id }
 
-let private prepare (store: Store) root count =
+let private prepareWithGoal (store: Store) root count goal =
     store.Configure
         { ExecutionLimits.defaults with
             maxOutputTokens = 128L }
@@ -84,6 +84,12 @@ let private prepare (store: Store) root count =
               content = body "divide work" }
         )
         |> ok
+
+    goal
+    |> Option.iter (fun definition ->
+        store.ApplyControl(limits, receipt.session, "goal", owner, SessionControl.Goal(Some definition), Instant 0L)
+        |> ok
+        |> ignore)
 
     let declaration =
         { name = "delegate"
@@ -119,6 +125,8 @@ let private prepare (store: Store) root count =
         |> ok
 
     receipt.session, calls
+
+let private prepare store root count = prepareWithGoal store root count None
 
 let private start (store: Store) (call: Call) =
     let _, attempt = store.ClaimCall(call.id, Instant 3L) |> ok
@@ -773,6 +781,61 @@ let tests =
                         Expect.isEmpty
                             (store.Session child |> ok |> Option.get).binding.writeScope
                             "narrowed brief is admitted")
+                testCase "cancelling a goal revision ends its child without cancelling the parent Session"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+
+                        let goal =
+                            { objective = exact "First objective"
+                              requirements = Set.empty
+                              deadline = None }
+
+                        let parent, calls = prepareWithGoal store root 1 (Some goal)
+                        let child, _ = start store calls.Head
+
+                        store.ApplyControl(
+                            limits,
+                            parent,
+                            "new-goal",
+                            owner,
+                            SessionControl.Goal(
+                                Some
+                                    { goal with
+                                        objective = exact "New objective" }
+                            ),
+                            Instant 5L
+                        )
+                        |> ok
+                        |> ignore
+
+                        store.Transact(fun transaction ->
+                            StoreRecords.cancelCalls transaction limits parent (Instant 6L) (Some 1L))
+                        |> ok
+                        |> ignore
+
+                        Expect.isTrue
+                            (store.Controls child |> ok).ended
+                            "the cancelled delegation source stops child dispatch immediately"
+
+                        Expect.equal
+                            (store.Controls parent |> ok).cancelPosition
+                            0L
+                            "parent conversation remains open without a global cancellation boundary"
+
+                        Expect.equal
+                            (store.AdvanceChildren(limits, Instant 7L) |> ok)
+                            1
+                            "child terminal report is committed"
+
+                        Expect.equal (store.Goal parent |> ok |> Option.get).revision 2L "new objective survives"
+                        Expect.isTrue (store.HasUsefulInput parent |> ok) "new objective can run"
+
+                        Expect.isFalse
+                            (store.PendingInputs parent
+                             |> ok
+                             |> List.exists (fun input -> input.source.origin = InputOrigin.Session child))
+                            "old child cannot wake the new objective")
                 testCase "parent cancellation and child deadlines produce durable terminal reports"
                 <| fun () ->
                     temporary (fun root ->

@@ -39,7 +39,7 @@ module GoalCheckStore =
                     || revision = box System.DBNull.Value
                     || unbox<int64> revision <> goal.revision
                     || not natural
-                    || parent.position < controls.cancelPosition
+                    || callCancelled transaction parent
                 then
                     invalidOp "The stopping point does not belong to this goal revision."
 
