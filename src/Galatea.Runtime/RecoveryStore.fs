@@ -107,7 +107,7 @@ module RecoveryStore =
                       "@payload", Database.blob attempt ]
                 |> ignore
 
-                rememberAttemptContent transaction attempt
+                recordAttemptEvidence transaction attempt
 
                 execute
                     transaction
@@ -257,7 +257,7 @@ module RecoveryStore =
                           "@payload", Database.blob attempt ]
                     |> ignore
 
-                    rememberAttemptContent transaction attempt
+                    recordAttemptEvidence transaction attempt
 
                     execute
                         transaction

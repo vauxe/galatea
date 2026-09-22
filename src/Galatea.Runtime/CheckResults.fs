@@ -42,11 +42,9 @@ module CheckResults =
         AgentContent.tryCreate limits (ContentPart.Text header :: AgentContent.content report.details)
         |> require
 
-    let decode limits body =
-        ContentPart.validate limits (AgentContent.content body) |> require
-
+    let receipt body =
         match AgentContent.content body with
-        | ContentPart.Text header :: details ->
+        | ContentPart.Text header :: _ ->
             let header = Serialization.decode<Header> (Utf8.encode (ExactText.value header))
 
             if header.kind <> "check-result" || String.IsNullOrWhiteSpace header.requirement then
@@ -55,8 +53,20 @@ module CheckResults =
             if header.verdict = "pass" && header.version.IsNone then
                 invalidOp "A passing check must identify its input version."
 
-            { requirement = header.requirement
-              version = header.version |> Option.map (ContentDigest.tryParse >> require)
-              verdict = parseVerdict header.verdict
-              details = AgentContent.tryCreate limits details |> require }
+            header.requirement,
+            header.version |> Option.map (ContentDigest.tryParse >> require),
+            parseVerdict header.verdict
         | _ -> invalidOp "The check result has no receipt."
+
+    let decode limits body =
+        ContentPart.validate limits (AgentContent.content body) |> require
+        let requirement, version, verdict = receipt body
+
+        { requirement = requirement
+          version = version
+          verdict = verdict
+          details =
+            AgentContent.content body
+            |> List.tail
+            |> AgentContent.tryCreate limits
+            |> require }

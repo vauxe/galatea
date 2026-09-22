@@ -25,6 +25,7 @@
     <Compile Include="MaintenanceTests.fs" />
     <Compile Include="TimerTests.fs" />
     <Compile Include="DelegateTests.fs" />
+    <Compile Include="CheckTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

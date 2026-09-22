@@ -46,10 +46,9 @@ let tests =
                                             ("tool_" + string index)
                                             "Fixture tool"
                                             "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
-                                      fingerprint = "fixture"
                                       requiresWrite = false
-                                      replayPolicy = ReplayPolicy.Repeatable
-                                      exclusionKey = fun _ _ -> Ok None
+                                      bind =
+                                        ToolAdapter.binding ("fixture") ReplayPolicy.Repeatable (fun _ _ -> Ok None)
                                       reconcile = None
                                       execute = fun _ _ _ -> failtest "Discovery does not execute selected tools." })
 

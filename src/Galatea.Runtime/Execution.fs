@@ -17,13 +17,24 @@ type CompactionModel =
 
 type ToolAdapter =
     { declaration: ToolDeclaration
-      fingerprint: string
       requiresWrite: bool
-      replayPolicy: ReplayPolicy
-      exclusionKey: CallId -> NativeToolCall -> Result<string option, string>
+      bind: CallId -> NativeToolCall -> Result<string * ReplayPolicy * string option, string>
       reconcile:
           (AttemptContext -> NativeToolCall -> CancellationToken -> Task<CallOutcome<AgentContent option>>) option
       execute: AttemptContext -> NativeToolCall -> CancellationToken -> Task<CallOutcome<AgentContent option>> }
+
+module ToolAdapter =
+    let binding fingerprint replayPolicy exclusionKey id call =
+        exclusionKey id call |> Result.map (fun key -> fingerprint, replayPolicy, key)
+
+    let bind id call adapter =
+        try
+            adapter.bind id call
+        with _ ->
+            Error "Tool binding could not be established."
+
+    let matches (call: Call) tool adapter =
+        bind call.id tool adapter = Ok(call.adapterFingerprint, call.replayPolicy, call.exclusionKey)
 
 [<RequireQualifiedAccess>]
 type RuntimeEvent =
@@ -140,9 +151,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
     let toolBinding id (call: NativeToolCall) =
         match Map.tryFind call.name tools with
         | None -> Error "Tool adapter is unavailable."
-        | Some adapter ->
-            adapter.exclusionKey id call
-            |> Result.map (fun key -> adapter.fingerprint, adapter.replayPolicy, key)
+        | Some adapter -> ToolAdapter.bind id call adapter
 
     let context (call: Call) (attempt: Attempt) emit =
         let (Instant now) = settings.clock ()
@@ -188,7 +197,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     | CallTarget.Reply body -> settings.reply call attempt body timeout.Token
                     | CallTarget.Tool tool ->
                         match Map.tryFind tool.name tools with
-                        | Some adapter when adapter.fingerprint = call.adapterFingerprint ->
+                        | Some adapter when ToolAdapter.matches call tool adapter ->
                             let current =
                                 store.Session call.session
                                 |> require
@@ -439,10 +448,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
             |> require
             |> Option.exists (fun request -> call.adapterFingerprint = (modelFor request).adapter)
         | CallTarget.Reply _ -> call.adapterFingerprint = "reply:v1"
-        | CallTarget.Tool tool ->
-            tools
-            |> Map.tryFind tool.name
-            |> Option.exists (fun adapter -> adapter.fingerprint = call.adapterFingerprint)
+        | CallTarget.Tool tool -> tools |> Map.tryFind tool.name |> Option.exists (ToolAdapter.matches call tool)
 
     let physicallyEligible (call: Call) =
         physical.Values
@@ -522,11 +528,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
                             match call.target with
                             | CallTarget.Tool tool ->
                                 match Map.tryFind tool.name tools with
-                                | Some adapter when
-                                    adapter.reconcile.IsSome && adapter.fingerprint = call.adapterFingerprint
-                                    ->
+                                | Some adapter when adapter.reconcile.IsSome && ToolAdapter.matches call tool adapter ->
                                     match
-                                        store.ClaimReconciliation(call.id, adapter.fingerprint, settings.clock ())
+                                        store.ClaimReconciliation(call.id, call.adapterFingerprint, settings.clock ())
                                     with
                                     | Ok(call, attempt) ->
                                         start call attempt cancellation

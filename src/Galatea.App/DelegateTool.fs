@@ -87,10 +87,8 @@ module internal DelegateTool =
             |> BuiltinTools.fingerprint
 
         { declaration = declaration
-          fingerprint = fingerprint
           requiresWrite = false
-          replayPolicy = ReplayPolicy.Repeatable
-          exclusionKey = fun _ _ -> Ok None
+          bind = ToolAdapter.binding (fingerprint) ReplayPolicy.Repeatable (fun _ _ -> Ok None)
           reconcile = None
           execute =
             fun context call _ ->

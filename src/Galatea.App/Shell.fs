@@ -443,23 +443,23 @@ module Shell =
             }
 
         { declaration = declaration
-          fingerprint =
-            BuiltinTools.fingerprint (
-                [ declaration.contractKey
-                  "root=" + LocalAuthority.root (ShellAuthority.local authority) ]
-                @ ShellAuthority.fingerprintMaterial authority
-                @ LocalAuthority.excluded (ShellAuthority.local authority)
-            )
           requiresWrite = true
-          replayPolicy = ReplayPolicy.AtMostOnce
-          exclusionKey =
-            fun callId call ->
-                parse call.arguments
-                |> Result.map (function
-                    | Run _ -> ShellWorker.deriveSession callId
-                    | Interact(session, _, _, _)
-                    | Terminate(session, _) -> session)
-                |> Result.map (fun session -> Some("shell:" + session))
+          bind =
+            ToolAdapter.binding
+                (BuiltinTools.fingerprint (
+                    [ declaration.contractKey
+                      "root=" + LocalAuthority.root (ShellAuthority.local authority) ]
+                    @ ShellAuthority.fingerprintMaterial authority
+                    @ LocalAuthority.excluded (ShellAuthority.local authority)
+                ))
+                ReplayPolicy.AtMostOnce
+                (fun callId call ->
+                    parse call.arguments
+                    |> Result.map (function
+                        | Run _ -> ShellWorker.deriveSession callId
+                        | Interact(session, _, _, _)
+                        | Terminate(session, _) -> session)
+                    |> Result.map (fun session -> Some("shell:" + session)))
           reconcile = Some(dispatch true)
           execute = dispatch false }
 
