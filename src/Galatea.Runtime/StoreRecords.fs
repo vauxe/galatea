@@ -43,6 +43,7 @@ module internal Database =
 type internal StoreTransaction =
     { connection: SqliteConnection
       transaction: SqliteTransaction
+      checks: Set<string>
       limits: ExecutionLimits }
 
 module internal StoreRecords =
@@ -358,13 +359,27 @@ module internal StoreRecords =
             | CallTarget.Tool _ -> "tool"
             | CallTarget.Reply _ -> "reply"
 
+        let revision =
+            match call.parent with
+            | Some parent ->
+                scalar
+                    transaction
+                    "SELECT goal_revision FROM calls WHERE id = @id;"
+                    [ "@id", box (CallId.toText parent) ]
+            | None ->
+                scalar
+                    transaction
+                    "SELECT revision FROM goals WHERE session_id = @session AND state IN ('active', 'waiting');"
+                    [ "@session", box (SessionId.toText call.session) ]
+
         execute
             transaction
-            "INSERT INTO calls(id, session_id, position, parent_id, exclusion_key, kind, state, metadata, payload) VALUES (@id, @session, @position, @parent, @key, @kind, 'admitted', @metadata, @payload);"
+            "INSERT INTO calls(id, session_id, position, parent_id, goal_revision, exclusion_key, kind, state, metadata, payload) VALUES (@id, @session, @position, @parent, @revision, @key, @kind, 'admitted', @metadata, @payload);"
             [ "@id", box (CallId.toText call.id)
               "@session", box (SessionId.toText call.session)
               "@position", box call.position
               "@parent", call.parent |> Option.map CallId.toText |> Database.optionalText
+              "@revision", if isNull revision then box DBNull.Value else revision
               "@key", Database.optionalText call.exclusionKey
               "@kind", box kind
               "@metadata", callMetadata transaction call

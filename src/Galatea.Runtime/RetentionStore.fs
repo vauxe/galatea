@@ -55,6 +55,7 @@ module RetentionStore =
                                             SELECT 'input' AS kind, i.id, i.position, length(i.payload) AS size FROM inputs i JOIN boundaries b ON b.session_id = i.session_id
                                             WHERE i.payload IS NOT NULL AND i.position <= b.cut AND i.id <> b.summary
                                             AND (i.consumed_by IS NOT NULL OR i.retired = 1)
+                                            AND NOT EXISTS (SELECT 1 FROM goals g WHERE g.source_input = i.id AND g.state IN ('active', 'waiting'))
                                             AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = i.consumed_by OR p.id = json_extract(i.metadata, '$.parent'))
                                             UNION ALL
                                             SELECT 'call', c.id, c.position, length(c.payload) FROM calls c JOIN boundaries b ON b.session_id = c.session_id

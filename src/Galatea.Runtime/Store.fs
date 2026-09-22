@@ -23,6 +23,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
     let gate = obj ()
     let contentGate = obj ()
     let mutable executionLimits = ExecutionLimits.defaults
+    let mutable checks = Set.empty
 
     let mutable contentFiles: System.Collections.Generic.IEnumerator<string> option =
         None
@@ -65,6 +66,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
                     body
                         { connection = connection
                           transaction = transaction
+                          checks = checks
                           limits = executionLimits }
 
                 transaction.Commit()
@@ -88,6 +90,15 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
             invalidArg "value" "Execution limits must be positive."
 
         executionLimits <- value
+
+    member _.ConfigureChecks(names: Set<string>) =
+        if
+            names
+            |> Set.exists (fun name -> String.IsNullOrWhiteSpace name || name.Length > 256)
+        then
+            invalidArg "names" "Check names must be nonempty and bounded."
+
+        lock gate (fun () -> checks <- names)
 
     interface IDisposable with
         member _.Dispose() =

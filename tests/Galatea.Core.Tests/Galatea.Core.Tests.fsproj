@@ -9,6 +9,7 @@
     <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
     <Compile Include="DomainTests.fs" />
     <Compile Include="NativeTests.fs" />
+    <Compile Include="GoalTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
