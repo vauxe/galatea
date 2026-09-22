@@ -54,6 +54,7 @@ let tests =
                               binding =
                                 { model = "fixture"
                                   dialect = "test"
+                                  reasoningEffort = None
                                   workingDirectory = root
                                   tools = set [ "skill" ]
                                   readScope = []

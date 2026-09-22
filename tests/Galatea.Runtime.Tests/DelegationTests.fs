@@ -68,6 +68,7 @@ let private prepareWithGoal (store: Store) root count goal =
     let binding =
         { model = "test"
           dialect = "test"
+          reasoningEffort = None
           workingDirectory = root
           tools = set [ "delegate"; "patch"; "check" ]
           readScope = [ root ]
@@ -734,15 +735,14 @@ let tests =
                         Expect.isTrue (store.Controls child |> ok).paused "independent child pause remains"
                         control "child-resume" child SessionControl.Resume
                         Expect.isFalse (store.Controls child |> ok).paused "both pauses lifted"
-                        let binding = (store.Session parent |> ok |> Option.get).binding
 
                         control
                             "narrow"
                             parent
                             (SessionControl.Bind
-                                { binding with
-                                    writeScope = []
-                                    tools = set [ "delegate" ] })
+                                { BindingChange.empty with
+                                    writeScope = Some []
+                                    tools = Some(set [ "delegate" ]) })
 
                         let effective = (store.Session child |> ok |> Option.get).binding
                         Expect.isEmpty effective.writeScope "ancestor authority changes affect existing children"

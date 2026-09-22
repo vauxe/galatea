@@ -21,7 +21,17 @@ module internal ClientControl =
         |> Option.ofObj
         |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
 
-    let admit limits (store: Store) source isOperator id (request: JsonElement) =
+    let resolveSession (store: Store) (source: InputSource) (selected: string) =
+        let identity =
+            match SessionId.tryParse selected with
+            | Ok id -> id
+            | Error _ -> SessionId.derive [ source.principal; source.channel; selected ] |> require
+
+        store.Session identity
+        |> require
+        |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
+
+    let admit limits (store: Store) source isOperator validateBinding id (request: JsonElement) =
         try
             let control = text request "control"
 
@@ -29,6 +39,14 @@ module internal ClientControl =
                 match control with
                 | "resolve" -> [ "call"; "resolution"; "text" ]
                 | "budget" -> [ "session"; "tokens" ]
+                | "bind" ->
+                    [ "session"
+                      "model"
+                      "reasoning_effort"
+                      "workdir"
+                      "tools"
+                      "read_scope"
+                      "write_scope" ]
                 | "goal" -> [ "session"; "objective"; "requirements"; "deadline"; "clear" ]
                 | _ -> [ "session" ]
 
@@ -55,7 +73,7 @@ module internal ClientControl =
 
                 store.Resolve(limits, call, id, source, resolution, now, isOperator = isOperator)
             else
-                let session = text request "session" |> SessionId.tryParse |> require
+                let session = (resolveSession store source (text request "session")).id
 
                 let value =
                     match control with
@@ -122,9 +140,41 @@ module internal ClientControl =
                                       requirements = requirements
                                       deadline = deadline }
                             )
+                    | "bind" ->
+                        let strings name =
+                            ProviderJson.field request name
+                            |> Option.map (ProviderJson.items >> List.map ProviderJson.asString)
+
+                        let change =
+                            { model = ProviderJson.optionalString request "model"
+                              reasoningEffort =
+                                ProviderJson.field request "reasoning_effort"
+                                |> Option.map (fun value ->
+                                    if value.ValueKind = JsonValueKind.Null then
+                                        None
+                                    else
+                                        Some(ProviderJson.asString value))
+                              workingDirectory = ProviderJson.optionalString request "workdir"
+                              tools = strings "tools" |> Option.map Set.ofList
+                              readScope = strings "read_scope"
+                              writeScope = strings "write_scope" }
+
+                        if change = BindingChange.empty then
+                            invalidOp "bind requires an execution setting to change."
+
+                        SessionControl.Bind change
                     | "budget" -> SessionControl.Budget(request.GetProperty("tokens").GetInt64())
                     | _ -> invalidOp "Unsupported control."
 
-                store.ApplyControl(limits, session, id, source, value, now, isOperator = isOperator)
+                store.ApplyControl(
+                    limits,
+                    session,
+                    id,
+                    source,
+                    value,
+                    now,
+                    isOperator = isOperator,
+                    validateBinding = validateBinding
+                )
         with failure ->
             Error failure.Message

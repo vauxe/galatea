@@ -277,8 +277,16 @@ module SessionStore =
                 <> 0L)
 
         member this.ApplyControl
-            (contentLimits, sessionId, requestId, source: InputSource, control, now, ?isOperator: bool)
-            =
+            (
+                contentLimits,
+                sessionId,
+                requestId,
+                source: InputSource,
+                control,
+                now,
+                ?isOperator: bool,
+                ?validateBinding: SessionBinding -> Result<SessionBinding, string>
+            ) =
             this.Transact(fun transaction ->
                 let session =
                     sessionIn transaction sessionId
@@ -375,7 +383,20 @@ module SessionStore =
                                 budget = Some amount
                                 budgetPaused = false }
                         | SessionControl.Goal _ -> controls
-                        | SessionControl.Bind binding ->
+                        | SessionControl.Bind change ->
+                            let binding = BindingChange.apply session.binding change
+
+                            let binding =
+                                validateBinding
+                                |> Option.map (fun validate -> validate binding |> Database.require)
+                                |> Option.defaultValue binding
+
+                            if
+                                String.IsNullOrWhiteSpace binding.model
+                                || not (IO.Path.IsPathFullyQualified binding.workingDirectory)
+                            then
+                                invalidOp "A binding requires a model and an absolute working directory."
+
                             match session.assignment with
                             | Some assignment ->
                                 Authority.validateChild assignment.brief.binding binding

@@ -126,9 +126,10 @@ Text and tool items always render from the neutral transcript.
 ## Envelope validity
 
 A Session's binding is its dialect, model, reasoning effort, working
-directory, and access scope. It may change at any turn boundary: through
-configuration at restart, a preset for a child, or a `bind` control from the
-principal or an operator. Credential rotation leaves conversation continuity
+directory, and access scope. Configuration sets defaults for new Sessions;
+a preset can select a child's settings. A `bind` control from the principal or
+operator changes an existing Session between model requests. Existing Sessions
+retain their saved settings after restart. Credential rotation leaves conversation continuity
 unchanged; admission checks the credential source on every turn.
 
 When building the next request, the adapter reuses only envelope data allowed

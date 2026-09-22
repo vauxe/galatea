@@ -26,6 +26,7 @@ let private exact value = ExactText.tryCreate 4096L value |> ok
 let private binding directory =
     { model = "scripted"
       dialect = "test"
+      reasoningEffort = None
       workingDirectory = directory
       tools = set [ "sum" ]
       readScope = []

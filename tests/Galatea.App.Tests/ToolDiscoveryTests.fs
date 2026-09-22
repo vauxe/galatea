@@ -58,6 +58,7 @@ let tests =
                             let binding =
                                 { model = "fixture"
                                   dialect = "test"
+                                  reasoningEffort = None
                                   workingDirectory = root
                                   readScope = []
                                   writeScope = []

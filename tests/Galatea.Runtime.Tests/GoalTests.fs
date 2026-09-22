@@ -53,6 +53,7 @@ let private prepare (store: Store) root =
           binding =
             { model = "test"
               dialect = "test"
+              reasoningEffort = None
               workingDirectory = root
               tools = Set.empty
               readScope = [ root ]
@@ -289,7 +290,16 @@ let tests =
                             { (store.Session session |> ok |> Option.get).binding with
                                 tools = set [ "check" ] }
 
-                        store.ApplyControl(limits, session, "grant", owner, SessionControl.Bind binding, Instant 1L)
+                        store.ApplyControl(
+                            limits,
+                            session,
+                            "grant",
+                            owner,
+                            SessionControl.Bind
+                                { BindingChange.empty with
+                                    tools = Some binding.tools },
+                            Instant 1L
+                        )
                         |> ok
                         |> ignore
 

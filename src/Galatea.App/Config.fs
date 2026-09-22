@@ -8,6 +8,7 @@ open Galatea.Runtime
 
 type DelegationPreset =
     { model: string option
+      reasoningEffort: string option
       tools: string list option
       workingDirectory: string option
       readScope: string list option
@@ -505,7 +506,10 @@ module Config =
                         if String.IsNullOrWhiteSpace entry.Name then
                             invalidOp "Preset names cannot be empty."
 
-                        fields [ "model"; "tools"; "workdir"; "read_scope"; "write_scope" ] entry.Value
+                        fields
+                            [ "model"; "reasoning_effort"; "tools"; "workdir"; "read_scope"; "write_scope" ]
+                            entry.Value
+
                         let model = text entry.Value "model"
 
                         model
@@ -536,6 +540,7 @@ module Config =
 
                         entry.Name,
                         { model = model
+                          reasoningEffort = text entry.Value "reasoning_effort"
                           tools = strings "tools"
                           workingDirectory = workdir
                           readScope = paths "read_scope"

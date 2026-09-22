@@ -158,6 +158,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
               binding =
                 { model = "test"
                   dialect = "test"
+                  reasoningEffort = None
                   workingDirectory = path
                   tools = set [ handler.declaration.name ]
                   readScope = []
