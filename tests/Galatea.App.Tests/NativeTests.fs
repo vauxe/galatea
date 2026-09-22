@@ -121,7 +121,38 @@ let tests =
                         "unknown fields are rejected" ]
           testList
               "e2e"
-              [ testCase "goal controls produce durable structured outcomes and reject ambiguous clearing"
+              [ testCase "stdio EOF drains concurrent replies before closing the store"
+                <| fun () ->
+                    let directory =
+                        Path.Combine(Path.GetTempPath(), "galatea-eof-" + Guid.NewGuid().ToString("N"))
+
+                    Directory.CreateDirectory directory |> ignore
+
+                    try
+                        let messages =
+                            [ 1..32 ]
+                            |> List.map (fun index ->
+                                JsonSerializer.Serialize
+                                    {| kind = "message"
+                                       id = string index
+                                       session = string index
+                                       text = "Reply " + string index |})
+                            |> String.concat "\n"
+
+                        let notifications = run directory (messages + "\n")
+                        let replies = notifications |> Array.filter (fun item -> kind item = "reply")
+                        Expect.equal replies.Length 32 "every accepted conversation reaches its reply before EOF exits"
+
+                        Expect.equal
+                            (replies
+                             |> Array.map (fun item -> item.GetProperty("session").GetString())
+                             |> Array.distinct
+                             |> Array.length)
+                            32
+                            "all conversations are represented"
+                    finally
+                        Directory.Delete(directory, true)
+                testCase "goal controls produce durable structured outcomes and reject ambiguous clearing"
                 <| fun () ->
                     let directory =
                         Path.Combine(Path.GetTempPath(), "galatea-goal-client-" + Guid.NewGuid().ToString("N"))

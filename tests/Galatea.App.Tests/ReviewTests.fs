@@ -122,22 +122,8 @@ let private run (store: Store) tools turn action =
     try
         let deadline = DateTime.UtcNow.AddSeconds 8.
 
-        let pending () =
-            store.Sessions()
-            |> ok
-            |> List.exists (fun session -> not (store.DeferredResults session.id |> ok |> List.isEmpty))
 
-        let mutable idleSince = None
-        let mutable idle = false
-
-        while DateTime.UtcNow < deadline && not idle && not scheduler.IsCompleted do
-            if execution.IsBusy || pending () then
-                idleSince <- None
-            else
-                match idleSince with
-                | None -> idleSince <- Some DateTime.UtcNow
-                | Some since -> idle <- (DateTime.UtcNow - since).TotalMilliseconds >= 100.
-
+        while DateTime.UtcNow < deadline && execution.IsBusy && not scheduler.IsCompleted do
             Thread.Sleep 10
 
         if scheduler.IsFaulted then
