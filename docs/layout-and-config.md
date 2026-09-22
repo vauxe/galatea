@@ -21,6 +21,7 @@ notes/
 skills/<skill>/SKILL.md
 plugins/<package>/plugin.json
 plugins/<package>/skills/<skill>/SKILL.md
+clients.socket
 store/agent.sqlite
 store/agent.lock
 store/content/<sha256>
@@ -41,6 +42,18 @@ root to the working directory. The combined instruction text is bounded at
 requests from stdin and schedules their work. Omitting `open` has the same
 behavior. EOF drains currently runnable work; Ctrl-C interrupts the host.
 A live shell process can outlast the host and be reconnected later.
+
+`serve` runs the same scheduler behind a Unix domain socket at `clients.socket`.
+Clients can disconnect while work continues, and reconnect to saved Session
+snapshots. `limits.max_clients` defaults to 32. The socket is owner-only on Unix;
+its containing application directory must remain private. Startup holds the
+store lock before replacing a stale socket and refuses ordinary files or links
+at that path. Normal shutdown removes its socket.
+
+Each connection has an 8 MiB output queue, including the current write. A full
+queue or a write that takes more than ten seconds disconnects that client.
+Receipts and queries go only to the requesting connection; live notifications
+go to connected local clients. No connection replays provisional output.
 
 Plain input starts a new conversation on each launch. JSON messages with the
 same `session` selector resume its stored working directory. A message's
@@ -369,6 +382,7 @@ The optional `limits` object accepts positive integers:
 | `max_attempts` | 3 |
 | `max_pending_inputs` | 128 |
 | `max_root_sessions` | 128 |
+| `max_clients` | 32 |
 | `max_subagents` | 8 |
 | `max_output_repairs` | 3 |
 | `max_goal_continuations` | 5 |
