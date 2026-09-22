@@ -21,18 +21,17 @@ module internal AgentHost =
         | Ok value -> value
         | Error error -> invalidOp error
 
-    let run directory workdir (input: Stream) (output: TextWriter) (cancellation: CancellationToken) =
+    let private runCore
+        directory
+        workdir
+        (config: HostConfiguration)
+        (transport: ClientTransport)
+        (cancellation: CancellationToken)
+        =
         task {
-            let outputGate = obj ()
-
-            let send message =
-                lock outputGate (fun () ->
-                    output.WriteLine(Protocol.encode message)
-                    output.Flush())
+            let publish = transport.Publish
 
             try
-                AgentDirectory.initialize directory
-                let config = Config.load directory |> require
                 use store = Store.openDirectory (Path.Combine(directory, "store")) |> require
 
                 store.AbandonRunning(limits, Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
@@ -45,11 +44,11 @@ module internal AgentHost =
                 let notify =
                     function
                     | RuntimeEvent.SessionChanged session -> publishSession session
-                    | RuntimeEvent.Problem(_, detail) -> send (Notification.Problem { id = None; text = detail })
+                    | RuntimeEvent.Problem(_, detail) -> publish (Notification.Problem { id = None; text = detail })
                     | RuntimeEvent.GoalChanged(session, position, goal) ->
-                        send (Notification.Goal(SessionId.toText session, position, GoalPresentation.snapshot goal))
+                        publish (Notification.Goal(SessionId.toText session, position, GoalPresentation.snapshot goal))
                     | RuntimeEvent.Delta delta ->
-                        send (
+                        publish (
                             Notification.Delta(
                                 SessionId.toText delta.session,
                                 CallId.toText delta.turn,
@@ -59,7 +58,7 @@ module internal AgentHost =
                             )
                         )
                     | RuntimeEvent.CallChanged(call, attempt, state) ->
-                        send (Notification.Call(ClientPresentation.call limits call attempt state))
+                        publish (Notification.Call(ClientPresentation.call limits call attempt state))
                         publishSession call.session
 
                 let reply (call: Call) (attempt: Attempt) body _ =
@@ -69,7 +68,7 @@ module internal AgentHost =
 
                         match call.target with
                         | CallTarget.Reply(_, Some goal) ->
-                            send (
+                            publish (
                                 Notification.Goal(
                                     SessionId.toText call.session,
                                     attempt.position,
@@ -77,7 +76,7 @@ module internal AgentHost =
                                 )
                             )
                         | _ ->
-                            send (
+                            publish (
                                 Notification.Reply(
                                     SessionId.toText call.session,
                                     CallId.toText call.id,
@@ -116,7 +115,7 @@ module internal AgentHost =
                     |> require
 
                 for notice in plugins.notices do
-                    send (
+                    publish (
                         Notification.Problem
                             { id = None
                               text = notice.selection + "/" + notice.subject + ": " + notice.reason }
@@ -128,7 +127,7 @@ module internal AgentHost =
                     |> require
 
                 for notice in skills.notices do
-                    send (
+                    publish (
                         Notification.Problem
                             { id = None
                               text = notice.source + ": " + notice.reason }
@@ -259,7 +258,7 @@ module internal AgentHost =
                                 else
                                     presented[id] <- key
 
-                                send (Notification.Session(snapshot session))
+                                publish (Notification.Session(snapshot session))
 
                 let cleanHistory () =
                     config.historyBytes
@@ -267,7 +266,7 @@ module internal AgentHost =
                         match store.CleanHistory(maximum, 128) with
                         | Ok _ -> ()
                         | Error detail ->
-                            send (
+                            publish (
                                 Notification.Problem
                                     { id = None
                                       text = "History cleanup: " + detail }
@@ -278,21 +277,22 @@ module internal AgentHost =
                 use schedulerStop = CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 let scheduler = execution.Run schedulerStop.Token
 
-                let processInput () =
+                let selector = Guid.NewGuid().ToString("N")
+
+                let processInput (connection: ClientConnection) =
                     task {
                         for session in store.Sessions() |> require do
-                            publishSession session.id
+                            connection.send (Notification.Session(snapshot session))
 
-                        let reader = LineReader(input, 1_048_576)
-                        let selector = Guid.NewGuid().ToString("N")
+                        let reader = LineReader(connection.input, 1_048_576)
                         let mutable reading = true
 
                         while reading do
-                            let! line = reader.Read cancellation
+                            let! line = reader.Read connection.cancellation
 
                             match line with
                             | None -> reading <- false
-                            | Some(Error detail) -> send (Notification.Problem { id = None; text = detail })
+                            | Some(Error detail) -> connection.send (Notification.Problem { id = None; text = detail })
                             | Some(Ok line) ->
                                 let request =
                                     if line.TrimStart().StartsWith("{", StringComparison.Ordinal) then
@@ -308,7 +308,7 @@ module internal AgentHost =
                                         )
 
                                 match request with
-                                | Error problem -> send (Notification.Problem problem)
+                                | Error problem -> connection.send (Notification.Problem problem)
                                 | Ok(Request.Message message) ->
                                     let admitted =
                                         try
@@ -369,9 +369,9 @@ module internal AgentHost =
 
                                     match admitted with
                                     | Error detail ->
-                                        send (Notification.Problem { id = Some message.id; text = detail })
+                                        connection.send (Notification.Problem { id = Some message.id; text = detail })
                                     | Ok receipt ->
-                                        send (
+                                        connection.send (
                                             Notification.Accepted(
                                                 message.id,
                                                 SessionId.toText receipt.session,
@@ -394,9 +394,10 @@ module internal AgentHost =
                                           origin = InputOrigin.Principal }
 
                                     match ClientControl.admit limits store source true validateBinding id request with
-                                    | Error detail -> send (Notification.Problem { id = Some id; text = detail })
+                                    | Error detail ->
+                                        connection.send (Notification.Problem { id = Some id; text = detail })
                                     | Ok receipt ->
-                                        send (
+                                        connection.send (
                                             Notification.Accepted(
                                                 id,
                                                 SessionId.toText receipt.session,
@@ -411,7 +412,7 @@ module internal AgentHost =
 
                                         match store.Goal session.id |> require with
                                         | Some goal when Goals.isOpen goal && not receipt.duplicate ->
-                                            send (
+                                            publish (
                                                 Notification.Goal(
                                                     SessionId.toText session.id,
                                                     receipt.position,
@@ -428,7 +429,7 @@ module internal AgentHost =
                                         |> List.filter (fun session -> session.assignment.IsNone)
                                         |> List.map snapshot
 
-                                    send (
+                                    connection.send (
                                         Notification.Query("sessions", id, JsonSerializer.SerializeToElement sessions)
                                     )
                                 | Ok(Request.Recall(id, request)) ->
@@ -449,20 +450,23 @@ module internal AgentHost =
                                             Error failure.Message
 
                                     match result with
-                                    | Ok result -> send (Notification.Query("recall", id, result))
-                                    | Error reason -> send (Notification.Problem { id = Some id; text = reason })
+                                    | Ok result -> connection.send (Notification.Query("recall", id, result))
+                                    | Error reason ->
+                                        connection.send (Notification.Problem { id = Some id; text = reason })
 
 
-                        while execution.IsBusy
-                              && not cancellation.IsCancellationRequested
-                              && not scheduler.IsCompleted do
-                            do! Task.Delay(20, cancellation)
                     }
 
                 let! outcome =
                     task {
                         try
-                            do! processInput ()
+                            do! transport.Run(processInput, cancellation)
+
+                            while execution.IsBusy
+                                  && not cancellation.IsCancellationRequested
+                                  && not scheduler.IsCompleted do
+                                do! Task.Delay(20, cancellation)
+
                             return Ok()
                         with failure ->
                             return Error failure.Message
@@ -481,3 +485,22 @@ module internal AgentHost =
             with failure ->
                 return Error failure.Message
         }
+
+    let private withTransport directory workdir create cancellation =
+        task {
+            try
+                AgentDirectory.initialize directory
+                let config = Config.load directory |> require
+                use transport: ClientTransport = create config
+                let! result = runCore directory workdir config transport cancellation
+                do! transport.Complete()
+                return result
+            with failure ->
+                return Error failure.Message
+        }
+
+    let run directory workdir input output cancellation =
+        withTransport directory workdir (fun _ -> ClientTransports.stdio input output cancellation) cancellation
+
+    let serve directory workdir cancellation =
+        withTransport directory workdir (fun config -> ClientTransports.socket directory config.maxClients) cancellation

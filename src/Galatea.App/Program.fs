@@ -17,8 +17,13 @@ let private run arguments =
     | [| "backup"; destination |] -> Maintenance.backup (AgentDirectory.defaultPath ()) destination |> complete
     | [| "restore"; source |] -> Maintenance.restore (AgentDirectory.defaultPath ()) source |> complete
     | [||]
-    | [| "open" |] ->
+    | [| "open" |]
+    | [| "serve" |] ->
         use input = Console.OpenStandardInput()
+
+        use output =
+            new StreamWriter(Console.OpenStandardOutput(), Text.UTF8Encoding(false), 4096, true)
+
         use shutdown = new CancellationTokenSource()
 
         let cancel =
@@ -30,12 +35,15 @@ let private run arguments =
 
         try
             match
-                (AgentHost.run
-                    (AgentDirectory.defaultPath ())
-                    (Directory.GetCurrentDirectory())
-                    input
-                    Console.Out
-                    shutdown.Token)
+                (if arguments = [| "serve" |] then
+                     AgentHost.serve (AgentDirectory.defaultPath ()) (Directory.GetCurrentDirectory()) shutdown.Token
+                 else
+                     AgentHost.run
+                         (AgentDirectory.defaultPath ())
+                         (Directory.GetCurrentDirectory())
+                         input
+                         output
+                         shutdown.Token)
                     .GetAwaiter()
                     .GetResult()
             with
@@ -46,7 +54,7 @@ let private run arguments =
         finally
             Console.CancelKeyPress.RemoveHandler cancel
     | _ ->
-        eprintfn "Usage: galatea [open | backup <destination> | restore <source>]"
+        eprintfn "Usage: galatea [open | serve | backup <destination> | restore <source>]"
         1
 
 [<EntryPoint>]

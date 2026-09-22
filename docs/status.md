@@ -21,7 +21,7 @@ removed. An incompatible store fails without migration or reset.
 | tools | ordinary child Sessions, progress and terminal reports, model presets, atomic brief revisions, steering, cancellation, inherited authority and deadlines, status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
 | context | stable operating/profile/workspace instructions, recorded notes presentations, conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, recovery on the original Call, optional summary model, message batching, and durable oversized-input refusal |
 | goals | authorized root and child goals, natural-stop checks and isolated assessments, exact-version completion validation, continuation and waiting, no-progress pause, deadlines, cancellation, and durable outcomes; configured MCP, sandbox command, and snapshot review checks use ordinary Calls without fabricated native messages |
-| clients | bounded JSONL stdio, receipts, Attempt-scoped streams, lifecycle and goal controls, resolution, structured goal updates, partial execution bindings with saved reasoning effort, live Session snapshots with goals, binding, budget and context estimates, bounded Call previews, and selector-based recall queries |
+| clients | bounded JSONL stdio and multi-client Unix socket serve, receipts, Attempt-scoped streams, lifecycle and goal controls, resolution, structured goal updates, partial execution bindings with saved reasoning effort, live Session snapshots with goals, binding, budget and context estimates, bounded Call previews, and selector-based recall queries |
 | evaluation | isolated process runner, three artifact-graded tasks, bounded logs, deadlines, and recorded baseline |
 
 ## Remaining work
@@ -37,8 +37,8 @@ remaining integrations are connected.
 - Run the integrated recovery and artifact regressions, then qualify real
   terminals and separately authorized provider deployments.
 
-`open`, `backup`, and `restore` are currently wired through the application. The previous
-`serve`, `--thread`, and configuration formats are not supported. Configuration
+`open`, `serve`, `backup`, and `restore` are wired through the application. The
+previous `--thread` and configuration formats are not supported. Configuration
 and operations describe the new activation and tools. Subsystem contracts
 remain the reference for the remaining work.
 
@@ -114,10 +114,14 @@ the outgoing request. EOF tests drain 32 independent conversations; the host
 waits for the scheduling scan that delivers a newly finished child report.
 Reconnect tests check budget, binding, running and blocked Calls, context
 estimates, and correlated selector-based recall. Query-only connections preserve
-Input, Call, and Attempt records without invoking a model.
+Input, Call, and Attempt records without invoking a model. Socket tests cover
+owner-only permissions, multiple clients, private receipts and queries, broadcast
+replies, Session reconnection and redelivery, preserved regular files at the
+socket path, and continued service without clients. A blocked-writer test checks
+bounded buffering and disconnection without blocking producers.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-13 tests, Runtime 81, and App 70. Evaluation-runner checks passed; the package
+13 tests, Runtime 81, and App 73. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.
