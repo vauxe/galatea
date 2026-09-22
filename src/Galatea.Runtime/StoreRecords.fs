@@ -230,7 +230,7 @@ module internal StoreRecords =
             match call.target with
             | CallTarget.Model -> "model"
             | CallTarget.Reply _ -> "reply"
-            | CallTarget.Tool tool -> tool.name
+            | CallTarget.Tool(tool, _) -> tool.name
 
         recordMetadata transaction call.session call name None call.parent None None None None None
 
@@ -264,6 +264,16 @@ module internal StoreRecords =
                 [ "@kind", box kind
                   "@id", box identity
                   "@digest", box (ExactContentRef.digest reference |> ContentDigest.toText) ]
+            |> ignore
+
+    let grantContent transaction session position content =
+        for reference in AgentContent.references content do
+            execute
+                transaction
+                "INSERT OR IGNORE INTO content_access(session_id, digest, position) VALUES (@session, @digest, @position);"
+                [ "@session", box (SessionId.toText session)
+                  "@position", box position
+                  "@digest", box (ContentDigest.toText (ExactContentRef.digest reference)) ]
             |> ignore
 
     let recordAttemptEvidence transaction (attempt: Attempt) =
@@ -305,7 +315,13 @@ module internal StoreRecords =
             let call, _ = callIn transaction attempt.call
 
             match call.target with
-            | CallTarget.Tool tool when tool.name = "check" ->
+            | CallTarget.Tool(_, None) ->
+                for body in outcome do
+                    grantContent transaction call.session attempt.position body
+            | _ -> ()
+
+            match call.target with
+            | CallTarget.Tool(tool, _) when tool.name = "check" ->
                 let name =
                     try
                         use arguments = System.Text.Json.JsonDocument.Parse(ExactText.value tool.arguments)
@@ -342,16 +358,6 @@ module internal StoreRecords =
                           "@adapter", box call.adapterFingerprint ]
                     |> ignore
             | _ -> ()
-
-    let grantContent transaction session position content =
-        for reference in AgentContent.references content do
-            execute
-                transaction
-                "INSERT OR IGNORE INTO content_access(session_id, digest, position) VALUES (@session, @digest, @position);"
-                [ "@session", box (SessionId.toText session)
-                  "@position", box position
-                  "@digest", box (ContentDigest.toText (ExactContentRef.digest reference)) ]
-            |> ignore
 
     let appendInput transaction (input: Input) meaning =
         grantContent transaction input.session input.position input.content
@@ -416,7 +422,7 @@ module internal StoreRecords =
 
         execute
             transaction
-            "INSERT INTO calls(id, session_id, position, parent_id, goal_revision, exclusion_key, kind, state, metadata, payload) VALUES (@id, @session, @position, @parent, @revision, @key, @kind, 'admitted', @metadata, @payload);"
+            "INSERT INTO calls(id, session_id, position, parent_id, goal_revision, exclusion_key, kind, state, initial_result, metadata, payload) VALUES (@id, @session, @position, @parent, @revision, @key, @kind, 'admitted', @initial, @metadata, @payload);"
             [ "@id", box (CallId.toText call.id)
               "@session", box (SessionId.toText call.session)
               "@position", box call.position
@@ -424,6 +430,12 @@ module internal StoreRecords =
               "@revision", if isNull revision then box DBNull.Value else revision
               "@key", Database.optionalText call.exclusionKey
               "@kind", box kind
+              "@initial",
+              box (
+                  match call.target with
+                  | CallTarget.Tool(_, None) -> 1
+                  | _ -> 0
+              )
               "@metadata", callMetadata transaction call
               "@payload", Database.blob call ]
         |> ignore
@@ -774,12 +786,12 @@ module internal StoreRecords =
 
         for call, state in unpaired do
             match call.target with
-            | CallTarget.Tool tool ->
+            | CallTarget.Tool(_, Some providerCallId) ->
                 let kind, detail =
                     if state = "settled" then
-                        InputKind.ToolResult tool.providerCallId, "Cancelled before dispatch."
+                        InputKind.ToolResult providerCallId, "Cancelled before dispatch."
                     else
-                        InputKind.PendingResult tool.providerCallId,
+                        InputKind.PendingResult providerCallId,
                         "Task cancelled. Existing effects remain subject to observation or reconciliation."
 
                 derivedInput

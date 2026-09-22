@@ -20,7 +20,7 @@ removed. An incompatible store fails without migration or reset.
 | providers | Responses, Messages, Chat Completions codecs; HTTP/SSE adapters; Codex credentials and WebSocket transport with local fixture qualification |
 | tools | ordinary child Sessions, progress and terminal reports, model presets, atomic brief revisions, steering, cancellation, inherited authority and deadlines, status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
 | context | stable operating/profile/workspace instructions, recorded notes presentations, conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, recovery on the original Call, optional summary model, message batching, and durable oversized-input refusal |
-| goal foundations | authorized admission, revision, clearing, and cancellation; configured MCP checks with fixed arguments, per-call execution conditions, atomic receipts, and exact-version completion validation; goal orchestration is not connected yet |
+| goal foundations | authorized admission, revision, clearing, and cancellation; configured MCP checks with fixed arguments, per-call execution conditions, atomic receipts, exact-version completion validation, and Runtime-issued checks without native model messages; goal orchestration is not connected yet |
 | clients | bounded JSONL stdio, receipts, Attempt-scoped streams, lifecycle controls, resolution, and Session listing |
 | evaluation | isolated process runner, three artifact-graded tasks, bounded logs, deadlines, and recorded baseline |
 
@@ -85,10 +85,12 @@ evidence. Check tests cover native result delivery, fixed configuration,
 per-check replay and exclusion conditions, authority narrowing, reconciliation,
 large retained reports, ambiguous receipts, and failed checker executions
 superseding old passes, including interruption before adapter activation and
-sourced resolution. They do not yet qualify end-to-end goal pursuit.
+sourced resolution. Runtime-check tests cover admission deduplication, revision
+validation, ordinary tool execution, and content access without waking a normal
+turn or inventing native call/result pairs. They do not yet qualify end-to-end goal pursuit.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-13 tests, Runtime 68, and App 58. Evaluation-runner checks passed; the package
+13 tests, Runtime 69, and App 58. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.

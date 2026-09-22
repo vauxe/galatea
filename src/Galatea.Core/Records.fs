@@ -79,6 +79,13 @@ type NativeToolCall =
       name: string
       arguments: ExactText }
 
+type ToolRequest = { name: string; arguments: ExactText }
+
+module ToolRequest =
+    let ofNative (call: NativeToolCall) =
+        { name = call.name
+          arguments = call.arguments }
+
 [<RequireQualifiedAccess>]
 type TranscriptItem =
     | UserInput of InputSource * AgentContent
@@ -181,8 +188,12 @@ type AttemptKind =
 [<RequireQualifiedAccess>]
 type CallTarget =
     | Model
-    | Tool of NativeToolCall
+    | Tool of ToolRequest * providerCallId: string option
     | Reply of AgentContent
+
+module CallTarget =
+    let nativeTool (call: NativeToolCall) =
+        CallTarget.Tool(ToolRequest.ofNative call, Some call.providerCallId)
 
 type Call =
     { id: CallId

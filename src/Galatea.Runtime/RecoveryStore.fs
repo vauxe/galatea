@@ -284,7 +284,7 @@ module RecoveryStore =
                                 InputKind.Continuation
                                 evidence
                             |> ignore
-                        | CallTarget.Tool tool ->
+                        | CallTarget.Tool(_, Some providerCallId) ->
                             let initial =
                                 scalar
                                     transaction
@@ -294,7 +294,7 @@ module RecoveryStore =
 
                             let kind, suffix =
                                 if initial = 0L then
-                                    InputKind.ToolResult tool.providerCallId, "initial"
+                                    InputKind.ToolResult providerCallId, "initial"
                                 else
                                     InputKind.Completion, "resolution:" + string (number: int64)
 
@@ -305,6 +305,7 @@ module RecoveryStore =
                                 "UPDATE calls SET initial_result = 1 WHERE id = @id;"
                                 [ "@id", box (CallId.toText id) ]
                             |> ignore
+                        | CallTarget.Tool(_, None)
                         | CallTarget.Reply _ -> ()
 
                     { input = input.id

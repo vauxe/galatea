@@ -252,8 +252,7 @@ let tests =
                         let invoke text =
                             patch.execute
                                 context
-                                { providerCallId = "patch"
-                                  name = "apply_patch"
+                                { name = "apply_patch"
                                   arguments = ExactText.tryCreate 65536L text |> ok }
                                 CancellationToken.None
                             |> fun task -> task.GetAwaiter().GetResult()

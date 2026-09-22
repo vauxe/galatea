@@ -68,8 +68,7 @@ let tests =
                         let invoke raw =
                             tool.execute
                                 context
-                                { providerCallId = "native"
-                                  name = "skill"
+                                { name = "skill"
                                   arguments = exact raw }
                                 CancellationToken.None
                             |> fun task -> task.GetAwaiter().GetResult()

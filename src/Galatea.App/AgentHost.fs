@@ -61,7 +61,7 @@ module internal AgentHost =
                                 | Some(ModelPurpose.Compact _) -> "compact"
                                 | _ -> "model"
                             | CallTarget.Reply _ -> "reply"
-                            | CallTarget.Tool tool -> tool.name
+                            | CallTarget.Tool(tool, _) -> tool.name
 
                         let state =
                             match state with
