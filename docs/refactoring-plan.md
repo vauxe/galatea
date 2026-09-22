@@ -223,22 +223,6 @@ visible in status. Remove remaining obsolete modules, configuration, project
 references, tests, and documentation; verify the quick start from clean data.
 No migration shim, legacy loop, or unused TUI prototype remains in the product.
 
-## Replacement map
-
-These are the current areas to replace or inspect, not a prescribed new file
-layout. Delete a module once its callers move; keep tests that protect useful
-behavior and rewrite those that only encode the old representation.
-
-| current area | treatment |
-|---|---|
-| Core `Domain`, `Decisions`, `StateChanges`, `Transition`, `Reminders` | replace old state and Decision semantics in phases 1–2; add timers and goals through the new records in 6–7 |
-| Core context/views; Runtime `AgentState`, `AgentViews`, context and recall | replace projections in 1 and 5; file notes replace database-managed working memory |
-| Runtime schema, store, inbox, loop, scheduler, operation and session modules | replace the persistence and execution path in 1–2; retain tested ordering, recovery, and content guarantees |
-| App `Model/DecisionProjection`, `ModelFrameProjection`, `ProviderBridge` | remove old projections at cutover; port adapters and useful transport code in 3 |
-| App files, shell, Skills, plugins, MCP, `ToolRegistry` | keep proven boundary mechanisms, port the bindings and required behavior in 4 |
-| App `Subagents`, host, CLI and configuration | replace scratch delegation in 6; incrementally wire the new loop and protocol in 1–8 |
-| solution, project files, test suites and CI | update with each replacement; include Protocol and TUI checks when added |
-
 ## Verification at each checkpoint
 
 Run the owning tests and the repository checks in [AGENTS.md](../AGENTS.md).

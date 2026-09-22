@@ -39,7 +39,7 @@ and `recall`, not replay of provisional deltas or automatic resending of actions
 |---|---|---|
 | `message` | `id`, `session` selector, `text`, optional `attachments`, optional `workdir` for a new selector | admits a message Input on the selected root Session |
 | `control` | `id`, `session` or `call`, `control`, control-specific fields | admits a control Input: `pause`, `resume`, `cancel`, `close`, `compact`, `goal`, `budget`, `bind` on a Session; `resolve` on a Call |
-| `sessions` | `id` | asks for every root Session with derived state, current goal, balance, and blocked Calls |
+| `sessions` | `id` | lists accessible root Sessions that have not ended, with derived state, current goal, balance, and blocked Calls |
 | `recall` | `id`, `session`, filters, page token | searches history and content under [Status and recall](memory.md#status-and-recall) |
 
 A new selector creates a root Session in `workdir`, which must lie under

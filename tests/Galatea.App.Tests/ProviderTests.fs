@@ -239,6 +239,190 @@ let tests =
                         (Context.estimate (input "responses"))
                         (Context.estimate (request "responses"))
                         "image allowance participates in reservation"
+                testCase "all dialects enforce envelope replay rules without changing neutral tool pairs"
+                <| fun () ->
+                    let chat =
+                        """{"choices":[{"message":{"role":"assistant","content":"Checking","reasoning_content":"continuity-marker","tool_calls":[{"id":"native-call","type":"function","function":{"name":"sum","arguments":"{\"value\":42}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8}}"""
+
+                    for kind, dialect, raw, decode, render, marker in
+                        [ "openai-responses",
+                          "responses",
+                          responseJson,
+                          ResponsesCodec.decode,
+                          ResponsesCodec.render,
+                          "cipher"
+                          "anthropic", "messages", messageJson, MessagesCodec.decode, MessagesCodec.render, "signed"
+                          "openai-chat", "chat", chat, ChatCodec.decode, ChatCodec.render, "continuity-marker" ] do
+                        let baseConfig = configuration kind
+
+                        let config =
+                            { baseConfig with
+                                capabilities =
+                                    { baseConfig.capabilities with
+                                        reasoningReplay = ReasoningReplay.SameModel
+                                        reasoningField = Some "reasoning_content" } }
+
+                        let first = request dialect
+                        let decoded = decode limits config first (json raw)
+                        let following = next first decoded
+                        let renderText cfg (req: TurnRequest) = render cfg (noMedia req.session) req
+                        let original = renderText config following
+                        Expect.stringContains original marker (kind + " retains native continuity")
+
+                        Expect.equal
+                            (renderText config following)
+                            original
+                            "identical requests serialize deterministically"
+
+                        for modified in
+                            [ { following with
+                                  prefixDigest = "changed" }
+                              { following with envelopes = [] }
+                              { following with
+                                  envelopes =
+                                      following.envelopes
+                                      |> List.map (fun envelope -> { envelope with dialect = "foreign" }) } ] do
+                            let rendered = renderText config modified
+
+                            Expect.isFalse
+                                (rendered.Contains(marker, StringComparison.Ordinal))
+                                (kind + " discards invalid continuity")
+
+                            Expect.stringContains rendered "native-call" "neutral tool identity survives invalidation"
+                            Expect.stringContains rendered "explain" "new guidance survives invalidation"
+
+                        let other = { config with model = "another-model" }
+
+                        Expect.isFalse
+                            ((renderText other following).Contains(marker, StringComparison.Ordinal))
+                            "same_model rejects another model"
+
+                        let always =
+                            { other with
+                                capabilities =
+                                    { other.capabilities with
+                                        reasoningReplay = ReasoningReplay.Always } }
+
+                        Expect.stringContains
+                            (renderText always following)
+                            marker
+                            "always allows another model in the same dialect"
+
+                        let never =
+                            { config with
+                                capabilities =
+                                    { config.capabilities with
+                                        reasoningReplay = ReasoningReplay.None } }
+
+                        Expect.isFalse
+                            ((renderText never following).Contains(marker, StringComparison.Ordinal))
+                            "none disables replay"
+                testCase "all dialects preserve valid siblings and reject conflicting native identities"
+                <| fun () ->
+                    let responses =
+                        """{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"progress"}]},{"type":"function_call","call_id":"same","name":"sum","arguments":"{\"value\":1}","status":"completed"},{"type":"function_call","call_id":"same","name":"sum","arguments":"{\"value\":2}","status":"completed"},{"type":"function_call","call_id":"good","name":"sum","arguments":"{\"value\":3}","status":"completed"},{"type":"function_call","name":"sum","arguments":"{"}]}"""
+
+                    let messages =
+                        """{"content":[{"type":"text","text":"progress"},{"type":"tool_use","id":"same","name":"sum","input":{"value":1}},{"type":"tool_use","id":"same","name":"sum","input":{"value":2}},{"type":"tool_use","id":"good","name":"sum","input":{"value":3}},{"type":"tool_use","name":"sum","input":{}}],"stop_reason":"tool_use"}"""
+
+                    let chat =
+                        """{"choices":[{"message":{"content":"progress","tool_calls":[{"type":"function","id":"same","function":{"name":"sum","arguments":"{\"value\":1}"}},{"type":"function","id":"same","function":{"name":"sum","arguments":"{\"value\":2}"}},{"type":"function","id":"good","function":{"name":"sum","arguments":"{\"value\":3}"}},{"type":"function","function":{"name":"sum","arguments":"{"}}]},"finish_reason":"tool_calls"}]}"""
+
+                    for kind, dialect, raw, decode in
+                        [ "openai-responses", "responses", responses, ResponsesCodec.decode
+                          "anthropic", "messages", messages, MessagesCodec.decode
+                          "openai-chat", "chat", chat, ChatCodec.decode ] do
+                        let decoded = decode limits (configuration kind) (request dialect) (json raw)
+                        let admitted = Admission.items limits [ declaration ] decoded
+
+                        let calls =
+                            admitted
+                            |> List.choose (function
+                                | ItemAdmission.Tool(_, call) -> Some call.providerCallId
+                                | _ -> None)
+
+                        Expect.equal calls [ "good" ] (kind + " admits only the unambiguous complete call")
+
+                        Expect.equal
+                            (admitted
+                             |> List.filter (function
+                                 | ItemAdmission.Reply _ -> true
+                                 | _ -> false)
+                             |> List.length)
+                            1
+                            "text survives malformed siblings"
+
+                        Expect.equal
+                            (admitted
+                             |> List.filter (function
+                                 | ItemAdmission.Diagnostic _ -> true
+                                 | _ -> false)
+                             |> List.length)
+                            2
+                            "both problems return as sourced diagnostics"
+
+                        Expect.equal decoded.usage ModelUsage.unknown "missing usage is never invented"
+                testCase "capabilities control strict publication and optional parallel fields"
+                <| fun () ->
+                    let strictTool =
+                        BuiltinTools.declaration
+                            "sum"
+                            "Add numbers"
+                            """{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}"""
+
+                    for enabled in [ false; true ] do
+                        for kind, dialect, render in
+                            [ "openai-responses", "responses", ResponsesCodec.render
+                              "anthropic", "messages", MessagesCodec.render
+                              "openai-chat", "chat", ChatCodec.render ] do
+                            let config = configuration kind
+
+                            let config =
+                                { config with
+                                    capabilities =
+                                        { config.capabilities with
+                                            parallelTools = enabled
+                                            strictSchema = enabled } }
+
+                            let req =
+                                { request dialect with
+                                    tools = [ strictTool ] }
+
+                            let rendered = render config (noMedia req.session) req |> json
+                            let published = rendered.GetProperty("tools").[0]
+
+                            let definition =
+                                if dialect = "chat" then
+                                    published.GetProperty("function")
+                                else
+                                    published
+
+                            let strict =
+                                match definition.TryGetProperty "strict" with
+                                | true, value -> value.GetBoolean()
+                                | _ -> false
+
+                            Expect.equal strict enabled "strict mode is applied only when enabled and schema-preserving"
+
+                            match dialect with
+                            | "responses" ->
+                                Expect.equal
+                                    (rendered.GetProperty("parallel_tool_calls").GetBoolean())
+                                    enabled
+                                    "Responses parallel preference"
+                            | "messages" ->
+                                if not enabled then
+                                    Expect.isTrue
+                                        (rendered
+                                            .GetProperty("tool_choice")
+                                            .GetProperty("disable_parallel_tool_use")
+                                            .GetBoolean())
+                                        "Messages disables parallel tool use"
+                            | _ ->
+                                Expect.equal
+                                    (fst (rendered.TryGetProperty "parallel_tool_calls"))
+                                    enabled
+                                    "Chat only sends an optional capability when declared supported"
                 testCase "local context capacity changes do not invalidate the provider binding"
                 <| fun () ->
                     let config = configuration "openai-responses"
