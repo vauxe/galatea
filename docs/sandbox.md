@@ -16,6 +16,15 @@ the provider, selected Skills and plugins, MCP mounts, and any configured
 sandbox. Recovery compares adapter fingerprints before reopening or reconciling
 Calls. A failed activation does not reset stored work.
 
+## Local clients
+
+`open` and `serve` use the same local operator identity. Socket filesystem
+permissions grant full operator authority, including controls on all Sessions;
+request text cannot choose another identity. `serve` sets `clients.socket` to
+owner read/write on Unix after acquiring store ownership. Keep the application
+directory private. Clients have bounded output queues and do not own scheduler
+lifetime. Slow or disconnected clients cannot block other clients or task work.
+
 ## Docker Sandbox shell
 
 The production shell uses a pre-created Docker Sandbox. The binding, workspace,

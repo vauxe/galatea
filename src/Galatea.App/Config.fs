@@ -26,6 +26,7 @@ type HostConfiguration =
       compactionModel: ProviderConfiguration option
       presets: Map<string, DelegationPreset>
       checks: Map<string, CheckConfiguration>
+      maxClients: int
       limits: ExecutionLimits
       historyBytes: int64 option
       attemptTimeout: TimeSpan
@@ -238,6 +239,7 @@ module Config =
                   "max_attempts"
                   "max_pending_inputs"
                   "max_root_sessions"
+                  "max_clients"
                   "max_subagents"
                   "max_output_repairs"
                   "max_goal_continuations"
@@ -609,6 +611,7 @@ module Config =
                   compactionModel = compactionModel
                   presets = presets
                   checks = checks
+                  maxClients = integer limits "max_clients" 32
                   limits = execution
                   plugins = plugins
                   sandbox = sandbox

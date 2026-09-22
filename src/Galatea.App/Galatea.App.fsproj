@@ -57,6 +57,7 @@
     <Compile Include="ClientControl.fs" />
     <Compile Include="ClientPresentation.fs" />
     <Compile Include="AgentContext.fs" />
+    <Compile Include="ClientTransport.fs" />
     <Compile Include="AgentHost.fs" />
     <Compile Include="Maintenance.fs" />
     <Compile Include="Program.fs" />

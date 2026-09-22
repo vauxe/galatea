@@ -24,6 +24,9 @@ Plain input starts a new conversation on each launch. To continue a conversation
 send JSON requests with the same `session` selector; see the
 [client protocol](docs/client.md#inbound-objects).
 
+Use `dotnet run --project src/Galatea.App -- serve` to keep the agent running
+while local clients connect through its Unix socket.
+
 File tools use the invocation directory by default. See the operations guide
 for [a real model](docs/operations.md#use-a-real-model-provider) and
 [tool configuration](docs/operations.md#give-the-agent-local-file-access).
