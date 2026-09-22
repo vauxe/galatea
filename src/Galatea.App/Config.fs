@@ -20,6 +20,10 @@ type CheckConfiguration =
     | Command of command: ExactText * workingDirectory: string option
     | Review of rubric: ExactText * files: string list * preset: string option
 
+type HttpInputConfiguration =
+    { listen: string
+      principals: Map<string, string> }
+
 type HostConfiguration =
     { context: ContextPolicy
       model: ProviderConfiguration
@@ -27,6 +31,7 @@ type HostConfiguration =
       presets: Map<string, DelegationPreset>
       checks: Map<string, CheckConfiguration>
       maxClients: int
+      httpInput: HttpInputConfiguration option
       limits: ExecutionLimits
       historyBytes: int64 option
       attemptTimeout: TimeSpan
@@ -93,8 +98,64 @@ module Config =
                   "sandbox"
                   "plugins"
                   "compaction"
-                  "presets" ]
+                  "presets"
+                  "inputs" ]
                 root
+
+            let httpInput =
+                optional root "inputs"
+                |> Option.bind (fun inputs ->
+                    fields [ "http" ] inputs
+                    optional inputs "http")
+                |> Option.map (fun http ->
+                    fields [ "listen"; "principals" ] http
+                    let listen = Uri(required http "listen", UriKind.Absolute)
+                    let address = Net.IPAddress.TryParse listen.Host
+
+                    if
+                        listen.Scheme <> "http"
+                        || listen.AbsolutePath <> "/"
+                        || listen.Query <> ""
+                        || listen.Fragment <> ""
+                        || listen.UserInfo <> ""
+                        || (match address with
+                            | true, value -> value |> Option.ofObj |> Option.forall (Net.IPAddress.IsLoopback >> not)
+                            | _ -> true)
+                    then
+                        invalidOp "inputs.http.listen must be an HTTP loopback IP address with root path."
+
+                    let principals = http.GetProperty("principals")
+
+                    if principals.ValueKind <> JsonValueKind.Object then
+                        invalidOp "HTTP principals must map names to token environment variables."
+
+                    let principals =
+                        principals.EnumerateObject()
+                        |> Seq.map (fun field ->
+                            if
+                                String.IsNullOrWhiteSpace field.Name
+                                || Utf8.byteCount field.Name > 256
+                                || field.Name = "operator"
+                            then
+                                invalidOp
+                                    "HTTP principal names must contain 1 to 256 UTF-8 bytes and cannot be operator."
+
+                            let env = field.Value.GetString() |> Option.ofObj |> Option.defaultValue ""
+
+                            if
+                                env = ""
+                                || env |> Seq.exists (fun c -> not (Char.IsAsciiLetterOrDigit c || c = '_'))
+                            then
+                                invalidOp "HTTP credentials must name environment variables."
+
+                            field.Name, env)
+                        |> Map.ofSeq
+
+                    if principals.IsEmpty || principals.Count > 64 then
+                        invalidOp "Configure 1 to 64 HTTP principals."
+
+                    { listen = listen.AbsoluteUri
+                      principals = principals })
 
             let model = root.GetProperty("model")
 
@@ -629,6 +690,7 @@ module Config =
                   presets = presets
                   checks = checks
                   maxClients = integer limits "max_clients" 32
+                  httpInput = httpInput
                   limits = execution
                   plugins = plugins
                   sandbox = sandbox

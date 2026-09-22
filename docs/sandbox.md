@@ -25,6 +25,15 @@ owner read/write on Unix after acquiring store ownership. Keep the application
 directory private. Clients have bounded output queues and do not own scheduler
 lifetime. Slow or disconnected clients cannot block other clients or task work.
 
+## HTTP clients
+
+HTTP is opt-in and listens on loopback. A configured bearer token establishes a
+principal on the `http` channel, with access to configured tools and its own
+Sessions. HTTP clients cannot become the operator, inspect another principal's
+history, or upload server files by path. Notifications are filtered by principal
+and channel. A reverse proxy supplies TLS for remote deployment; HTTP supplies
+no additional process or filesystem isolation.
+
 ## Docker Sandbox shell
 
 The production shell uses a pre-created Docker Sandbox. The binding, workspace,

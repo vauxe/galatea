@@ -9,15 +9,18 @@ open System.Threading.Channels
 open System.Threading.Tasks
 open System.Collections.Concurrent
 open Galatea.Protocol
+open Galatea.Core
 
 type internal ClientConnection =
-    { input: Stream
+    { source: InputSource
+      isOperator: bool
+      input: Stream
       send: Notification -> unit
       cancellation: CancellationToken }
 
 type internal ClientTransport =
     inherit IDisposable
-    abstract Publish: Notification -> unit
+    abstract Publish: InputSource option * Notification -> unit
     abstract Run: (ClientConnection -> Task<unit>) * CancellationToken -> Task<unit>
     abstract Complete: unit -> Task<unit>
 
@@ -107,6 +110,11 @@ type internal ClientOutput
             stop.Dispose()
 
 module internal ClientTransports =
+    let operatorSource =
+        { principal = "operator"
+          channel = "local"
+          origin = InputOrigin.Principal }
+
     let outputBytes = 8L * 1024L * 1024L
 
     let stdio (input: Stream) (output: TextWriter) cancellation =
@@ -114,11 +122,13 @@ module internal ClientTransports =
             new ClientOutput(output, outputBytes, (fun () -> input.Close()), cancellation)
 
         { new ClientTransport with
-            member _.Publish notification = writer.Send notification
+            member _.Publish(_, notification) = writer.Send notification
 
             member _.Run(handleClient, _) =
                 handleClient
-                    { input = input
+                    { source = operatorSource
+                      isOperator = true
+                      input = input
                       send = writer.Send
                       cancellation = writer.Cancellation }
 
@@ -149,7 +159,9 @@ module internal ClientTransports =
                         try
                             do!
                                 handleClient
-                                    { input = stream
+                                    { source = operatorSource
+                                      isOperator = true
+                                      input = stream
                                       send = writer.Send
                                       cancellation = writer.Cancellation }
 
@@ -187,7 +199,7 @@ module internal ClientTransports =
             }
 
         { new ClientTransport with
-            member _.Publish notification =
+            member _.Publish(_, notification) =
                 for writer in clients.Values do
                     writer.Send notification
 

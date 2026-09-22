@@ -29,10 +29,29 @@ module internal AgentHost =
         (cancellation: CancellationToken)
         =
         task {
-            let publish = transport.Publish
-
             try
                 use store = Store.openDirectory (Path.Combine(directory, "store")) |> require
+
+                let publish notification =
+                    let identity =
+                        match notification with
+                        | Notification.Session value -> Some value.session
+                        | Notification.Call value -> Some value.session
+                        | Notification.Reply(session, _, _, _, _, _)
+                        | Notification.Goal(session, _, _)
+                        | Notification.Delta(session, _, _, _, _) -> Some session
+                        | _ -> None
+
+                    let source =
+                        identity
+                        |> Option.bind (fun value -> SessionId.tryParse value |> Result.toOption)
+                        |> Option.bind (fun id -> store.Session id |> require)
+                        |> Option.map (fun session ->
+                            { principal = session.principal
+                              channel = session.channel
+                              origin = InputOrigin.Principal })
+
+                    transport.Publish(source, notification)
 
                 store.AbandonRunning(limits, Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
                 |> require
@@ -55,7 +74,16 @@ module internal AgentHost =
                 let notify =
                     function
                     | RuntimeEvent.SessionChanged session -> publishSession session
-                    | RuntimeEvent.Problem(_, detail) -> publish (Notification.Problem { id = None; text = detail })
+                    | RuntimeEvent.Problem(session, detail) ->
+                        let source =
+                            store.Session session
+                            |> require
+                            |> Option.map (fun value ->
+                                { principal = value.principal
+                                  channel = value.channel
+                                  origin = InputOrigin.Principal })
+
+                        transport.Publish(source, Notification.Problem { id = None; text = detail })
                     | RuntimeEvent.GoalChanged(session, position, goal) ->
                         publish (Notification.Goal(SessionId.toText session, position, GoalPresentation.snapshot goal))
                     | RuntimeEvent.Delta delta ->
@@ -299,7 +327,13 @@ module internal AgentHost =
 
                 let processInput (connection: ClientConnection) =
                     task {
-                        for session in store.Sessions() |> require do
+                        let source = connection.source
+
+                        let visible (session: Session) =
+                            connection.isOperator
+                            || (session.principal = source.principal && session.channel = source.channel)
+
+                        for session in store.Sessions() |> require |> List.filter visible do
                             connection.send (Notification.Session(snapshot session))
 
                         let reader = LineReader(connection.input, 1_048_576)
@@ -330,10 +364,13 @@ module internal AgentHost =
                                 | Ok(Request.Message message) ->
                                     let admitted =
                                         try
+                                            if not connection.isOperator && not message.attachments.IsEmpty then
+                                                invalidOp "HTTP input cannot upload local file paths."
+
                                             let workingDirectory = message.workdir |> Option.defaultValue workdir
 
                                             let target =
-                                                SessionId.derive [ "operator"; "local"; message.session ]
+                                                SessionId.derive [ source.principal; source.channel; message.session ]
                                                 |> Result.mapError (sprintf "%A")
                                                 |> require
 
@@ -344,10 +381,7 @@ module internal AgentHost =
                                                 { requestId = message.id
                                                   selector = message.session
                                                   requestedWorkdir = message.workdir
-                                                  source =
-                                                    { principal = "operator"
-                                                      channel = "local"
-                                                      origin = InputOrigin.Principal }
+                                                  source = source
                                                   binding =
                                                     { model = config.model.model
                                                       dialect = ProviderJson.dialect config.model
@@ -420,12 +454,16 @@ module internal AgentHost =
 
                                         publishSession session.id
                                 | Ok(Request.Control(id, request)) ->
-                                    let source =
-                                        { principal = "operator"
-                                          channel = "local"
-                                          origin = InputOrigin.Principal }
-
-                                    match ClientControl.admit limits store source true validateBinding id request with
+                                    match
+                                        ClientControl.admit
+                                            limits
+                                            store
+                                            source
+                                            connection.isOperator
+                                            validateBinding
+                                            id
+                                            request
+                                    with
                                     | Error detail ->
                                         connection.send (Notification.Problem { id = Some id; text = detail })
                                     | Ok receipt ->
@@ -458,7 +496,7 @@ module internal AgentHost =
                                     let sessions =
                                         store.Sessions()
                                         |> require
-                                        |> List.filter (fun session -> session.assignment.IsNone)
+                                        |> List.filter (fun session -> session.assignment.IsNone && visible session)
                                         |> List.map snapshot
 
                                     connection.send (
@@ -469,13 +507,10 @@ module internal AgentHost =
                                         try
                                             let selected = ProviderJson.stringField request "session"
 
-                                            let session =
-                                                ClientControl.resolveSession
-                                                    store
-                                                    { principal = "operator"
-                                                      channel = "local"
-                                                      origin = InputOrigin.Principal }
-                                                    selected
+                                            let session = ClientControl.resolveSession store source selected
+
+                                            if not (visible session) then
+                                                invalidOp "Session is unavailable."
 
                                             RecallTool.query store session.id request
                                         with failure ->
@@ -535,4 +570,18 @@ module internal AgentHost =
         withTransport directory workdir (fun _ -> ClientTransports.stdio input output cancellation) cancellation
 
     let serve directory workdir cancellation =
-        withTransport directory workdir (fun config -> ClientTransports.socket directory config.maxClients) cancellation
+        withTransport
+            directory
+            workdir
+            (fun config ->
+                let local = ClientTransports.socket directory config.maxClients
+
+                match config.httpInput with
+                | None -> local
+                | Some http ->
+                    try
+                        HttpInput.combine local (HttpInput.create http config.maxClients)
+                    with failure ->
+                        local.Dispose()
+                        raise failure)
+            cancellation
