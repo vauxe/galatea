@@ -43,7 +43,8 @@ type ChildAssignment =
     { call: CallId
       parent: SessionId
       revision: int64
-      brief: DelegationBrief }
+      brief: DelegationBrief
+      review: ReviewSubject option }
 
 type Session =
     { id: SessionId
