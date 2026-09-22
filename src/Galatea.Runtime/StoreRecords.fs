@@ -142,10 +142,15 @@ module internal StoreRecords =
         |> List.tryHead
         |> Option.defaultWith (fun () -> invalidOp "Call not found.")
 
+    let isGoalNotice (call: Call) =
+        match call.target with
+        | CallTarget.Reply(_, Some _) -> true
+        | _ -> false
+
     let callCancelled transaction (call: Call) =
         let controls = dispatchControlsIn transaction call.session
 
-        controls.ended
+        (controls.ended && not (isGoalNotice call))
         || call.position < controls.cancelPosition
         || (scalar transaction "SELECT cancelled FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
             |> unbox<int64>
@@ -406,7 +411,7 @@ module internal StoreRecords =
 
     let appendCall transaction (call: Call) =
         match call.target with
-        | CallTarget.Reply content ->
+        | CallTarget.Reply(content, _) ->
             grantContent transaction call.session call.position content
             rememberContent transaction "call" (CallId.toText call.id) [ content ]
         | _ -> ()
@@ -483,14 +488,15 @@ module internal StoreRecords =
         let (Instant current) = now
 
         if
-            sessionIn transaction call.session
-            |> Option.bind _.assignment
-            |> Option.bind (fun assignment -> assignment.brief.deadline)
-            |> Option.exists (fun (Instant deadline) -> current >= deadline)
+            not (isGoalNotice call)
+            && (sessionIn transaction call.session
+                |> Option.bind _.assignment
+                |> Option.bind (fun assignment -> assignment.brief.deadline)
+                |> Option.exists (fun (Instant deadline) -> current >= deadline))
         then
             invalidOp "The child assignment deadline has expired."
 
-        if controls.paused || callCancelled transaction call then
+        if (controls.paused && not (isGoalNotice call)) || callCancelled transaction call then
             invalidOp "Session does not permit dispatch."
 
         if
@@ -591,13 +597,20 @@ module internal StoreRecords =
 
         execute
             transaction
-            "INSERT INTO attempts(id, call_id, number, position, completed, charge, has_request, metadata, payload) VALUES (@id, @call, @number, @position, 0, @charge, @has_request, @metadata, @payload);"
+            "INSERT INTO attempts(id, call_id, number, position, completed, charge, purpose, metadata, payload) VALUES (@id, @call, @number, @position, 0, @charge, @purpose, @metadata, @payload);"
             [ "@id", box (AttemptId.toText attempt.id)
               "@call", box (CallId.toText call.id)
               "@number", box number
               "@position", box attempt.position
               "@charge", box reservation
-              "@has_request", box (if request.IsSome then 1 else 0)
+              "@purpose",
+              request
+              |> Option.map (fun value ->
+                  match value.purpose with
+                  | ModelPurpose.Respond -> "respond"
+                  | ModelPurpose.Compact _ -> "compact"
+                  | ModelPurpose.Assess _ -> "assess")
+              |> Database.optionalText
               "@metadata", attemptMetadata transaction attempt
               "@payload", Database.blob attempt ]
         |> ignore
@@ -739,7 +752,7 @@ module internal StoreRecords =
         let requests =
             query
                 transaction
-                "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.cancelled = 1 AND c.kind = 'model' AND c.state <> 'settled' AND a.has_request = 1;"
+                "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.cancelled = 1 AND c.kind = 'model' AND c.state <> 'settled' AND a.purpose IS NOT NULL;"
                 [ "@session", box (SessionId.toText sessionId) ]
                 (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
             |> List.choose _.request

@@ -162,7 +162,7 @@ let tests =
 
                         let queued = tool "queued"
                         let active = tool "running"
-                        let _, effect = store.ClaimCall(active.id, Instant 2L) |> ok
+                        let _, effect = store.ClaimCall(limits, active.id, Instant 2L) |> ok
                         let inputs = store.PendingInputs session |> ok
 
                         let request: TurnRequest =
@@ -380,7 +380,27 @@ let tests =
                                     fun _ ->
                                         { adapter = "model"
                                           turn =
-                                            fun _ _ _ -> failtest "Runtime check results cannot wake a normal turn" }
+                                            fun _ request _ ->
+                                                match request.purpose with
+                                                | ModelPurpose.Assess _ ->
+                                                    let decision =
+                                                        System.Text.Json.JsonSerializer.Serialize
+                                                            {| action = "complete"
+                                                               reason = "The required check passed."
+                                                               versions =
+                                                                Map.ofList [ "tests", ContentDigest.toText version ]
+                                                               evidence = [ CallId.toText check.id ]
+                                                               progress = ([]: string list)
+                                                               relevant = ([]: string list) |}
+
+                                                    Task.FromResult(
+                                                        CallOutcome.Returned
+                                                            { items = [ ModelItem.Text(body decision) ]
+                                                              envelope = None
+                                                              stopReason = StopReason.Natural
+                                                              usage = ModelUsage.unknown }
+                                                    )
+                                                | _ -> failtest "Runtime check results cannot wake a normal turn" }
                                   compactionModel = None
                                   tools = [ adapter ]
                                   prefix = fun _ -> body "instructions"
@@ -395,6 +415,11 @@ let tests =
                             )
 
                         execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+
+                        Expect.equal
+                            (store.Goal session |> ok |> Option.get).state
+                            GoalState.Completed
+                            "assessment commits verified completion"
 
                         let evidence =
                             store.CheckEvidence(session, "check-v1", version) |> ok |> List.exactlyOne
@@ -712,7 +737,7 @@ let tests =
                             use store = Store.openDirectory root |> ok
                             let session, calls = checkCalls store root [ "check"; "check" ]
                             let version = ContentDigest.compute 4096L (Utf8.encode "artifact") |> ok
-                            let _, first = store.ClaimCall(calls[0].id, Instant 3L) |> ok
+                            let _, first = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
 
                             let report =
                                 CheckResults.content
@@ -726,7 +751,7 @@ let tests =
                             |> ok
                             |> ignore
 
-                            let _, second = store.ClaimCall(calls[1].id, Instant 5L) |> ok
+                            let _, second = store.ClaimCall(limits, calls[1].id, Instant 5L) |> ok
                             store.CompleteCall(limits, second.id, outcome, Instant 6L) |> ok |> ignore
 
                             let evidence =
@@ -756,13 +781,13 @@ let tests =
                         let session, pending =
                             use store = Store.openDirectory root |> ok
                             let session, calls = checkCalls store root [ "check"; "check" ]
-                            let _, first = store.ClaimCall(calls[0].id, Instant 3L) |> ok
+                            let _, first = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
 
                             store.CompleteCall(limits, first.id, CallOutcome.Returned(Some report), Instant 4L)
                             |> ok
                             |> ignore
 
-                            store.ClaimCall(calls[1].id, Instant 5L) |> ok |> ignore
+                            store.ClaimCall(limits, calls[1].id, Instant 5L) |> ok |> ignore
                             session, calls[1].id
 
                         use store = Store.openDirectory root |> ok
@@ -816,7 +841,7 @@ let tests =
                             for index, verdict in
                                 [ 0, CheckVerdict.Pass; 1, CheckVerdict.Unknown; 2, CheckVerdict.Pass ] do
                                 let _, attempt =
-                                    store.ClaimCall(calls[index].id, Instant(int64 (3 + index * 2))) |> ok
+                                    store.ClaimCall(limits, calls[index].id, Instant(int64 (3 + index * 2))) |> ok
 
                                 store.CompleteCall(
                                     limits,
@@ -853,7 +878,7 @@ let tests =
                                  |> ok)
                                 "different artifact has no evidence"
 
-                            let _, unknown = store.ClaimCall(calls[3].id, Instant 10L) |> ok
+                            let _, unknown = store.ClaimCall(limits, calls[3].id, Instant 10L) |> ok
 
                             let noVersion =
                                 CheckResults.content
@@ -884,7 +909,7 @@ let tests =
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
                         let session, calls = checkCalls store root [ "check" ]
-                        let _, attempt = store.ClaimCall(calls.Head.id, Instant 3L) |> ok
+                        let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
                         let version = ContentDigest.compute 4096L (Utf8.encode "artifact") |> ok
 
                         let report: CheckReport =

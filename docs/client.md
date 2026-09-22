@@ -47,8 +47,10 @@ A new selector creates a root Session in `workdir`, which must lie under
 attachment is a local path; the adapter reads it into a content object and
 presents a media or reference part.
 
-A `goal` control sets or revises the objective, optional requirements, and
-optional deadline, or clears automatic continuation under [Goals](../ARCHITECTURE.md#goals).
+A `goal` control sets or revises `objective`, optional `requirements` (configured
+check names), and optional `deadline` (an ISO 8601 UTC instant ending in `Z`).
+Use `clear: true` without those fields to clear automatic continuation under
+[Goals](../ARCHITECTURE.md#goals).
 A plain message can steer ongoing work without creating a goal or interrupting
 the current model request. Use `cancel` to stop work.
 
@@ -80,7 +82,7 @@ Every outbound object carries `kind` and, where it concerns a Session,
 |---|---|---|
 | `accepted` | a message or control Input commits, or the same request is redelivered | `id`, `input`, `sequence` |
 | `reply` | a model reply Call is delivered | `call`, `sequence`, `text`; originating `turn` and `attempt` for model text |
-| `goal` | a goal changes state | `sequence`, goal revision, `state`, `reason`, `evidence`, optional report and unresolved Call references |
+| `goal` | a goal changes state | `sequence`, `revision`, `state`, `objective`, `requirements`, `reason`, `versions`, `evidence`, `waiting_for`, optional `deadline`, report and unresolved Call references |
 | `call` | a Call changes state | `call`, `target`, `state`, `sequence`, `attempt` when reporting an Attempt, state-specific details below |
 | `session` | a Session's derived state changes, and once on connect for every Session that has not ended | `state`, `selector`, `parent`, current goal and deadline, `balance`, `context` |
 | `delta` | the running turn streams text or a reasoning summary | `turn`, `attempt`, `content_kind` of `text` or `reasoning`, `text`; no `sequence` |

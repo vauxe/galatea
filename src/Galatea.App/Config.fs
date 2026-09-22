@@ -235,6 +235,7 @@ module Config =
                   "max_root_sessions"
                   "max_subagents"
                   "max_output_repairs"
+                  "max_goal_continuations"
                   "attempt_timeout_ms"
                   "max_provider_response_bytes"
                   "max_model_envelope_bytes"
@@ -263,6 +264,7 @@ module Config =
                     maxRootSessions = integer limits "max_root_sessions" execution.maxRootSessions
                     maxSubagents = integer limits "max_subagents" execution.maxSubagents
                     maxOutputRepairs = integer limits "max_output_repairs" execution.maxOutputRepairs
+                    maxGoalContinuations = integer limits "max_goal_continuations" execution.maxGoalContinuations
                     maxOutputTokens = outputTokens }
 
             let tools = optional root "tools" |> Option.defaultValue emptyDocument.RootElement

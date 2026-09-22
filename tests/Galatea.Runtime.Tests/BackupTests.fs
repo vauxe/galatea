@@ -235,7 +235,7 @@ let tests =
                             )
                             |> ok
 
-                        store.ClaimCall(calls.Head.id, Instant 3L) |> ok |> ignore
+                        store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok |> ignore
                         let archive = Path.Combine(root, "backup")
                         Backup.create store notes archive |> ok
                         let destination = Path.Combine(root, "restored")
