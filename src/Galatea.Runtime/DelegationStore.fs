@@ -47,9 +47,8 @@ module internal Delegation =
 
     let admittedSource transaction callId =
         let call, state = callIn transaction callId
-        let controls = dispatchControlsIn transaction call.session
 
-        if state <> "running" || controls.ended || call.position < controls.cancelPosition then
+        if state <> "running" || callCancelled transaction call then
             invalidOp "This delegation Call can no longer change work."
 
         match call.target with
@@ -174,22 +173,24 @@ module DelegationStore =
                 let children =
                     query
                         transaction
-                        "SELECT s.payload, c.position, c.state, c.initial_result FROM sessions s JOIN deferred_results d ON d.call_id = s.assignment_call JOIN calls c ON c.id = d.call_id WHERE d.kind = 'child' AND d.completion_id IS NULL ORDER BY c.position LIMIT 128;"
+                        "SELECT s.payload, c.state, c.initial_result FROM sessions s JOIN deferred_results d ON d.call_id = s.assignment_call JOIN calls c ON c.id = d.call_id WHERE d.kind = 'child' AND d.completion_id IS NULL ORDER BY c.position LIMIT 128;"
                         []
                         (fun reader ->
                             Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0),
-                            reader.GetInt64 1,
-                            reader.GetString 2,
-                            reader.GetInt64 3)
+                            reader.GetString 1,
+                            reader.GetInt64 2)
 
                 let mutable count = 0
 
-                for child, admitted, sourceState, initial in children do
+                for child, sourceState, initial in children do
                     let assignment = child.assignment.Value
                     let own = controlsIn transaction child.id
                     let controls = dispatchControlsIn transaction child.id
-                    let parent = dispatchControlsIn transaction assignment.parent
-                    let cancelled = controls.ended || admitted < parent.cancelPosition
+
+                    let sourceCancelled =
+                        callIn transaction assignment.call |> fst |> callCancelled transaction
+
+                    let cancelled = controls.ended || sourceCancelled
 
                     let expired =
                         assignment.brief.deadline |> Option.exists (fun (Instant due) -> now >= due)
@@ -301,7 +302,7 @@ module DelegationStore =
 
                         appendInput transaction input "child-report"
 
-                        if parent.ended || admitted < parent.cancelPosition then
+                        if sourceCancelled then
                             execute
                                 transaction
                                 "UPDATE inputs SET retired = 1 WHERE id = @id;"

@@ -87,10 +87,13 @@ large retained reports, ambiguous receipts, and failed checker executions
 superseding old passes, including interruption before adapter activation and
 sourced resolution. Runtime-check tests cover admission deduplication, revision
 validation, ordinary tool execution, and content access without waking a normal
-turn or inventing native call/result pairs. They do not yet qualify end-to-end goal pursuit.
+turn or inventing native call/result pairs. Revision-scoped cancellation preserves
+unrelated work and newer guidance, suppresses late actions while retaining
+outcomes and usage, and stops descendant dispatch through the cancelled
+delegation Call. These tests do not yet qualify end-to-end goal pursuit.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-13 tests, Runtime 69, and App 58. Evaluation-runner checks passed; the package
+13 tests, Runtime 71, and App 58. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.

@@ -123,7 +123,163 @@ let tests =
         "goals"
         [ testList
               "integration"
-              [ testCase "runtime checks share execution and evidence without inventing native tool messages"
+              [ testCase "cancelling a goal revision stops only its work and retains late outcomes"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = prepare store root
+                        let binding = (store.Session session |> ok |> Option.get).binding
+
+                        let tool identity =
+                            store.Transact(fun transaction ->
+                                let call =
+                                    { id = CallId.derive [ identity ] |> ok
+                                      session = session
+                                      position = StoreRecords.nextPosition transaction
+                                      parent = None
+                                      target = CallTarget.Tool({ name = "work"; arguments = text "{}" }, None)
+                                      binding = binding
+                                      adapterFingerprint = "work"
+                                      replayPolicy = ReplayPolicy.AtMostOnce
+                                      exclusionKey = None }
+
+                                StoreRecords.appendCall transaction call
+                                call)
+                            |> ok
+
+                        let unrelated = tool "ordinary"
+
+                        store.ApplyControl(
+                            limits,
+                            session,
+                            "goal1",
+                            owner,
+                            SessionControl.Goal(Some(definition "First objective")),
+                            Instant 1L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let queued = tool "queued"
+                        let active = tool "running"
+                        let _, effect = store.ClaimCall(active.id, Instant 2L) |> ok
+                        let inputs = store.PendingInputs session |> ok
+
+                        let request: TurnRequest =
+                            { session = session
+                              purpose = ModelPurpose.Respond
+                              binding = binding
+                              prefix = body "instructions"
+                              prefixDigest = "instructions"
+                              tools = []
+                              conversation = Transcript.appendInputs [] inputs
+                              envelopes = []
+                              inputs = inputs |> List.map _.id }
+
+                        let model, attempt = store.ClaimTurn(request, "model", Instant 3L) |> ok
+
+                        store.ApplyControl(
+                            limits,
+                            session,
+                            "goal2",
+                            owner,
+                            SessionControl.Goal(Some(definition "New objective")),
+                            Instant 4L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let newer = tool "new-goal"
+                        let ready = store.PendingInputs session |> ok |> List.map _.id
+
+                        store.Transact(fun transaction ->
+                            StoreRecords.cancelCalls transaction limits session (Instant 5L) (Some 1L))
+                        |> ok
+                        |> ignore
+
+                        Expect.isTrue (store.CallCancelled model.id |> ok) "old running model is signalled"
+
+                        Expect.isFalse
+                            (store.CallCancelled unrelated.id |> ok)
+                            "ordinary earlier work remains authorized"
+
+                        Expect.isFalse (store.CallCancelled newer.id |> ok) "new revision remains authorized"
+
+                        Expect.equal
+                            (store.PendingInputs session |> ok |> List.map _.id)
+                            ready
+                            "new guidance and continuation survive"
+
+                        let response =
+                            { items = [ ModelItem.Text(body "Late old reply") ]
+                              envelope = None
+                              stopReason = StopReason.Natural
+                              usage =
+                                { ModelUsage.unknown with
+                                    inputTokens = Some 5L
+                                    outputTokens = Some 6L } }
+
+                        let completed, actions =
+                            store.CommitTurn(
+                                limits,
+                                attempt.id,
+                                response,
+                                (fun _ _ -> failtest "cancelled model admitted an action"),
+                                Instant 6L
+                            )
+                            |> ok
+
+                        Expect.isEmpty actions "a late old response cannot create task actions"
+                        Expect.equal completed.usage.outputTokens (Some 6L) "known usage is retained"
+
+                        store.CompleteCall(
+                            limits,
+                            effect.id,
+                            CallOutcome.Returned(Some(body "known effect")),
+                            Instant 7L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let outcomes = store.Attempts() |> ok
+
+                        Expect.isTrue
+                            (outcomes
+                             |> List.exists (fun item ->
+                                 item.call = active.id
+                                 && item.outcome = Some(
+                                     CallOutcome.Returned(AttemptOutput.Content(Some(body "known effect")))
+                                 )))
+                            "known tool effect is not erased"
+
+                        Expect.isTrue
+                            (outcomes
+                             |> List.exists (fun item ->
+                                 item.call = queued.id
+                                 && match item.outcome with
+                                    | Some(CallOutcome.Refused _) -> true
+                                    | _ -> false))
+                            "unstarted work is conclusively refused"
+
+                        Expect.equal
+                            (store.EligibleCalls(session, Instant 8L) |> ok |> List.map _.id |> Set.ofList)
+                            (set [ unrelated.id; newer.id ])
+                            "only unaffected work remains eligible"
+
+                        let pending = store.PendingInputs session |> ok
+
+                        let next =
+                            { request with
+                                inputs = pending |> List.map _.id
+                                conversation = Transcript.appendInputs [] pending }
+
+                        let replacement, _ = store.ClaimTurn(next, "model", Instant 9L) |> ok
+
+                        Expect.notEqual
+                            replacement.id
+                            model.id
+                            "new goal continuation gives the replacement request a new identity")
+                testCase "runtime checks share execution and evidence without inventing native tool messages"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok

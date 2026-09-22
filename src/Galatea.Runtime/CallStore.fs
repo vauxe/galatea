@@ -65,7 +65,7 @@ module CallStore =
                     completeIn transaction attemptId (CallOutcome.Returned(AttemptOutput.Model response)) "settled" now
 
                 let controls = dispatchControlsIn transaction call.session
-                let cancelled = call.position < controls.cancelPosition || controls.ended
+                let cancelled = callCancelled transaction call
 
                 let actions =
                     if cancelled then
@@ -241,7 +241,7 @@ module CallStore =
             this.Transact(fun transaction ->
                 query
                     transaction
-                    "SELECT payload FROM calls WHERE session_id = @session AND state = 'admitted' AND context_wait = 0 AND eligible_at <= @now ORDER BY position;"
+                    "SELECT payload FROM calls WHERE session_id = @session AND cancelled = 0 AND state = 'admitted' AND context_wait = 0 AND eligible_at <= @now ORDER BY position;"
                     [ "@session", box (SessionId.toText session); "@now", box now ]
                     (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)))
 
@@ -305,8 +305,7 @@ module CallStore =
             this.Transact(fun transaction ->
                 let attempt = attemptIn transaction attemptId
                 let call, _ = callIn transaction attempt.call
-                let controls = dispatchControlsIn transaction call.session
-                let cancelled = controls.ended || call.position < controls.cancelPosition
+                let cancelled = callCancelled transaction call
 
                 let retry =
                     not cancelled
@@ -402,10 +401,9 @@ module CallStore =
             this.Transact(fun transaction ->
                 let attempt = attemptIn transaction attemptId
                 let call, _ = callIn transaction attempt.call
-                let controls = dispatchControlsIn transaction call.session
 
                 let state, due =
-                    if call.position < controls.cancelPosition || controls.ended then
+                    if callCancelled transaction call then
                         "settled", 0L
                     else
                         match outcome with
