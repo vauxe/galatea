@@ -25,6 +25,8 @@ let private goal =
       reason = text "Authorized."
       versions = Map.empty
       evidence = []
+      lastAssessment = None
+      waitingFor = []
       noProgress = 0
       progressThrough = 0L }
 

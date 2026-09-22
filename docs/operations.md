@@ -34,6 +34,15 @@ establishes its execution boundary. Startup discovers the server's tools and
 prefixes their names. Use `tools` to search a large registry and select tool
 contracts for subsequent model requests.
 
+## Keep working toward a goal
+
+After starting a conversation, send a `goal` control with its Session identity,
+`objective`, and optional configured check names in `requirements`. A goal
+continues across natural model stops and restarts. It waits for needed input,
+pauses at resource or no-progress limits, and emits a structured outcome when
+it completes, fails, or is cancelled. Use a real model; the echo stub cannot
+make goal decisions. See [goal control fields](client.md#inbound-objects).
+
 ## Resolve blocked work
 
 Inspect the Call and its external effect before resolving an unknown outcome.

@@ -21,6 +21,17 @@ type Request =
     | Sessions of id: string
     | Recall of id: string * body: JsonElement
 
+type GoalSnapshot =
+    { revision: int64
+      state: string
+      objective: string
+      requirements: string list
+      deadline: string option
+      reason: string
+      versions: Map<string, string>
+      evidence: string list
+      waiting_for: string list }
+
 type ProtocolProblem = { id: string option; text: string }
 
 [<RequireQualifiedAccess>]
@@ -35,6 +46,7 @@ type Notification =
         text: string *
         turn: string option *
         attempt: string option
+    | Goal of session: string * sequence: int64 * snapshot: GoalSnapshot
     | Delta of session: string * turn: string * attempt: string * reasoning: bool * text: string
     | Problem of ProtocolProblem
     | Query of kind: string * id: string * items: JsonElement
@@ -178,6 +190,19 @@ module Protocol =
             text "text" body
             optional "turn" turn
             optional "attempt" attempt
+        | Notification.Goal(session, sequence, goal) ->
+            text "kind" "goal"
+            text "session" session
+            number "sequence" sequence
+            number "revision" goal.revision
+            text "state" goal.state
+            text "objective" goal.objective
+            text "reason" goal.reason
+            optional "deadline" goal.deadline
+            root.Add("requirements", JsonSerializer.SerializeToNode goal.requirements)
+            root.Add("versions", JsonSerializer.SerializeToNode goal.versions)
+            root.Add("evidence", JsonSerializer.SerializeToNode goal.evidence)
+            root.Add("waiting_for", JsonSerializer.SerializeToNode goal.waiting_for)
         | Notification.Delta(session, turn, attempt, reasoning, body) ->
             text "kind" "delta"
             text "session" session

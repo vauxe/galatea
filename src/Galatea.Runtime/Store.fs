@@ -85,6 +85,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
             || value.maxRootSessions < 1
             || value.maxSubagents < 1
             || value.maxOutputRepairs < 1
+            || value.maxGoalContinuations < 1
             || value.maxOutputTokens < 1L
         then
             invalidArg "value" "Execution limits must be positive."

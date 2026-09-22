@@ -42,6 +42,8 @@ type Goal =
       reason: ExactText
       versions: Map<string, ContentDigest>
       evidence: CallId list
+      lastAssessment: AttemptId option
+      waitingFor: CallId list
       noProgress: int
       progressThrough: int64 }
 
@@ -49,7 +51,8 @@ type GoalAssessment =
     { revision: int64
       stop: AttemptId
       guidance: InputId list
-      evidence: CallId list
+      evidence: CheckEvidence list
+      results: (CallId * int64) list
       pending: CallId list }
 
 [<RequireQualifiedAccess>]

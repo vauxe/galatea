@@ -99,7 +99,7 @@ let private timer (store: Store) selector identity =
         |> ok
 
     let call = calls.Head
-    let _, execution = store.ClaimCall(call.id, Instant 3L) |> ok
+    let _, execution = store.ClaimCall(limits, call.id, Instant 3L) |> ok
     receipt.session, call, execution
 
 let private settle (store: Store) attempt =

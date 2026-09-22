@@ -17,6 +17,7 @@
     <Compile Include="DeferredTests.fs" />
     <Compile Include="DelegationTests.fs" />
     <Compile Include="GoalTests.fs" />
+    <Compile Include="GoalLoopTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

@@ -279,7 +279,7 @@ let tests =
                                     prepare store directory [ toolCall "effect" ] ReplayPolicy.AtMostOnce None
 
                                 if interrupted then
-                                    store.ClaimCall(calls.Head.id, now ()) |> ok |> ignore
+                                    store.ClaimCall(contentLimits, calls.Head.id, now ()) |> ok |> ignore
 
                                 let adapter =
                                     { tool ReplayPolicy.AtMostOnce (fun _ _ -> Ok None) (fun _ _ _ ->
@@ -311,7 +311,7 @@ let tests =
                         let session, calls =
                             prepare store directory [ toolCall "effect" ] ReplayPolicy.AtMostOnce None
 
-                        let _, attempt = store.ClaimCall(calls.Head.id, now ()) |> ok
+                        let _, attempt = store.ClaimCall(contentLimits, calls.Head.id, now ()) |> ok
 
                         store.CompleteCall(
                             contentLimits,
@@ -393,7 +393,7 @@ let tests =
                         let session, calls =
                             prepare store directory [ toolCall "effect" ] ReplayPolicy.AtMostOnce None
 
-                        store.ClaimCall(calls.Head.id, now ()) |> ok |> ignore
+                        store.ClaimCall(contentLimits, calls.Head.id, now ()) |> ok |> ignore
                         let mutable reconciliations = 0
 
                         let adapter =
@@ -425,7 +425,7 @@ let tests =
                         let _, calls =
                             prepare store directory [ toolCall "effect" ] ReplayPolicy.AtMostOnce None
 
-                        store.ClaimCall(calls.Head.id, now ()) |> ok |> ignore
+                        store.ClaimCall(contentLimits, calls.Head.id, now ()) |> ok |> ignore
                         store.AbandonRunning(contentLimits, now ()) |> ok
                         store.ClaimReconciliation(calls.Head.id, "work-v1", now ()) |> ok |> ignore
                         store.AbandonRunning(contentLimits, now ()) |> ok
@@ -451,7 +451,7 @@ let tests =
                         let session, calls =
                             prepare store directory [ toolCall "read" ] ReplayPolicy.Repeatable None
 
-                        store.ClaimCall(calls.Head.id, now ()) |> ok |> ignore
+                        store.ClaimCall(contentLimits, calls.Head.id, now ()) |> ok |> ignore
 
                         store.ApplyControl(contentLimits, session, "cancel", source, SessionControl.Cancel, now ())
                         |> ok
@@ -472,7 +472,7 @@ let tests =
                         let session, calls =
                             prepare store directory [ toolCall "read" ] ReplayPolicy.Repeatable None
 
-                        let _, attempt = store.ClaimCall(calls.Head.id, now ()) |> ok
+                        let _, attempt = store.ClaimCall(contentLimits, calls.Head.id, now ()) |> ok
 
                         store.ApplyControl(contentLimits, session, "cancel", source, SessionControl.Cancel, now ())
                         |> ok
@@ -502,7 +502,7 @@ let tests =
                                 if phase = "queued" then
                                     None
                                 else
-                                    Some(store.ClaimCall(calls.Head.id, now ()) |> ok |> snd)
+                                    Some(store.ClaimCall(contentLimits, calls.Head.id, now ()) |> ok |> snd)
 
                             let mutable reading = None
 
@@ -594,7 +594,7 @@ let tests =
                         let session, calls =
                             prepare store directory [ toolCall "native" ] ReplayPolicy.Repeatable None
 
-                        let _, work = store.ClaimCall(calls.Head.id, now ()) |> ok
+                        let _, work = store.ClaimCall(contentLimits, calls.Head.id, now ()) |> ok
 
                         store.CompleteCall(contentLimits, work.id, CallOutcome.Returned(Some(body "observed")), now ())
                         |> ok
@@ -785,7 +785,7 @@ let tests =
                             reserved
                             "unknown usage retains the reservation"
 
-                        let retried, retry = store.ClaimCall(call.id, now ()) |> ok
+                        let retried, retry = store.ClaimCall(contentLimits, call.id, now ()) |> ok
                         Expect.equal retried.id call.id "retry keeps its Call identity"
                         Expect.equal retry.number 2L "retry gets another Attempt"
 
@@ -801,7 +801,7 @@ let tests =
                         let _, calls =
                             prepare store directory [ toolCall "repeat"; toolCall "once" ] ReplayPolicy.Repeatable None
 
-                        store.ClaimCall(calls[0].id, now ()) |> ok |> ignore
+                        store.ClaimCall(contentLimits, calls[0].id, now ()) |> ok |> ignore
                         (store :> IDisposable).Dispose()
                         use reopened = Store.openDirectory directory |> ok
                         reopened.AbandonRunning(contentLimits, now ()) |> ok
@@ -814,5 +814,5 @@ let tests =
                             "changed meaning cannot be retried"
 
                         reopened.ReopenRepeatable(calls[0].id, "work-v1") |> ok
-                        let _, retry = reopened.ClaimCall(calls[0].id, now ()) |> ok
+                        let _, retry = reopened.ClaimCall(contentLimits, calls[0].id, now ()) |> ok
                         Expect.equal retry.number 2L "recovery records a new execution attempt") ] ]

@@ -152,6 +152,8 @@ let tests =
                               turn =
                                 fun _ request _ ->
                                     match request.purpose with
+                                    | ModelPurpose.Assess _ ->
+                                        failtest "An ordinary conversation must not request goal assessment."
                                     | ModelPurpose.Compact _ ->
                                         compacted <- true
                                         Task.FromResult(CallOutcome.Returned(response "Earlier work."))
@@ -257,7 +259,7 @@ let tests =
                             |> ignore
 
                             if number < 3 then
-                                attempt <- store.ClaimCall(call.id, now ()) |> ok |> snd
+                                attempt <- store.ClaimCall(limits, call.id, now ()) |> ok |> snd
 
                         Expect.equal (store.CallState call.id |> ok) "settled" "bounded fallback settles the same Call"
                         let history, _ = store.Conversation(session, limits) |> ok
@@ -314,7 +316,7 @@ let tests =
                             )
                             |> ok
 
-                        let _, running = store.ClaimCall(children.Head.id, now ()) |> ok
+                        let _, running = store.ClaimCall(limits, children.Head.id, now ()) |> ok
 
                         store.CompleteCall(
                             limits,
@@ -364,7 +366,7 @@ let tests =
                         use reopened = Store.openDirectory root |> ok
                         reopened.AbandonRunning(limits, now ()) |> ok |> ignore
                         reopened.ReopenRepeatable(call.id, "model") |> ok |> ignore
-                        let _, attempt = reopened.ClaimCall(call.id, now ()) |> ok
+                        let _, attempt = reopened.ClaimCall(limits, call.id, now ()) |> ok
 
                         Expect.equal
                             attempt.request
@@ -427,6 +429,8 @@ let tests =
                               turn =
                                 fun _ request _ ->
                                     match request.purpose with
+                                    | ModelPurpose.Assess _ ->
+                                        failtest "An ordinary conversation must not request goal assessment."
                                     | ModelPurpose.Compact _ ->
                                         compacted <- compacted + 1
                                         Task.FromResult(CallOutcome.Returned(response "Earlier task context."))
@@ -457,6 +461,8 @@ let tests =
                               turn =
                                 fun _ request _ ->
                                     match request.purpose with
+                                    | ModelPurpose.Assess _ ->
+                                        failtest "An ordinary conversation must not request goal assessment."
                                     | ModelPurpose.Compact _ ->
                                         compacted <- true
                                         Task.FromResult(CallOutcome.Returned(response "Earlier work."))
@@ -618,6 +624,8 @@ let tests =
                               turn =
                                 fun _ request _ ->
                                     match request.purpose with
+                                    | ModelPurpose.Assess _ ->
+                                        failtest "An ordinary conversation must not request goal assessment."
                                     | ModelPurpose.Compact _ ->
                                         Task.FromResult(CallOutcome.Returned(response "Earlier message was handled."))
                                     | ModelPurpose.Respond ->

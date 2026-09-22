@@ -300,6 +300,7 @@ The optional `limits` object accepts positive integers:
 | `max_root_sessions` | 128 |
 | `max_subagents` | 8 |
 | `max_output_repairs` | 3 |
+| `max_goal_continuations` | 5 |
 | `attempt_timeout_ms` | 120,000 |
 | `max_provider_response_bytes` | 4,194,304 |
 | `max_model_envelope_bytes` | 262,144 |
@@ -307,6 +308,10 @@ The optional `limits` object accepts positive integers:
 Completed work releases execution capacity. Unknown model usage retains its
 reservation. An authorized `budget` control can raise a Session's token budget;
 `resume` does not bypass that budget.
+
+`max_goal_continuations` caps consecutive goal continuations without cited new
+progress. Reaching it pauses work; `resume` resets the allowance. Invalid
+assessments retry under `max_attempts`, then block. Neither condition means success.
 
 `limits.max_history_bytes` optionally enables history cleanup; it accepts a
 nonnegative byte count and is unset by default. It counts retained record

@@ -88,10 +88,10 @@ For a Call that has not been cancelled, outcomes determine the next step:
 | `Returned` | commit the turn: items, envelope, admitted Calls, consumed Inputs, usage |
 | `RetryAt` | reopen at the supplied time |
 | `Indeterminate` | record the Attempt and retry the turn with a fresh request |
-| `Refused` with `TooLarge` | record the Attempt, run a compaction Call, then reclaim the same turn; the Attempt counts toward `limits.max_turn_attempts` |
+| `Refused` with `TooLarge` | record the Attempt, run a compaction Call, then reclaim the same turn; the Attempt counts toward `limits.max_attempts` |
 | other `Refused` or `Failed` | mark the turn blocked with the bounded problem and notify the origin |
 
-`RetryAt` and `Indeterminate` retries are bounded by `limits.max_turn_attempts`;
+`RetryAt` and `Indeterminate` retries are bounded by `limits.max_attempts`;
 the turn is blocked after that. `model.max_concurrent_turns` bounds turns in
 flight per provider, so one rate-limit storm does not exhaust every Session's
 retries at once. Late returns follow the

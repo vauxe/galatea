@@ -43,6 +43,8 @@ module internal AgentHost =
                 let notify =
                     function
                     | RuntimeEvent.Problem(_, detail) -> send (Notification.Problem { id = None; text = detail })
+                    | RuntimeEvent.GoalChanged(session, position, goal) ->
+                        send (Notification.Goal(SessionId.toText session, position, GoalPresentation.snapshot goal))
                     | RuntimeEvent.Delta delta ->
                         send (
                             Notification.Delta(
@@ -59,6 +61,7 @@ module internal AgentHost =
                             | CallTarget.Model ->
                                 match attempt |> Option.bind _.request |> Option.map _.purpose with
                                 | Some(ModelPurpose.Compact _) -> "compact"
+                                | Some(ModelPurpose.Assess _) -> "assessment"
                                 | _ -> "model"
                             | CallTarget.Reply _ -> "reply"
                             | CallTarget.Tool(tool, _) -> tool.name
@@ -88,16 +91,26 @@ module internal AgentHost =
                         let origin =
                             store.OriginAttempt(call.parent) |> require |> Option.map AttemptId.toText
 
-                        send (
-                            Notification.Reply(
-                                SessionId.toText call.session,
-                                CallId.toText call.id,
-                                attempt.position,
-                                Content.preview body,
-                                call.parent |> Option.map CallId.toText,
-                                origin
+                        match call.target with
+                        | CallTarget.Reply(_, Some goal) ->
+                            send (
+                                Notification.Goal(
+                                    SessionId.toText call.session,
+                                    attempt.position,
+                                    GoalPresentation.snapshot goal
+                                )
                             )
-                        )
+                        | _ ->
+                            send (
+                                Notification.Reply(
+                                    SessionId.toText call.session,
+                                    CallId.toText call.id,
+                                    attempt.position,
+                                    Content.preview body,
+                                    call.parent |> Option.map CallId.toText,
+                                    origin
+                                )
+                            )
 
                         return CallOutcome.Returned None
                     }
@@ -401,6 +414,17 @@ module internal AgentHost =
                                             )
                                         )
 
+                                        match store.Goal session.id |> require with
+                                        | Some goal when Goals.isOpen goal && not receipt.duplicate ->
+                                            send (
+                                                Notification.Goal(
+                                                    SessionId.toText session.id,
+                                                    receipt.position,
+                                                    GoalPresentation.snapshot goal
+                                                )
+                                            )
+                                        | _ -> ()
+
                                         execution.Wake()
                                 | Ok(Request.Sessions id) ->
                                     let sessions =
@@ -409,7 +433,11 @@ module internal AgentHost =
                                         |> List.map (fun session ->
                                             {| session = SessionId.toText session.id
                                                selector = session.selector
-                                               state = store.SessionState session.id |> require |})
+                                               state = store.SessionState session.id |> require
+                                               goal =
+                                                store.Goal session.id
+                                                |> require
+                                                |> Option.map GoalPresentation.snapshot |})
 
                                     send (
                                         Notification.Query("sessions", id, JsonSerializer.SerializeToElement sessions)

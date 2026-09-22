@@ -23,11 +23,12 @@ module internal GoalRecords =
     let save transaction session (goal: Goal) =
         execute
             transaction
-            "INSERT INTO goals(session_id, revision, source_input, state, payload) VALUES (@session, @revision, @source, @state, @payload) ON CONFLICT(session_id) DO UPDATE SET revision = excluded.revision, source_input = excluded.source_input, state = excluded.state, payload = excluded.payload;"
+            "INSERT INTO goals(session_id, revision, source_input, state, assessment_id, payload) VALUES (@session, @revision, @source, @state, @assessment, @payload) ON CONFLICT(session_id) DO UPDATE SET revision = excluded.revision, source_input = excluded.source_input, state = excluded.state, assessment_id = excluded.assessment_id, payload = excluded.payload;"
             [ "@session", box (SessionId.toText session)
               "@revision", box goal.revision
               "@source", box (InputId.toText goal.source)
               "@state", box (state goal.state)
+              "@assessment", goal.lastAssessment |> Option.map AttemptId.toText |> Database.optionalText
               "@payload", Database.blob goal ]
         |> ignore
 
@@ -44,17 +45,39 @@ module internal GoalRecords =
             [ "@session", box (SessionId.toText session) ]
         |> ignore
 
+    let notice transaction limits session parent (goal: Goal) =
+        let current = effectiveSessionIn transaction session |> Option.get
+
+        let call =
+            { id = CallId.derive [ "goal-outcome"; InputId.toText goal.source ] |> Database.require
+              session = session
+              position = nextPosition transaction
+              parent = parent
+              target = CallTarget.Reply(content limits (ExactText.value goal.reason), Some goal)
+              binding = current.binding
+              adapterFingerprint = "reply:v1"
+              replayPolicy =
+                if current.assignment.IsSome then
+                    ReplayPolicy.Repeatable
+                else
+                    ReplayPolicy.AtMostOnce
+              exclusionKey = Some("reply:" + SessionId.toText session) }
+
+        appendCall transaction call
+        call
+
     let cancel transaction limits session reason =
         match read transaction session with
         | Some goal when Goals.isOpen goal ->
             retireContinuation transaction session
 
-            save
-                transaction
-                session
+            let ended =
                 { goal with
                     state = GoalState.Cancelled
                     reason = ExactText.tryCreate limits.maxInlineUtf8Bytes reason |> Database.require }
+
+            save transaction session ended
+            notice transaction limits session None ended |> ignore
         | _ -> ()
 
     let set transaction limits (source: Input) definition =
@@ -78,6 +101,8 @@ module internal GoalRecords =
                     |> Database.require
                   versions = Map.empty
                   evidence = []
+                  lastAssessment = None
+                  waitingFor = []
                   noProgress = 0
                   progressThrough = source.position }
 

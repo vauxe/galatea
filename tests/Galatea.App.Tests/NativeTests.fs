@@ -7,6 +7,7 @@ open System.Text.Json
 open System.Threading
 open Expecto
 open Galatea.Protocol
+open Galatea.Core
 
 let private ok =
     function
@@ -120,7 +121,83 @@ let tests =
                         "unknown fields are rejected" ]
           testList
               "e2e"
-              [ testCase "stdio redelivery returns one durable receipt and one reply"
+              [ testCase "goal controls produce durable structured outcomes and reject ambiguous clearing"
+                <| fun () ->
+                    let directory =
+                        Path.Combine(Path.GetTempPath(), "galatea-goal-client-" + Guid.NewGuid().ToString("N"))
+
+                    Directory.CreateDirectory directory |> ignore
+
+                    try
+                        let message =
+                            """{"kind":"message","id":"start","session":"main","text":"Work."}""" + "\n"
+
+                        let session =
+                            SessionId.derive [ "operator"; "local"; "main" ] |> ok |> SessionId.toText
+
+                        let goal =
+                            JsonSerializer.Serialize
+                                {| kind = "control"
+                                   id = "goal"
+                                   session = session
+                                   control = "goal"
+                                   objective = "Finish the task"
+                                   deadline = "2000-01-01T00:00:00Z" |}
+                            + "\n"
+
+                        let first = run directory (message + goal)
+
+                        let ended =
+                            first
+                            |> Array.filter (fun item ->
+                                kind item = "goal" && item.GetProperty("state").GetString() = "failed")
+
+                        Expect.equal ended.Length 1 "expired goal has one durable outcome"
+
+                        Expect.equal
+                            (ended[0].GetProperty("objective").GetString())
+                            "Finish the task"
+                            "structured authorized objective"
+
+                        Expect.equal (ended[0].GetProperty("revision").GetInt64()) 1L "revision is explicit"
+                        let repeated = run directory goal
+
+                        Expect.isFalse
+                            (repeated |> Array.exists (fun item -> kind item = "goal"))
+                            "redelivery does not resend outcome"
+
+                        let invalid =
+                            JsonSerializer.Serialize
+                                {| kind = "control"
+                                   id = "bad"
+                                   session = session
+                                   control = "goal"
+                                   clear = true
+                                   objective = "Cannot coexist" |}
+                            + "\n"
+
+                        let rejected = run directory invalid
+
+                        Expect.isTrue
+                            (rejected
+                             |> Array.exists (fun item ->
+                                 kind item = "problem" && item.GetProperty("id").GetString() = "bad"))
+                            "ambiguous goal control is rejected"
+
+                        let query =
+                            run directory ("""{"kind":"sessions","id":"snapshot"}""" + "\n")
+                            |> Array.find (fun item -> kind item = "sessions")
+
+                        Expect.equal
+                            ((query.GetProperty("items").EnumerateArray() |> Seq.head)
+                                .GetProperty("goal")
+                                .GetProperty("state")
+                                .GetString())
+                            "failed"
+                            "reconnection query includes recorded goal"
+                    finally
+                        Directory.Delete(directory, true)
+                testCase "stdio redelivery returns one durable receipt and one reply"
                 <| fun () ->
                     let directory =
                         Path.Combine(Path.GetTempPath(), "galatea-host-" + Guid.NewGuid().ToString("N"))
