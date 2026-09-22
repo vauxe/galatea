@@ -60,6 +60,7 @@ let private fixture action =
         let binding =
             { model = "test"
               dialect = "test"
+              reasoningEffort = None
               workingDirectory = root
               tools = set [ "check"; "verify" ]
               readScope = [ root ]
@@ -302,7 +303,9 @@ let tests =
                             context.session,
                             "narrow",
                             source,
-                            SessionControl.Bind { context.binding with writeScope = [] },
+                            SessionControl.Bind
+                                { BindingChange.empty with
+                                    writeScope = Some [] },
                             Instant 2L
                         )
                         |> ok

@@ -51,6 +51,14 @@ A `goal` control sets or revises `objective`, optional `requirements` (configure
 check names), and optional `deadline` (an ISO 8601 UTC instant ending in `Z`).
 Use `clear: true` without those fields to clear automatic continuation under
 [Goals](../ARCHITECTURE.md#goals).
+A `bind` control changes only the supplied fields: `model`, `reasoning_effort`,
+`workdir`, `tools`, `read_scope`, and `write_scope`. Omitted fields retain their
+values; `reasoning_effort: null` clears that override. Scope arrays replace the
+corresponding scope. The resulting binding must fit configured authority.
+The control is refused while a model request is running. Retrying an accepted
+request returns its original receipt without reapplying it over later changes.
+Controls and `recall` may use a selector or a Session identity.
+
 A plain message can steer ongoing work without creating a goal or interrupting
 the current model request. Use `cancel` to stop work.
 

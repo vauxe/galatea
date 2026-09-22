@@ -11,7 +11,8 @@ type ModelAdapter =
       turn: AttemptContext -> TurnRequest -> CancellationToken -> Task<CallOutcome<TurnResponse>> }
 
 type CompactionModel =
-    { model: string
+    { reasoningEffort: string option
+      model: string
       windowTokens: int64
       adapter: ModelAdapter }
 
@@ -764,7 +765,8 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                                         { compact with
                                                             binding =
                                                                 { compact.binding with
-                                                                    model = selected.model } }
+                                                                    model = selected.model
+                                                                    reasoningEffort = selected.reasoningEffort } }
                                                     | None -> compact
 
                                                 Ok(Some compact)

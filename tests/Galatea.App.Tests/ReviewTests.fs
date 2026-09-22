@@ -66,6 +66,7 @@ let private admit (store: Store) root =
           binding =
             { model = "test"
               dialect = "test"
+              reasoningEffort = None
               workingDirectory = root
               tools = set [ "check"; "delegate"; "open" ]
               readScope = [ root ]

@@ -156,6 +156,23 @@ host-file scope. See [Durable shell](shell.md).
 `tools.result_window_ms` defaults to 1,000. It controls how long Runtime waits
 for tool results before allowing a useful Input to continue the model loop.
 
+## Session execution settings
+
+Use a `bind` control to change a Session's model, reasoning effort, working
+directory, tools, or file scopes between model requests. For example:
+
+```json
+{"kind":"control","id":"model-1","session":"main","control":"bind","model":"another-model","reasoning_effort":"high"}
+```
+
+The selected model uses the configured provider. The Session saves these
+settings, including an explicit cleared reasoning override, across restart.
+Configuration defaults apply to new Sessions. Paths must remain within
+configured file authority; a binding cannot make unavailable tools available.
+Removing workspace write access removes write-capable external tools. Separately
+authorized notes remain editable through file tools. See the
+[client protocol](client.md#inbound-objects) for partial updates and redelivery.
+
 ## Named checks
 
 `tools.checks` maps requirement names to MCP tools with fixed arguments,
@@ -239,7 +256,8 @@ An optional `presets` object supplies named defaults for `delegate.start`:
 {"presets":{"review":{"model":"review-model-id","write_scope":[]}}}
 ```
 
-Each preset accepts `model`, `tools`, `workdir`, `read_scope`, and `write_scope`.
+Each preset accepts `model`, `reasoning_effort`, `tools`, `workdir`, `read_scope`,
+and `write_scope`.
 Models use the configured provider endpoint, credentials, output cap, and context
 window; choose a window supported by every selected model. Paths are absolute.
 Explicit brief fields override defaults, but cannot exceed parent authority.

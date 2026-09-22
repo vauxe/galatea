@@ -34,10 +34,11 @@ let tests =
 
                         let body value = Content.text limits value |> ok
 
-                        let presets =
+                        let presets: Map<string, DelegationPreset> =
                             Map.ofList
                                 [ "review",
                                   { model = Some "review-model"
+                                    reasoningEffort = None
                                     tools = None
                                     workingDirectory = None
                                     readScope = None
@@ -58,6 +59,7 @@ let tests =
                                   binding =
                                     { model = "test"
                                       dialect = "test"
+                                      reasoningEffort = None
                                       workingDirectory = root
                                       tools = set [ "delegate" ]
                                       readScope = [ root ]

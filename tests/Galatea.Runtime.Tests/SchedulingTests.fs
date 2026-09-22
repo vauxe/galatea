@@ -39,6 +39,7 @@ let private declaration =
 let private binding directory =
     { model = "test"
       dialect = "test"
+      reasoningEffort = None
       workingDirectory = directory
       tools = set [ "work" ]
       readScope = []

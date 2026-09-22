@@ -36,6 +36,7 @@ let private temporary action =
         let binding =
             { model = "test"
               dialect = "test"
+              reasoningEffort = None
               workingDirectory = work
               readScope = [ work ]
               writeScope = [ work ]
@@ -151,7 +152,9 @@ let tests =
                             context.session,
                             "narrow",
                             source,
-                            SessionControl.Bind { context.binding with writeScope = [] },
+                            SessionControl.Bind
+                                { BindingChange.empty with
+                                    writeScope = Some [] },
                             Instant 1L
                         )
                         |> ok

@@ -60,6 +60,7 @@ let private request kind =
       binding =
         { model = "fixture-model"
           dialect = kind
+          reasoningEffort = None
           workingDirectory = "/tmp"
           tools = set [ "sum" ]
           readScope = []
@@ -456,27 +457,32 @@ let tests =
                                         { configuration "openai-responses" with
                                             baseUrl = endpoint }
 
-                                let selected = family "review-model"
                                 let original = request "responses"
+
+                                let binding =
+                                    { original.binding with
+                                        model = "review-model"
+                                        reasoningEffort = Some "high" }
+
+                                let selected = family binding
 
                                 Expect.notEqual
                                     selected.adapter
-                                    (family "fixture-model").adapter
+                                    (family original.binding).adapter
                                     "model changes the durable fingerprint"
 
-                                selected.turn
-                                    (context ignore ignore)
-                                    { original with
-                                        binding =
-                                            { original.binding with
-                                                model = "review-model" } }
-                                    token
+                                selected.turn (context ignore ignore) { original with binding = binding } token
                                 |> fun work -> work.GetAwaiter().GetResult())
 
                         Expect.equal
                             ((json sent).GetProperty("model").GetString())
                             "review-model"
                             "actual wire model matches the Session"
+
+                        Expect.equal
+                            ((json sent).GetProperty("reasoning").GetProperty("effort").GetString())
+                            "high"
+                            "wire reasoning effort follows the saved binding"
 
                         match outcome with
                         | CallOutcome.Returned _ -> ()

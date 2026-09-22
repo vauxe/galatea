@@ -74,6 +74,7 @@ module internal DelegateTool =
                   Canonical.fields
                       [ name
                         Canonical.optional preset.model
+                        Canonical.optional preset.reasoningEffort
                         Canonical.optional (preset.tools |> Option.map Canonical.fields)
                         Canonical.optional preset.workingDirectory
                         Canonical.optional (preset.readScope |> Option.map Canonical.fields)
@@ -171,6 +172,10 @@ module internal DelegateTool =
                                         let binding =
                                             { parent.binding with
                                                 model = defaults _.model parent.binding.model
+                                                reasoningEffort =
+                                                    preset
+                                                    |> Option.bind _.reasoningEffort
+                                                    |> Option.orElse parent.binding.reasoningEffort
                                                 workingDirectory =
                                                     optional "workdir"
                                                     |> Option.defaultValue (
