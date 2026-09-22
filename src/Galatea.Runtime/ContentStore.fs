@@ -25,59 +25,84 @@ module ContentStore =
         if digest <> ContentDigest.toText expected then
             invalidOp "Content digest does not match the reference."
 
+    let private prepare root maximumBytes mediaType preview (bytes: byte[]) =
+        let digest = ContentDigest.compute maximumBytes bytes |> Database.require
+
+        let reference =
+            ExactContentRef.tryCreate digest mediaType bytes.LongLength preview
+            |> Database.require
+
+        let directory = Path.Combine(root, "content")
+        Directory.CreateDirectory directory |> ignore
+        regular directory
+        let target = Path.Combine(directory, ContentDigest.toText digest)
+
+        if not (File.Exists target) then
+            let staging = Path.Combine(directory, "." + Guid.NewGuid().ToString("N"))
+
+            try
+                do
+                    use output =
+                        new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+
+                    output.Write bytes
+                    output.Flush true
+
+                verify staging digest bytes.LongLength
+
+                try
+                    File.Move(staging, target)
+                with :? IOException when File.Exists target ->
+                    ()
+            finally
+                if File.Exists staging then
+                    File.Delete staging
+
+        verify target digest bytes.LongLength
+        reference
+
+    let private register transaction reference =
+        execute
+            transaction
+            "INSERT INTO content_objects(digest, byte_length, media_type, position) VALUES (@digest, @length, @media, @position) ON CONFLICT(digest) DO UPDATE SET available = 1 WHERE content_objects.byte_length = excluded.byte_length;"
+            [ "@digest", box (ExactContentRef.digest reference |> ContentDigest.toText)
+              "@length", box (ExactContentRef.byteLength reference)
+              "@media", box (ExactContentRef.mediaType reference)
+              "@position", box (nextPosition transaction) ]
+        |> fun changed ->
+            if changed <> 1 then
+                invalidOp "Content metadata conflicts with the retained object."
+
+        reference
+
     type Store with
         member this.RetainContent(maximumBytes, mediaType, preview, bytes: byte[]) =
             this.WithContentLock(fun () ->
                 try
-                    let digest = ContentDigest.compute maximumBytes bytes |> Database.require
-
-                    let reference =
-                        ExactContentRef.tryCreate digest mediaType bytes.LongLength preview
-                        |> Database.require
-
-                    let directory = Path.Combine(this.Directory, "content")
-                    Directory.CreateDirectory directory |> ignore
-                    regular directory
-                    let target = Path.Combine(directory, ContentDigest.toText digest)
-
-                    if not (File.Exists target) then
-                        let staging = Path.Combine(directory, "." + Guid.NewGuid().ToString("N"))
-
-                        try
-                            do
-                                use output =
-                                    new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-
-                                output.Write bytes
-                                output.Flush true
-
-                            verify staging digest bytes.LongLength
-
-                            try
-                                File.Move(staging, target)
-                            with :? IOException when File.Exists target ->
-                                ()
-                        finally
-                            if File.Exists staging then
-                                File.Delete staging
-
-                    verify target digest bytes.LongLength
-
-                    this.Transact(fun transaction ->
-                        execute
-                            transaction
-                            "INSERT INTO content_objects(digest, byte_length, media_type, position) VALUES (@digest, @length, @media, @position) ON CONFLICT(digest) DO UPDATE SET available = 1 WHERE content_objects.byte_length = excluded.byte_length;"
-                            [ "@digest", box (ContentDigest.toText digest)
-                              "@length", box bytes.LongLength
-                              "@media", box mediaType
-                              "@position", box (nextPosition transaction) ]
-                        |> fun changed ->
-                            if changed <> 1 then
-                                invalidOp "Content metadata conflicts with the retained object."
-
-                        reference)
+                    let reference = prepare this.Directory maximumBytes mediaType preview bytes
+                    this.Transact(fun transaction -> register transaction reference)
                 with failure ->
                     Error failure.Message)
+
+        /// Caller holds the content lock before opening this transaction. Managed
+        /// content bytes commit before their reference; a rollback leaves only an
+        /// unreferenced file that ordinary retention can collect.
+        member internal this.TextContentIn(transaction, limits: ContentLimits, mediaType, value: string) =
+            match ExactText.tryCreate limits.maxInlineUtf8Bytes value with
+            | Ok text -> AgentContent.tryCreate limits [ ContentPart.Text text ] |> Database.require
+            | Error _ ->
+                let preview =
+                    ContentPreview.text limits.maxPreviewUtf8Bytes value
+                    |> ExactText.tryCreate limits.maxPreviewUtf8Bytes
+                    |> Database.require
+                    |> Some
+
+                let reference =
+                    prepare this.Directory limits.maxReferencedBytes mediaType preview (Utf8.encode value)
+                    |> register transaction
+
+                AgentContent.tryCreate limits [ ContentPart.Reference reference ]
+                |> Database.require
 
         member this.ReadContent(reference, offset: int64, count: int, maximumReadBytes: int) =
             this.WithContentLock(fun () ->

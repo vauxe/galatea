@@ -164,7 +164,85 @@ let tests =
         "delegation"
         [ testList
               "integration"
-              [ testCase "a delegated goal continues past a natural stop and reports its terminal outcome"
+              [ testCase "large child reports become exact references and survive restart without redelivery"
+                <| fun () ->
+                    temporary (fun root ->
+                        let parent, child, reportId, reference =
+                            use store = Store.openDirectory root |> ok
+                            let parent, calls = prepare store root 1
+                            let child, _ = start store calls.Head
+                            let _, turn = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
+
+                            store.CommitTurn(limits, turn.id, response [], (fun _ _ -> Error "no tools"), Instant 6L)
+                            |> ok
+                            |> ignore
+
+                            let bounded =
+                                { limits with
+                                    maxInlineUtf8Bytes = 128L }
+
+                            Expect.equal
+                                (store.AdvanceChildren(bounded, Instant 7L, (fun _ _ -> Error "no checks")) |> ok)
+                                1
+                                "large report delivered"
+
+                            let report =
+                                store.PendingInputs parent
+                                |> ok
+                                |> List.find (fun input -> input.kind = InputKind.Completion)
+
+                            let reference = AgentContent.references report.content |> List.exactlyOne
+
+                            Expect.isGreaterThan
+                                (ExactContentRef.byteLength reference)
+                                bounded.maxInlineUtf8Bytes
+                                "full report exceeds inline limit"
+
+                            Expect.isTrue
+                                (store.CanReadContent(parent, ExactContentRef.digest reference) |> ok)
+                                "parent can read exact report"
+
+                            use document =
+                                System.Text.Json.JsonDocument.Parse(store.ReadContent(reference, 0L, 4096, 4096) |> ok)
+
+                            Expect.equal
+                                (document.RootElement.GetProperty("status").GetString())
+                                "returned"
+                                "structured report is complete"
+
+                            Expect.equal
+                                (document.RootElement.GetProperty("child").GetString())
+                                (SessionId.toText child)
+                                "original child identity retained"
+
+                            parent, child, report.id, reference
+
+                        use reopened = Store.openDirectory root |> ok
+
+                        Expect.equal
+                            (reopened.AdvanceChildren(limits, Instant 8L, (fun _ _ -> Error "no checks"))
+                             |> ok)
+                            0
+                            "restart does not deliver twice"
+
+                        Expect.equal
+                            (reopened.SessionState child |> ok)
+                            "ended"
+                            "child completion committed with report"
+
+                        Expect.equal
+                            (reopened.PendingInputs parent
+                             |> ok
+                             |> List.filter (fun input -> input.kind = InputKind.Completion)
+                             |> List.map _.id)
+                            [ reportId ]
+                            "one durable report"
+
+                        Expect.isGreaterThan
+                            (reopened.ReadContent(reference, 0L, 4096, 4096) |> ok).Length
+                            128
+                            "exact bytes survive restart")
+                testCase "a delegated goal continues past a natural stop and reports its terminal outcome"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
