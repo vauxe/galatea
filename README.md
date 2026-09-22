@@ -18,11 +18,13 @@ dotnet run --project src/Galatea.App --no-build
 ```
 
 First launch initializes the [application data directory](docs/layout-and-config.md#application-data)
-with a local echo model that needs no credentials. Enter a line to receive a
-JSONL reply; press Ctrl-D on an empty line to exit (Ctrl-Z then Enter on Windows).
-Plain input starts a new conversation on each launch. To continue a conversation,
-send JSON requests with the same `session` selector; see the
-[client protocol](docs/client.md#inbound-objects).
+with a local echo model that needs no credentials. Type in the terminal client
+and press Enter to send; Alt+Enter inserts a newline and Ctrl+C leaves the
+client. Use `/sessions` and `/session <selector>` to resume a conversation.
+The client connects to a running service or starts `open` automatically.
+For scripts, use `open` for a persistent JSONL connection, or
+`--request '<json>'` for one admission receipt or query response; see the
+[client protocol](docs/client.md).
 
 Use `dotnet run --project src/Galatea.App -- serve` to keep the agent running
 while local clients connect through its Unix socket.

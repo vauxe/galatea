@@ -154,7 +154,8 @@ binding.
 
 With `--request <json>`, the client sends one request, prints its matching
 `accepted`, query response, or `problem`, and exits. For messages and controls
-this confirms admission, not task completion. Scripts that need subsequent
+this confirms admission, not task completion. If the client spawned `open`, it
+closes stdin and drains the child's output until the child exits. Scripts that need subsequent
 replies and task status keep a protocol connection open.
 
 ### Structure
@@ -169,8 +170,9 @@ Session, drafts, and pending user operations. Each piece of editing state has
 one owner, whether a widget or an explicit editor model. The client reaches
 the agent only through protocol objects.
 
-The framework's event loop processes client state changes serially. I/O runs
-asynchronously and returns results or failures as events, so streaming output
+One client event loop processes state changes serially. The framework owns
+its editing and rendering loop. I/O runs asynchronously and returns results
+or failures as events, so streaming output
 does not block editing. Responses update their source Session; query replies
 also match the request `id`. Switching Sessions must not let an old response
 overwrite the current view.
@@ -181,8 +183,10 @@ running. A failed or disconnected transport does not establish execution state.
 
 UI updates preserve the draft, focus, cursor, selection, and undo history
 unless a user action changes them. Rendering neither starts agent work nor
-repeats user actions. The framework may update existing widgets or reconcile
-declarative views; the client does not implement a second widget system.
+repeats user actions. Hex1b reconciles the widget tree while one application instance stays alive.
+An inline terminal adapter places its frames below committed scrollback;
+printing output never restarts the input loop. The client does not implement
+a second widget system.
 
 ### Screen
 

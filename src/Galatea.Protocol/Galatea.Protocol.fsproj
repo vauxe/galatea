@@ -4,5 +4,12 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Protocol.fs" />
+    <Compile Include="ClientProtocol.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="G-Research.FSharp.Analyzers">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>analyzers</IncludeAssets>
+    </PackageReference>
   </ItemGroup>
 </Project>

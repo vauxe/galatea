@@ -49,6 +49,8 @@ jobs:
             --project src/Galatea.Core/Galatea.Core.fsproj \
             --project src/Galatea.Runtime/Galatea.Runtime.fsproj \
             --project src/Galatea.App/Galatea.App.fsproj \
+            --project src/Galatea.Protocol/Galatea.Protocol.fsproj \
+            --project src/Galatea.Tui/Galatea.Tui.fsproj \
             --analyzers-path "$analyzers" --code-root . \
             --treat-as-error GRA-STRING-001 GRA-STRING-002
 
@@ -108,3 +110,5 @@ jobs:
           dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list e2e
           dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list e2e
           dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list e2e
+      - name: Terminal PTY regression
+        run: python3 tests/terminal/smoke.py

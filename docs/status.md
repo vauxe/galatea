@@ -21,7 +21,7 @@ removed. An incompatible store fails without migration or reset.
 | tools | ordinary child Sessions, progress and terminal reports, model presets, atomic brief revisions, steering, cancellation, inherited authority and deadlines, status, bounded history/content recall, Session-scoped content references, files, durable sandbox shell, Skills, selected plugin Skills, MCP transports, and bounded tool discovery |
 | context | stable operating/profile/workspace instructions, recorded notes presentations, conservative request estimates, automatic and explicit compaction, exact retained rounds, bounded summary retries and fallback, recovery on the original Call, optional summary model, message batching, and durable oversized-input refusal |
 | goals | authorized root and child goals, natural-stop checks and isolated assessments, exact-version completion validation, continuation and waiting, no-progress pause, deadlines, cancellation, and durable outcomes; configured MCP, sandbox command, and snapshot review checks use ordinary Calls without fabricated native messages |
-| clients | bounded JSONL stdio and multi-client Unix socket serve, receipts, Attempt-scoped streams, lifecycle and goal controls, resolution, structured goal updates, partial execution bindings with saved reasoning effort, live Session snapshots with goals, binding, budget and context estimates, bounded Call previews, and selector-based recall queries |
+| clients | bounded JSONL stdio and multi-client Unix socket serve, receipts, Attempt-scoped streams, lifecycle and goal controls, resolution, structured goal updates, partial execution bindings with saved reasoning effort, live Session snapshots with goals, binding, budget and context estimates, bounded Call previews, and selector-based recall queries; Hex1b terminal editing, persistent inline app, per-Session drafts, commands, normal scrollback, bounded previews, service attachment and stdio fallback |
 | evaluation | isolated process runner, three artifact-graded tasks, bounded logs, deadlines, and recorded baseline |
 
 ## Remaining work
@@ -33,11 +33,11 @@ remaining integrations are connected.
 - Complete media presentation and the remaining provider conformance cases.
 - Materialize selected Skills for sandbox use and exercise integrations through artifact regressions.
 - Add isolated execution environments for delegation presets.
-- Complete client attachments, the socket server, HTTP input, and TUI.
+- Complete client attachments and HTTP input; finish terminal usability qualification.
 - Run the integrated recovery and artifact regressions, then qualify real
   terminals and separately authorized provider deployments.
 
-`open`, `serve`, `backup`, and `restore` are wired through the application. The
+The default TUI, `--request`, `open`, `serve`, `backup`, and `restore` are wired through the application. The
 previous `--thread` and configuration formats are not supported. Configuration
 and operations describe the new activation and tools. Subsystem contracts
 remain the reference for the remaining work.
@@ -121,7 +121,20 @@ socket path, and continued service without clients. A blocked-writer test checks
 bounded buffering and disconnection without blocking producers.
 
 On 2026-09-22, the solution graph build and locked restore passed. Core passed
-13 tests, Runtime 81, and App 73. Evaluation-runner checks passed; the package
+13 tests, Runtime 81, and App 78. Evaluation-runner checks passed; the package
 audit reported no known vulnerabilities. Analyzer checks passed the required
 string rules. This is a deterministic integration checkpoint, not completed
 refactoring or a live capability, cost, or terminal-usability qualification.
+
+The terminal client uses Hex1b 0.168.0 through `Galatea.Protocol` only. Its
+PTY regression drives the real application against a scripted socket server:
+Chinese multiline bracketed paste, editing during streaming and repeated reply
+commitment, resize, cancellation, and exit. A continuous-key test caught lost
+input when Flow steps replaced their internal app; the shipped path keeps one
+app alive. These automated checks do not qualify real-window IME, selection,
+copying, or scrollback behavior across terminal emulators. Run
+`python3 tests/terminal/smoke.py` after building on Linux.
+
+At the terminal checkpoint, the solution graph build, 78 App tests, the PTY
+regression, formatting, required string-analyzer rules, and package audit pass.
+The final query-display adjustment also passed the 33-test App unit suite.
