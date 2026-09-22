@@ -16,6 +16,7 @@ let main argv =
                 [ AttachmentTests.tests
                   TuiTests.tests
                   ClientTransportTests.tests
+                  HttpInputTests.tests
                   BindingTests.tests
                   ReviewTests.tests
                   CheckTests.tests

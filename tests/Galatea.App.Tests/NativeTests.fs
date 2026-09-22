@@ -35,7 +35,27 @@ let tests =
         "native"
         [ testList
               "unit"
-              [ testCase "bad frames drain to the next line without corrupting it"
+              [ testCase "HTTP configuration fixes non-operator identities and loopback listener"
+                <| fun () ->
+                    let configuration http =
+                        Config.parse ("{\"model\":{\"kind\":\"stub\"},\"inputs\":{\"http\":" + http + "}}")
+
+                    let valid =
+                        configuration """{"listen":"http://127.0.0.1:7341/","principals":{"automation":"TOKEN_ENV"}}"""
+                        |> ok
+
+                    Expect.equal
+                        (valid.httpInput |> Option.get).principals
+                        (Map.ofList [ "automation", "TOKEN_ENV" ])
+                        "configuration stores names only"
+
+                    for invalid in
+                        [ """{"listen":"http://0.0.0.0:7341/","principals":{"automation":"TOKEN_ENV"}}"""
+                          """{"listen":"http://127.0.0.1:7341/","principals":{"operator":"TOKEN_ENV"}}"""
+                          """{"listen":"http://127.0.0.1:7341/","principals":{}}"""
+                          """{"listen":"http://127.0.0.1:7341/","principals":{"automation":"raw token"}}""" ] do
+                        Expect.isError (configuration invalid) "invalid HTTP authority refused"
+                testCase "bad frames drain to the next line without corrupting it"
                 <| fun () ->
                     use input =
                         new MemoryStream(
