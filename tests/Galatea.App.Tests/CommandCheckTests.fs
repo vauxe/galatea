@@ -57,6 +57,7 @@ let private adapter (store: Store) work command =
 
     CheckTool.create
         (Some checker)
+        None
         limits
         store
         []

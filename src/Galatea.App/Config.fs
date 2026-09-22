@@ -17,6 +17,7 @@ type DelegationPreset =
 type CheckConfiguration =
     | Tool of tool: string * arguments: ExactText
     | Command of command: ExactText * workingDirectory: string option
+    | Review of rubric: ExactText * files: string list * preset: string option
 
 type HostConfiguration =
     { context: ContextPolicy
@@ -285,7 +286,28 @@ module Config =
                             invalidOp "Check names must contain 1 to 256 characters."
 
                         let check =
-                            if optional entry.Value "command" |> Option.isSome then
+                            if optional entry.Value "review" |> Option.isSome then
+                                fields [ "review" ] entry.Value
+                                let review = entry.Value.GetProperty "review"
+                                fields [ "rubric"; "files"; "preset" ] review
+
+                                let files =
+                                    review.GetProperty "files"
+                                    |> ProviderJson.items
+                                    |> List.map ProviderJson.asString
+
+                                if files.IsEmpty || files |> List.exists String.IsNullOrWhiteSpace then
+                                    invalidOp "A review requires nonempty file paths."
+
+                                if List.distinct files <> files then
+                                    invalidOp "Review file paths must be distinct."
+
+                                CheckConfiguration.Review(
+                                    ExactText.tryCreate 65_536L (required review "rubric") |> require,
+                                    files,
+                                    text review "preset"
+                                )
+                            elif optional entry.Value "command" |> Option.isSome then
                                 fields [ "command"; "workdir" ] entry.Value
 
                                 CheckConfiguration.Command(

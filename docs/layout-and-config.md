@@ -158,8 +158,8 @@ for tool results before allowing a useful Input to continue the model loop.
 
 ## Named checks
 
-`tools.checks` maps requirement names to MCP tools with fixed arguments or
-commands in the configured Docker Sandbox. Activation fails if the target or
+`tools.checks` maps requirement names to MCP tools with fixed arguments,
+commands in the configured Docker Sandbox, or reviews of saved file contents. Activation fails if the target or
 sandbox is unavailable. A Session needs `check` and the underlying tool's
 authority; command checks require `shell` access to the whole sandbox workspace.
 
@@ -197,6 +197,31 @@ Command checks use the durable shell worker and the original Call identity.
 After interruption, reconciliation observes the same process and output; it
 does not start the command again. An expired Attempt leaves an unknown result
 for reconciliation and does not prove that the command stopped.
+
+A review entry supplies a rubric and files, with an optional model preset:
+
+```json
+"checks": {"quality": {"review": {
+  "rubric":"Check the answer for unsupported claims.",
+  "files":["answer.md"], "preset":"review"
+}}}
+```
+
+Galatea captures complete files within the parent's admitted and current read
+scope, saves their exact bytes, and identifies the manifest of paths and
+digests as the checked version. The existing content limits apply; a file
+larger than the 256 KiB complete-file read limit is refused. The reviewer gets
+this snapshot and rubric, without the producer's conversation or private plan.
+It uses `open` to read the saved content; it has no live filesystem access.
+The parent must grant `check`, `delegate`, and `open`. A review preset may
+select the model and a subset of `open`, `status`, and `recall`; it cannot add
+file access or change the working directory.
+
+The initial result is pending and unknown. The child later returns a JSON
+verdict and reason through its ordinary report. Runtime attaches the saved
+version and records the final evidence on the original check Call. Invalid or
+unfinished reviews stay unknown. Waiting releases execution capacity, and
+restarting resumes the same child and snapshot. Review judgments remain fallible.
 
 ## Delegation
 

@@ -70,3 +70,46 @@ module CheckResults =
             |> List.tail
             |> AgentContent.tryCreate limits
             |> require }
+
+    let reviewVerdict limits (response: TurnResponse option) =
+        try
+            let response =
+                response
+                |> Option.defaultWith (fun () -> invalidOp "The reviewer returned no final response.")
+
+            if response.stopReason <> StopReason.Natural then
+                invalidOp "The review did not finish."
+
+            let raw =
+                response.items
+                |> List.collect (function
+                    | ModelItem.Text body ->
+                        AgentContent.content body
+                        |> List.map (function
+                            | ContentPart.Text text -> ExactText.value text
+                            | _ -> invalidOp "The review must return JSON text.")
+                    | _ -> invalidOp "The review must return a final verdict without tool calls.")
+                |> String.concat ""
+
+            ExactText.tryCreate limits.maxInlineUtf8Bytes raw |> require |> ignore
+            use document = System.Text.Json.JsonDocument.Parse raw
+            let root = document.RootElement
+            let fields = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
+
+            if fields.Length <> 2 || Set.ofList fields <> set [ "verdict"; "reason" ] then
+                invalidOp "The review must return verdict and reason only."
+
+            let reason =
+                root.GetProperty("reason").GetString() |> Option.ofObj |> Option.defaultValue ""
+
+            if String.IsNullOrWhiteSpace reason then
+                invalidOp "The review must explain its verdict."
+
+            parseVerdict (
+                root.GetProperty("verdict").GetString()
+                |> Option.ofObj
+                |> Option.defaultValue ""
+            ),
+            reason
+        with failure ->
+            CheckVerdict.Unknown, failure.Message

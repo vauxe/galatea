@@ -12,9 +12,9 @@ module CheckStore =
                     transaction
                     """
                     WITH latest AS (
-                        SELECT a.call_id, a.position, r.requirement, r.version, r.verdict,
-                            row_number() OVER (PARTITION BY r.requirement ORDER BY a.position DESC) AS recent
-                        FROM check_results r JOIN attempts a ON a.id = r.attempt_id JOIN calls c ON c.id = a.call_id
+                        SELECT r.call_id, r.position, r.requirement, r.version, r.verdict,
+                            row_number() OVER (PARTITION BY r.requirement ORDER BY r.position DESC) AS recent
+                        FROM check_observations r JOIN calls c ON c.id = r.call_id
                         WHERE c.session_id = @session AND r.adapter = @adapter AND (r.version = @version OR r.version IS NULL)
                     ) SELECT call_id, position, requirement, version, verdict FROM latest WHERE recent = 1 ORDER BY requirement;
                     """

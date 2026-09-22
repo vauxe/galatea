@@ -21,6 +21,10 @@ type CheckReport =
       verdict: CheckVerdict
       details: AgentContent }
 
+type ReviewSubject =
+    { requirement: string
+      version: ContentDigest }
+
 type GoalDefinition =
     { objective: ExactText
       requirements: Set<string>

@@ -66,18 +66,18 @@ module internal Delegation =
             if granted = 0L then
                 invalidOp "The parent cannot grant content it cannot read."
 
-    let admittedSource transaction callId =
+    let admittedSource transaction names callId =
         let call, state = callIn transaction callId
 
         if state <> "running" || callCancelled transaction call then
             invalidOp "This delegation Call can no longer change work."
 
         match call.target with
-        | CallTarget.Tool(tool, _) when tool.name = "delegate" -> call
+        | CallTarget.Tool(tool, _) when Set.contains tool.name names -> call
         | _ -> invalidOp "Delegation requires an admitted delegate Call."
 
     let target transaction source handle =
-        let caller = admittedSource transaction source
+        let caller = admittedSource transaction (set [ "delegate" ]) source
 
         let child =
             sessionIn transaction (childId handle)
@@ -99,6 +99,7 @@ module DelegationStore =
             this.Transact(fun transaction ->
                 match sessionIn transaction sessionId |> Option.bind _.assignment with
                 | None -> true
+                | Some assignment when assignment.review.IsSome -> true
                 | Some assignment ->
                     let pending =
                         scalar
@@ -154,7 +155,7 @@ module DelegationStore =
                                 [ "@parent", box (SessionId.toText assignment.parent) ]
                             |> unbox<int64>
 
-                        if pending >= int64 transaction.limits.maxPendingInputs then
+                        if assignment.review.IsNone && pending >= int64 transaction.limits.maxPendingInputs then
                             invalidOp "Parent input capacity is full."
 
                         let input =
@@ -169,6 +170,14 @@ module DelegationStore =
                               content = body }
 
                         appendInput transaction input "child-progress"
+
+                        if assignment.review.IsSome then
+                            execute
+                                transaction
+                                "UPDATE inputs SET useful = 0, retired = 1 WHERE id = @input;"
+                                [ "@input", box (InputId.toText input.id) ]
+                            |> ignore
+
                         let parent = dispatchControlsIn transaction assignment.parent
                         let childControls = dispatchControlsIn transaction child.id
 
@@ -300,7 +309,7 @@ module DelegationStore =
                     let checksSettled =
                         not canCheck
                         || (checks.Length = assignment.brief.requirements.Count
-                            && (checks |> List.forall (fun (_, state) -> state = "settled" || state = "blocked")))
+                            && (checks |> List.forall (GoalChecks.pending transaction >> not)))
 
                     let workSettled =
                         active
@@ -380,6 +389,22 @@ module DelegationStore =
                                     |> Option.defaultValue "unknown"
                                    version = latest |> Option.bind _.version |> Option.map ContentDigest.toText |})
 
+                        let reviewResult =
+                            assignment.review
+                            |> Option.map (fun _ ->
+                                if cancelled || expired then
+                                    CheckVerdict.Unknown, "The review did not complete."
+                                else
+                                    let response =
+                                        latest
+                                        |> Option.bind (fun attempt ->
+                                            match attempt.outcome with
+                                            | Some(CallOutcome.Returned(AttemptOutput.Model response)) ->
+                                                Some response
+                                            | _ -> None)
+
+                                    CheckResults.reviewVerdict limits response)
+
                         let report =
                             System.Text.Json.JsonSerializer.Serialize
                                 {| status = status
@@ -387,6 +412,7 @@ module DelegationStore =
                                    child = SessionId.toText child.id
                                    replies = replies
                                    checks = checks
+                                   review_reason = reviewResult |> Option.map (snd >> ContentPreview.text 4096L)
                                    goal =
                                     goal
                                     |> Option.map (fun goal ->
@@ -409,6 +435,23 @@ module DelegationStore =
                                         else
                                             None) |}
                             |> content limits
+
+                        let report =
+                            match assignment.review, reviewResult with
+                            | Some subject, Some(verdict, _) ->
+                                CheckResults.content
+                                    limits
+                                    { requirement = subject.requirement
+                                      version = Some subject.version
+                                      verdict = verdict
+                                      details =
+                                        AgentContent.tryCreate
+                                            limits
+                                            (AgentContent.content report
+                                             @ (AgentContent.references assignment.brief.inputs
+                                                |> List.map ContentPart.Reference))
+                                        |> Database.require }
+                            | _ -> report
 
                         let position = nextPosition transaction
 
@@ -438,16 +481,7 @@ module DelegationStore =
                         let checkContent =
                             evidence
                             |> List.filter (fun item -> Set.contains item.requirement assignment.brief.requirements)
-                            |> List.collect (fun item ->
-                                query
-                                    transaction
-                                    "SELECT payload FROM attempts WHERE position = @position AND payload IS NOT NULL;"
-                                    [ "@position", box item.position ]
-                                    (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0)))
-                            |> List.choose (fun attempt ->
-                                match attempt.outcome with
-                                | Some(CallOutcome.Returned(AttemptOutput.Content body)) -> body
-                                | _ -> None)
+                            |> List.collect (fun item -> GoalSnapshots.resultContent transaction item.position)
 
                         for body in checkContent do
                             grantContent transaction assignment.parent input.position body
@@ -468,6 +502,30 @@ module DelegationStore =
                               "@call", box (CallId.toText assignment.call) ]
                         |> ignore
 
+                        match assignment.review, reviewResult with
+                        | Some subject, Some(verdict, _) ->
+                            let source, _ = callIn transaction assignment.call
+
+                            execute
+                                transaction
+                                "INSERT INTO check_results(input_id, requirement, version, verdict, adapter) VALUES (@input, @requirement, @version, @verdict, @adapter);"
+                                [ "@input", box (InputId.toText input.id)
+                                  "@requirement", box subject.requirement
+                                  "@version", box (ContentDigest.toText subject.version)
+                                  "@verdict", box (CheckResults.verdict verdict)
+                                  "@adapter", box source.adapterFingerprint ]
+                            |> ignore
+
+                            match source.target with
+                            | CallTarget.Tool(_, None) ->
+                                execute
+                                    transaction
+                                    "UPDATE inputs SET useful = 0, retired = 1 WHERE id = @input;"
+                                    [ "@input", box (InputId.toText input.id) ]
+                                |> ignore
+                            | _ -> ()
+                        | _ -> ()
+
                         execute
                             transaction
                             "DELETE FROM record_content WHERE record_kind = 'assignment' AND record_id = @session;"
@@ -478,9 +536,28 @@ module DelegationStore =
 
                 count)
 
-        member this.StartChild(limits, sourceCall, brief: DelegationBrief) =
+        member this.StartChild(limits, sourceCall, brief: DelegationBrief, ?review: ReviewSubject) =
             this.Transact(fun transaction ->
-                let source = Delegation.admittedSource transaction sourceCall
+                let source =
+                    Delegation.admittedSource
+                        transaction
+                        (set [ if review.IsSome then "check" else "delegate" ])
+                        sourceCall
+
+                match review, source.target with
+                | Some subject, CallTarget.Tool(tool, _) ->
+                    use arguments = System.Text.Json.JsonDocument.Parse(ExactText.value tool.arguments)
+
+                    if
+                        arguments.RootElement.GetProperty("name").GetString() <> subject.requirement
+                        || not (Set.contains subject.requirement transaction.checks)
+                    then
+                        invalidOp "The review subject must match its configured check."
+
+                    if brief.goal || not brief.requirements.IsEmpty then
+                        invalidOp "A configured review cannot recursively require further checks."
+                | _ -> ()
+
                 let id = Delegation.childId sourceCall
 
                 match sessionIn transaction id with
@@ -491,7 +568,7 @@ module DelegationStore =
                             "SELECT meaning_digest FROM deferred_results WHERE call_id = @call;"
                             [ "@call", box (CallId.toText sourceCall) ]
 
-                    if saved <> box (Delegation.meaning brief) then
+                    if saved <> box (Delegation.meaning (brief, review)) then
                         invalidOp "This Call already created a different assignment."
 
                     id
@@ -513,13 +590,17 @@ module DelegationStore =
                     if count >= int64 transaction.limits.maxSubagents then
                         invalidOp "Child Session capacity is full."
 
+                    if review.IsSome then
+                        grantContent transaction parent.id source.position brief.inputs
+
                     Delegation.validateReferences transaction parent.id brief.inputs
 
                     let assignment =
                         { call = sourceCall
                           parent = parent.id
                           revision = 1L
-                          brief = brief }
+                          brief = brief
+                          review = review }
 
                     let presentation = Delegation.presentation limits assignment
 
@@ -562,7 +643,7 @@ module DelegationStore =
 
                     rememberContent transaction "assignment" (SessionId.toText id) [ presentation ]
 
-                    let meaning = Delegation.meaning brief
+                    let meaning = Delegation.meaning (brief, review)
 
                     execute
                         transaction
@@ -580,7 +661,9 @@ module DelegationStore =
 
         member this.StartedChild(sourceCall) =
             this.Transact(fun transaction ->
-                Delegation.admittedSource transaction sourceCall |> ignore
+                Delegation.admittedSource transaction (set [ "delegate"; "check" ]) sourceCall
+                |> ignore
+
                 sessionIn transaction (Delegation.childId sourceCall) |> Option.map _.id)
 
         member this.HasSteeredChild(sourceCall, handle) =
@@ -625,6 +708,9 @@ module DelegationStore =
 
                     Delegation.validateReferences transaction parent body
 
+                    if revision.IsSome && child.assignment.Value.review.IsSome then
+                        invalidOp "Configured review criteria and inputs cannot be revised by the producer."
+
                     revision
                     |> Option.iter (fun revision ->
                         let assignment = child.assignment.Value
@@ -656,7 +742,7 @@ module DelegationStore =
                         if not (Set.isSubset previous.requirements brief.requirements) then
                             invalidOp "A revision cannot remove assigned requirements."
 
-                        let caller = Delegation.admittedSource transaction sourceCall
+                        let caller = Delegation.admittedSource transaction (set [ "delegate" ]) sourceCall
                         Authority.validateChild previous.binding binding
                         Authority.validateChild caller.binding binding
                         Authority.validateChild (effectiveSessionIn transaction parent |> Option.get).binding binding

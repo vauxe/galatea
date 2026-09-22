@@ -38,20 +38,34 @@ module internal GoalSnapshots =
         | CallTarget.Model -> "model"
         | CallTarget.Reply _ -> "reply"
 
-    let resultPreview transaction position =
+    let resultContent transaction position =
         query
             transaction
-            "SELECT payload FROM attempts WHERE position = @position;"
+            "SELECT 'attempt', payload FROM attempts WHERE position = @position UNION ALL SELECT 'input', payload FROM inputs WHERE position = @position;"
             [ "@position", box position ]
             (fun reader ->
-                if reader.IsDBNull 0 then
-                    "Details are unavailable after retention."
+                if reader.IsDBNull 1 then
+                    []
                 else
-                    Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0)
-                    |> _.outcome
-                    |> describeOutcome
-                    |> ContentPreview.text 1024L)
-        |> List.exactlyOne
+                    let bytes = reader.GetFieldValue<byte[]> 1
+
+                    if reader.GetString 0 = "input" then
+                        [ (Serialization.decode<Input> bytes).content ]
+                    else
+                        match (Serialization.decode<Attempt> bytes).outcome with
+                        | Some(CallOutcome.Returned(AttemptOutput.Content(Some body))) -> [ body ]
+                        | Some(CallOutcome.Returned(AttemptOutput.Model response)) ->
+                            response.items
+                            |> List.choose (function
+                                | ModelItem.Text body -> Some body
+                                | _ -> None)
+                        | _ -> [])
+        |> List.collect id
+
+    let resultPreview transaction position =
+        match resultContent transaction position with
+        | [] -> "Details are unavailable after retention."
+        | contents -> contents |> List.map describe |> String.concat "\n" |> ContentPreview.text 1024L
 
     let stop transaction session (goal: Goal) =
         query
@@ -115,13 +129,13 @@ module internal GoalSnapshots =
     let evidence transaction session bind =
         query transaction """
             WITH latest AS (
-                SELECT a.call_id, a.position, r.requirement, r.version, r.verdict, c.payload,
-                    row_number() OVER (PARTITION BY r.requirement, r.version, r.adapter ORDER BY a.position DESC) AS recent,
-                    row_number() OVER (PARTITION BY r.requirement ORDER BY a.position DESC) AS required_recent,
-                    row_number() OVER (ORDER BY a.position DESC) AS global_recent
-                FROM check_results r JOIN attempts a ON a.id = r.attempt_id JOIN calls c ON c.id = a.call_id
+                SELECT r.call_id, r.position, r.requirement, r.version, r.verdict, c.payload,
+                    row_number() OVER (PARTITION BY r.requirement, r.version, r.adapter ORDER BY r.position DESC) AS recent,
+                    row_number() OVER (PARTITION BY r.requirement ORDER BY r.position DESC) AS required_recent,
+                    row_number() OVER (ORDER BY r.position DESC) AS global_recent
+                FROM check_observations r JOIN calls c ON c.id = r.call_id
                 WHERE c.session_id = @session AND c.payload IS NOT NULL
-                AND NOT EXISTS (SELECT 1 FROM check_results newer JOIN attempts n ON n.id = newer.attempt_id WHERE n.call_id = a.call_id AND n.position > a.position)
+                AND NOT EXISTS (SELECT 1 FROM check_observations newer WHERE newer.call_id = r.call_id AND newer.position > r.position)
             ) SELECT call_id, position, requirement, version, verdict, payload FROM latest WHERE recent = 1 AND (required_recent = 1 OR version IS NULL OR global_recent <= 128) ORDER BY position DESC;
             """ [ "@session", box (SessionId.toText session) ] (fun reader ->
             let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 5)
@@ -149,7 +163,7 @@ module internal GoalSnapshots =
     let resultPositions transaction session =
         query
             transaction
-            "SELECT a.call_id, MAX(a.position) FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.payload IS NOT NULL AND a.completed = 1 AND c.kind <> 'reply' AND (a.purpose IS NULL OR a.purpose = 'respond') AND json_extract(a.metadata, '$.outcome') = 'returned' GROUP BY a.call_id ORDER BY MAX(a.position) DESC LIMIT 32;"
+            "WITH results AS (SELECT a.call_id, a.position FROM attempts a WHERE a.completed = 1 AND (a.purpose IS NULL OR a.purpose = 'respond') AND json_extract(a.metadata, '$.outcome') = 'returned' UNION ALL SELECT call_id, position FROM check_observations WHERE input_id IS NOT NULL) SELECT r.call_id, MAX(r.position) FROM results r JOIN calls c ON c.id = r.call_id WHERE c.session_id = @session AND c.payload IS NOT NULL AND c.kind <> 'reply' GROUP BY r.call_id ORDER BY MAX(r.position) DESC LIMIT 32;"
             [ "@session", box (SessionId.toText session) ]
             (fun reader -> CallId.tryParse (reader.GetString 0) |> Database.require, reader.GetInt64 1)
 
@@ -270,10 +284,7 @@ module GoalStore =
                         else
                             let checks = GoalChecks.request transaction session stopped.id bind
 
-                            if
-                                checks
-                                |> List.exists (fun (_, state) -> state = "admitted" || state = "running")
-                            then
+                            if checks |> List.exists (GoalChecks.pending transaction) then
                                 Some(
                                     GoalWork.Checks(
                                         checks |> List.filter (fun (_, state) -> state = "admitted") |> List.map fst
@@ -464,7 +475,7 @@ module GoalStore =
                                 let latest =
                                     scalar
                                         transaction
-                                        "SELECT MAX(position) FROM attempts WHERE call_id = @call AND completed = 1;"
+                                        "SELECT MAX(position) FROM (SELECT position FROM attempts WHERE call_id = @call AND completed = 1 UNION ALL SELECT position FROM check_observations WHERE call_id = @call AND input_id IS NOT NULL);"
                                         [ "@call", box (CallId.toText id) ]
 
                                 match basis.results |> List.tryFind (fun (call, _) -> call = id) with
