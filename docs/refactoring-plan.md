@@ -223,6 +223,48 @@ visible in status. Remove remaining obsolete modules, configuration, project
 references, tests, and documentation; verify the quick start from clean data.
 No migration shim, legacy loop, or unused TUI prototype remains in the product.
 
+## Shared local executor follow-up
+
+This follow-up builds on the client protocol work in phase 8. It adds shared
+host ownership and lifetime behavior without replacing any phase acceptance.
+
+### 1. Define the host and client contract
+
+Set the single-executor-per-store rule, readiness handshake, lock ownership,
+disconnect behavior, local working-directory source, and idle-exit conditions
+in [Architecture](../ARCHITECTURE.md) and [Client](client.md). Keep
+`serve` as the explicit foreground host and document its chosen persistence
+behavior with the implementation.
+
+### 2. Coordinate startup and executor lifetime
+
+Make every local client connect to the current executor or start a candidate
+under the existing exclusive store lock. Only the lock owner may clean a stale
+socket. A losing candidate exits, and its client connects to the owner; startup
+failure returns within a bounded wait. Apply idle exit only when no clients and
+no runnable, running, future-retry, timer, or deferred work requiring execution
+remain. A configured HTTP listener or explicit persistent hosting keeps the
+executor alive.
+
+### 3. Use the shared executor from local clients
+
+Make the TUI and scripts auto-connect or start the shared host. Keep `open` as
+a stdio JSON Lines client: plain lines become messages with that client's
+selected Session and working directory, and EOF disconnects only the client.
+`--request` reports admission without waiting for a reply. Preserve each new
+Session's originating client directory, keep existing bindings, and never
+automatically retry a mutation whose admission is unknown.
+
+### 4. Qualify connection, work, and recovery races
+
+**Acceptance:** regressions cover simultaneous client startup and an idle-exit
+race with new work; a disconnected origin client while other clients and
+authorized work continue; a future timer or retry surviving idle periods;
+restore starting paused with no background Calls; separate working directories
+for new Sessions while existing bindings remain stable; and reconnecting after
+an uncertain receipt without duplicating the request. A timer is delivered
+once, and no accepted work is lost at host shutdown.
+
 ## Verification at each checkpoint
 
 Run the owning tests and the repository checks in [AGENTS.md](../AGENTS.md).

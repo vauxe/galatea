@@ -49,7 +49,7 @@ let tests =
                                     readScope = None
                                     writeScope = Some [] } ]
 
-                        let delegateTool = DelegateTool.create limits store [] presets (Some authority)
+                        let delegateTool = DelegateTool.create limits store [] presets (Some authority) None
 
                         let receipt =
                             store.AdmitMessage(

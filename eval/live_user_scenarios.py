@@ -6,14 +6,18 @@ import json
 import os
 from pathlib import Path
 import queue
+import signal
+import socket
 import sqlite3
 import subprocess
 import threading
 import time
+import uuid
 
 
 REPO = Path(__file__).resolve().parents[1]
 APP = REPO / "src/Galatea.App/bin/Debug/net10.0/Galatea.App.dll"
+ACTIVE_HOSTS = set()
 
 
 def write_json(path, value):
@@ -28,17 +32,94 @@ class Host:
         self.events = queue.Queue()
         self.serial = 0
         self.identity = None
-        self.process = subprocess.Popen(
-            ["dotnet", str(APP), "open"], cwd=workspace,
-            env=dict(os.environ, XDG_DATA_HOME=str(directory.parent)),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
-            text=True, bufsize=1,
+        self.environment = dict(os.environ, XDG_DATA_HOME=str(directory.parent))
+        self.backend = None
+        self.backend_log = None
+        self.probe = None
+        self.client = None
+        self.reader = None
+        self.exchange_completed = False
+        self.closed = False
+        ACTIVE_HOSTS.add(self)
+        try:
+            self.start_backend()
+            self.start_client()
+        except BaseException:
+            self.close(force=True)
+            raise
+
+    def start_backend(self):
+        self.backend_log = (self.directory / "host.log").open("a", buffering=1)
+        self.backend = subprocess.Popen(
+            ["dotnet", str(APP), "serve", "--idle-exit"], cwd=self.workspace,
+            env=self.environment, stdin=subprocess.DEVNULL,
+            stdout=self.backend_log, stderr=subprocess.STDOUT,
+            text=True, start_new_session=True,
+        )
+        socket_path = self.directory / "clients.socket"
+        deadline = time.monotonic() + 20
+        last_error = None
+        while time.monotonic() < deadline:
+            if self.backend.poll() is not None:
+                raise RuntimeError(f"Backend exited before socket readiness; see {self.directory / 'host.log'}")
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            connection.settimeout(0.2)
+            try:
+                connection.connect(str(socket_path))
+                identity = "host-ready-" + uuid.uuid4().hex
+                request = {"kind": "initialize", "id": identity,
+                           "workdir": str(self.workspace.resolve())}
+                connection.sendall((json.dumps(request) + "\n").encode())
+                buffer = bytearray()
+                handshake_deadline = min(deadline, time.monotonic() + 2)
+                while time.monotonic() < handshake_deadline:
+                    try:
+                        chunk = connection.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        raise ConnectionError("Backend closed the readiness connection")
+                    buffer.extend(chunk)
+                    while b"\n" in buffer:
+                        line, _, remaining = buffer.partition(b"\n")
+                        buffer = bytearray(remaining)
+                        event = json.loads(line)
+                        if event.get("kind") == "ready" and event.get("id") == identity:
+                            self.probe = connection
+                            return
+                        if event.get("kind") == "problem" and event.get("id") == identity:
+                            raise RuntimeError(event.get("text", "Backend rejected initialization"))
+                raise TimeoutError("Backend did not acknowledge initialization")
+            except RuntimeError:
+                connection.close()
+                raise
+            except OSError as error:
+                last_error = error
+                connection.close()
+                time.sleep(0.05)
+            except (ValueError, ConnectionError, TimeoutError) as error:
+                last_error = error
+                connection.close()
+                time.sleep(0.05)
+        raise TimeoutError(f"Backend socket was not ready within 20 seconds: {last_error}")
+
+    def start_client(self):
+        self.client = subprocess.Popen(
+            ["dotnet", str(APP), "open"], cwd=self.workspace,
+            env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=self.log, text=True, bufsize=1, start_new_session=True,
         )
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
+        identity = f"startup-{time.time_ns()}"
+        self.send({"kind": "sessions", "id": identity})
+        self.wait_for(identity, "sessions", 15)
+        if self.probe is not None:
+            self.probe.close()
+            self.probe = None
 
     def read(self):
-        for line in self.process.stdout:
+        for line in self.client.stdout:
             self.log.write(line)
             self.log.flush()
             try:
@@ -48,8 +129,27 @@ class Host:
         self.events.put(None)
 
     def send(self, event):
-        self.process.stdin.write(json.dumps(event, ensure_ascii=False) + "\n")
-        self.process.stdin.flush()
+        if self.client is None or self.client.poll() is not None:
+            raise RuntimeError("The open client is not connected")
+        self.client.stdin.write(json.dumps(event, ensure_ascii=False) + "\n")
+        self.client.stdin.flush()
+
+    def wait_for(self, identity, kind, timeout):
+        started = time.monotonic()
+        while time.monotonic() - started < timeout:
+            try:
+                event = self.events.get(timeout=0.2)
+            except queue.Empty:
+                if self.client.poll() is not None:
+                    raise RuntimeError("The open client exited before acknowledging its request")
+                continue
+            if event is None:
+                raise RuntimeError("The open client disconnected before acknowledging its request")
+            if event["kind"] == "problem":
+                raise RuntimeError(event.get("text", "Protocol problem"))
+            if event.get("kind") == kind and event.get("id") == identity:
+                return event
+        raise TimeoutError(f"The open client did not receive {kind} for {identity}")
 
     def settled(self):
         with sqlite3.connect(self.directory / "store/agent.sqlite") as database:
@@ -58,6 +158,7 @@ class Host:
             return calls == 0 and pending == 0
 
     def exchange(self, prompt, budget=False):
+        self.exchange_completed = False
         self.serial += 1
         identity = f"user-{time.time_ns()}-{self.serial}"
         self.send({"kind": "message", "id": identity, "session": "main", "text": prompt})
@@ -69,10 +170,11 @@ class Host:
                 event = self.events.get(timeout=0.2)
             except queue.Empty:
                 if replies and self.settled():
+                    self.exchange_completed = True
                     return {"prompt": prompt, "replies": replies, "seconds": round(time.monotonic() - started, 2), "session": self.identity}
                 continue
             if event is None:
-                raise RuntimeError("Host exited before finishing the request")
+                raise RuntimeError("The open client disconnected before finishing the request")
             if event["kind"] == "accepted" and event.get("id") == identity:
                 admitted = True
                 self.identity = event["session"]
@@ -88,15 +190,78 @@ class Host:
                 replies.append(event["text"])
         raise TimeoutError("User request exceeded 180 seconds")
 
-    def close(self):
-        if self.process.poll() is None:
-            self.process.stdin.close()
+    def close_client(self):
+        if self.client is None:
+            return
+        if self.client.poll() is None:
             try:
-                self.process.wait(timeout=10)
+                self.client.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.client.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-        self.reader.join(timeout=5)
+                self.signal_group(self.client, signal.SIGTERM)
+                try:
+                    self.client.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.signal_group(self.client, signal.SIGKILL)
+                    self.client.wait(timeout=5)
+        if self.reader is not None:
+            self.reader.join(timeout=5)
+
+    @staticmethod
+    def signal_group(process, value):
+        if process is None:
+            return
+        try:
+            os.killpg(process.pid, value)
+        except ProcessLookupError:
+            pass
+
+    def close(self, force=False):
+        if self.closed:
+            return
+        self.closed = True
+        self.close_client()
+        if self.probe is not None:
+            self.probe.close()
+            self.probe = None
+
+        backend_result = None
+        expected_idle_exit = not force and self.exchange_completed
+        idle_exit_timed_out = False
+        terminated_by_us = False
+        if self.backend is not None:
+            if expected_idle_exit and self.backend.poll() is None:
+                try:
+                    backend_result = self.backend.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    idle_exit_timed_out = True
+            if self.backend.poll() is None:
+                terminated_by_us = True
+                self.signal_group(self.backend, signal.SIGTERM)
+                try:
+                    backend_result = self.backend.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.signal_group(self.backend, signal.SIGKILL)
+                    backend_result = self.backend.wait(timeout=5)
+            else:
+                backend_result = self.backend.returncode
+
+        if self.backend_log is not None:
+            self.backend_log.close()
+            self.backend_log = None
+        ACTIVE_HOSTS.discard(self)
+        if not force and idle_exit_timed_out:
+            raise TimeoutError(f"Backend did not reach idle exit; see {self.directory / 'host.log'}")
+        if not force and backend_result not in (None, 0) and (expected_idle_exit or not terminated_by_us):
+            raise RuntimeError(f"Backend exited with {backend_result}; see {self.directory / 'host.log'}")
+
+
+def close_all_hosts():
+    for host in list(ACTIVE_HOSTS):
+        host.close(force=True)
 
 
 def prepare(root, name, model):
@@ -261,6 +426,7 @@ def main():
         summary["passed"] = False
         summary["failure"] = str(error).replace(os.environ["OPENAI_API_KEY"], "[redacted]")
     finally:
+        close_all_hosts()
         summary["elapsed_seconds"] = round(time.monotonic() - started, 2)
         write_json(root / "summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)

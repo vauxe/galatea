@@ -43,8 +43,8 @@ let private temporary action =
 
 let private activate store root names =
     let authority = LocalAuthority.tryCreate root [] |> ok
-    let files = FileTools.create limits store [ authority ]
-    let reviewer = ReviewCheck.create limits store [ authority ] Map.empty
+    let files = FileTools.create limits store [ authority ] None
+    let reviewer = ReviewCheck.create limits store [ authority ] None Map.empty
 
     let configuration =
         names

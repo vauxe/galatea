@@ -92,6 +92,95 @@ module internal Delegation =
 
         child
 
+    type ReportState =
+        { assignment: ChildAssignment
+          own: ControlState
+          controls: ControlState
+          sourceCancelled: bool
+          cancelled: bool
+          expired: bool
+          active: (string * string * string) list
+          pending: int64
+          owed: int64
+          latest: Attempt option
+          goal: Goal option
+          final: bool
+          canCheck: bool }
+
+    let reportState transaction (child: Session) (Instant now) =
+        let assignment = child.assignment.Value
+        let own = controlsIn transaction child.id
+        let controls = dispatchControlsIn transaction child.id
+
+        let sourceCancelled =
+            callIn transaction assignment.call |> fst |> callCancelled transaction
+
+        let cancelled = controls.ended || sourceCancelled
+
+        let expired =
+            assignment.brief.deadline |> Option.exists (fun (Instant due) -> now >= due)
+
+        let active =
+            query
+                transaction
+                "SELECT id, kind, state FROM calls WHERE session_id = @session AND state <> 'settled';"
+                [ "@session", box (SessionId.toText child.id) ]
+                (fun reader -> reader.GetString 0, reader.GetString 1, reader.GetString 2)
+
+        let pending =
+            scalar
+                transaction
+                "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1;"
+                [ "@session", box (SessionId.toText child.id) ]
+            |> unbox<int64>
+
+        let owed =
+            scalar
+                transaction
+                "SELECT COUNT(*) FROM deferred_results WHERE session_id = @session AND state = 'pending';"
+                [ "@session", box (SessionId.toText child.id) ]
+            |> unbox<int64>
+
+        let latest =
+            query
+                transaction
+                "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.purpose = 'respond' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
+                [ "@session", box (SessionId.toText child.id) ]
+                (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+            |> List.tryHead
+
+        let goal = GoalRecords.read transaction child.id
+
+        let final =
+            match latest with
+            | Some { request = Some { purpose = ModelPurpose.Respond }
+                     outcome = Some(CallOutcome.Returned(AttemptOutput.Model response)) } ->
+                response.stopReason = StopReason.Natural
+                && (response.items
+                    |> List.exists (function
+                        | ModelItem.ToolCall _ -> true
+                        | _ -> false)
+                    |> not)
+            | _ -> false
+
+        let canCheck =
+            effectiveSessionIn transaction child.id
+            |> Option.exists (fun session -> Set.contains "check" session.binding.tools)
+
+        { assignment = assignment
+          own = own
+          controls = controls
+          sourceCancelled = sourceCancelled
+          cancelled = cancelled
+          expired = expired
+          active = active
+          pending = pending
+          owed = owed
+          latest = latest
+          goal = goal
+          final = final
+          canCheck = canCheck }
+
 [<AutoOpen>]
 module DelegationStore =
     type Store with
@@ -109,6 +198,67 @@ module DelegationStore =
                         |> unbox<int64>
 
                     pending < int64 transaction.limits.maxPendingInputs)
+
+        member this.HasPendingChildReport(now) =
+            this.Transact(fun transaction ->
+                query
+                    transaction
+                    "SELECT s.payload, c.state, c.initial_result FROM sessions s JOIN deferred_results d ON d.call_id = s.assignment_call JOIN calls c ON c.id = d.call_id WHERE d.kind = 'child' AND d.completion_id IS NULL;"
+                    []
+                    (fun reader ->
+                        Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0),
+                        reader.GetString 1,
+                        reader.GetInt64 2)
+                |> List.exists (fun (child, sourceState, initial) ->
+                    if
+                        sourceState = "settled"
+                        && initial = 1L
+                        && child.assignment.Value.brief.deadline.IsSome
+                    then
+                        true
+                    else
+                        let state = Delegation.reportState transaction child now
+
+                        if state.cancelled then
+                            true
+                        elif sourceState <> "settled" || initial <> 1L then
+                            false
+                        else
+                            match state.goal with
+                            | Some goal -> not (Goals.isOpen goal)
+                            | None when not state.final || state.pending <> 0L || state.owed <> 0L -> false
+                            | None ->
+                                let checkIds =
+                                    state.latest
+                                    |> Option.map (fun attempt ->
+                                        state.assignment.brief.requirements
+                                        |> Set.map (fun name ->
+                                            CallId.derive
+                                                [ "child-check"
+                                                  CallId.toText state.assignment.call
+                                                  string state.assignment.revision
+                                                  AttemptId.toText attempt.id
+                                                  name ]
+                                            |> Database.require
+                                            |> CallId.toText))
+                                    |> Option.defaultValue Set.empty
+
+                                let canPrepareChecks =
+                                    not state.canCheck
+                                    || (not state.controls.paused && not state.controls.budgetPaused)
+                                    || (checkIds
+                                        |> Set.forall (fun id ->
+                                            scalar
+                                                transaction
+                                                "SELECT EXISTS(SELECT 1 FROM calls WHERE id = @call);"
+                                                [ "@call", box id ]
+                                            |> unbox<int64>
+                                            <> 0L))
+
+                                canPrepareChecks
+                                && (state.active
+                                    |> List.forall (fun (id, _, callState) ->
+                                        callState = "blocked" && Set.contains id checkIds))))
 
         member this.CompleteChildReply(limits, attemptId, body: AgentContent, now) =
             this.Transact(fun transaction ->
@@ -202,7 +352,7 @@ module DelegationStore =
 
                     completed)
 
-        member this.AdvanceChildren(limits, (Instant now as instant), bind) =
+        member this.AdvanceChildren(limits, instant, bind) =
             this.TransactWithContent(fun transaction ->
                 let children =
                     query
@@ -217,66 +367,20 @@ module DelegationStore =
                 let mutable count = 0
 
                 for child, sourceState, initial in children do
-                    let assignment = child.assignment.Value
-                    let own = controlsIn transaction child.id
-                    let controls = dispatchControlsIn transaction child.id
-
-                    let sourceCancelled =
-                        callIn transaction assignment.call |> fst |> callCancelled transaction
-
-                    let cancelled = controls.ended || sourceCancelled
-
-                    let expired =
-                        assignment.brief.deadline |> Option.exists (fun (Instant due) -> now >= due)
-
-                    let active =
-                        query
-                            transaction
-                            "SELECT id, kind, state FROM calls WHERE session_id = @session AND state <> 'settled';"
-                            [ "@session", box (SessionId.toText child.id) ]
-                            (fun reader -> reader.GetString 0, reader.GetString 1, reader.GetString 2)
-
-                    let pending =
-                        scalar
-                            transaction
-                            "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1;"
-                            [ "@session", box (SessionId.toText child.id) ]
-                        |> unbox<int64>
-
-                    let owed =
-                        scalar
-                            transaction
-                            "SELECT COUNT(*) FROM deferred_results WHERE session_id = @session AND state = 'pending';"
-                            [ "@session", box (SessionId.toText child.id) ]
-                        |> unbox<int64>
-
-                    let latest =
-                        query
-                            transaction
-                            "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.purpose = 'respond' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
-                            [ "@session", box (SessionId.toText child.id) ]
-                            (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
-                        |> List.tryHead
-
-                    let goal = GoalRecords.read transaction child.id
-
-                    let final =
-                        match latest with
-                        | Some { request = Some { purpose = ModelPurpose.Respond }
-                                 outcome = Some(CallOutcome.Returned(AttemptOutput.Model response)) } when
-                            response.stopReason = StopReason.Natural
-                            && (response.items
-                                |> List.exists (function
-                                    | ModelItem.ToolCall _ -> true
-                                    | _ -> false)
-                                |> not)
-                            ->
-                            true
-                        | _ -> false
-
-                    let canCheck =
-                        effectiveSessionIn transaction child.id
-                        |> Option.exists (fun session -> Set.contains "check" session.binding.tools)
+                    let state = Delegation.reportState transaction child instant
+                    let assignment = state.assignment
+                    let own = state.own
+                    let controls = state.controls
+                    let sourceCancelled = state.sourceCancelled
+                    let cancelled = state.cancelled
+                    let expired = state.expired
+                    let active = state.active
+                    let pending = state.pending
+                    let owed = state.owed
+                    let latest = state.latest
+                    let goal = state.goal
+                    let final = state.final
+                    let canCheck = state.canCheck
 
                     let checks =
                         if

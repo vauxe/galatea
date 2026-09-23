@@ -197,7 +197,9 @@ let tests =
 
                             connection.Open()
                             use command = connection.CreateCommand()
-                            command.CommandText <- "PRAGMA user_version = 999; PRAGMA wal_checkpoint(TRUNCATE);"
+                            command.CommandText <- "PRAGMA user_version;"
+                            Expect.equal (unbox<int64> (command.ExecuteScalar())) 1L "new stores use format version 1"
+                            command.CommandText <- "PRAGMA user_version = 11; PRAGMA wal_checkpoint(TRUNCATE);"
                             command.ExecuteNonQuery() |> ignore
 
                         let before = File.ReadAllBytes database

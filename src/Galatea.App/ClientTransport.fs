@@ -21,7 +21,7 @@ type internal ClientConnection =
 type internal ClientTransport =
     inherit IDisposable
     abstract Publish: InputSource option * Notification -> unit
-    abstract Run: (ClientConnection -> Task<unit>) * CancellationToken -> Task<unit>
+    abstract Run: (ClientConnection -> Task<unit>) * (unit -> bool) option * CancellationToken -> Task<unit>
     abstract Complete: unit -> Task<unit>
 
 // Only this writer touches the connection's output. Producers never wait for
@@ -124,7 +124,7 @@ module internal ClientTransports =
         { new ClientTransport with
             member _.Publish(_, notification) = writer.Send notification
 
-            member _.Run(handleClient, _) =
+            member _.Run(handleClient, _, _) =
                 handleClient
                     { source = operatorSource
                       isOperator = true
@@ -141,6 +141,9 @@ module internal ClientTransports =
         let shutdown = new CancellationTokenSource()
         let mutable listener: Socket option = None
         let mutable ownsPath = false
+        let admission = obj ()
+        let mutable connected = 0
+        let mutable closing = false
         let path = Path.Combine(directory, "clients.socket")
 
         let handleSocket (handleClient: ClientConnection -> Task<unit>) (socket: Socket) token id =
@@ -174,9 +177,15 @@ module internal ClientTransports =
                         | failure -> return Some failure
                     }
 
-                clients.TryRemove id |> ignore
-                writer.Disconnect()
-                do! writer.Complete()
+                try
+                    do! writer.Complete()
+                finally
+                    writer.Disconnect()
+
+                    lock admission (fun () ->
+                        clients.TryRemove id |> ignore
+                        connected <- connected - 1)
+
                 failure |> Option.iter raise
             }
 
@@ -203,7 +212,7 @@ module internal ClientTransports =
                 for writer in clients.Values do
                     writer.Send notification
 
-            member _.Run(handleClient, cancellation) =
+            member _.Run(handleClient, canExit, cancellation) =
                 task {
                     if not Socket.OSSupportsUnixDomainSockets then
                         invalidOp "This platform does not support Unix domain sockets."
@@ -261,13 +270,51 @@ module internal ClientTransports =
 
                     server.Listen maximumClients
 
+                    let idleMonitor =
+                        task {
+                            let mutable idleSince = Diagnostics.Stopwatch.GetTimestamp()
+
+                            try
+                                while not linked.IsCancellationRequested do
+                                    do! Task.Delay(100, linked.Token)
+
+                                    let exit =
+                                        lock admission (fun () ->
+                                            if
+                                                connected > 0 || not (canExit |> Option.exists (fun check -> check ()))
+                                            then
+                                                idleSince <- Diagnostics.Stopwatch.GetTimestamp()
+                                                false
+                                            elif
+                                                Diagnostics.Stopwatch.GetElapsedTime(idleSince)
+                                                >= TimeSpan.FromSeconds 1.
+                                            then
+                                                closing <- true
+                                                true
+                                            else
+                                                false)
+
+                                    if exit then
+                                        linked.Cancel()
+                            with :? OperationCanceledException ->
+                                ()
+                        }
+
                     let! failure =
                         task {
                             try
                                 while not linked.IsCancellationRequested do
                                     let! socket = server.AcceptAsync(linked.Token)
 
-                                    if clients.Count >= maximumClients then
+                                    let accepted =
+                                        lock admission (fun () ->
+                                            if closing || connected >= maximumClients then
+                                                false
+                                            else
+                                                connected <- connected + 1
+                                                true)
+
+                                    if not accepted then
                                         socket.Dispose()
                                     else
                                         let id = Guid.NewGuid()
@@ -287,6 +334,8 @@ module internal ClientTransports =
                             | failure -> return Some failure
                         }
 
+                    linked.Cancel()
+                    do! idleMonitor
                     do! complete ()
                     failure |> Option.iter raise
                 }

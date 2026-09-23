@@ -248,7 +248,7 @@ module internal HttpInput =
                     then
                         writer.Send notification
 
-            member _.Run(handleClient, cancellation) =
+            member _.Run(handleClient, _, cancellation) =
                 task {
                     listener.Start()
 
@@ -299,11 +299,11 @@ module internal HttpInput =
                 local.Publish(source, notification)
                 remote.Publish(source, notification)
 
-            member _.Run(handleClient, cancellation) =
+            member _.Run(handleClient, _, cancellation) =
                 task {
                     use stop = CancellationTokenSource.CreateLinkedTokenSource cancellation
-                    let first = local.Run(handleClient, stop.Token)
-                    let second = remote.Run(handleClient, stop.Token)
+                    let first = local.Run(handleClient, None, stop.Token)
+                    let second = remote.Run(handleClient, None, stop.Token)
                     let! _ = Task.WhenAny(first, second)
                     stop.Cancel()
                     let! _ = Task.WhenAll(first, second)

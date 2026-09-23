@@ -17,6 +17,7 @@ type Message =
 [<RequireQualifiedAccess>]
 type Request =
     | Message of Message
+    | Initialize of id: string * workdir: string
     | Control of id: string * body: JsonElement
     | Sessions of id: string
     | Recall of id: string * body: JsonElement
@@ -136,6 +137,14 @@ module Protocol =
             requestId <- Some id
 
             match requiredString root "kind" with
+            | "initialize" ->
+                if
+                    names
+                    |> List.exists (fun name -> not (Set.contains name (set [ "kind"; "id"; "workdir" ])))
+                then
+                    invalidOp "Unknown initialize field."
+
+                Ok(Request.Initialize(id, requiredString root "workdir"))
             | "message" ->
                 if
                     names

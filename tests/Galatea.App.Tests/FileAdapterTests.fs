@@ -31,7 +31,7 @@ let private temporary action =
         let work = Path.Combine(root, "work")
         Directory.CreateDirectory work |> ignore
         let authority = LocalAuthority.tryCreate work [] |> ok
-        let tools = FileTools.create limits store [ authority ]
+        let tools = FileTools.create limits store [ authority ] None
 
         let binding =
             { model = "test"

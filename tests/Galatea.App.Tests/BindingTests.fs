@@ -84,7 +84,7 @@ let tests =
                         let authority = LocalAuthority.tryCreate root [ directory ] |> ok
 
                         let validate =
-                            ClientBinding.validate configuration.model (Some authority) [ authority ] []
+                            ClientBinding.validate configuration.model (Some authority) [ authority ] None []
 
                         let session, first =
                             use store = Store.openDirectory directory |> ok
@@ -119,6 +119,86 @@ let tests =
                         Expect.isNone binding.reasoningEffort "explicit null clears provider reasoning override"
                         let duplicate = control store validate "one" "\"model\":\"other\"" |> ok
                         Expect.equal duplicate.position first.position "restart preserves original receipt")
+                testCase "unconfigured workspace authority follows each local binding"
+                <| fun () ->
+                    temporary (fun root ->
+                        let first = Path.Combine(root, "first")
+                        let second = Path.Combine(root, "second")
+                        let data = Path.Combine(root, "data")
+                        let notes = Path.Combine(data, "notes")
+                        let hidden = Path.Combine(first, "hidden")
+
+                        for path in [ first; second; notes; hidden ] do
+                            Directory.CreateDirectory path |> ignore
+
+                        let notesAuthority = LocalAuthority.tryCreate notes [] |> ok
+                        let excluded = Some [ data; hidden ]
+
+                        let binding work =
+                            { model = "initial"
+                              dialect = "responses"
+                              reasoningEffort = None
+                              workingDirectory = work
+                              tools = Set.empty
+                              readScope = [ work; notes ]
+                              writeScope = [ work; notes ] }
+
+                        let validate =
+                            ClientBinding.validate configuration.model None [ notesAuthority ] excluded []
+
+                        let firstBinding = validate (binding first) |> ok
+                        let secondBinding = validate (binding second) |> ok
+                        let file = Path.Combine(first, "one.txt")
+
+                        Expect.isSome
+                            (FileTools.authorityFor [ notesAuthority ] excluded firstBinding file)
+                            "the first Session can use its own directory"
+
+                        Expect.isNone
+                            (FileTools.authorityFor [ notesAuthority ] excluded secondBinding file)
+                            "the second Session cannot use the first Session's directory"
+
+                        Expect.isSome
+                            (FileTools.authorityFor [ notesAuthority ] excluded secondBinding notes)
+                            "both Sessions can use configured notes"
+
+                        Expect.isTrue
+                            (ClientBinding.workspaceWritable None excluded notesAuthority secondBinding)
+                            "a dynamic workspace publishes writing tools"
+
+                        let moved =
+                            validate
+                                { firstBinding with
+                                    workingDirectory = second }
+                            |> ok
+
+                        Expect.isNone
+                            (FileTools.authorityFor [ notesAuthority ] excluded moved (Path.Combine(second, "two.txt")))
+                            "moving the workdir does not grant file access"
+
+                        for scopes in [ [ notes ]; [] ] do
+                            let restricted =
+                                validate
+                                    { firstBinding with
+                                        readScope = scopes
+                                        writeScope = scopes }
+                                |> ok
+
+                            Expect.equal restricted.workingDirectory first "scope changes preserve the workdir"
+
+                            Expect.isNone
+                                (FileTools.authorityFor [ notesAuthority ] excluded restricted file)
+                                "scope can remove workspace access"
+
+                            Expect.isFalse
+                                (ClientBinding.workspaceWritable None excluded notesAuthority restricted)
+                                "notes-only or empty scopes cannot publish external writers"
+
+                        Expect.isError
+                            (validate
+                                { firstBinding with
+                                    readScope = [ hidden; notes ] })
+                            "excluded directories remain outside authority")
                 testCase "scope changes preserve grants while publication follows workspace and notes authority"
                 <| fun () ->
                     temporary (fun root ->
@@ -136,15 +216,20 @@ let tests =
 
                         let writer: ToolAdapter =
                             { declaration = BuiltinTools.declaration "mcp_write" "External writer" "{}"
-                              isAvailable = ClientBinding.workspaceWritable (Some local)
+                              isAvailable = ClientBinding.workspaceWritable (Some local) None notesAuthority
                               bind = ToolAdapter.binding "writer" ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
                               execute = (fun _ _ _ -> failtest "must not execute")
                               reconcile = None }
 
-                        let tools = writer :: FileTools.create limits store [ local; notesAuthority ]
+                        let tools = writer :: FileTools.create limits store [ local; notesAuthority ] None
 
                         let validate =
-                            ClientBinding.validate configuration.model (Some local) [ local; notesAuthority ] tools
+                            ClientBinding.validate
+                                configuration.model
+                                (Some local)
+                                [ local; notesAuthority ]
+                                None
+                                tools
 
                         let update =
                             JsonSerializer.Serialize
@@ -210,7 +295,7 @@ let tests =
                         let authority = LocalAuthority.tryCreate root [] |> ok
 
                         let validate =
-                            ClientBinding.validate configuration.model (Some authority) [ authority ] []
+                            ClientBinding.validate configuration.model (Some authority) [ authority ] None []
 
                         let session = admit store root
                         let inputs = store.PendingInputs session |> ok

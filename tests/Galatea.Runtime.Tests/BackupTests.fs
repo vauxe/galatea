@@ -182,6 +182,7 @@ let tests =
                         execution.Recover()
                         execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
                         Expect.isFalse invoked "opening restored data does not execute pending work"
+                        Expect.isFalse execution.HasPendingWork "paused restored work does not keep an idle host alive"
 
                         Expect.isTrue
                             (restored.PendingInputs receipt.session

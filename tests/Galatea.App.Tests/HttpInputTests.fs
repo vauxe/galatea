@@ -62,7 +62,7 @@ let tests =
                     File.WriteAllText(path, configuration.ToJsonString())
                     use stop = new CancellationTokenSource()
                     use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-                    let server = AgentHost.serve directory root stop.Token
+                    let server = AgentHost.serve directory stop.Token
 
                     let client token =
                         let value = new HttpClient(BaseAddress = Uri address)
@@ -249,7 +249,7 @@ let tests =
                             "durable records preserve remote origin"
 
                         use restartStop = new CancellationTokenSource()
-                        let restarted = AgentHost.serve directory root restartStop.Token
+                        let restarted = AgentHost.serve directory restartStop.Token
 
                         try
                             let _, recovered = post alice (message "alice-only")

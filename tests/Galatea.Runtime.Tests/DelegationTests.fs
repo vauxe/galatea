@@ -395,6 +395,10 @@ let tests =
                         |> ok
                         |> ignore
 
+                        Expect.isTrue
+                            (store.HasPendingChildReport(Instant 10L) |> ok)
+                            "a final child can admit required checks before the first scheduler scan"
+
                         Expect.equal
                             (store.AdvanceChildren(limits, Instant 7L, bind) |> ok)
                             0
@@ -761,6 +765,10 @@ let tests =
 
                         use reopened = Store.openDirectory root |> ok
 
+                        Expect.isTrue
+                            (reopened.HasPendingChildReport(Instant 10L) |> ok)
+                            "a terminal child report is visible before the first scheduler scan"
+
                         Expect.equal
                             (reopened.AdvanceChildren(limits, Instant 10L, (fun _ _ -> Error "No checks"))
                              |> ok)
@@ -772,6 +780,10 @@ let tests =
                              |> ok)
                             0
                             "report is deduplicated"
+
+                        Expect.isFalse
+                            (reopened.HasPendingChildReport(Instant 10L) |> ok)
+                            "delivered child report no longer keeps the host alive"
 
                         Expect.equal (reopened.SessionState child |> ok) "ended" "child assignment ended"
 
@@ -1245,6 +1257,10 @@ let tests =
                         Expect.isTrue
                             (store.Controls cancelled |> ok).ended
                             "cancel prevents further child dispatch immediately"
+
+                        Expect.isTrue
+                            (store.HasPendingChildReport(Instant 10L) |> ok)
+                            "cancelled child still owes a terminal report before the scan"
 
                         Expect.equal
                             (store.AdvanceChildren(limits, Instant 7L, (fun _ _ -> Error "No checks")) |> ok)

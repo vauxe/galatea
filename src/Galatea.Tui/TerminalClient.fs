@@ -233,6 +233,7 @@ module TerminalClient =
             let dispatch =
                 task {
                     let! app, workload = ready.Task.WaitAsync reading.Token
+                    let localEvents = Queue<ClientEvent>()
 
                     let restoreDraft selector text =
                         let editor =
@@ -248,7 +249,12 @@ module TerminalClient =
                         editor.InsertText(text + (if current = "" then "" else "\n" + current))
 
                     while not stopped && not cancellation.IsCancellationRequested do
-                        let! event = events.Reader.ReadAsync reading.Token
+                        let! event =
+                            if localEvents.Count > 0 then
+                                ValueTask<ClientEvent>(localEvents.Dequeue())
+                            else
+                                events.Reader.ReadAsync reading.Token
+
                         let next, effects = ClientState.update event state
                         state <- next
 
@@ -262,10 +268,15 @@ module TerminalClient =
                                 | ClientEffect.RestoreDraft(selector, text) -> restoreDraft selector text
                                 | ClientEffect.Send request ->
                                     try
-                                        do!
+                                        let! sent =
                                             connection
                                                 .Send(request, cancellation)
                                                 .WaitAsync(TimeSpan.FromSeconds(10.0), cancellation)
+
+                                        match sent with
+                                        | Ok() -> ()
+                                        | Error problem ->
+                                            localEvents.Enqueue(ClientEvent.Received(Notification.Problem problem))
                                     with error ->
                                         let disconnected, notices =
                                             ClientState.update (ClientEvent.Disconnected error.Message) state
@@ -310,12 +321,17 @@ module TerminalClient =
                 let id =
                     match request with
                     | Request.Message message -> message.id
+                    | Request.Initialize(id, _)
                     | Request.Control(id, _)
                     | Request.Sessions id
                     | Request.Recall(id, _) -> id
 
-                do! connection.Send(request, cancellation)
-                let mutable answer = None
+                let! sent = connection.Send(request, cancellation)
+
+                let mutable answer =
+                    match sent with
+                    | Ok() -> None
+                    | Error problem -> Some(Ok(Protocol.encode (Notification.Problem problem)))
 
                 while answer.IsNone do
                     let! packet = connection.Read cancellation
