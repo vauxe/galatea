@@ -117,7 +117,7 @@ let tests =
                         actual
                         [ history.Head
                           TranscriptItem.ToolResult("call", body "result")
-                          TranscriptItem.UserInput(source, body "guidance") ]
+                          TranscriptItem.Input(source, body "guidance") ]
                         "only the new input batch is ordered"
                 testCase "record identities cannot be parsed as another record kind"
                 <| fun () ->

@@ -305,7 +305,7 @@ module CallStore =
                                     selected
                                 else
                                     let feedback =
-                                        TranscriptItem.UserInput(
+                                        TranscriptItem.Input(
                                             { principal = "runtime"
                                               channel = "goal"
                                               origin = InputOrigin.Runtime "assessment-feedback" },
@@ -317,8 +317,8 @@ module CallStore =
                                     let conversation =
                                         selected.conversation
                                         |> List.filter (function
-                                            | TranscriptItem.UserInput({ origin = InputOrigin.Runtime "assessment-feedback" },
-                                                                       _) -> false
+                                            | TranscriptItem.Input({ origin = InputOrigin.Runtime "assessment-feedback" },
+                                                                   _) -> false
                                             | _ -> true)
 
                                     { selected with
@@ -375,11 +375,11 @@ module CallStore =
                         value |> Option.defaultWith (fun () -> content contentLimits "Completed."),
                         "settled",
                         0L
-                    | CallOutcome.Refused problem -> CallOutcome.Refused problem, Problem.detail problem, "settled", 0L
-                    | CallOutcome.Failed problem -> CallOutcome.Failed problem, Problem.detail problem, "settled", 0L
+                    | CallOutcome.Refused problem -> CallOutcome.Refused problem, problem.detail, "settled", 0L
+                    | CallOutcome.Failed problem -> CallOutcome.Failed problem, problem.detail, "settled", 0L
                     | CallOutcome.RetryAt(Instant instant, problem) ->
                         CallOutcome.RetryAt(Instant instant, problem),
-                        Problem.detail problem,
+                        problem.detail,
                         (if cancelled then "settled"
                          elif retry then "admitted"
                          else "blocked"),
@@ -388,7 +388,7 @@ module CallStore =
                         let repeatable = call.replayPolicy = ReplayPolicy.Repeatable && retry
 
                         CallOutcome.Indeterminate problem,
-                        Problem.detail problem,
+                        problem.detail,
                         (if repeatable then "admitted" else "blocked"),
                         0L
 
@@ -469,7 +469,7 @@ module CallStore =
                         match outcome with
                         | _ when executionCount transaction call.id >= transaction.limits.maxAttempts -> "blocked", 0L
                         | CallOutcome.Refused problem when
-                            Problem.kind problem = ProblemKind.TooLarge
+                            problem.kind = ProblemKind.TooLarge
                             && (attempt.request
                                 |> Option.exists (fun request -> request.purpose = ModelPurpose.Respond))
                             ->
@@ -507,7 +507,7 @@ module CallStore =
                 let attempt = attemptIn transaction attemptId
 
                 if attempt.completedAt.IsNone && attempt.request.IsSome then
-                    let usage = Usage.merge attempt.usage reported
+                    let usage = ModelUsage.merge attempt.usage reported
 
                     let lowerBound =
                         match usage.inputTokens, usage.outputTokens with

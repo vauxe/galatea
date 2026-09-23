@@ -4,40 +4,34 @@ open System
 open System.Text
 
 [<RequireQualifiedAccess>]
-type ContentValueLimit =
-    | Bytes
+type ContentLimit =
     | TextUtf8Bytes
+    | Parts
+    | InlineUtf8Bytes
+    | ReferencedBytes
+    | PreviewUtf8Bytes
 
 [<RequireQualifiedAccess>]
 type ContentError =
-    | MissingBytes
     | InvalidDigest
     | MissingText
     | InvalidText
     | InvalidMediaType
     | NegativeByteLength
-    | InvalidLimit of ContentValueLimit
-    | LimitExceeded of ContentValueLimit
+    | EmptyContent
+    | InvalidLimit of ContentLimit
+    | LimitExceeded of ContentLimit
 
 [<Struct>]
 type ContentDigest = private ContentDigest of string
 
 module ContentDigest =
-    let private toDigest (bytes: byte[]) =
-        bytes |> ContentAddress.digestBytes |> ContentDigest
-
-    let compute maximumBytes (bytes: byte array | null) =
-        if maximumBytes < 0L then
-            Error(ContentError.InvalidLimit ContentValueLimit.Bytes)
-        else
-            match bytes with
-            | null -> Error ContentError.MissingBytes
-            | bytes when bytes.LongLength > maximumBytes -> Error(ContentError.LimitExceeded ContentValueLimit.Bytes)
-            | bytes -> Ok(toDigest bytes)
+    let compute (bytes: byte[]) =
+        bytes |> Sha256.digestBytes |> ContentDigest
 
     let tryParse (value: string | null) =
         match Option.ofObj value with
-        | Some value when ContentAddress.isDigestText value -> Ok(ContentDigest value)
+        | Some value when Sha256.isDigestText value -> Ok(ContentDigest value)
         | _ -> Error ContentError.InvalidDigest
 
     let toText (ContentDigest value) = value
@@ -48,18 +42,18 @@ type ExactText = private ExactText of value: string * utf8ByteLength: int64
 module ExactText =
     let tryCreate maximumUtf8Bytes (value: string | null) =
         if maximumUtf8Bytes < 0L then
-            Error(ContentError.InvalidLimit ContentValueLimit.TextUtf8Bytes)
+            Error(ContentError.InvalidLimit ContentLimit.TextUtf8Bytes)
         else
             match value with
             | null -> Error ContentError.MissingText
             | value when int64 value.Length > maximumUtf8Bytes ->
-                Error(ContentError.LimitExceeded ContentValueLimit.TextUtf8Bytes)
+                Error(ContentError.LimitExceeded ContentLimit.TextUtf8Bytes)
             | value ->
                 try
                     let actual = int64 (Utf8.byteCount value)
 
                     if actual > maximumUtf8Bytes then
-                        Error(ContentError.LimitExceeded ContentValueLimit.TextUtf8Bytes)
+                        Error(ContentError.LimitExceeded ContentLimit.TextUtf8Bytes)
                     else
                         Ok(ExactText(value, actual))
                 with :? EncoderFallbackException ->
@@ -117,22 +111,10 @@ type ContentLimits =
       maxReferencedBytes: int64
       maxPreviewUtf8Bytes: int64 }
 
-[<RequireQualifiedAccess>]
-type ContentLimit =
-    | Parts
-    | InlineUtf8Bytes
-    | ReferencedBytes
-    | PreviewUtf8Bytes
-
-[<RequireQualifiedAccess>]
-type ContentValidationError =
-    | InvalidLimit of ContentLimit
-    | LimitExceeded of ContentLimit
-
 module ContentPart =
     let private addWithin limitKind maximum current amount =
         if amount > maximum || current > maximum - amount then
-            Error(ContentValidationError.LimitExceeded limitKind)
+            Error(ContentError.LimitExceeded limitKind)
         else
             Ok(current + amount)
 
@@ -174,54 +156,31 @@ module ContentPart =
             | Error error -> Error error
             | Ok next -> measureAll limits next tail
 
-    let validate limits content =
+    let validateAll limits content =
         if limits.maxParts < 0 then
-            Error(ContentValidationError.InvalidLimit ContentLimit.Parts)
+            Error(ContentError.InvalidLimit ContentLimit.Parts)
         elif limits.maxInlineUtf8Bytes < 0L then
-            Error(ContentValidationError.InvalidLimit ContentLimit.InlineUtf8Bytes)
+            Error(ContentError.InvalidLimit ContentLimit.InlineUtf8Bytes)
         elif limits.maxReferencedBytes < 0L then
-            Error(ContentValidationError.InvalidLimit ContentLimit.ReferencedBytes)
+            Error(ContentError.InvalidLimit ContentLimit.ReferencedBytes)
         elif limits.maxPreviewUtf8Bytes < 0L then
-            Error(ContentValidationError.InvalidLimit ContentLimit.PreviewUtf8Bytes)
+            Error(ContentError.InvalidLimit ContentLimit.PreviewUtf8Bytes)
         elif exceedsPartLimit limits.maxParts content then
-            Error(ContentValidationError.LimitExceeded ContentLimit.Parts)
+            Error(ContentError.LimitExceeded ContentLimit.Parts)
         else
             measureAll limits (0L, 0L, 0L) content |> Result.map ignore
-
-
-[<Struct>]
-type NonBlankText = private NonBlankText of ExactText
-
-[<RequireQualifiedAccess>]
-type NonBlankTextError = | Blank
-
-module NonBlankText =
-    let tryCreate text =
-        if String.IsNullOrWhiteSpace(ExactText.value text) then
-            Error NonBlankTextError.Blank
-        else
-            Ok(NonBlankText text)
-
-    let text (NonBlankText value) = value
-
-
-[<RequireQualifiedAccess>]
-type AgentContentError =
-    | Empty
-    | Invalid of ContentValidationError
 
 type AgentContent = private AgentContent of ContentPart list
 
 module AgentContent =
     let tryCreate limits content =
         match content with
-        | [] -> Error AgentContentError.Empty
+        | [] -> Error ContentError.EmptyContent
         | _ ->
-            ContentPart.validate limits content
-            |> Result.mapError AgentContentError.Invalid
+            ContentPart.validateAll limits content
             |> Result.map (fun () -> AgentContent content)
 
-    let content (AgentContent value) = value
+    let parts (AgentContent value) = value
 
     let references (AgentContent value) =
         value

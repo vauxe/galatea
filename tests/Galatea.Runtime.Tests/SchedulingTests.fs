@@ -271,14 +271,14 @@ let tests =
                         let taskItems =
                             first.conversation
                             |> List.filter (function
-                                | TranscriptItem.UserInput({ origin = InputOrigin.Runtime "context" }, _) -> false
+                                | TranscriptItem.Input({ origin = InputOrigin.Runtime "context" }, _) -> false
                                 | _ -> true)
 
                         match taskItems with
-                        | [ TranscriptItem.UserInput(_, original)
+                        | [ TranscriptItem.Input(_, original)
                             TranscriptItem.ToolCall call
                             TranscriptItem.ToolResult(id, pending)
-                            TranscriptItem.UserInput(_, guidance) ] ->
+                            TranscriptItem.Input(_, guidance) ] ->
                             Expect.equal (Content.preview original) "work" "the original request remains in history"
 
                             Expect.equal

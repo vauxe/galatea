@@ -9,11 +9,7 @@ open ProviderJson
 
 module internal ResponsesCodec =
     let private digest value =
-        value
-        |> Utf8.encode
-        |> ContentDigest.compute Int64.MaxValue
-        |> require
-        |> ContentDigest.toText
+        value |> Utf8.encode |> ContentDigest.compute |> ContentDigest.toText
 
     let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let transcript = JsonArray()
@@ -22,7 +18,7 @@ module internal ResponsesCodec =
             request.envelopes
             |> List.filter (fun saved ->
                 saved.dialect = dialect configuration
-                && saved.at <= request.conversation.Length
+                && saved.startIndex <= request.conversation.Length
                 && (saved.model = configuration.model || reusable configuration request saved))
 
         let native =
@@ -35,7 +31,7 @@ module internal ResponsesCodec =
                     stringField (entry.GetProperty("item")) "type" <> "reasoning"
                     || reusable configuration request envelope)
                 |> Seq.map (fun entry ->
-                    envelope.at + entry.GetProperty("offset").GetInt32(),
+                    envelope.startIndex + entry.GetProperty("offset").GetInt32(),
                     (entry.GetProperty("item").Clone(), int (count entry "length" |> Option.defaultValue 0L)))
                 |> Seq.toList)
             |> List.groupBy fst
@@ -79,7 +75,7 @@ module internal ResponsesCodec =
                 else
                     let rendered =
                         match item with
-                        | TranscriptItem.UserInput(source, body) ->
+                        | TranscriptItem.Input(source, body) ->
                             node
                                 [ "role", text "user"
                                   "content", ProviderMedia.value "responses" resolve (Some source) body ]
@@ -134,7 +130,7 @@ module internal ResponsesCodec =
 
         if lite then
             let prefixId kind value =
-                text (kind + "_" + digest (Canonical.fields [ session; value ]))
+                text (kind + "_" + digest (Canonical.encodeFields [ session; value ]))
 
             let declarations =
                 node

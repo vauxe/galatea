@@ -180,7 +180,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
 
         match result with
         | CallOutcome.Returned(Some value) ->
-            match AgentContent.content value with
+            match AgentContent.parts value with
             | [ ContentPart.Media audio; ContentPart.Text text ] ->
                 Expect.equal (ExactText.value text) "mounted-ok" "text returns through AgentContent"
                 Expect.equal (ExactContentRef.mediaType audio) "audio/wav" "audio keeps its media type"

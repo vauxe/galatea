@@ -29,10 +29,6 @@ module internal LocalFilePatch =
     exception private PatchFailure of LocalFileError
 
 
-    let private digest maximum bytes =
-        ContentDigest.compute maximum bytes
-        |> Result.defaultWith (fun failure -> invalidOp (sprintf "local content digest failed: %A" failure))
-
     let private directAttributes (path: string) =
         try
             let attributes = File.GetAttributes path
@@ -218,7 +214,7 @@ module internal LocalFilePatch =
                                                 { path = Some path
                                                   reason = LocalFileFailure.Missing }
                                     else
-                                        let intendedDigest = digest (LocalFileLimits.maximumPatchUtf8Bytes limits) bytes
+                                        let intendedDigest = ContentDigest.compute bytes
 
                                         prepared.Add
                                             { path = path
@@ -236,9 +232,7 @@ module internal LocalFilePatch =
                             | LocalPatchChange.Update(_, expectedDigest, hunks) ->
                                 match readPatchSource limits path with
                                 | Error localFailure -> failure <- Some localFailure
-                                | Ok source when
-                                    digest (LocalFileLimits.maximumPatchUtf8Bytes limits) source <> expectedDigest
-                                    ->
+                                | Ok source when ContentDigest.compute source <> expectedDigest ->
                                     failure <-
                                         Some
                                             { path = Some path
@@ -257,16 +251,13 @@ module internal LocalFilePatch =
                                               kind = PreparedPatchKind.Update
                                               expected = Some source
                                               intended = Some intended
-                                              intendedDigest =
-                                                Some(digest (LocalFileLimits.maximumPatchUtf8Bytes limits) intended)
+                                              intendedDigest = Some(ContentDigest.compute intended)
                                               unixMode = unixMode path
                                               stagingPath = None }
                             | LocalPatchChange.Delete(_, expectedDigest) ->
                                 match readPatchSource limits path with
                                 | Error localFailure -> failure <- Some localFailure
-                                | Ok source when
-                                    digest (LocalFileLimits.maximumPatchUtf8Bytes limits) source <> expectedDigest
-                                    ->
+                                | Ok source when ContentDigest.compute source <> expectedDigest ->
                                     failure <-
                                         Some
                                             { path = Some path
@@ -539,15 +530,11 @@ module internal LocalFilePatch =
                                           reason = LocalFileFailure.InvalidUtf8 }
                         | LocalPatchChange.Update(_, expectedDigest, hunks) ->
                             match readPatchSource limits path with
-                            | Ok current when
-                                digest (LocalFileLimits.maximumPatchUtf8Bytes limits) current = expectedDigest
-                                ->
+                            | Ok current when ContentDigest.compute current = expectedDigest ->
                                 observed.Add(path, LocalPatchObservedState.Original)
                             | Ok current ->
                                 match tryReconstructOriginal limits current hunks with
-                                | Some original when
-                                    digest (LocalFileLimits.maximumPatchUtf8Bytes limits) original = expectedDigest
-                                    ->
+                                | Some original when ContentDigest.compute original = expectedDigest ->
                                     observed.Add(path, LocalPatchObservedState.Intended)
                                 | _ -> observed.Add(path, LocalPatchObservedState.Changed)
                             | Error { reason = LocalFileFailure.Missing } ->
@@ -558,9 +545,7 @@ module internal LocalFilePatch =
                                 observed.Add(path, LocalPatchObservedState.Intended)
                             else
                                 match readPatchSource limits path with
-                                | Ok current when
-                                    digest (LocalFileLimits.maximumPatchUtf8Bytes limits) current = expectedDigest
-                                    ->
+                                | Ok current when ContentDigest.compute current = expectedDigest ->
                                     observed.Add(path, LocalPatchObservedState.Original)
                                 | Ok _ -> observed.Add(path, LocalPatchObservedState.Changed)
                                 | Error localFailure -> failure <- Some localFailure

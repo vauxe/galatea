@@ -12,7 +12,7 @@ type GoalWork =
 
 module internal GoalSnapshots =
     let describe body =
-        AgentContent.content body
+        AgentContent.parts body
         |> List.map (function
             | ContentPart.Text text -> ExactText.value text
             | ContentPart.Reference reference
@@ -91,7 +91,7 @@ module internal GoalSnapshots =
                 let assessed = attemptIn transaction id
 
                 match assessed.request with
-                | Some { purpose = ModelPurpose.Assess basis } when basis.stop = stopped.id ->
+                | Some { purpose = ModelPurpose.Assess basis } when basis.assessedAttempt = stopped.id ->
                     goal.state = GoalState.Waiting
                     && (goal.waitingFor
                         |> List.exists (fun id ->
@@ -170,7 +170,7 @@ module internal GoalSnapshots =
     let current transaction session basis =
         match GoalRecords.read transaction session with
         | Some goal when Goals.isOpen goal && goal.revision = basis.revision ->
-            let stop = attemptIn transaction basis.stop
+            let stop = attemptIn transaction basis.assessedAttempt
             let call, _ = callIn transaction stop.call
 
             not (callCancelled transaction call)
@@ -297,14 +297,14 @@ module GoalStore =
 
                                 let basis =
                                     { revision = goal.revision
-                                      stop = stopped.id
+                                      assessedAttempt = stopped.id
                                       guidance = GoalSnapshots.guidance transaction session
                                       evidence = evidence
                                       results = results
                                       pending = pending }
 
                                 let input value =
-                                    TranscriptItem.UserInput(
+                                    TranscriptItem.Input(
                                         { principal = "runtime"
                                           channel = "goal"
                                           origin = InputOrigin.Runtime "goal" },
@@ -314,7 +314,7 @@ module GoalStore =
                                 let conversation =
                                     [ input
                                           {| objective = ExactText.value goal.definition.objective
-                                             requirements = goal.definition.requirements |> Set.toList |}
+                                             requirements = goal.definition.requiredChecks |> Set.toList |}
                                       input
                                           {| last_response =
                                               GoalSnapshots.describeOutcome stopped.outcome
@@ -354,8 +354,7 @@ module GoalStore =
                                           prefix = prefix
                                           prefixDigest =
                                             Serialization.encode prefix
-                                            |> ContentDigest.compute Int64.MaxValue
-                                            |> Database.require
+                                            |> ContentDigest.compute
                                             |> ContentDigest.toText
                                           tools = []
                                           envelopes = []
@@ -389,12 +388,9 @@ module GoalStore =
                     invalidOp "Session already has model work."
 
                 let identity =
-                    Serialization.encode basis
-                    |> ContentDigest.compute Int64.MaxValue
-                    |> Database.require
-                    |> ContentDigest.toText
+                    Serialization.encode basis |> ContentDigest.compute |> ContentDigest.toText
 
-                let source = attemptIn transaction basis.stop
+                let source = attemptIn transaction basis.assessedAttempt
 
                 let call =
                     { id =

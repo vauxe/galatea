@@ -15,7 +15,7 @@ module internal GoalPresentation =
             | GoalState.Failed -> "failed"
             | GoalState.Cancelled -> "cancelled"
           objective = ExactText.value goal.definition.objective
-          requirements = Set.toList goal.definition.requirements
+          requirements = Set.toList goal.definition.requiredChecks
           deadline =
             goal.definition.deadline
             |> Option.map (fun (Instant instant) ->

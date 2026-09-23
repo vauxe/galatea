@@ -15,16 +15,13 @@ module DeferredStore =
                     )
 
                 let body =
-                    AgentContent.tryCreate limits (label :: AgentContent.content body)
+                    AgentContent.tryCreate limits (label :: AgentContent.parts body)
                     |> Database.require
 
                 let call, state = callIn transaction callId
 
                 let meaning =
-                    Serialization.encode body
-                    |> ContentDigest.compute System.Int64.MaxValue
-                    |> Database.require
-                    |> ContentDigest.toText
+                    Serialization.encode body |> ContentDigest.compute |> ContentDigest.toText
 
                 let existing =
                     query

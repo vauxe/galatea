@@ -463,7 +463,7 @@ let tests =
                                   purpose = ModelPurpose.Respond
                                   prefixDigest = "stable-prefix"
                                   tools = []
-                                  conversation = [ TranscriptItem.UserInput(source, content "hello") ]
+                                  conversation = [ TranscriptItem.Input(source, content "hello") ]
                                   envelopes = []
                                   inputs = [] }
 
@@ -610,7 +610,7 @@ let tests =
                               purpose = ModelPurpose.Respond
                               prefixDigest = "stable-prefix"
                               tools = [ declaration ]
-                              conversation = [ TranscriptItem.UserInput(source, content "calculate") ]
+                              conversation = [ TranscriptItem.Input(source, content "calculate") ]
                               envelopes = []
                               inputs = [] }
 
@@ -645,7 +645,7 @@ let tests =
                                     first.conversation
                                     @ (Admission.items limits first.tools firstResponse |> Transcript.response)
                                     @ [ TranscriptItem.ToolResult("native-call", content "one")
-                                        TranscriptItem.UserInput(source, content "continue") ]
+                                        TranscriptItem.Input(source, content "continue") ]
                                 envelopes = firstResponse.envelope |> Option.toList }
 
                         result following |> ignore
@@ -783,10 +783,10 @@ let tests =
                               prefixDigest = "stable-prefix"
                               tools = [ declaration ]
                               conversation =
-                                [ TranscriptItem.UserInput(source, content "summary of earlier work")
+                                [ TranscriptItem.Input(source, content "summary of earlier work")
                                   TranscriptItem.ToolCall call
                                   TranscriptItem.ToolResult("native-call", content "one")
-                                  TranscriptItem.UserInput(source, content "new work") ]
+                                  TranscriptItem.Input(source, content "new work") ]
                               envelopes = []
                               inputs = [] }
 

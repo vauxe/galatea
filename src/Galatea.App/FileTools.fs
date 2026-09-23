@@ -148,7 +148,7 @@ module internal FileTools =
             authority, path
 
         let observed rangeStart fileLength mediaType (bytes: byte[]) =
-            let digest = ContentDigest.compute Int64.MaxValue bytes |> require
+            let digest = ContentDigest.compute bytes
 
             let text =
                 try
@@ -193,7 +193,7 @@ module internal FileTools =
                 else
                     ContentPart.Reference reference
 
-            AgentContent.tryCreate contentLimits (AgentContent.content metadata @ [ part ])
+            AgentContent.tryCreate contentLimits (AgentContent.parts metadata @ [ part ])
             |> require
             |> Some
             |> CallOutcome.Returned
@@ -206,15 +206,16 @@ module internal FileTools =
                   declaration.contractKey
                   authorities
                   |> List.map (fun authority ->
-                      Canonical.fields
+                      Canonical.encodeFields
                           [ LocalAuthority.root authority
                             LocalAuthority.excluded authority |> String.concat "\n" ])
-                  |> Canonical.fields
-                  dynamicExcluded |> Option.map Canonical.fields |> Canonical.optional ]
-                |> Canonical.fields
+                  |> Canonical.encodeFields
+                  dynamicExcluded
+                  |> Option.map Canonical.encodeFields
+                  |> Canonical.encodeOptionalString ]
+                |> Canonical.encodeFields
                 |> Utf8.encode
-                |> ContentDigest.compute Int64.MaxValue
-                |> require
+                |> ContentDigest.compute
                 |> ContentDigest.toText
 
             { declaration = declaration

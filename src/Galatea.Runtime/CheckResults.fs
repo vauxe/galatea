@@ -39,11 +39,11 @@ module CheckResults =
             |> ExactText.tryCreate limits.maxInlineUtf8Bytes
             |> require
 
-        AgentContent.tryCreate limits (ContentPart.Text header :: AgentContent.content report.details)
+        AgentContent.tryCreate limits (ContentPart.Text header :: AgentContent.parts report.details)
         |> require
 
     let receipt body =
-        match AgentContent.content body with
+        match AgentContent.parts body with
         | ContentPart.Text header :: _ ->
             let header = Serialization.decode<Header> (Utf8.encode (ExactText.value header))
 
@@ -59,17 +59,13 @@ module CheckResults =
         | _ -> invalidOp "The check result has no receipt."
 
     let decode limits body =
-        ContentPart.validate limits (AgentContent.content body) |> require
+        ContentPart.validateAll limits (AgentContent.parts body) |> require
         let requirement, version, verdict = receipt body
 
         { requirement = requirement
           version = version
           verdict = verdict
-          details =
-            AgentContent.content body
-            |> List.tail
-            |> AgentContent.tryCreate limits
-            |> require }
+          details = AgentContent.parts body |> List.tail |> AgentContent.tryCreate limits |> require }
 
     let reviewVerdict limits (response: TurnResponse option) =
         try
@@ -84,7 +80,7 @@ module CheckResults =
                 response.items
                 |> List.collect (function
                     | ModelItem.Text body ->
-                        AgentContent.content body
+                        AgentContent.parts body
                         |> List.map (function
                             | ContentPart.Text text -> ExactText.value text
                             | _ -> invalidOp "The review must return JSON text.")

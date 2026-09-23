@@ -101,7 +101,7 @@ module internal GoalRecords =
 
             match session.assignment with
             | Some assignment ->
-                if not (Set.isSubset assignment.brief.requirements definition.requirements) then
+                if not (Set.isSubset assignment.brief.requiredChecks definition.requiredChecks) then
                     invalidOp "A child goal cannot remove assigned requirements."
 
                 match assignment.brief.deadline, definition.deadline with

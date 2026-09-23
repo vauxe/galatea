@@ -56,8 +56,7 @@ module internal DelegateTool =
                         |> Option.defaultWith (fun () -> invalidOp "Content reference is unavailable.")
                         |> ContentPart.Reference)
 
-                AgentContent.tryCreate limits (AgentContent.content text @ references)
-                |> require
+                AgentContent.tryCreate limits (AgentContent.parts text @ references) |> require
             | _ -> invalidOp "inputs must be text or an object containing text and references."
 
 
@@ -77,23 +76,25 @@ module internal DelegateTool =
             [ declaration.contractKey
               workspace
               |> Option.map (fun authority ->
-                  Canonical.fields (LocalAuthority.root authority :: LocalAuthority.excluded authority))
+                  Canonical.encodeFields (LocalAuthority.root authority :: LocalAuthority.excluded authority))
               |> Option.defaultValue ""
-              dynamicExcluded |> Option.map Canonical.fields |> Canonical.optional
+              dynamicExcluded
+              |> Option.map Canonical.encodeFields
+              |> Canonical.encodeOptionalString
               presets
               |> Map.toList
               |> List.map (fun (name, preset) ->
-                  Canonical.fields
+                  Canonical.encodeFields
                       [ name
                         (if preset.isolated then "copy-v1" else "shared")
-                        Canonical.optional preset.model
-                        Canonical.optional preset.reasoningEffort
-                        Canonical.optional (preset.tools |> Option.map Canonical.fields)
-                        Canonical.optional preset.workingDirectory
-                        Canonical.optional (preset.readScope |> Option.map Canonical.fields)
-                        Canonical.optional (preset.writeScope |> Option.map Canonical.fields) ])
-              |> Canonical.fields
-              tools |> List.map _.declaration.name |> List.sort |> Canonical.fields ]
+                        Canonical.encodeOptionalString preset.model
+                        Canonical.encodeOptionalString preset.reasoningEffort
+                        Canonical.encodeOptionalString (preset.tools |> Option.map Canonical.encodeFields)
+                        Canonical.encodeOptionalString preset.workingDirectory
+                        Canonical.encodeOptionalString (preset.readScope |> Option.map Canonical.encodeFields)
+                        Canonical.encodeOptionalString (preset.writeScope |> Option.map Canonical.encodeFields) ])
+              |> Canonical.encodeFields
+              tools |> List.map _.declaration.name |> List.sort |> Canonical.encodeFields ]
             |> BuiltinTools.fingerprint
 
         { declaration = declaration
@@ -231,7 +232,7 @@ module internal DelegateTool =
                                                 |> require
                                               inputs = inputs
                                               binding = binding
-                                              requirements = strings "requirements" [] |> Set.ofList
+                                              requiredChecks = strings "requirements" [] |> Set.ofList
                                               goal =
                                                 ProviderJson.field arguments "goal"
                                                 |> Option.map (fun value -> value.GetBoolean())
@@ -292,7 +293,7 @@ module internal DelegateTool =
                                               workingDirectory = ProviderJson.optionalString value "workdir"
                                               readScope = strings "read_scope"
                                               writeScope = write
-                                              requirements = strings "requirements" |> Option.map Set.ofList
+                                              requiredChecks = strings "requirements" |> Option.map Set.ofList
                                               goal =
                                                 ProviderJson.field value "goal"
                                                 |> Option.map (fun item -> item.GetBoolean())

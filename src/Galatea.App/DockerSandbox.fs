@@ -260,8 +260,7 @@ module DockerSandbox =
             writer.Flush()
             let canonical = bytes.ToArray()
 
-            ContentDigest.compute canonical.LongLength canonical
-            |> Result.mapError (fun _ -> DockerSandboxFailure.InvalidOutput command)
+            Ok(ContentDigest.compute canonical)
         with
         | :? JsonException
         | :? Text.EncoderFallbackException -> Error(DockerSandboxFailure.InvalidOutput command)

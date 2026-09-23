@@ -176,9 +176,7 @@ module Skills =
                 let bytes = BoundedIO.readDirectFile maximumBytes "skill instructions" source
                 let body = UTF8Encoding(false, true).GetString bytes
 
-                ContentDigest.compute bytes.LongLength bytes
-                |> Result.map (fun digest -> body, digest)
-                |> Result.mapError (fun failure -> SkillsFailure.InvalidSkill(sprintf "%s: %A" source failure))
+                Ok(body, ContentDigest.compute bytes)
         with
         | :? DecoderFallbackException -> invalidSkill source "SKILL.md must be strict UTF-8"
         | :? InvalidDataException as failure -> invalidSkill source failure.Message
@@ -402,9 +400,7 @@ module Skills =
                         else
                             let bytes = BoundedIO.readDirectFile maximumResourceBytes "skill resource" path
 
-                            let resourceDigest =
-                                ContentDigest.compute bytes.LongLength bytes
-                                |> Result.defaultWith (fun failure -> invalidOp (sprintf "%A" failure))
+                            let resourceDigest = ContentDigest.compute bytes
 
                             if
                                 not skill.resourceDigests.IsEmpty

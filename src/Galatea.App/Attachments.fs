@@ -11,7 +11,7 @@ module internal Attachments =
     /// never accepted from the remote HTTP adapter or turned into filesystem scope.
     let capture limits (store: Store) workdir (body: AgentContent) (paths: string list) =
         try
-            let initial = AgentContent.content body
+            let initial = AgentContent.parts body
 
             if initial.Length + paths.Length > limits.maxParts then
                 invalidOp "Too many attachments."

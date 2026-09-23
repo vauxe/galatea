@@ -27,9 +27,11 @@ module internal ReviewCheck =
                   Json.serialize presets
                   authorities
                   |> List.map (fun authority ->
-                      Canonical.fields (LocalAuthority.root authority :: LocalAuthority.excluded authority))
-                  |> Canonical.fields
-                  dynamicExcluded |> Option.map Canonical.fields |> Canonical.optional ]
+                      Canonical.encodeFields (LocalAuthority.root authority :: LocalAuthority.excluded authority))
+                  |> Canonical.encodeFields
+                  dynamicExcluded
+                  |> Option.map Canonical.encodeFields
+                  |> Canonical.encodeOptionalString ]
 
         let execute (context: AttemptContext) (call: ToolRequest) _ =
             task {
@@ -143,9 +145,10 @@ module internal ReviewCheck =
                                 |> List.sortBy _.path
                                 |> JsonSerializer.Serialize
 
+                            let manifestText = ExactText.tryCreate limits.maxInlineUtf8Bytes manifest |> require
+
                             let version =
-                                ContentDigest.compute limits.maxInlineUtf8Bytes (Utf8.encode manifest)
-                                |> require
+                                manifestText |> ExactText.value |> Utf8.encode |> ContentDigest.compute
 
                             let instructions =
                                 "Evaluate only the supplied immutable file snapshots against this rubric:\n"
@@ -155,7 +158,7 @@ module internal ReviewCheck =
                             let inputs =
                                 AgentContent.tryCreate
                                     limits
-                                    (ContentPart.Text(ExactText.tryCreate limits.maxInlineUtf8Bytes manifest |> require)
+                                    (ContentPart.Text manifestText
                                      :: (captured |> List.map (snd >> ContentPart.Reference)))
                                 |> require
 
@@ -173,7 +176,7 @@ module internal ReviewCheck =
                                         tools = offered
                                         readScope = []
                                         writeScope = [] }
-                                  requirements = Set.empty
+                                  requiredChecks = Set.empty
                                   goal = false
                                   deadline =
                                     [ parent.assignment |> Option.bind (fun assignment -> assignment.brief.deadline)
@@ -213,7 +216,7 @@ module internal ReviewCheck =
                     let body =
                         AgentContent.tryCreate
                             limits
-                            (AgentContent.content receipt
+                            (AgentContent.parts receipt
                              @ (AgentContent.references assignment.brief.inputs
                                 |> List.map ContentPart.Reference))
                         |> require

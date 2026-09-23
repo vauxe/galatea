@@ -10,11 +10,9 @@ type IdentityError =
     | MaterialLimitExceeded
     | InvalidFormat
 
-module Identity =
+module private StableIdentity =
     let maximumMaterialParts = 8
     let maximumMaterialUtf8Bytes = 1024
-
-module private StableIdentity =
     let private digestLength = 64
 
     let rec private validateMaterial remainingParts remainingBytes (material: string list) =
@@ -39,11 +37,11 @@ module private StableIdentity =
         match material with
         | [] -> Error IdentityError.MissingMaterial
         | _ ->
-            match validateMaterial Identity.maximumMaterialParts Identity.maximumMaterialUtf8Bytes material with
+            match validateMaterial maximumMaterialParts maximumMaterialUtf8Bytes material with
             | Error error -> Error error
             | Ok() ->
                 let digest =
-                    Canonical.fields (kind :: material) |> Utf8.encode |> ContentAddress.digestBytes
+                    Canonical.encodeFields (kind :: material) |> Utf8.encode |> Sha256.digestBytes
 
                 Ok(kind + "_" + digest)
 
@@ -56,7 +54,7 @@ module private StableIdentity =
             if
                 value.Length <> prefix.Length + digestLength
                 || not (value.StartsWith(prefix, StringComparison.Ordinal))
-                || not (ContentAddress.isDigestText (value.Substring prefix.Length))
+                || not (Sha256.isDigestText (value.Substring prefix.Length))
             then
                 Error IdentityError.InvalidFormat
             else

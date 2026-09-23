@@ -317,10 +317,7 @@ let tests =
                         let patch = tools |> List.find (fun tool -> tool.declaration.name = "apply_patch")
 
                         let badDigest =
-                            Utf8.encode "different"
-                            |> ContentDigest.compute 4096L
-                            |> ok
-                            |> ContentDigest.toText
+                            Utf8.encode "different" |> ContentDigest.compute |> ContentDigest.toText
 
                         let target = Path.Combine(work, "created.txt")
 
@@ -362,11 +359,7 @@ let tests =
 
                         Expect.isFalse (File.Exists target) "a later bad precondition prevents the earlier create"
 
-                        let digest =
-                            File.ReadAllBytes note
-                            |> ContentDigest.compute 4096L
-                            |> ok
-                            |> ContentDigest.toText
+                        let digest = File.ReadAllBytes note |> ContentDigest.compute |> ContentDigest.toText
 
                         match invoke (arguments.Replace(badDigest, digest)) with
                         | CallOutcome.Returned _ -> ()

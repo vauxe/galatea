@@ -27,7 +27,7 @@ module internal MessagesCodec =
                 use document = JsonDocument.Parse(ExactText.value envelope.content)
 
                 for entry in document.RootElement.EnumerateArray() do
-                    if envelope.at + entry.GetProperty("offset").GetInt32() = index then
+                    if envelope.startIndex + entry.GetProperty("offset").GetInt32() = index then
                         add "assistant" (JsonNode.Parse(entry.GetProperty("item").GetRawText()) |> nonNull)
 
         request.conversation
@@ -35,7 +35,7 @@ module internal MessagesCodec =
             continuity index
 
             match item with
-            | TranscriptItem.UserInput(source, body) ->
+            | TranscriptItem.Input(source, body) ->
                 if ProviderMedia.hasMedia body then
                     for block in ProviderMedia.blocks "messages" resolve (Some(sourceHeader source)) body do
                         add "user" block

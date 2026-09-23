@@ -298,7 +298,7 @@ let tests =
                         let tail = requests[1].conversation |> List.skip 2
 
                         match tail with
-                        | [ TranscriptItem.ToolResult("native-call", result); TranscriptItem.UserInput(_, guidance) ] ->
+                        | [ TranscriptItem.ToolResult("native-call", result); TranscriptItem.Input(_, guidance) ] ->
                             Expect.equal (Content.preview result) "42" "native result keeps its call identity"
 
                             Expect.equal

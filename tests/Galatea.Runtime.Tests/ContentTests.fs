@@ -114,12 +114,12 @@ let tests =
                 <| fun () ->
                     let plain =
                         { request "/tmp" with
-                            conversation = [ TranscriptItem.UserInput(source, body (String.replicate 400 "aaaaaa")) ] }
+                            conversation = [ TranscriptItem.Input(source, body (String.replicate 400 "aaaaaa")) ] }
 
                     for value in [ "你好"; "\"\"\"\"\"\""; "\n\n\n\n\n\n" ] do
                         let escaped =
                             { plain with
-                                conversation = [ TranscriptItem.UserInput(source, body (String.replicate 400 value)) ] }
+                                conversation = [ TranscriptItem.Input(source, body (String.replicate 400 value)) ] }
 
                         Expect.equal
                             (Context.estimate escaped)
@@ -153,7 +153,7 @@ let tests =
                           arguments = exact "{}" }
 
                     let envelope =
-                        { at = 0
+                        { startIndex = 0
                           itemCount = 0
                           outputTokens = None
                           dialect = "test"
@@ -165,7 +165,7 @@ let tests =
                         { original with
                             tools = [ tool ]
                             conversation =
-                                [ TranscriptItem.UserInput(source, body "question")
+                                [ TranscriptItem.Input(source, body "question")
                                   TranscriptItem.ToolCall call
                                   TranscriptItem.ToolResult(call.providerCallId, body "result") ]
                             envelopes = [ envelope ] }
@@ -218,7 +218,7 @@ let tests =
                     let attributed =
                         { complete with
                             conversation =
-                                [ TranscriptItem.UserInput({ source with principal = metadata }, body "question") ] }
+                                [ TranscriptItem.Input({ source with principal = metadata }, body "question") ] }
 
                     Expect.isGreaterThan
                         (Context.estimate attributed)
@@ -228,7 +228,7 @@ let tests =
                 <| fun () ->
                     let reference =
                         ExactContentRef.tryCreate
-                            (ContentDigest.compute Int64.MaxValue [| 1uy |] |> ok)
+                            (ContentDigest.compute [| 1uy |])
                             "image/png"
                             1_000_000L
                             (Some(exact "preview"))
@@ -246,7 +246,7 @@ let tests =
                 testCase "reported response usage estimates replay once and keeps tool results separate"
                 <| fun () ->
                     let envelope =
-                        { at = 1
+                        { startIndex = 1
                           itemCount = 2
                           outputTokens = Some 60L
                           dialect = "test"
@@ -262,7 +262,7 @@ let tests =
                     let replay text =
                         { request "/tmp" with
                             conversation =
-                                [ TranscriptItem.UserInput(source, body "question")
+                                [ TranscriptItem.Input(source, body "question")
                                   TranscriptItem.AssistantText(body text)
                                   TranscriptItem.ToolCall call
                                   TranscriptItem.ToolResult(call.providerCallId, body "result") ]
@@ -314,7 +314,7 @@ let tests =
                             envelopes =
                                 [ { envelope with itemCount = 1 }
                                   { envelope with
-                                      at = 2
+                                      startIndex = 2
                                       itemCount = 1
                                       outputTokens = Some 20L } ] }
 
@@ -327,7 +327,7 @@ let tests =
                 testCase "unusable replay measurements retain conservative content estimates"
                 <| fun () ->
                     let envelope =
-                        { at = 1
+                        { startIndex = 1
                           itemCount = 1
                           outputTokens = None
                           dialect = "test"
@@ -338,7 +338,7 @@ let tests =
                     let baseline =
                         { request "/tmp" with
                             conversation =
-                                [ TranscriptItem.UserInput(source, body "question")
+                                [ TranscriptItem.Input(source, body "question")
                                   TranscriptItem.AssistantText(body (String.replicate 1000 "a"))
                                   TranscriptItem.ToolResult("call", body "result") ]
                             envelopes = [ envelope ] }
@@ -351,12 +351,12 @@ let tests =
                         [ { measured with outputTokens = Some 0L }
                           { measured with model = "different" }
                           { measured with dialect = "different" }
-                          { measured with at = -1 }
-                          { measured with at = 4 }
+                          { measured with startIndex = -1 }
+                          { measured with startIndex = 4 }
                           { measured with itemCount = -1 }
                           { measured with
                               itemCount = Int32.MaxValue }
-                          { measured with at = 0 }
+                          { measured with startIndex = 0 }
                           { measured with itemCount = 2 } ] do
                         Expect.equal
                             (Context.estimate
@@ -378,7 +378,7 @@ let tests =
 
                     let reasoningOnly =
                         { measured with
-                            at = baseline.conversation.Length
+                            startIndex = baseline.conversation.Length
                             itemCount = 0 }
 
                     Expect.isGreaterThan
@@ -480,7 +480,7 @@ let tests =
                             $"Conversation summary through position %d{cut.position}. Kept %d{cut.retainedTurns} recent turns. Earlier records remain available through recall; this summary may omit details.\n"
 
                         let rebuilt =
-                            TranscriptItem.UserInput(
+                            TranscriptItem.Input(
                                 { principal = "runtime"
                                   channel = "context"
                                   origin = InputOrigin.Call call.id },
@@ -540,6 +540,39 @@ let tests =
                         Expect.equal (store.CallState call.id |> ok) "settled" "smaller summary commits"
                         let rebuilt, _ = store.Conversation(session, limits) |> ok
                         Expect.equal rebuilt.Length 1 "the summary replaces covered history")
+                testCase "content retention checks byte limits before writing"
+                <| fun () ->
+                    temporary (fun path store ->
+                        let bytes = Utf8.encode "hello"
+                        let directory = Path.Combine(path, "content")
+
+                        let files () =
+                            if Directory.Exists directory then
+                                Directory.GetFiles directory |> Set.ofArray
+                            else
+                                Set.empty
+
+                        let before = files ()
+
+                        Expect.isError
+                            (store.RetainContent(4L, "text/plain", None, bytes))
+                            "oversized content is refused"
+
+                        Expect.isError
+                            (store.RetainContent(-1L, "text/plain", None, [||]))
+                            "a negative limit is refused even for empty content"
+
+                        Expect.equal (files ()) before "refused content leaves no files"
+
+                        let reference = store.RetainContent(5L, "text/plain", None, bytes) |> ok
+
+                        Expect.equal
+                            (store.ReadContent(reference, 0L, 5, 5) |> ok)
+                            bytes
+                            "the exact boundary round trips"
+
+                        let empty = store.RetainContent(0L, "text/plain", None, [||]) |> ok
+                        Expect.equal (ExactContentRef.byteLength empty) 0L "zero bytes fit a zero limit")
                 testCase "exact ranges verify retained bytes and reject corruption"
                 <| fun () ->
                     temporary (fun path store ->
@@ -590,7 +623,7 @@ let tests =
                         |> List.iter (fun (reference, text) ->
                             Expect.equal
                                 (ExactContentRef.digest reference)
-                                (ContentDigest.compute Int64.MaxValue (Utf8.encode text) |> ok)
+                                (ContentDigest.compute (Utf8.encode text))
                                 "exact returned digest"
 
                             Expect.equal (ExactContentRef.byteLength reference) 6000L "exact returned length"

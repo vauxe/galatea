@@ -4,10 +4,10 @@ open Galatea.Core
 open StoreRecords
 
 module internal GoalChecks =
-    let admit transaction session (parent: Call) identity (requirements: Set<string>) allowNew bind =
+    let admit transaction session (parent: Call) identity (requiredChecks: Set<string>) allowNew bind =
         let binding = effectiveSessionIn transaction session |> Option.get |> _.binding
 
-        requirements
+        requiredChecks
         |> Set.toList
         |> List.choose (fun name ->
             let id = CallId.derive (identity @ [ name ]) |> Database.require
@@ -98,7 +98,7 @@ module internal GoalChecks =
             session
             parent
             [ "goal-check"; InputId.toText goal.source; AttemptId.toText stop ]
-            goal.definition.requirements
+            goal.definition.requiredChecks
             true
             bind
 

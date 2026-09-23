@@ -28,7 +28,7 @@ let private body value = Content.text limits value |> ok
 let private now () =
     Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
 
-let private version = ContentDigest.compute 1024L (Utf8.encode "subject") |> ok
+let private version = ContentDigest.compute (Utf8.encode "subject")
 
 let private receipt verdict =
     System.Text.Json.JsonSerializer.Serialize

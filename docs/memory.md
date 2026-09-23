@@ -173,9 +173,9 @@ text summary. A reference identifies the saved content rather than a workspace
 file that might later change. Reading only a range of a file can produce an
 object for that range; it need not contain the whole file.
 
-Content files live under `store/content/<digest>`. Runtime writes a temporary
-file and flushes it to disk, verifies its digest, then records matching
-`content_objects` metadata. Before returning the bytes, a read checks the
+Content files live under `store/content/<digest>`. Runtime checks the byte limit
+before saving content. It writes and flushes a temporary file, verifies its
+digest, then records matching `content_objects` metadata. Before returning the bytes, a read checks the
 reference, metadata, file length, and digest.
 
 ## Status and recall

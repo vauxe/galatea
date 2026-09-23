@@ -208,11 +208,7 @@ module AgentPlugins =
                 use document = JsonDocument.Parse(text, options)
 
                 validateManifest selection document.RootElement
-                |> Result.bind (fun (name, notices) ->
-                    ContentDigest.compute bytes.LongLength bytes
-                    |> Result.map (fun digest -> name, digest, notices)
-                    |> Result.mapError (fun failure ->
-                        AgentPluginsFailure.InvalidPlugin(sprintf "%s: %A" selection failure)))
+                |> Result.map (fun (name, notices) -> name, ContentDigest.compute bytes, notices)
             with
             | :? DecoderFallbackException -> invalidPlugin selection "plugin.json must be strict UTF-8"
             | :? JsonException as failure -> invalidPlugin selection ("plugin.json is invalid: " + failure.Message)

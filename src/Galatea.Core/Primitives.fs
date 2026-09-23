@@ -11,10 +11,11 @@ module Utf8 =
     let encode (value: string) = strict.GetBytes value
     let decode (value: byte[]) = strict.GetString value
 
+/// UTC milliseconds since the Unix epoch.
 type Instant = Instant of int64
 
 module Canonical =
-    let fields (values: string list) =
+    let encodeFields (values: string list) =
         values
         |> List.map (fun value ->
             Utf8.byteCount(value).ToString(Globalization.CultureInfo.InvariantCulture)
@@ -22,12 +23,12 @@ module Canonical =
             + value)
         |> String.concat ""
 
-    let optional value =
+    let encodeOptionalString value =
         match value with
-        | None -> fields [ "none" ]
-        | Some present -> fields [ "some"; present ]
+        | None -> encodeFields [ "none" ]
+        | Some present -> encodeFields [ "some"; present ]
 
-module internal ContentAddress =
+module internal Sha256 =
     let digestBytes (bytes: byte[]) =
         SHA256.HashData bytes |> Convert.ToHexString |> _.ToLowerInvariant()
 

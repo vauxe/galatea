@@ -100,7 +100,7 @@ module Content =
         |> Result.bind (fun part -> AgentContent.tryCreate limits [ part ] |> Result.mapError (sprintf "%A"))
 
     let preview content =
-        AgentContent.content content
+        AgentContent.parts content
         |> List.map (function
             | ContentPart.Text text -> ExactText.value text
             | ContentPart.Media reference
@@ -324,10 +324,8 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
         let prefixDigest =
             Serialization.encode (prefix, session.binding.workingDirectory, declarations)
-            |> ContentDigest.compute Int64.MaxValue
-            |> function
-                | Ok value -> ContentDigest.toText value
-                | Error error -> invalidOp (sprintf "%A" error)
+            |> ContentDigest.compute
+            |> ContentDigest.toText
 
         { session = session.id
           binding = session.binding
@@ -368,13 +366,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
             store.PresentContent(settings.contentLimits, settings.inlineResultBytes, body)
             |> require
 
-        let presentProblem value =
-            let body = present (Problem.detail value)
-
-            match Problem.kind value with
-            | ProblemKind.General -> Problem.create body
-            | ProblemKind.TooLarge -> Problem.tooLarge body
-            | ProblemKind.Interrupted -> Problem.interrupted body
+        let presentProblem (value: Problem) =
+            { value with
+                detail = present value.detail }
 
         match outcome with
         | CallOutcome.Returned(Some body) ->
@@ -385,7 +379,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     let report = CheckResults.decode settings.contentLimits body
 
                     let receiptBytes =
-                        match AgentContent.content body with
+                        match AgentContent.parts body with
                         | ContentPart.Text receipt :: _ -> ExactText.utf8ByteLength receipt
                         | _ -> 0L
 
