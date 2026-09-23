@@ -56,7 +56,8 @@ process detachment; macOS and Windows remain unqualified for that path.
 | Tool results | The execution loop retains large content before committing its outcome. Retention failure preserves `Returned`, digest, and length without repeating the action. The same tests exercise ordinary results and check evidence through actual model requests. `tools.inline_result_bytes` is configurable, with a 16,384-byte default. |
 | Compaction and goals | Recorded presentations restore the exact current goal, requirements, deadline, source, and bounded unfinished-work references. Goal revisions stay outside the prefix. Tests verify stable prefixes and a pending timer's visibility after failed compaction and store reopening. Repeated A → B → A binding changes create distinct presentation records. |
 | Tool authority | The saved tool selection survives scope changes. Publication, discovery, checks, and dispatch share adapter availability rules. [Binding tests](../tests/Galatea.App.Tests/BindingTests.fs) cover read-only → write, notes-only access, and withheld external writers. |
-| Session creation | The TUI queues messages until creation is acknowledged and retains each new selector's directory. Refusal or disconnect restores unacknowledged messages to drafts; a new selector without an override uses the invocation directory. [Client tests](../tests/Galatea.App.Tests/TuiTests.fs) cover switching selectors and retrying refused creation; the [PTY regression](../tests/terminal/smoke.py) covers draft recovery in the real client. |
+| Files and Skill resources | Patch staging records temporary files before writing, so a write or permission-copy failure still cleans them up. Search checks its cumulative limit against the bytes actually read. Large UTF-8 Skill resources become exact content references; [Skill tests](../tests/Galatea.App.Tests/SkillsTests.fs) verify their media type and saved bytes. |
+| Session creation | The TUI queues messages until creation is acknowledged and retains each new selector's directory. Refusal or disconnect restores unacknowledged messages to drafts; a new selector without an override uses the invocation directory. [Client tests](../tests/Galatea.App.Tests/TuiTests.fs) cover switching selectors and retrying refused creation; the [PTY regression](../tests/Galatea.App.Tests/TerminalPtyTests.fs) covers draft recovery in the real client. |
 | Shell recovery and backup | Reconciliation can read prior worker evidence after scope narrows or the working directory disappears. Missing records leave effects unknown; reconciliation cannot relaunch a command or command check. Portable backup refuses running or blocked shell Calls, including zero-output effects. [Shell tests](../tests/Galatea.App.Tests/ShellTests.fs) cover interruption before commit, backup admission, and paused restore; [command-check tests](../tests/Galatea.App.Tests/CommandCheckTests.fs) cover missing worker evidence. |
 | Agent status | The model-facing snapshot includes the binding, remaining root budget, capacity, and effectively offered tools. [Status tests](../tests/Galatea.App.Tests/StatusTests.fs) inspect the result received through the execution loop. |
 
@@ -95,10 +96,11 @@ substitute for the missing measurements or human qualification.
 ## Verification
 
 On 2026-09-23, the solution graph build, formatting, and required string-analyzer
-rules passed. The deterministic suites passed: **Core 13, Runtime 103, App 119**.
-Evaluation-runner checks, the terminal PTY regression, and the
-[shared-host process regression](../tests/terminal/host_smoke.py) passed.
-The process regression covers separate client directories, client exit during
+rules passed. The deterministic suites passed: **Core 13, Runtime 103, App 121**.
+The terminal PTY and shared-host process regressions now run as F# integration
+tests in the App suite. Evaluation-runner checks passed.
+The [process regression](../tests/Galatea.App.Tests/HostProcessTests.fs)
+covers separate client directories, client exit during
 work, idle-boundary reconnection, delayed timers, duplicate receipts, malformed
 input, half-closed sockets, and persistent foreground hosting.
 [Client tests](../tests/Galatea.App.Tests/TuiTests.fs) force two startup candidates
@@ -106,9 +108,12 @@ to launch together and reject oversized encoded requests without losing their
 request IDs or disconnecting the client. Binding tests also cover removing all
 workspace access while retaining the working directory. The five native
 artifact tasks each passed five trials. After the final client fixes, the
-schema-1 build also passed one additional trial per task. These scripted runs measure harness
-behavior, not model capability. Locked restore
-and the package audit passed on 2026-09-22; dependencies have not changed since.
+schema-1 build also passed one additional trial per task. After replacing the
+Python drivers with the compiled F# `Galatea.Eval` project, all five tasks
+passed once more. The live driver passed compilation and startup checks;
+this migration did not rerun paid model scenarios. These scripted runs measure
+harness behavior, not model capability. Locked restore passed on 2026-09-23;
+the package audit passed on 2026-09-22, and package versions have not changed since.
 Other analyzer findings remain advisory.
 
 An authorized live smoke test on 2026-09-23 used `gpt-6-luna` through Galatea's
@@ -181,7 +186,7 @@ the content reference in test variables across reopening. It does not establish
 automatic large-result conversion or that a resumed model can recover all
 required work from its request alone.
 
-The [terminal PTY regression](../tests/terminal/smoke.py) drives the real client
+The [terminal PTY regression](../tests/Galatea.App.Tests/TerminalPtyTests.fs) drives the real client
 with Chinese multiline paste, editing during streaming and repeated replies,
 resize, cancellation, and exit. It checks input and protocol behavior; it does
 not establish real-window usability.

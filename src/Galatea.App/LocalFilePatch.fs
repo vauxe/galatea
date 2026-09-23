@@ -312,6 +312,7 @@ module internal LocalFilePatch =
                         use stream =
                             new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None)
 
+                        change.stagingPath <- Some staging
                         stream.Write(bytes, 0, bytes.Length)
                         stream.Flush true
 
@@ -321,8 +322,6 @@ module internal LocalFilePatch =
                     |> Option.iter (fun mode ->
                         if not (OperatingSystem.IsWindows()) then
                             File.SetUnixFileMode(staging, mode))
-
-                    change.stagingPath <- Some staging
 
             Ok()
         with

@@ -193,7 +193,7 @@ let runDotnet (arguments: string list) =
         for argument in arguments do
             startInfo.ArgumentList.Add argument
 
-    let proc = Process.Start startInfo
+    use proc = Process.Start startInfo
     let stdout = proc.StandardOutput.ReadToEndAsync()
     let stderr = proc.StandardError.ReadToEndAsync()
 
@@ -992,62 +992,59 @@ let collectFiles (args: Args) stateKey scanName (load: LspClient -> unit) files 
     let editGroups = ResizeArray<TextEdit list>()
     let unfixedDiagnostics = ResizeArray<DiagnosticResult>()
 
-    try
-        client.Initialize()
-        load client
+    client.Initialize()
+    load client
 
-        for file in files do
-            client.OpenFile file
+    for file in files do
+        client.OpenFile file
 
-        let expected = files |> List.map asUri |> Set.ofList
+    let expected = files |> List.map asUri |> Set.ofList
 
-        let completed = client.WaitForStableDiagnostics(expected, args.Timeout, args.Settle)
+    let completed = client.WaitForStableDiagnostics(expected, args.Timeout, args.Settle)
 
-        let missingFiles =
-            if completed then
-                []
-            else
-                files
-                |> List.filter (fun file -> not (client.Diagnostics.ContainsKey(asUri file)))
+    let missingFiles =
+        if completed then
+            []
+        else
+            files
+            |> List.filter (fun file -> not (client.Diagnostics.ContainsKey(asUri file)))
 
-        let incompleteReason =
-            if completed then
-                None
-            elif List.isEmpty missingFiles then
-                let settleSeconds =
-                    args.Settle.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture)
+    let incompleteReason =
+        if completed then
+            None
+        elif List.isEmpty missingFiles then
+            let settleSeconds =
+                args.Settle.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture)
 
-                Some $"{scanName}: FSAC diagnostics did not become quiet for {settleSeconds} seconds before timeout"
-            else
-                Some $"{scanName}: FSAC did not publish diagnostics for every opened file"
+            Some $"{scanName}: FSAC diagnostics did not become quiet for {settleSeconds} seconds before timeout"
+        else
+            Some $"{scanName}: FSAC did not publish diagnostics for every opened file"
 
-        for file in files do
-            match client.Diagnostics.TryGetValue(asUri file) with
-            | false, _ -> ()
-            | true, fileDiagnostics ->
-                for diagnostic in fileDiagnostics do
-                    let code = diagnosticCode diagnostic
-                    let item = { File = file; Diagnostic = diagnostic }
+    for file in files do
+        match client.Diagnostics.TryGetValue(asUri file) with
+        | false, _ -> ()
+        | true, fileDiagnostics ->
+            for diagnostic in fileDiagnostics do
+                let code = diagnosticCode diagnostic
+                let item = { File = file; Diagnostic = diagnostic }
 
-                    if args.Codes.IsEmpty || args.Codes.Contains code then
-                        diagnostics.Add item
+                if args.Codes.IsEmpty || args.Codes.Contains code then
+                    diagnostics.Add item
 
-                    if args.FixCodes.Contains code then
-                        let actions = client.CodeActions(file, diagnostic)
+                if args.FixCodes.Contains code then
+                    let actions = client.CodeActions(file, diagnostic)
 
-                        let supportedEdits = supportedActionEdits diagnostic actions
+                    let supportedEdits = supportedActionEdits diagnostic actions
 
-                        match supportedEdits with
-                        | None -> unfixedDiagnostics.Add item
-                        | Some fixEdits -> editGroups.Add fixEdits
+                    match supportedEdits with
+                    | None -> unfixedDiagnostics.Add item
+                    | Some fixEdits -> editGroups.Add fixEdits
 
-        { Diagnostics = diagnostics |> Seq.toList
-          EditGroups = editGroups |> Seq.distinctBy editGroupKey |> Seq.toList
-          UnfixedDiagnostics = unfixedDiagnostics |> Seq.toList
-          MissingFiles = missingFiles
-          IncompleteReason = incompleteReason }
-    finally
-        client.Close()
+    { Diagnostics = diagnostics |> Seq.toList
+      EditGroups = editGroups |> Seq.distinctBy editGroupKey |> Seq.toList
+      UnfixedDiagnostics = unfixedDiagnostics |> Seq.toList
+      MissingFiles = missingFiles
+      IncompleteReason = incompleteReason }
 
 let lineStarts (text: string) =
     let starts = ResizeArray<int>()
@@ -1120,13 +1117,6 @@ let tempFileFor (file: string) =
     let suffix = Guid.NewGuid().ToString "N"
     Path.Combine(directory, $".{name}.fsac-{suffix}.tmp")
 
-let createPendingFileWrite prepared =
-    let tempFile = tempFileFor prepared.File
-    File.WriteAllText(tempFile, renderPreparedFileEdits prepared, UTF8Encoding false)
-
-    { Prepared = prepared
-      TempFile = tempFile }
-
 let cleanupPendingFileWrite pending =
     try
         if File.Exists pending.TempFile then
@@ -1135,24 +1125,39 @@ let cleanupPendingFileWrite pending =
         ()
 
 let replacePreparedFileEdits prepared =
-    let pending = prepared |> List.map createPendingFileWrite
+    let pending = ResizeArray<PendingFileWrite>()
     let replaced = ResizeArray<PreparedFileEdits>()
 
-    try
+    let result =
         try
-            for item in pending do
-                File.Move(item.TempFile, item.Prepared.File, true)
-                replaced.Add item.Prepared
-        with ex ->
-            for item in replaced do
-                try
-                    File.WriteAllText(item.File, item.Text, UTF8Encoding false)
-                with _ ->
-                    ()
+            try
+                for item in prepared do
+                    let write =
+                        { Prepared = item
+                          TempFile = tempFileFor item.File }
 
-            toolError $"Failed to apply text edits: {ex.Message}"
-    finally
-        pending |> List.iter cleanupPendingFileWrite
+                    pending.Add write
+                    File.WriteAllText(write.TempFile, renderPreparedFileEdits item, UTF8Encoding false)
+
+                for item in pending do
+                    File.Move(item.TempFile, item.Prepared.File, true)
+                    replaced.Add item.Prepared
+
+                Ok()
+            with ex ->
+                for item in replaced do
+                    try
+                        File.WriteAllText(item.File, item.Text, UTF8Encoding false)
+                    with _ ->
+                        ()
+
+                Error ex.Message
+        finally
+            pending |> Seq.iter cleanupPendingFileWrite
+
+    match result with
+    | Ok() -> ()
+    | Error message -> toolError $"Failed to apply text edits: {message}"
 
 let applyEdits allowedUris (edits: TextEdit list) =
     for edit in edits do
