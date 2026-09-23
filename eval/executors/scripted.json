@@ -5,6 +5,6 @@
   "measurement": "harness",
   "capabilities": ["restart", "delegation"],
   "platforms": ["linux"],
-  "command": ["python3", "{repo}/eval/scripted.py", "{repo}", "{task}"],
+  "command": ["dotnet", "{repo}/eval/Galatea.Eval/bin/Debug/net10.0/Galatea.Eval.dll", "scripted", "{repo}", "{task}"],
   "environment": { "XDG_DATA_HOME": "{run}/data" }
 }

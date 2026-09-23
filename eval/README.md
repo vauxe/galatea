@@ -4,7 +4,7 @@ The F# runner copies each task and its fixtures to a new trial directory,
 runs an executor there, and grades the resulting files. It requires the
 repository's .NET SDK and no additional packages.
 
-Build the application, then run the Linux stub baseline:
+Build the solution, then run the Linux stub baseline:
 
 ```sh
 dotnet fsi eval/run.fsx -- --executor eval/executors/stub.json --output artifacts/eval/stub --trials 5
@@ -26,8 +26,9 @@ graders:
 dotnet fsi eval/run.fsx -- --executor eval/executors/scripted.json --output artifacts/eval/scripted --trials 5
 ```
 
-This Linux executor needs Python 3 and local HTTP access. It drives tool
-discovery, reads, version-checked edits, pending results, and artifact rereads
+The Linux executor is part of the F# `Galatea.Eval` project built by the
+solution. It needs local HTTP access and drives tool discovery, reads,
+version-checked edits, pending results, and artifact rereads
 through the real application. It starts a foreground backend with
 `dotnet src/Galatea.App/bin/Debug/net10.0/Galatea.App.dll serve --idle-exit`,
 waits for its socket readiness handshake, then sends the objective through
@@ -53,12 +54,17 @@ quality. No real provider or credential is used.
 
 ## Live user scenarios
 
-After authorizing real API usage, build the application and run the Linux
-scenario driver with `OPENAI_API_KEY` in its environment. For a development
-`.env`, run from the repository root:
+After authorizing real API usage, build the solution and run the Linux
+scenario driver with `OPENAI_API_KEY` in its environment:
 
 ```sh
-uv run --no-project --env-file .env -- python3 eval/live_user_scenarios.py --output /tmp/galatea-live-scenarios --model gpt-6-luna
+dotnet run --project eval/Galatea.Eval --no-build -- live --output /tmp/galatea-live-scenarios --model gpt-6-luna
+```
+
+For a development `.env`, run from the repository root:
+
+```sh
+uv run --no-project --env-file .env -- dotnet run --project eval/Galatea.Eval --no-build -- live --output /tmp/galatea-live-scenarios --model gpt-6-luna
 ```
 
 Use a new output directory. The driver uses isolated application data and
