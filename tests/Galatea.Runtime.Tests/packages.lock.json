@@ -12,26 +12,6 @@
           "Mono.Cecil": "[0.11.6, 1.0.0)"
         }
       },
-      "Expecto.FsCheck": {
-        "type": "Direct",
-        "requested": "[11.1.0, )",
-        "resolved": "11.1.0",
-        "contentHash": "DLX1YSS+7TwlhSG/6lPqa7Ijwe7msri2BIbVVRXms+C3I7wYTDAvyx56so7X2McqnlhljF06FIm0W2AlYtQFEQ==",
-        "dependencies": {
-          "Expecto": "11.1.0",
-          "FSharp.Core": "7.0.200",
-          "FsCheck": "3.0.0"
-        }
-      },
-      "FsCheck": {
-        "type": "Direct",
-        "requested": "[3.3.3, )",
-        "resolved": "3.3.3",
-        "contentHash": "FtJSNzekCwoVTJPLZwK2In1cr9PhIo6WAX/RSM7BL/jQERgnO0111+hdcN14pcog9BByJmqehBrMbjjKpHZULg==",
-        "dependencies": {
-          "FSharp.Core": "5.0.2"
-        }
-      },
       "Microsoft.Data.Sqlite.Core": {
         "type": "Transitive",
         "resolved": "10.0.9",
