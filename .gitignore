@@ -15,8 +15,8 @@ galatea.config.local.json
 
 # dotenv files
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
 # .NET build output
 [Bb]in/
