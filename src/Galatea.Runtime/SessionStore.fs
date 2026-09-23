@@ -29,23 +29,6 @@ module SessionStore =
 
         session, input, meaning
 
-    let private receiptIn transaction sessionId inputId meaning =
-        query
-            transaction
-            "SELECT session_id, position, meaning_digest FROM inputs WHERE id = @id;"
-            [ "@id", box (InputId.toText inputId) ]
-            (fun reader ->
-                let session = SessionId.tryParse (reader.GetString 0) |> Database.require
-
-                if reader.GetString 2 <> meaning || session <> sessionId then
-                    invalidOp "Request identity was reused for different content or a different target."
-
-                { input = inputId
-                  session = session
-                  position = reader.GetInt64 1
-                  duplicate = true })
-        |> List.tryHead
-
     type Store with
         member private this.AdmitPreparedMessage(limits, admission: MessageAdmission, sessionId, inputId, meaning) =
             this.Transact(fun transaction ->
@@ -59,7 +42,14 @@ module SessionStore =
                 |> Database.require
                 |> ignore
 
-                match receiptIn transaction sessionId inputId meaning with
+                match
+                    MessageReceipt.duplicateIn
+                        transaction
+                        inputId
+                        meaning
+                        (Some sessionId)
+                        "Request identity was reused for different content or a different target."
+                with
                 | Some receipt -> receipt
                 | None ->
                     let pending =
@@ -140,7 +130,13 @@ module SessionStore =
                         let sessionId, inputId, meaning = messageIdentity admission attachments
 
                         match
-                            this.Transact(fun transaction -> receiptIn transaction sessionId inputId meaning)
+                            this.Transact(fun transaction ->
+                                MessageReceipt.duplicateIn
+                                    transaction
+                                    inputId
+                                    meaning
+                                    (Some sessionId)
+                                    "Request identity was reused for different content or a different target.")
                             |> Database.require
                         with
                         | Some receipt -> Ok receipt
@@ -365,27 +361,15 @@ module SessionStore =
                     |> Database.require
                     |> ContentDigest.toText
 
-                let existing =
-                    query
+                match
+                    MessageReceipt.duplicateIn
                         transaction
-                        "SELECT id, session_id, position, meaning_digest FROM inputs WHERE id = @id;"
-                        [ "@id", box (InputId.toText id) ]
-                        (fun reader ->
-                            {| id = InputId.tryParse (reader.GetString 0) |> Database.require
-                               session = SessionId.tryParse (reader.GetString 1) |> Database.require
-                               position = reader.GetInt64 2 |},
-                            reader.GetString 3)
-                    |> List.tryHead
-
-                match existing with
-                | Some(input, digest) ->
-                    if digest <> meaning then
-                        invalidOp "Request identity was reused for a different control."
-
-                    { input = input.id
-                      session = input.session
-                      position = input.position
-                      duplicate = true }
+                        id
+                        meaning
+                        None
+                        "Request identity was reused for a different control."
+                with
+                | Some receipt -> receipt
                 | None ->
                     let controls = controlsIn transaction sessionId
 

@@ -287,39 +287,42 @@ module internal LocalFileSearch =
                                 "local search value"
                                 entry.fullPath
 
-                        readBytes <- readBytes + bytes.LongLength
-                        let digest = digestBytes bytes
-                        fingerprint.Add(entry.relativePath + "|file|" + digest)
+                        if bytes.LongLength > LocalFileLimits.maximumSearchUtf8Bytes limits - readBytes then
+                            failure <- Some LocalFileFailure.LimitExceeded
+                        else
+                            readBytes <- readBytes + bytes.LongLength
+                            let digest = digestBytes bytes
+                            fingerprint.Add(entry.relativePath + "|file|" + digest)
 
-                        try
-                            let text = Utf8.decode bytes
-                            let lines = text.Replace("\r\n", "\n").Split('\n')
+                            try
+                                let text = Utf8.decode bytes
+                                let lines = text.Replace("\r\n", "\n").Split('\n')
 
-                            lines
-                            |> Array.iteri (fun index line ->
-                                let line =
-                                    if line.EndsWith("\r", StringComparison.Ordinal) then
-                                        line.Substring(0, line.Length - 1)
-                                    else
-                                        line
+                                lines
+                                |> Array.iteri (fun index line ->
+                                    let line =
+                                        if line.EndsWith("\r", StringComparison.Ordinal) then
+                                            line.Substring(0, line.Length - 1)
+                                        else
+                                            line
 
-                                let found = line.IndexOf(query, StringComparison.Ordinal)
+                                    let found = line.IndexOf(query, StringComparison.Ordinal)
 
-                                if found >= 0 then
-                                    let value, truncated =
-                                        preview (LocalFileLimits.maximumPreviewUtf8Bytes limits) line
+                                    if found >= 0 then
+                                        let value, truncated =
+                                            preview (LocalFileLimits.maximumPreviewUtf8Bytes limits) line
 
-                                    let prefix = if found = 0 then "" else line.Substring(0, found)
+                                        let prefix = if found = 0 then "" else line.Substring(0, found)
 
-                                    hits.Add
-                                        { pathValue = entry.relativePath
-                                          kindValue = LocalSearchHitKind.Text
-                                          lineValue = Some(index + 1)
-                                          byteColumnValue = Some(int64 (Utf8.byteCount prefix) + 1L)
-                                          previewValue = Some value
-                                          previewTruncatedValue = truncated })
-                        with :? DecoderFallbackException ->
-                            skippedBinary <- skippedBinary + 1
+                                        hits.Add
+                                            { pathValue = entry.relativePath
+                                              kindValue = LocalSearchHitKind.Text
+                                              lineValue = Some(index + 1)
+                                              byteColumnValue = Some(int64 (Utf8.byteCount prefix) + 1L)
+                                              previewValue = Some value
+                                              previewTruncatedValue = truncated })
+                            with :? DecoderFallbackException ->
+                                skippedBinary <- skippedBinary + 1
                     with
                     | :? InvalidDataException -> failure <- Some LocalFileFailure.SnapshotChanged
                     | :? FileNotFoundException

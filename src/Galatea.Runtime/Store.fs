@@ -11,6 +11,27 @@ type MessageReceipt =
       position: int64
       duplicate: bool }
 
+module MessageReceipt =
+    let internal duplicateIn transaction inputId meaning expectedSession mismatch =
+        StoreRecords.query
+            transaction
+            "SELECT session_id, position, meaning_digest FROM inputs WHERE id = @id;"
+            [ "@id", box (InputId.toText inputId) ]
+            (fun reader ->
+                let session = SessionId.tryParse (reader.GetString 0) |> Database.require
+
+                if
+                    reader.GetString 2 <> meaning
+                    || (expectedSession |> Option.exists ((<>) session))
+                then
+                    invalidOp mismatch
+
+                { input = inputId
+                  session = session
+                  position = reader.GetInt64 1
+                  duplicate = true })
+        |> List.tryHead
+
 type MessageAdmission =
     { requestId: string
       selector: string

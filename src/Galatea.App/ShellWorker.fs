@@ -20,7 +20,6 @@ module internal ShellWorker =
     open ShellWorkerProcess
 
     let deriveSession = ShellWorkerStore.deriveSession
-    let tryRun = ShellWorkerProcess.tryRun
 
     let private commandState (state: WorkerState) =
         match state.status, state.exitCode, state.reason with
@@ -571,25 +570,6 @@ module internal ShellWorker =
                             return Error(ShellBackendFailure.Indeterminate failure.Message)
             }
 
-        member _.Inspect(session: string) =
-            match requireSession session with
-            | Error failure -> Error failure
-            | Ok directory ->
-                try
-                    let state = refreshState directory
-                    Ok(commandState state, captureState state, state.ownershipComplete)
-                with failure ->
-                    Error(ShellBackendFailure.Indeterminate failure.Message)
-
-        member _.LaunchAction(session: string) =
-            match requireSession session with
-            | Error failure -> Error failure
-            | Ok directory ->
-                try
-                    Ok((readLaunch directory).actionId)
-                with failure ->
-                    Error(ShellBackendFailure.Indeterminate failure.Message)
-
         member _.SessionExists(session: string) =
             let directory = sessionPath root session
 
@@ -665,5 +645,3 @@ module internal ShellWorker =
                     with failure ->
                         return Error(ShellBackendFailure.Indeterminate failure.Message)
             }
-
-        member _.SessionRoot = root

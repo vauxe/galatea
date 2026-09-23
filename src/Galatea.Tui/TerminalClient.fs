@@ -61,6 +61,14 @@ module TerminalClient =
             let mutable historyIndex = 0
             let mutable stopped = false
 
+            let editorFor selector =
+                match editors.TryGetValue selector with
+                | true, editor -> editor
+                | _ ->
+                    let editor = EditorState(Hex1bDocument(""))
+                    editors.Add(selector, editor)
+                    editor
+
             let receive =
                 task {
                     try
@@ -93,13 +101,7 @@ module TerminalClient =
             let view (ctx: RootContext) =
                 let snapshot = state
 
-                let editor =
-                    match editors.TryGetValue snapshot.selected with
-                    | true, value -> value
-                    | _ ->
-                        let value = EditorState(Hex1bDocument(""))
-                        editors.Add(snapshot.selected, value)
-                        value
+                let editor = editorFor snapshot.selected
 
                 let submit body =
                     post (ClientEvent.Submitted(Guid.NewGuid().ToString("N"), body))
@@ -236,14 +238,7 @@ module TerminalClient =
                     let localEvents = Queue<ClientEvent>()
 
                     let restoreDraft selector text =
-                        let editor =
-                            match editors.TryGetValue selector with
-                            | true, editor -> editor
-                            | _ ->
-                                let editor = EditorState(Hex1bDocument(""))
-                                editors.Add(selector, editor)
-                                editor
-
+                        let editor = editorFor selector
                         let current = editor.Document.GetText()
                         editor.SelectAll()
                         editor.InsertText(text + (if current = "" then "" else "\n" + current))
@@ -318,13 +313,7 @@ module TerminalClient =
             match Protocol.decode maximumBytes json with
             | Error problem -> return Error problem.text
             | Ok request ->
-                let id =
-                    match request with
-                    | Request.Message message -> message.id
-                    | Request.Initialize(id, _)
-                    | Request.Control(id, _)
-                    | Request.Sessions id
-                    | Request.Recall(id, _) -> id
+                let id = Request.id request
 
                 let! sent = connection.Send(request, cancellation)
 

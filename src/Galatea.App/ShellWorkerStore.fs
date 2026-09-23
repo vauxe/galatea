@@ -158,11 +158,11 @@ module internal ShellWorkerStore =
 
                 reraise ()
 
-        let writeReplacing (path: string) (bytes: byte[]) =
+        let private writeAtomic overwrite (path: string) (bytes: byte[]) =
             let temporary = writeTemp path bytes
 
             try
-                File.Move(temporary, path, true)
+                File.Move(temporary, path, overwrite)
                 syncDirectory (parentDirectory path)
             finally
                 try
@@ -171,18 +171,9 @@ module internal ShellWorkerStore =
                 with _ ->
                     ()
 
-        let writeNew (path: string) (bytes: byte[]) =
-            let temporary = writeTemp path bytes
+        let writeReplacing path bytes = writeAtomic true path bytes
 
-            try
-                File.Move(temporary, path, false)
-                syncDirectory (parentDirectory path)
-            finally
-                try
-                    if File.Exists temporary then
-                        File.Delete temporary
-                with _ ->
-                    ()
+        let writeNew path bytes = writeAtomic false path bytes
 
         let append (path: string) (bytes: byte[]) (count: int) =
             if count > 0 then
