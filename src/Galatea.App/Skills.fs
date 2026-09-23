@@ -532,7 +532,7 @@ module Skills =
 
                         Some
                             { declaration = declaration
-                              requiresWrite = false
+                              isAvailable = fun _ -> true
                               bind =
                                 ToolAdapter.binding
                                     (BuiltinTools.fingerprint (

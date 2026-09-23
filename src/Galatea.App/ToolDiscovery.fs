@@ -21,7 +21,7 @@ module internal ToolDiscovery =
         let body value = Content.text limits value |> ok
 
         { declaration = declaration
-          requiresWrite = false
+          isAvailable = fun _ -> true
           bind =
             ToolAdapter.binding
                 (BuiltinTools.fingerprint (
@@ -53,12 +53,9 @@ module internal ToolDiscovery =
                         let authorized =
                             tools
                             |> List.filter (fun tool ->
-                                not tool.requiresWrite
-                                || (not context.binding.writeScope.IsEmpty && not current.binding.writeScope.IsEmpty))
+                                ToolAdapter.available context.binding tool
+                                && ToolAdapter.available current.binding tool)
                             |> List.map _.declaration
-                            |> List.filter (fun tool ->
-                                Set.contains tool.name context.binding.tools
-                                && Set.contains tool.name current.binding.tools)
 
                         let query =
                             match root.TryGetProperty "query" with

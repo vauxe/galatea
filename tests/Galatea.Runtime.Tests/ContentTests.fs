@@ -17,6 +17,34 @@ let private limits =
       maxReferencedBytes = 1_048_576L
       maxPreviewUtf8Bytes = 512L }
 
+let private body value = Content.text limits value |> ok
+
+let private exact value =
+    ExactText.tryCreate limits.maxInlineUtf8Bytes value |> ok
+
+let private source =
+    { principal = "operator"
+      channel = "local"
+      origin = InputOrigin.Principal }
+
+let private request directory =
+    { session = SessionId.derive [ "context-estimate" ] |> ok
+      purpose = ModelPurpose.Respond
+      binding =
+        { model = "scripted"
+          dialect = "test"
+          reasoningEffort = None
+          workingDirectory = directory
+          tools = Set.empty
+          readScope = []
+          writeScope = [] }
+      prefix = body "instructions"
+      prefixDigest = "prefix"
+      tools = []
+      conversation = []
+      envelopes = []
+      inputs = [] }
+
 let private temporary action =
     let path =
         Path.Combine(Path.GetTempPath(), "galatea-content-" + Guid.NewGuid().ToString("N"))
@@ -29,12 +57,490 @@ let private temporary action =
     finally
         Directory.Delete(path, true)
 
+let private compactionFixture (store: Store) path id historyText =
+    let template = request path
+
+    let receipt =
+        store.AdmitMessage(
+            limits,
+            { requestId = id
+              selector = "test"
+              requestedWorkdir = None
+              source = source
+              binding = template.binding
+              content = body historyText }
+        )
+        |> ok
+
+    let first =
+        { template with
+            session = receipt.session
+            inputs = [ receipt.input ]
+            conversation = store.PendingInputs receipt.session |> ok |> Transcript.appendInputs [] }
+
+    let _, firstAttempt = store.ClaimTurn(first, "scripted-v1", Instant 1L) |> ok
+
+    let response =
+        { items = [ ModelItem.Text(body "Done.") ]
+          envelope = None
+          stopReason = StopReason.Natural
+          usage = ModelUsage.unknown }
+
+    store.CommitTurn(limits, firstAttempt.id, response, (fun _ _ -> Error "no tools"), Instant 2L)
+    |> ok
+    |> ignore
+
+    let history, envelopes = store.Conversation(receipt.session, limits) |> ok
+
+    let ordinary =
+        { first with
+            inputs = []
+            conversation = history
+            envelopes = envelopes }
+
+    let compact =
+        store.CompactionRequest(ordinary, history.Length, 128_000L, 0, limits)
+        |> ok
+        |> Option.get
+
+    receipt.session, history, response, compact
+
 let tests =
     testList
         "content"
         [ testList
+              "unit"
+              [ testCase "context estimates count original UTF-8 rather than storage escapes"
+                <| fun () ->
+                    let plain =
+                        { request "/tmp" with
+                            conversation = [ TranscriptItem.UserInput(source, body (String.replicate 400 "aaaaaa")) ] }
+
+                    for value in [ "你好"; "\"\"\"\"\"\""; "\n\n\n\n\n\n" ] do
+                        let escaped =
+                            { plain with
+                                conversation = [ TranscriptItem.UserInput(source, body (String.replicate 400 value)) ] }
+
+                        Expect.equal
+                            (Context.estimate escaped)
+                            (Context.estimate plain)
+                            "equal visible UTF-8 byte lengths have equal estimates"
+
+                        Expect.isLessThan
+                            (Context.estimate escaped)
+                            (int64
+                                (Serialization.encode (
+                                    escaped.prefix,
+                                    escaped.tools,
+                                    escaped.conversation,
+                                    escaped.envelopes
+                                ))
+                                    .Length)
+                            "escaped storage records are not the model input"
+                testCase "context estimates include schemas calls sources and opaque replay without ledger metadata"
+                <| fun () ->
+                    let original = request "/tmp"
+
+                    let tool =
+                        { name = "lookup"
+                          description = "Look up a record"
+                          inputSchema = exact "{}"
+                          contractKey = "v1" }
+
+                    let call =
+                        { providerCallId = "call-1"
+                          name = tool.name
+                          arguments = exact "{}" }
+
+                    let envelope =
+                        { at = 0
+                          itemCount = 0
+                          outputTokens = None
+                          dialect = "test"
+                          model = "scripted"
+                          prefixDigest = "prefix"
+                          content = exact "opaque replay" }
+
+                    let complete =
+                        { original with
+                            tools = [ tool ]
+                            conversation =
+                                [ TranscriptItem.UserInput(source, body "question")
+                                  TranscriptItem.ToolCall call
+                                  TranscriptItem.ToolResult(call.providerCallId, body "result") ]
+                            envelopes = [ envelope ] }
+
+                    let metadata = String.replicate 1000 "internal"
+
+                    let changedMetadata =
+                        { complete with
+                            tools = [ { tool with contractKey = metadata } ]
+                            envelopes =
+                                [ { envelope with
+                                      prefixDigest = metadata
+                                      model = metadata
+                                      dialect = metadata } ] }
+
+                    Expect.equal
+                        (Context.estimate changedMetadata)
+                        (Context.estimate complete)
+                        "ledger metadata is excluded"
+
+                    let expandedSchema =
+                        { complete with
+                            tools =
+                                [ { tool with
+                                      inputSchema = exact (String.replicate 1000 "s") } ] }
+
+                    let expandedCall =
+                        { complete with
+                            conversation =
+                                complete.conversation
+                                |> List.map (function
+                                    | TranscriptItem.ToolCall value ->
+                                        TranscriptItem.ToolCall
+                                            { value with
+                                                arguments = exact (String.replicate 1000 "a") }
+                                    | item -> item) }
+
+                    let expandedEnvelope =
+                        { complete with
+                            envelopes =
+                                [ { envelope with
+                                      content = exact (String.replicate 1000 "e") } ] }
+
+                    for expanded in [ expandedSchema; expandedCall; expandedEnvelope ] do
+                        Expect.isGreaterThan
+                            (Context.estimate expanded)
+                            (Context.estimate complete)
+                            "each schema, argument and opaque replay payload is reserved"
+
+                    let attributed =
+                        { complete with
+                            conversation =
+                                [ TranscriptItem.UserInput({ source with principal = metadata }, body "question") ] }
+
+                    Expect.isGreaterThan
+                        (Context.estimate attributed)
+                        (Context.estimate complete)
+                        "source attribution remains visible to the model"
+                testCase "context estimates reserve images and count reference previews rather than object bytes"
+                <| fun () ->
+                    let reference =
+                        ExactContentRef.tryCreate
+                            (ContentDigest.compute Int64.MaxValue [| 1uy |] |> ok)
+                            "image/png"
+                            1_000_000L
+                            (Some(exact "preview"))
+                        |> ok
+
+                    let withPart part =
+                        { request "/tmp" with
+                            conversation =
+                                [ TranscriptItem.AssistantText(AgentContent.tryCreate limits [ part ] |> ok) ] }
+
+                    let referred = withPart (ContentPart.Reference reference) |> Context.estimate
+                    let image = withPart (ContentPart.Media reference) |> Context.estimate
+                    Expect.equal (image - referred) 8192L "the existing image allowance is retained"
+                    Expect.isLessThan referred 2000L "the referenced million-byte object is not inline content"
+                testCase "reported response usage estimates replay once and keeps tool results separate"
+                <| fun () ->
+                    let envelope =
+                        { at = 1
+                          itemCount = 2
+                          outputTokens = Some 60L
+                          dialect = "test"
+                          model = "scripted"
+                          prefixDigest = "prefix"
+                          content = exact (String.replicate 5000 "e") }
+
+                    let call =
+                        { providerCallId = "call-1"
+                          name = "lookup"
+                          arguments = exact "{}" }
+
+                    let replay text =
+                        { request "/tmp" with
+                            conversation =
+                                [ TranscriptItem.UserInput(source, body "question")
+                                  TranscriptItem.AssistantText(body text)
+                                  TranscriptItem.ToolCall call
+                                  TranscriptItem.ToolResult(call.providerCallId, body "result") ]
+                            envelopes = [ envelope ] }
+
+                    let small = replay "answer"
+                    let large = replay (String.replicate 4000 "a")
+
+                    Expect.equal
+                        (Context.estimate large)
+                        (Context.estimate small)
+                        "the covered response uses its recorded usage"
+
+                    Expect.equal
+                        (Context.estimate
+                            { large with
+                                envelopes =
+                                    [ { envelope with
+                                          content = exact "short native replay" } ] })
+                        (Context.estimate large)
+                        "opaque transport size is not billed a second time"
+
+                    Expect.equal
+                        (Context.estimate
+                            { large with
+                                envelopes =
+                                    [ { envelope with
+                                          outputTokens = Some 100L } ] }
+                         - Context.estimate large)
+                        40L
+                        "the estimate tracks reported response usage"
+
+                    let withResult =
+                        { large with
+                            conversation =
+                                large.conversation
+                                |> List.map (function
+                                    | TranscriptItem.ToolResult(id, _) ->
+                                        TranscriptItem.ToolResult(id, body (String.replicate 4000 "r"))
+                                    | item -> item) }
+
+                    Expect.isGreaterThan
+                        (Context.estimate withResult)
+                        (Context.estimate large)
+                        "tool results outside the response span are still reserved"
+
+                    let separate =
+                        { large with
+                            envelopes =
+                                [ { envelope with itemCount = 1 }
+                                  { envelope with
+                                      at = 2
+                                      itemCount = 1
+                                      outputTokens = Some 20L } ] }
+
+                    Expect.isLessThan
+                        (Context.estimate separate)
+                        (Context.estimate
+                            { separate with
+                                envelopes = separate.envelopes |> List.map (fun e -> { e with outputTokens = None }) })
+                        "adjacent disjoint response spans both use their own measurements"
+                testCase "unusable replay measurements retain conservative content estimates"
+                <| fun () ->
+                    let envelope =
+                        { at = 1
+                          itemCount = 1
+                          outputTokens = None
+                          dialect = "test"
+                          model = "scripted"
+                          prefixDigest = "prefix"
+                          content = exact (String.replicate 1000 "e") }
+
+                    let baseline =
+                        { request "/tmp" with
+                            conversation =
+                                [ TranscriptItem.UserInput(source, body "question")
+                                  TranscriptItem.AssistantText(body (String.replicate 1000 "a"))
+                                  TranscriptItem.ToolResult("call", body "result") ]
+                            envelopes = [ envelope ] }
+
+                    let measured =
+                        { envelope with
+                            outputTokens = Some 20L }
+
+                    for invalid in
+                        [ { measured with outputTokens = Some 0L }
+                          { measured with model = "different" }
+                          { measured with dialect = "different" }
+                          { measured with at = -1 }
+                          { measured with at = 4 }
+                          { measured with itemCount = -1 }
+                          { measured with
+                              itemCount = Int32.MaxValue }
+                          { measured with at = 0 }
+                          { measured with itemCount = 2 } ] do
+                        Expect.equal
+                            (Context.estimate
+                                { baseline with
+                                    envelopes = [ invalid ] })
+                            (Context.estimate baseline)
+                            "unknown, mismatched or unsafe spans cannot suppress content"
+
+                    let overlap =
+                        { baseline with
+                            envelopes = [ measured; measured ] }
+
+                    Expect.equal
+                        (Context.estimate overlap)
+                        (Context.estimate
+                            { baseline with
+                                envelopes = [ envelope; envelope ] })
+                        "overlapping spans both retain their raw fallback"
+
+                    let reasoningOnly =
+                        { measured with
+                            at = baseline.conversation.Length
+                            itemCount = 0 }
+
+                    Expect.isGreaterThan
+                        (Context.estimate
+                            { baseline with
+                                envelopes = [ reasoningOnly ] })
+                        (Context.estimate { baseline with envelopes = [] })
+                        "reasoning-only usage contributes without hiding a neutral item" ]
+          testList
               "integration"
-              [ testCase "exact ranges verify retained bytes and reject corruption"
+              [ testCase "budget admits visible text without charging escaped persistence records"
+                <| fun () ->
+                    temporary (fun path store ->
+                        let template = request path
+
+                        let receipt =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = "estimate"
+                                  selector = "test"
+                                  requestedWorkdir = None
+                                  source = source
+                                  binding = template.binding
+                                  content = body (String.replicate 2000 "你好") }
+                            )
+                            |> ok
+
+                        let turn =
+                            { template with
+                                session = receipt.session
+                                inputs = [ receipt.input ]
+                                conversation = store.PendingInputs receipt.session |> ok |> Transcript.appendInputs [] }
+
+                        let reservation = Context.estimate turn + ExecutionLimits.defaults.maxOutputTokens
+
+                        let storedBytes =
+                            int64
+                                (Serialization.encode (turn.prefix, turn.tools, turn.conversation, turn.envelopes))
+                                    .Length
+
+                        Expect.isLessThan
+                            reservation
+                            (storedBytes + ExecutionLimits.defaults.maxOutputTokens)
+                            "the old estimate would refuse this same budget"
+
+                        store.ApplyControl(
+                            limits,
+                            receipt.session,
+                            "budget",
+                            source,
+                            SessionControl.Budget reservation,
+                            Instant 1L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let _, attempt = store.ClaimTurn(turn, "scripted-v1", Instant 2L) |> ok
+
+                        Expect.equal
+                            (store.BudgetUsage receipt.session |> ok)
+                            reservation
+                            "input and output are reserved atomically"
+
+                        store.CommitTurn(
+                            limits,
+                            attempt.id,
+                            { items = []
+                              envelope = None
+                              stopReason = StopReason.Natural
+                              usage =
+                                { ModelUsage.unknown with
+                                    inputTokens = Some 4000L
+                                    outputTokens = Some 12L } },
+                            (fun _ _ -> failtest "no tools requested"),
+                            Instant 3L
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.equal
+                            (store.BudgetUsage receipt.session |> ok)
+                            4012L
+                            "observed usage replaces the estimate")
+                testCase "compaction blocks a summary that grows the model request despite shrinking storage bytes"
+                <| fun () ->
+                    temporary (fun path store ->
+                        let session, history, response, compact =
+                            compactionFixture store path "escaped-history" (String.replicate 2000 "\"")
+
+                        let cut =
+                            match compact.purpose with
+                            | ModelPurpose.Compact value -> value
+                            | _ -> failtest "expected compaction"
+
+                        let summary = String.replicate 3000 "a"
+                        let call, attempt = store.ClaimCompaction(compact, "scripted-v1", Instant 3L) |> ok
+
+                        let header =
+                            $"Conversation summary through position %d{cut.position}. Kept %d{cut.retainedTurns} recent turns. Earlier records remain available through recall; this summary may omit details.\n"
+
+                        let rebuilt =
+                            TranscriptItem.UserInput(
+                                { principal = "runtime"
+                                  channel = "context"
+                                  origin = InputOrigin.Call call.id },
+                                body (header + summary)
+                            )
+                            :: cut.retained
+
+                        Expect.isLessThan
+                            (int64 (Serialization.encode rebuilt).LongLength)
+                            (int64 (Serialization.encode history).LongLength)
+                            "escaped storage bytes make the bad summary look smaller"
+
+                        Expect.isGreaterThan
+                            (Context.estimate
+                                { compact with
+                                    conversation = rebuilt
+                                    envelopes = [] })
+                            cut.originalTokens
+                            "the rebuilt model request actually grows"
+
+                        store.CompleteCompaction(
+                            limits,
+                            4096L,
+                            attempt.id,
+                            CallOutcome.Returned(
+                                { response with
+                                    items = [ ModelItem.Text(body summary) ] }
+                            ),
+                            Instant 4L
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.equal (store.CallState call.id |> ok) "blocked" "compaction refuses growth"
+                        Expect.equal (store.Conversation(session, limits) |> ok |> fst) history "history remains")
+                testCase "compaction commits a summary that reduces the model request"
+                <| fun () ->
+                    temporary (fun path store ->
+                        let session, _, response, compact =
+                            compactionFixture store path "long-history" (String.replicate 2000 "a")
+
+                        let call, attempt = store.ClaimCompaction(compact, "scripted-v1", Instant 3L) |> ok
+
+                        store.CompleteCompaction(
+                            limits,
+                            4096L,
+                            attempt.id,
+                            CallOutcome.Returned(
+                                { response with
+                                    items = [ ModelItem.Text(body "Brief summary.") ] }
+                            ),
+                            Instant 4L
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.equal (store.CallState call.id |> ok) "settled" "smaller summary commits"
+                        let rebuilt, _ = store.Conversation(session, limits) |> ok
+                        Expect.equal rebuilt.Length 1 "the summary replaces covered history")
+                testCase "exact ranges verify retained bytes and reject corruption"
                 <| fun () ->
                     temporary (fun path store ->
                         let bytes = Array.init 20_000 (fun index -> byte (index % 251))

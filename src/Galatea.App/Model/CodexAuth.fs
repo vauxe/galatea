@@ -13,7 +13,7 @@ open System.Threading.Tasks
 open Galatea.Core
 
 // Uses a ChatGPT session created by `codex login`. Galatea owns no login flow: it reads the selected auth file, refreshes
-// that fixed principal when needed, and never retries a model request. The selected file must have one writer while the
+// that fixed principal when needed. Provider dispatch owns request retries. The selected file must have one writer while the
 // process is running; Codex does not participate in a Galatea-specific lock protocol.
 module CodexAuth =
 
@@ -76,9 +76,7 @@ module CodexAuth =
           workspace: bool }
 
     type Source =
-        { authorize: ProviderHttp.RequestAuthorizer
-          sessionId: string
-          newSession: unit -> Source }
+        { authorize: string -> ProviderHttp.RequestAuthorizer }
 
     let defaultAuthPath () =
         let root =
@@ -713,7 +711,7 @@ module CodexAuth =
                             gate.Release() |> ignore
                     }
 
-                let rec requestAuthorization sessionId (tokens: Tokens) : ProviderHttp.RequestAuthorization =
+                let requestAuthorization sessionId (tokens: Tokens) : ProviderHttp.RequestAuthorization =
                     { headers =
                         [ "Authorization", "Bearer " + tokens.accessToken
                           match tokens.accountId with
@@ -727,23 +725,19 @@ module CodexAuth =
                           "thread-id", sessionId
                           "x-client-request-id", sessionId ]
                       onUnauthorized =
-                        Some(fun action ->
+                        Some(fun action cancellation ->
                             task {
-                                // Record the bearer captured for this request. HTTP may prepare a later attempt; a
-                                // WebSocket handshake may also request the exact replacement authorization before any
-                                // inference frame is sent. A rejected replacement is only recorded, never refreshed twice.
+                                // Mark the bearer actually rejected, even if another request already refreshed it.
                                 forceRefreshFor <- Some tokens.accessToken
 
                                 match action with
-                                | ProviderHttp.RecordRejection -> return None
+                                | ProviderHttp.RecordRejection -> return false
                                 | ProviderHttp.RecoverRejection ->
                                     try
-                                        let! refreshed = credential CancellationToken.None
-                                        return Some(requestAuthorization sessionId refreshed)
-                                    with :? ProviderHttp.ProviderUnauthorized ->
-                                        // The original 401 remains the request failure. Credential state records whether
-                                        // a later Runtime-owned attempt may try refresh again.
-                                        return None
+                                        let! _ = credential cancellation
+                                        return true
+                                    with ProviderHttp.ProviderUnauthorized _ ->
+                                        return false
                             }) }
 
                 let authorize (sessionId: string) (ct: CancellationToken) : Task<ProviderHttp.RequestAuthorization> =
@@ -752,12 +746,7 @@ module CodexAuth =
                         return requestAuthorization sessionId tokens
                     }
 
-                let rec session sessionId =
-                    { authorize = authorize sessionId
-                      sessionId = sessionId
-                      newSession = fun () -> session (Guid.NewGuid().ToString "N") }
-
-                Some(session (Guid.NewGuid().ToString "N"))
+                Some { authorize = authorize }
 
     let createSource maxResponseBytes path originator =
         createSourceWith (refresh maxResponseBytes originator) path originator

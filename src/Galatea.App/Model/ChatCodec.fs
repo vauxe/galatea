@@ -189,17 +189,23 @@ module internal ChatCodec =
             | "length" -> StopReason.OutputLimit
             | _ -> raise (InvalidResponse "Unsupported Chat stop reason.")
 
-        let saved =
-            configuration.capabilities.reasoningField
-            |> Option.bind (fun name ->
-                optionalString message name
-                |> Option.map (fun value ->
-                    envelope configuration request ((node [ "field", text name; "value", text value ]).ToJsonString())))
+        let response =
+            { items = Seq.toList result
+              envelope = None
+              stopReason = stop
+              usage = usage root }
 
-        { items = Seq.toList result
-          envelope = saved
-          stopReason = stop
-          usage = usage root }
+        configuration.capabilities.reasoningField
+        |> Option.bind (fun name ->
+            optionalString message name
+            |> Option.map (fun value ->
+                withEnvelope
+                    limits
+                    configuration
+                    request
+                    ((node [ "field", text name; "value", text value ]).ToJsonString())
+                    response))
+        |> Option.defaultValue response
 
     type private ToolParts =
         { id: StringBuilder

@@ -24,8 +24,7 @@ module ProviderHttp =
             Timeout = Threading.Timeout.InfiniteTimeSpan
         )
 
-    // Raised after a 401 and any request-scoped credential recovery. Recovery may prepare a later Runtime-owned
-    // attempt, but this request is never redispatched here.
+    // Credential failures and explicit 401 rejections; transport uncertainty uses different outcomes.
     exception ProviderUnauthorized of string
 
     exception private ProviderHttpRefused of string
@@ -134,9 +133,37 @@ module ProviderHttp =
     // credential rotation from marking a different request's bearer as rejected.
     type RequestAuthorization =
         { headers: (string * string) list
-          onUnauthorized: (UnauthorizedAction -> Task<RequestAuthorization option>) option }
+          onUnauthorized: (UnauthorizedAction -> Threading.CancellationToken -> Task<bool>) option }
 
     type RequestAuthorizer = Threading.CancellationToken -> Task<RequestAuthorization>
+
+    // HTTP and WebSocket share one recovery allowance, including transport fallback.
+    // Only an explicit rejection can resend a request here; streaming/network failures belong to Runtime.
+    let withAuthorizationRecovery (authorize: RequestAuthorizer) send (cancellation: Threading.CancellationToken) =
+        let rec attempt canRecover =
+            task {
+                cancellation.ThrowIfCancellationRequested()
+                let! authorization = authorize cancellation
+
+                try
+                    return! send authorization
+                with ProviderUnauthorized _ as failure ->
+                    cancellation.ThrowIfCancellationRequested()
+
+                    match authorization.onUnauthorized with
+                    | Some recover ->
+                        let action = if canRecover then RecoverRejection else RecordRejection
+                        let! recovered = recover action cancellation
+                        cancellation.ThrowIfCancellationRequested()
+
+                        if canRecover && recovered then
+                            return! attempt false
+                        else
+                            return raise failure
+                    | None -> return raise failure
+            }
+
+        attempt true
 
     let private compressZstd value =
         use compressor = new ZstdSharp.Compressor 3
@@ -177,7 +204,9 @@ module ProviderHttp =
 
                 sprintf "provider HTTP %d: %s" code bounded
 
-        if code = 413 || (code = 400 && isContextFailure details) then
+        if code = 401 then
+            ProviderUnauthorized message
+        elif code = 413 || (code = 400 && isContextFailure details) then
             ProviderTooLarge message
         elif code = 408 || code = 425 || code = 429 || (code >= 500 && code <= 599) then
             ProviderHttpRetryAfter(retryDelay response, message)
@@ -187,7 +216,7 @@ module ProviderHttp =
     let private sendOnce
         maxResponseBytes
         (url: string)
-        (authorize: RequestAuthorizer)
+        (authorization: RequestAuthorization)
         body
         compress
         (cancellation: Threading.CancellationToken)
@@ -208,9 +237,6 @@ module ProviderHttp =
                 use request = new HttpRequestMessage(HttpMethod.Post, url)
                 request.Content <- content
 
-                // Resolve the credential at the last application-controlled boundary before external I/O.
-                let! authorization = authorize cancellation
-
                 for name, value in authorization.headers do
                     if
                         String.IsNullOrWhiteSpace name
@@ -227,14 +253,6 @@ module ProviderHttp =
                 else
                     use failedResponse = response
 
-                    // Status is sufficient to reject this credential. Bounded body decoding is diagnostic only.
-                    if int failedResponse.StatusCode = 401 then
-                        match authorization.onUnauthorized with
-                        | Some recover ->
-                            let! _ = recover RecoverRejection
-                            ()
-                        | None -> ()
-
                     let! details = failureDetails maxResponseBytes failedResponse.Content cancellation
 
                     return raise (statusFailure failedResponse details)
@@ -242,13 +260,12 @@ module ProviderHttp =
                 return raise (OperationCanceledException cancellation)
         }
 
-    let readSseWithHeaders
+    let readSse
         maxResponseBytes
         url
-        (authorize: RequestAuthorizer)
+        (authorization: RequestAuthorization)
         body
         compress
-        onHeaders
         onData
         (cancellation: Threading.CancellationToken)
         =
@@ -257,19 +274,11 @@ module ProviderHttp =
                 sendOnce
                     maxResponseBytes
                     url
-                    (fun token ->
-                        task {
-                            let! authorization = authorize token
-
-                            return
-                                { authorization with
-                                    headers = ("Accept", "text/event-stream") :: authorization.headers }
-                        })
+                    { authorization with
+                        headers = ("Accept", "text/event-stream") :: authorization.headers }
                     body
                     compress
                     cancellation
-
-            onHeaders response.Headers
 
             match response.Content.Headers.ContentType |> Option.ofObj with
             | Some contentType when contentType.MediaType = "application/json" ->
@@ -277,6 +286,3 @@ module ProviderHttp =
                 onData body |> ignore
             | _ -> do! HttpBody.readSse maxResponseBytes response.Content onData cancellation
         }
-
-    let readSse maxResponseBytes url authorize body compress onData cancellation =
-        readSseWithHeaders maxResponseBytes url authorize body compress ignore onData cancellation

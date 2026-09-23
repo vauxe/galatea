@@ -10,11 +10,13 @@ type StreamText = { text: string; reasoning: string }
 type ClientState =
     { selected: string
       workdir: string
+      creationWorkdirs: Map<string, string>
       sessions: Map<string, SessionSnapshot>
       calls: Map<string, CallSnapshot>
       streams: Map<string * string * string, StreamText>
       known: Set<string>
-      creating: Map<string, string>
+      creating: Map<string, Message>
+      queued: Message list
       pending: Map<string, string>
       connected: bool }
 
@@ -29,16 +31,19 @@ type ClientEffect =
     | Send of Request
     | Print of string
     | Quit
+    | RestoreDraft of selector: string * text: string
 
 module ClientState =
     let create workdir selector =
         { selected = selector
           workdir = workdir
+          creationWorkdirs = Map.empty
           sessions = Map.empty
           calls = Map.empty
           streams = Map.empty
           known = Set.empty
           creating = Map.empty
+          queued = []
           pending = Map.empty
           connected = true }
 
@@ -78,11 +83,18 @@ module ClientState =
     let private send id target state value =
         let creating =
             match value with
-            | Request.Message message when message.workdir.IsSome -> state.creating.Add(id, target)
+            | Request.Message message when message.workdir.IsSome -> state.creating.Add(id, message)
             | _ -> state.creating
+
+        let queued =
+            match value with
+            | Request.Message message when not (state.queued |> List.exists (fun waiting -> waiting.id = id)) ->
+                state.queued @ [ message ]
+            | _ -> state.queued
 
         { state with
             creating = creating
+            queued = queued
             pending = state.pending.Add(id, target) },
         [ ClientEffect.Send value ]
 
@@ -106,7 +118,7 @@ module ClientState =
 
             { state with
                 selected = selector
-                workdir = workdir },
+                creationWorkdirs = state.creationWorkdirs.Add(selector, workdir) },
             [ ClientEffect.Print("New session: " + selector) ]
         | "/session" when argument <> "" ->
             let next = { state with selected = argument }
@@ -200,10 +212,30 @@ module ClientState =
     let update event state =
         match event with
         | ClientEvent.Disconnected detail ->
+            let restore =
+                state.queued
+                |> List.map _.session
+                |> List.distinct
+                |> List.map (fun selector ->
+                    state.queued
+                    |> List.filter (fun message -> message.session = selector)
+                    |> List.map _.text
+                    |> String.concat "\n"
+                    |> fun draft -> ClientEffect.RestoreDraft(selector, draft))
+
+            let uncertainty =
+                if state.queued.IsEmpty then
+                    ""
+                else
+                    " Admission of pending messages is unknown; inspect the Session before resending."
+
             { state with
                 connected = false
+                creating = Map.empty
+                queued = []
+                pending = Map.empty
                 streams = Map.empty },
-            [ ClientEffect.Print("Disconnected: " + detail) ]
+            ClientEffect.Print("Disconnected: " + detail + uncertainty) :: restore
         | ClientEvent.Submitted(id, body) ->
             if body.StartsWith('/') then
                 command id body state
@@ -212,25 +244,27 @@ module ClientState =
             elif String.IsNullOrWhiteSpace body then
                 state, []
             else
-                let next, effects =
-                    send
-                        id
-                        state.selected
-                        state
-                        (Request.Message
-                            { id = id
-                              session = state.selected
-                              text = body
-                              workdir =
-                                if state.known.Contains state.selected then
-                                    None
-                                else
-                                    Some state.workdir
-                              attachments = [] })
+                let message =
+                    { id = id
+                      session = state.selected
+                      text = body
+                      attachments = []
+                      workdir =
+                        if state.known.Contains state.selected then
+                            None
+                        else
+                            Some(
+                                state.creationWorkdirs.TryFind state.selected
+                                |> Option.defaultValue state.workdir
+                            ) }
 
-                { next with
-                    known = next.known.Add state.selected },
-                ClientEffect.Print("You [" + state.selected + "]: " + body) :: effects
+                if state.creating |> Map.exists (fun _ message -> message.session = state.selected) then
+                    { state with
+                        queued = state.queued @ [ message ] },
+                    []
+                else
+                    let next, effects = send id state.selected state (Request.Message message)
+                    next, ClientEffect.Print("You [" + state.selected + "]: " + body) :: effects
         | ClientEvent.Received notification ->
             match notification with
             | Notification.Session snapshot ->
@@ -238,14 +272,47 @@ module ClientState =
                     sessions = state.sessions.Add(snapshot.session, snapshot)
                     known = state.known.Add(snapshot.session).Add(snapshot.selector) },
                 []
-            | Notification.Accepted(id, _, _, _) ->
-                { state with
-                    creating = state.creating.Remove id
-                    pending = state.pending.Remove id },
-                []
+            | Notification.Accepted(id, session, _, _) ->
+                let creation = state.creating.TryFind id
+
+                let next =
+                    { state with
+                        creating = state.creating.Remove id
+                        pending = state.pending.Remove id
+                        queued = state.queued |> List.filter (fun message -> message.id <> id)
+                        known = state.known.Add session }
+
+                match creation with
+                | None -> next, []
+                | Some first ->
+                    let ready =
+                        next.queued
+                        |> List.filter (fun message ->
+                            message.session = first.session && not (next.pending.ContainsKey message.id))
+
+                    let initial =
+                        { next with
+                            known = next.known.Add first.session }
+
+                    ready
+                    |> List.fold
+                        (fun (current, effects) message ->
+                            let current, sent =
+                                send
+                                    message.id
+                                    message.session
+                                    current
+                                    (Request.Message { message with workdir = None })
+
+                            current,
+                            effects
+                            @ (ClientEffect.Print("You [" + message.session + "]: " + message.text) :: sent))
+                        (initial, [])
             | Notification.Problem problem ->
                 let target =
                     problem.id |> Option.bind state.pending.TryFind |> Option.defaultValue "agent"
+
+                let creation = problem.id |> Option.bind state.creating.TryFind
 
                 let pending =
                     problem.id
@@ -257,17 +324,35 @@ module ClientState =
                     |> Option.map state.creating.Remove
                     |> Option.defaultValue state.creating
 
-                let known =
-                    problem.id
-                    |> Option.bind state.creating.TryFind
-                    |> Option.map state.known.Remove
-                    |> Option.defaultValue state.known
+                let next =
+                    { state with
+                        pending = pending
+                        creating = creating }
 
-                { state with
-                    pending = pending
-                    creating = creating
-                    known = known },
-                [ ClientEffect.Print("Problem [" + target + "]: " + problem.text) ]
+                let notice = ClientEffect.Print("Problem [" + target + "]: " + problem.text)
+
+                let failed =
+                    problem.id
+                    |> Option.bind (fun id -> next.queued |> List.tryFind (fun message -> message.id = id))
+
+                match creation with
+                | None ->
+                    let remaining =
+                        next.queued
+                        |> List.filter (fun message -> failed |> Option.forall (fun sent -> sent.id <> message.id))
+
+                    { next with queued = remaining },
+                    [ notice ]
+                    @ (failed
+                       |> Option.map (fun message -> ClientEffect.RestoreDraft(message.session, message.text))
+                       |> Option.toList)
+                | Some first ->
+                    let unsent, waiting =
+                        next.queued |> List.partition (fun message -> message.session = first.session)
+
+                    { next with queued = waiting },
+                    [ notice
+                      ClientEffect.RestoreDraft(first.session, unsent |> List.map _.text |> String.concat "\n") ]
             | Notification.Query(kind, id, items) ->
                 match state.pending.TryFind id with
                 | None -> state, []

@@ -20,6 +20,17 @@ module internal Maintenance =
             use store = Store.openDirectory (Path.Combine(directory, "store")) |> require
             let shells = Path.Combine(store.Directory, "shell-sessions")
 
+            let unresolvedShell =
+                store.ActiveCalls()
+                |> require
+                |> List.exists (fun (call, state) ->
+                    (state = "running" || state = "blocked")
+                    && (call.exclusionKey
+                        |> Option.exists (fun key -> key.StartsWith("shell:", StringComparison.Ordinal))))
+
+            if unresolvedShell then
+                invalidOp "Reconcile unresolved shell Calls before creating a portable backup."
+
             if Directory.Exists shells then
                 for path in Directory.EnumerateDirectories shells do
                     ShellWorker.reconcileConsumption store path

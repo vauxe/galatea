@@ -129,6 +129,25 @@ def run():
             cancelled = next_request()
             assert cancelled["kind"] == "control" and cancelled["control"] == "cancel", cancelled
             assert cancelled["session"] == selected, cancelled
+            # A refused creation must restore both the first message and text queued behind it.
+            os.write(primary, f"/new rejected {REPO}\r".encode())
+            until(lambda: b"New session: rejected" in output, "new selector")
+            os.write(primary, b"first draft\r")
+            refused = next_request()
+            os.write(primary, b"second draft\r")
+            deadline = time.monotonic() + 0.15
+            while time.monotonic() < deadline:
+                pump()
+            assert requests.empty(), "message escaped before the creation receipt"
+            emit({"kind": "problem", "id": refused["id"], "text": "creation refused"})
+            until(lambda: b"creation refused" in output, "creation refusal")
+            deadline = time.monotonic() + 0.15
+            while time.monotonic() < deadline:
+                pump()
+            os.write(primary, b"\r")
+            retry = next_request()
+            assert retry["text"] == "first draft\nsecond draft", retry
+            assert retry["workdir"] == str(REPO), retry
             os.write(primary, b"\x03")
             deadline = time.monotonic() + 8
             while child.poll() is None and time.monotonic() < deadline:
@@ -141,7 +160,7 @@ def run():
             child.wait(timeout=3)
             assert child.returncode == 0, output[-3000:]
             assert b"\x1b[?1049h" not in output, "client entered alternate buffer"
-            print("PASS: real client PTY, streaming, Chinese multiline paste, commit, resize, cancel, exit")
+            print("PASS: real client PTY, streaming, Chinese multiline paste, creation refusal and drafts, resize, cancel, exit")
         finally:
             if child.poll() is None:
                 child.kill()

@@ -125,4 +125,10 @@ A Runtime Attempt deadline ends the current wait without claiming that the
 worker or sandboxed command stopped. Reconciliation later observes the same
 session and control identity.
 
-The portable Runtime backup excludes `store/shell-sessions/`.
+The portable Runtime backup excludes `store/shell-sessions/`. The backup command
+refuses running or blocked shell Calls, including command checks, even when a
+worker has exited without output. Commit or resolve their outcomes before
+backing up. Reconciliation cannot launch a command whose worker record is
+missing: it keeps the outcome unknown until the principal supplies evidence.
+Reconciliation reads existing worker evidence even after the Session's scope
+narrows or its working directory disappears; it cannot start a new command.

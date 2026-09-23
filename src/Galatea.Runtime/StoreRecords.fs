@@ -455,7 +455,76 @@ module internal StoreRecords =
               "@payload", Database.blob call ]
         |> ignore
 
+    let presentationEpochIn transaction session =
+        let binding = (effectiveSessionIn transaction session |> Option.get).binding
+
+        let bindingDigest =
+            Serialization.encode binding
+            |> ContentDigest.compute Int64.MaxValue
+            |> Database.require
+            |> ContentDigest.toText
+
+        let summary =
+            query
+                transaction
+                "SELECT id FROM inputs WHERE session_id = @session AND kind = 'summary' AND retired = 0 ORDER BY position DESC LIMIT 1;"
+                [ "@session", box (SessionId.toText session) ]
+                (fun reader -> reader.GetString 0)
+            |> List.tryHead
+            |> Option.defaultValue "initial"
+
+        let restored =
+            query
+                transaction
+                "SELECT id FROM inputs WHERE session_id = @session AND kind = 'control' AND meaning_digest = 'restore' ORDER BY position DESC LIMIT 1;"
+                [ "@session", box (SessionId.toText session) ]
+                (fun reader -> reader.GetString 0)
+            |> List.tryHead
+
+        let epoch =
+            restored
+            |> Option.map (fun id -> summary + ":restore:" + id)
+            |> Option.defaultValue summary
+            |> fun epoch -> epoch + ":binding:" + bindingDigest
+
+        let epoch =
+            match sessionIn transaction session |> Option.bind _.assignment with
+            | None -> epoch
+            | Some assignment -> epoch + ":brief:" + string assignment.revision
+
+        match
+            query
+                transaction
+                "SELECT payload FROM goals WHERE session_id = @session;"
+                [ "@session", box (SessionId.toText session) ]
+                (fun reader -> Serialization.decode<Goal> (reader.GetFieldValue<byte[]> 0))
+            |> List.tryHead
+        with
+        | None -> epoch
+        | Some goal -> epoch + ":goal:" + string goal.revision + ":" + string (Goals.isOpen goal)
+
+    let staleRequest = "Request context changed before dispatch."
+
+    let validateBinding transaction session binding =
+        if (effectiveSessionIn transaction session |> Option.get).binding <> binding then
+            invalidOp staleRequest
+
+    let validatePresentation transaction session =
+        let presented =
+            scalar
+                transaction
+                "SELECT presentation_epoch FROM sessions WHERE id = @session;"
+                [ "@session", box (SessionId.toText session) ]
+
+        if
+            not (isNull presented || presented = box DBNull.Value)
+            && presented <> box (presentationEpochIn transaction session)
+        then
+            invalidOp staleRequest
+
     let validateTurnInputs transaction (request: TurnRequest) =
+        validatePresentation transaction request.session
+
         if
             request.inputs.IsEmpty
             || (request.inputs |> List.distinct).Length <> request.inputs.Length

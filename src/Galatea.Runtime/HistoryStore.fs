@@ -111,6 +111,40 @@ module HistoryStore =
                     [ "@session", box (SessionId.toText (rootSessionIn transaction session)) ]
                 |> unbox<int64>)
 
+        member this.Resources(session) =
+            this.Transact(fun transaction ->
+                let charged =
+                    scalar
+                        transaction
+                        "SELECT COALESCE(SUM(a.charge), 0) FROM attempts a JOIN calls c ON c.id = a.call_id JOIN sessions s ON s.id = c.session_id WHERE s.root_id = @root;"
+                        [ "@root", box (SessionId.toText (rootSessionIn transaction session)) ]
+                    |> unbox<int64>
+
+                let capacity sql limit =
+                    let used = scalar transaction sql [] |> unbox<int64>
+
+                    {| used = used
+                       limit = limit
+                       available = max 0L (int64 limit - used) |}
+
+                {| tokens_charged = charged
+                   balance =
+                    (dispatchControlsIn transaction session).budget
+                    |> Option.map (fun budget -> max 0L (budget - charged))
+                   capacity =
+                    {| calls =
+                        capacity
+                            "SELECT COUNT(*) FROM calls WHERE state = 'running';"
+                            transaction.limits.maxRunningCalls
+                       provider_turns =
+                        capacity
+                            "SELECT COUNT(*) FROM calls WHERE kind = 'model' AND state = 'running';"
+                            transaction.limits.maxProviderTurns
+                       subagents =
+                        capacity
+                            "SELECT COUNT(*) FROM sessions WHERE root_id <> id AND ended = 0;"
+                            transaction.limits.maxSubagents |} |})
+
         member this.Attempts() =
             this.Transact(fun transaction ->
                 query

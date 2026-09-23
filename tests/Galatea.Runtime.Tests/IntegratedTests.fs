@@ -230,7 +230,7 @@ let tests =
 
                             let writer =
                                 { declaration = declaration "write"
-                                  requiresWrite = true
+                                  isAvailable = ToolAdapter.writable
                                   bind = ToolAdapter.binding "writer" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
                                   reconcile = None
                                   execute =
@@ -317,7 +317,7 @@ let tests =
 
                         let merge =
                             { declaration = declaration "merge"
-                              requiresWrite = true
+                              isAvailable = ToolAdapter.writable
                               bind = ToolAdapter.binding "merge" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
                               reconcile = None
                               execute =
@@ -344,7 +344,7 @@ let tests =
 
                         let check =
                             { declaration = declaration "check"
-                              requiresWrite = false
+                              isAvailable = fun _ -> true
                               bind = ToolAdapter.binding "check-total" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
                               reconcile = None
                               execute =

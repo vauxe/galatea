@@ -244,7 +244,7 @@ let tests =
 
                         let tool =
                             { declaration = declaration
-                              requiresWrite = false
+                              isAvailable = fun _ -> true
                               bind = ToolAdapter.binding ("sum-v1") ReplayPolicy.Repeatable (fun _ _ -> Ok None)
                               reconcile = None
                               execute =

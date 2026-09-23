@@ -36,6 +36,7 @@ type HostConfiguration =
       limits: ExecutionLimits
       historyBytes: int64 option
       attemptTimeout: TimeSpan
+      inlineResultBytes: int64
       resultWindow: TimeSpan
       notesRoot: string option
       localRoot: string option
@@ -338,7 +339,7 @@ module Config =
                     maxOutputTokens = outputTokens }
 
             let tools = optional root "tools" |> Option.defaultValue emptyDocument.RootElement
-            fields [ "result_window_ms"; "local"; "checks"; "skills" ] tools
+            fields [ "result_window_ms"; "inline_result_bytes"; "local"; "checks"; "skills" ] tools
 
             let skills =
                 optional tools "skills" |> Option.defaultValue emptyDocument.RootElement
@@ -710,6 +711,7 @@ module Config =
                   localExcluded = localExcluded
                   historyBytes = historyBytes
                   attemptTimeout = TimeSpan.FromMilliseconds(float (integer limits "attempt_timeout_ms" 120_000))
+                  inlineResultBytes = number tools "inline_result_bytes" 16_384L
                   resultWindow = TimeSpan.FromMilliseconds(float (integer tools "result_window_ms" 1000)) }
         with failure ->
             Error failure.Message

@@ -11,7 +11,7 @@ module internal ProviderFactory =
         let capabilities = configuration.capabilities
 
         Canonical.fields
-            [ "native-provider-v2-media"
+            [ "native-provider-v3-codex-session"
               configuration.kind
               configuration.model
               configuration.baseUrl
@@ -29,7 +29,7 @@ module internal ProviderFactory =
         |> require
         |> ContentDigest.toText
 
-    let private createAuthorizer (configuration: ProviderConfiguration) : ProviderHttp.RequestAuthorizer =
+    let private createAuthorizer (configuration: ProviderConfiguration) : SessionId -> ProviderHttp.RequestAuthorizer =
         if
             configuration.kind = "openai-chatgpt"
             || configuration.kind = "openai-chatgpt-lite"
@@ -41,9 +41,9 @@ module internal ProviderFactory =
                     "galatea"
                 |> Option.defaultWith (fun () -> invalidOp "The selected Codex authentication file is unavailable.")
 
-            fun cancellation ->
+            fun session cancellation ->
                 task {
-                    let! authorization = source.authorize cancellation
+                    let! authorization = source.authorize (SessionId.toText session) cancellation
 
                     return
                         if configuration.kind = "openai-chatgpt-lite" then
@@ -53,7 +53,7 @@ module internal ProviderFactory =
                             authorization
                 }
         else
-            fun _ ->
+            fun _ _ ->
                 task {
                     let name =
                         configuration.keyEnvironment
@@ -173,18 +173,28 @@ module internal ProviderFactory =
                                     else
                                         receive raw
 
-                            if subscription then
-                                do! CodexTransport.read configuration authorize body onData cancellation
-                            else
-                                do!
-                                    ProviderHttp.readSse
-                                        configuration.maxResponseBytes
-                                        (configuration.baseUrl + endpoint)
-                                        authorize
-                                        body
-                                        false
-                                        onData
-                                        cancellation
+                            do!
+                                ProviderHttp.withAuthorizationRecovery
+                                    (authorize request.session)
+                                    (fun authorization ->
+                                        if subscription then
+                                            CodexTransport.read
+                                                configuration
+                                                request.session
+                                                authorization
+                                                body
+                                                onData
+                                                cancellation
+                                        else
+                                            ProviderHttp.readSse
+                                                configuration.maxResponseBytes
+                                                (configuration.baseUrl + endpoint)
+                                                authorization
+                                                body
+                                                false
+                                                onData
+                                                cancellation)
+                                    cancellation
 
                             return complete |> Option.defaultWith finish
                         }) }

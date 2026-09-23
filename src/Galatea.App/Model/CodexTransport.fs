@@ -10,11 +10,10 @@ open System.Threading
 open Galatea.Core
 
 module internal CodexTransport =
-    let read configuration (authorize: ProviderHttp.RequestAuthorizer) body onData cancellation =
+    let read configuration session (authorization: ProviderHttp.RequestAuthorization) body onData cancellation =
         task {
             use socket = new ClientWebSocket()
             socket.Options.CollectHttpResponseDetails <- true
-            let! authorization = authorize cancellation
 
             for name, value in authorization.headers do
                 socket.Options.SetRequestHeader(name, value)
@@ -28,12 +27,6 @@ module internal CodexTransport =
                 do! socket.ConnectAsync(builder.Uri, ProviderHttp.http, cancellation)
             with :? WebSocketException as failure ->
                 if socket.HttpStatusCode = HttpStatusCode.Unauthorized then
-                    match authorization.onUnauthorized with
-                    | Some recover ->
-                        let! _ = recover ProviderHttp.RecoverRejection
-                        ()
-                    | None -> ()
-
                     return raise (ProviderHttp.ProviderUnauthorized "Codex WebSocket authorization was rejected.")
                 elif socket.HttpStatusCode = HttpStatusCode.UpgradeRequired then
                     unsupported <- true
@@ -45,7 +38,7 @@ module internal CodexTransport =
                     ProviderHttp.readSse
                         configuration.maxResponseBytes
                         (configuration.baseUrl.TrimEnd('/') + "/responses")
-                        authorize
+                        authorization
                         body
                         true
                         onData
@@ -54,6 +47,15 @@ module internal CodexTransport =
                 let request = JsonNode.Parse(body: string) |> nonNull
                 request.AsObject().Remove("stream") |> ignore
                 request["type"] <- ProviderJson.text "response.create"
+                let metadata = JsonObject()
+                let sessionId = SessionId.toText session
+                metadata["session_id"] <- ProviderJson.text sessionId
+                metadata["thread_id"] <- ProviderJson.text sessionId
+
+                if configuration.kind = "openai-chatgpt-lite" then
+                    metadata["ws_request_header_x_openai_internal_codex_responses_lite"] <- ProviderJson.text "true"
+
+                request["client_metadata"] <- metadata
                 let bytes = Utf8.encode (request.ToJsonString())
                 do! socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Text, true, cancellation)
                 let buffer = Array.zeroCreate<byte> 8192

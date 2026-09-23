@@ -223,11 +223,9 @@ module internal CheckTool =
 
                             if
                                 not (
-                                    Set.contains request.name context.binding.tools
-                                    && Set.contains request.name current.binding.tools
+                                    ToolAdapter.available context.binding adapter
+                                    && ToolAdapter.available current.binding adapter
                                 )
-                                || (adapter.requiresWrite
-                                    && (context.binding.writeScope.IsEmpty || current.binding.writeScope.IsEmpty))
                             then
                                 invalidOp "The Session does not grant the configured checker's authority."
 
@@ -262,7 +260,7 @@ module internal CheckTool =
             }
 
         { declaration = declaration
-          requiresWrite = false
+          isAvailable = fun _ -> true
           bind = bind
           reconcile = Some(dispatch true)
           execute = dispatch false }
