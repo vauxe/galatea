@@ -7,7 +7,7 @@ open ProviderJson
 
 module internal ProviderMedia =
     let hasMedia content =
-        AgentContent.content content
+        AgentContent.parts content
         |> List.exists (function
             | ContentPart.Media _ -> true
             | _ -> false)
@@ -36,8 +36,7 @@ module internal ProviderMedia =
 
         if
             bytes.LongLength <> ExactContentRef.byteLength reference
-            || ContentDigest.compute Int64.MaxValue bytes |> require
-               <> ExactContentRef.digest reference
+            || ContentDigest.compute bytes <> ExactContentRef.digest reference
         then
             raise (InvalidRequest "Stored media does not match its reference.")
 
@@ -66,7 +65,7 @@ module internal ProviderMedia =
               attribution
               |> Option.map (textBlock >> List.singleton)
               |> Option.defaultValue []
-          for part in AgentContent.content content do
+          for part in AgentContent.parts content do
               match part with
               | ContentPart.Text value -> yield textBlock (ExactText.value value)
               | ContentPart.Reference reference -> yield textBlock (description reference)

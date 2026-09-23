@@ -13,18 +13,16 @@ module internal BuiltinTools =
         | Error error -> invalidOp (sprintf "%A" error)
 
     let fingerprint values =
-        Canonical.fields values
+        Canonical.encodeFields values
         |> Utf8.encode
-        |> ContentDigest.compute Int64.MaxValue
-        |> require
+        |> ContentDigest.compute
         |> ContentDigest.toText
 
     let declaration name description schema =
         let hash =
-            Canonical.fields [ name; description; schema ]
+            Canonical.encodeFields [ name; description; schema ]
             |> Utf8.encode
-            |> ContentDigest.compute Int64.MaxValue
-            |> require
+            |> ContentDigest.compute
             |> ContentDigest.toText
 
         { name = name

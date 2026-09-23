@@ -31,7 +31,7 @@ module internal CheckTool =
 
     let private observation name body =
         let candidates =
-            AgentContent.content body
+            AgentContent.parts body
             |> List.choose (function
                 | ContentPart.Text text ->
                     let raw = ExactText.value text
@@ -170,7 +170,7 @@ module internal CheckTool =
                             )
 
                         let details =
-                            AgentContent.tryCreate limits (explanation :: AgentContent.content content)
+                            AgentContent.tryCreate limits (explanation :: AgentContent.parts content)
                             |> Result.defaultValue content
 
                         CheckVerdict.Unknown, None, details

@@ -51,7 +51,7 @@ type DelegationBrief =
     { objective: ExactText
       inputs: AgentContent
       binding: SessionBinding
-      requirements: Set<string>
+      requiredChecks: Set<string>
       goal: bool
       deadline: Instant option }
 
@@ -62,7 +62,7 @@ type DelegationRevision =
       workingDirectory: string option
       readScope: string list option
       writeScope: string list option
-      requirements: Set<string> option
+      requiredChecks: Set<string> option
       goal: bool option
       deadline: Instant option }
 
@@ -120,13 +120,13 @@ module ToolRequest =
 
 [<RequireQualifiedAccess>]
 type TranscriptItem =
-    | UserInput of InputSource * AgentContent
+    | Input of InputSource * AgentContent
     | AssistantText of AgentContent
     | ToolCall of NativeToolCall
     | ToolResult of providerCallId: string * content: AgentContent
 
 type NativeEnvelope =
-    { at: int
+    { startIndex: int
       itemCount: int
       outputTokens: int64 option
       dialect: string
@@ -177,6 +177,24 @@ type ModelUsage =
       cacheReadTokens: int64 option
       cacheWriteTokens: int64 option }
 
+module ModelUsage =
+    let unknown =
+        { inputTokens = None
+          outputTokens = None
+          cacheReadTokens = None
+          cacheWriteTokens = None }
+
+    let merge prior reported =
+        let take newer older =
+            match newer with
+            | Some value when value >= 0L -> Some value
+            | _ -> older
+
+        { inputTokens = take reported.inputTokens prior.inputTokens
+          outputTokens = take reported.outputTokens prior.outputTokens
+          cacheReadTokens = take reported.cacheReadTokens prior.cacheReadTokens
+          cacheWriteTokens = take reported.cacheWriteTokens prior.cacheWriteTokens }
+
 type TurnResponse =
     { items: ModelItem list
       envelope: NativeEnvelope option
@@ -190,17 +208,22 @@ type ProblemKind =
     | Interrupted
 
 [<Struct>]
-type Problem = private Problem of ProblemKind * AgentContent
+type Problem =
+    { kind: ProblemKind
+      detail: AgentContent }
 
 module Problem =
-    let create detail = Problem(ProblemKind.General, detail)
+    let create detail =
+        { kind = ProblemKind.General
+          detail = detail }
 
     let interrupted detail =
-        Problem(ProblemKind.Interrupted, detail)
+        { kind = ProblemKind.Interrupted
+          detail = detail }
 
-    let tooLarge detail = Problem(ProblemKind.TooLarge, detail)
-    let kind (Problem(kind, _)) = kind
-    let detail (Problem(_, detail)) = detail
+    let tooLarge detail =
+        { kind = ProblemKind.TooLarge
+          detail = detail }
 
 [<RequireQualifiedAccess>]
 type CallOutcome<'output> =
@@ -282,13 +305,6 @@ type AttemptContext =
       stream: TextDelta -> unit
       observeUsage: ModelUsage -> unit }
 
-module ModelUsage =
-    let unknown =
-        { inputTokens = None
-          outputTokens = None
-          cacheReadTokens = None
-          cacheWriteTokens = None }
-
 type ExecutionLimits =
     { maxRunningCalls: int
       maxProviderTurns: int
@@ -347,15 +363,3 @@ type BlockedCallResolution =
     | Retry of Problem
     | Returned of AgentContent option
     | Failed of Problem
-
-module Usage =
-    let merge prior reported =
-        let take newer older =
-            match newer with
-            | Some value when value >= 0L -> Some value
-            | _ -> older
-
-        { inputTokens = take reported.inputTokens prior.inputTokens
-          outputTokens = take reported.outputTokens prior.outputTokens
-          cacheReadTokens = take reported.cacheReadTokens prior.cacheReadTokens
-          cacheWriteTokens = take reported.cacheWriteTokens prior.cacheWriteTokens }

@@ -44,10 +44,7 @@ module internal LocalFileOpen =
 
                             let snapshot = Array.copy bytes
 
-                            let digest =
-                                ContentDigest.compute (int64 (LocalFileLimits.maximumOpenBytes limits)) snapshot
-                                |> Result.defaultWith (fun failure ->
-                                    invalidOp (sprintf "captured local bytes have no digest: %A" failure))
+                            let digest = ContentDigest.compute snapshot
 
                             let text = textView snapshot
 

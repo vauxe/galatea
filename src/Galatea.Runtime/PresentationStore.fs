@@ -94,7 +94,7 @@ module PresentationStore =
                                   + " from Input "
                                   + InputId.toText goal.source
                                   + "\nRequired checks: "
-                                  + String.concat ", " (Set.toList goal.definition.requirements)
+                                  + String.concat ", " (Set.toList goal.definition.requiredChecks)
                                   + "\nDeadline: "
                                   + deadline
                                   + "\nObjective:\n"
@@ -122,7 +122,7 @@ module PresentationStore =
 
                     presentations
                     |> List.iter (fun (name, body) ->
-                        ContentPart.validate limits (AgentContent.content body) |> Database.require
+                        ContentPart.validateAll limits (AgentContent.parts body) |> Database.require
                         let position = nextPosition transaction
 
                         let input =

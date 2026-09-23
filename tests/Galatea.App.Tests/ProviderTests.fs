@@ -76,7 +76,7 @@ let private request kind =
       purpose = ModelPurpose.Respond
       prefixDigest = "stable-prefix"
       tools = [ declaration ]
-      conversation = [ TranscriptItem.UserInput(source, body "calculate") ]
+      conversation = [ TranscriptItem.Input(source, body "calculate") ]
       envelopes = []
       inputs = [] }
 
@@ -96,7 +96,7 @@ let private next request response =
             request.conversation
             @ (Admission.items limits request.tools response |> Transcript.response)
             @ [ TranscriptItem.ToolResult("native-call", body "42")
-                TranscriptItem.UserInput(source, body "explain") ]
+                TranscriptItem.Input(source, body "explain") ]
         envelopes = response.envelope |> Option.toList }
 
 let private responseJson =
@@ -179,7 +179,7 @@ let private pairedTurn (first: TurnRequest) (response: TurnResponse) =
             @ (Admission.items limits first.tools response |> Transcript.response)
             @ [ TranscriptItem.ToolResult("a", body "one")
                 TranscriptItem.ToolResult("b", body "two")
-                TranscriptItem.UserInput(source, body "continue") ]
+                TranscriptItem.Input(source, body "continue") ]
         envelopes = response.envelope |> Option.toList }
 
 let private serve status (headers: (string * string) list) contentType responseBody action =
@@ -424,7 +424,7 @@ let tests =
                         Convert.FromBase64String
                             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 
-                    let digest = ContentDigest.compute 65536L bytes |> ok
+                    let digest = ContentDigest.compute bytes
 
                     let reference =
                         ExactContentRef.tryCreate digest "image/png" bytes.LongLength None |> ok
@@ -439,7 +439,7 @@ let tests =
 
                     let input dialect =
                         { request dialect with
-                            conversation = [ TranscriptItem.UserInput(source, content) ] }
+                            conversation = [ TranscriptItem.Input(source, content) ] }
 
                     let responses =
                         ResponsesCodec.render (configuration "openai-responses") resolve (input "responses")
@@ -740,10 +740,7 @@ let tests =
                             |> fun work -> work.GetAwaiter().GetResult()
                         with
                         | CallOutcome.Refused problem ->
-                            Expect.stringContains
-                                (Content.preview (Problem.detail problem))
-                                "binding"
-                                "mismatch is explicit"
+                            Expect.stringContains (Content.preview (problem.detail)) "binding" "mismatch is explicit"
                         | outcome -> failtestf "Unexpected outcome %A" outcome
                 testCase "Responses preserves native tool pairs and encrypted reasoning"
                 <| fun () ->
@@ -892,8 +889,7 @@ let tests =
                     let following =
                         render
                             { first with
-                                conversation =
-                                    first.conversation @ [ TranscriptItem.UserInput(source, body "continue") ] }
+                                conversation = first.conversation @ [ TranscriptItem.Input(source, body "continue") ] }
 
                     for index in [ 0; 1 ] do
                         Expect.equal
@@ -1221,9 +1217,9 @@ let tests =
                             let compacted =
                                 { following with
                                     conversation =
-                                        [ TranscriptItem.UserInput(source, body "summary of earlier work")
+                                        [ TranscriptItem.Input(source, body "summary of earlier work")
                                           yield! List.tail following.conversation
-                                          TranscriptItem.UserInput(source, body "new work") ]
+                                          TranscriptItem.Input(source, body "new work") ]
                                     envelopes = [] }
 
                             let _, cutWire, _, _ = invoke config compacted payload
@@ -1452,7 +1448,7 @@ let tests =
                             match outcome with
                             | CallOutcome.Refused problem ->
                                 Expect.equal
-                                    (Problem.kind problem = ProblemKind.TooLarge)
+                                    (problem.kind = ProblemKind.TooLarge)
                                     tooLarge
                                     "only native context errors ask Runtime to compact"
                             | other -> failtestf "Unexpected outcome %A" other
@@ -1494,7 +1490,7 @@ let tests =
                             match outcome with
                             | CallOutcome.Refused problem ->
                                 Expect.equal
-                                    (Problem.kind problem)
+                                    (problem.kind)
                                     ProblemKind.TooLarge
                                     "transport preserves typed context pressure"
                             | other -> failtestf "Unexpected outcome %A" other
@@ -1526,7 +1522,7 @@ let tests =
                                     (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
                                     "retry follows server delay"
                             | 413, CallOutcome.Refused problem ->
-                                Expect.equal (Problem.kind problem) ProblemKind.TooLarge "context pressure is typed"
+                                Expect.equal (problem.kind) ProblemKind.TooLarge "context pressure is typed"
                             | 401, CallOutcome.Refused _ -> ()
                             | 200, CallOutcome.Failed _ -> ()
                             | _ -> failtestf "Unexpected status mapping: %d %A" status outcome

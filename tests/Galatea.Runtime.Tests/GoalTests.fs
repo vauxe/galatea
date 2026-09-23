@@ -28,7 +28,7 @@ let private owner =
 
 let private definition objective =
     { objective = text objective
-      requirements = set [ "tests" ]
+      requiredChecks = set [ "tests" ]
       deadline = None }
 
 let private temporary action =
@@ -345,7 +345,7 @@ let tests =
                             )
                             |> ok
 
-                        let version = ContentDigest.compute 4096L (Utf8.encode "artifact") |> ok
+                        let version = ContentDigest.compute (Utf8.encode "artifact")
 
                         let reference =
                             store.RetainContent(4096L, "text/plain", None, Utf8.encode "check log") |> ok
@@ -636,7 +636,7 @@ let tests =
 
                         let unknown =
                             { definition "Work" with
-                                requirements = set [ "unconfigured" ] }
+                                requiredChecks = set [ "unconfigured" ] }
 
                         Expect.isError
                             (store.ApplyControl(
@@ -746,7 +746,7 @@ let tests =
                         temporary (fun root ->
                             use store = Store.openDirectory root |> ok
                             let session, calls = checkCalls store root [ "check"; "check" ]
-                            let version = ContentDigest.compute 4096L (Utf8.encode "artifact") |> ok
+                            let version = ContentDigest.compute (Utf8.encode "artifact")
                             let _, first = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
 
                             let report =
@@ -778,7 +778,7 @@ let tests =
                 testCase "restart and sourced resolution update check evidence through the same attempt boundary"
                 <| fun () ->
                     temporary (fun root ->
-                        let version = ContentDigest.compute 4096L (Utf8.encode "artifact") |> ok
+                        let version = ContentDigest.compute (Utf8.encode "artifact")
 
                         let report =
                             CheckResults.content
@@ -834,7 +834,7 @@ let tests =
                 testCase "check receipts commit with their result and keep the latest verdict for exact input"
                 <| fun () ->
                     temporary (fun root ->
-                        let version = ContentDigest.compute 4096L (Utf8.encode "artifact") |> ok
+                        let version = ContentDigest.compute (Utf8.encode "artifact")
 
                         let session, lastCall =
                             use store = Store.openDirectory root |> ok
@@ -883,7 +883,7 @@ let tests =
                                 (store.CheckEvidence(
                                     session,
                                     "check-v1",
-                                    ContentDigest.compute 4096L (Utf8.encode "new artifact") |> ok
+                                    ContentDigest.compute (Utf8.encode "new artifact")
                                  )
                                  |> ok)
                                 "different artifact has no evidence"
@@ -920,7 +920,7 @@ let tests =
                         use store = Store.openDirectory root |> ok
                         let session, calls = checkCalls store root [ "check" ]
                         let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
-                        let version = ContentDigest.compute 4096L (Utf8.encode "artifact") |> ok
+                        let version = ContentDigest.compute (Utf8.encode "artifact")
 
                         let report: CheckReport =
                             { requirement = "wrong"

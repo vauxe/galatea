@@ -80,7 +80,7 @@ let tests =
                                             Expect.isTrue
                                                 (request.conversation
                                                  |> List.exists (function
-                                                     | TranscriptItem.UserInput(_, content) ->
+                                                     | TranscriptItem.Input(_, content) ->
                                                          Content.preview content
                                                          |> fun text ->
                                                              text.Contains("check now") && text.Contains("is due")

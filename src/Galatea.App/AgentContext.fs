@@ -63,8 +63,7 @@ module internal AgentContext =
         let includeFile label path =
             let bytes = BoundedIO.readDirectFile (int limits.maxInlineUtf8Bytes) label path
 
-            let digest =
-                ContentDigest.compute Int64.MaxValue bytes |> require |> ContentDigest.toText
+            let digest = ContentDigest.compute bytes |> ContentDigest.toText
 
             fragments.Add(label + " (" + path + ", sha256:" + digest + "):\n" + Utf8.decode bytes)
 
@@ -137,7 +136,7 @@ module internal AgentContext =
                         match retained with
                         | Ok reference -> reference
                         | Error _ ->
-                            let digest = ContentDigest.compute Int64.MaxValue bytes |> require
+                            let digest = ContentDigest.compute bytes
                             ExactContentRef.tryCreate digest "text/plain" bytes.LongLength None |> require
 
                     let availability =

@@ -126,11 +126,12 @@ assessment retries retain their evidence snapshot while it remains valid.
 
 Runtime stores two representations of every turn.
 
-The **neutral transcript** is what Core understands. It has five item kinds:
-assistant text, tool call, tool result, user input, and summary. Each item
-carries a neutral call identity where relevant, its `position`, and its
-principal. `recall`, `status`, compaction, and binding changes use only this
-layer. Every dialect can produce it.
+The **neutral transcript** is what Core understands. It has four item kinds:
+sourced input, assistant text, tool call, and tool result. Inputs include user
+messages, summaries, and runtime notices; each retains its source. Tool calls
+and results retain the provider's call identity. Runtime keeps history positions
+in the underlying records. Compaction and cross-dialect replay use this
+representation. Every dialect can produce it.
 
 The **native envelope** stores provider-specific response data needed for the
 next request. Runtime keeps it with the neutral transcript and passes it back
@@ -142,7 +143,8 @@ unchanged to the adapter that produced it:
 | Messages | `thinking` and `redacted_thinking` blocks with signatures, `tool_use` identities |
 | Chat Completions | `tool_calls` identities; a reasoning field when the endpoint returns one |
 
-Each envelope records the dialect, model, prefix digest, neutral item span, and
+Each envelope records the dialect, model, prefix digest, neutral item span
+(`startIndex` and `itemCount`), and
 reported output-token usage of its response. Runtime uses that measurement to
 estimate replay of the same model's response once, rather than count both its
 native and neutral representations. Unknown usage uses the conservative content

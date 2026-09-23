@@ -266,7 +266,7 @@ let tests =
                         let history, _ = store.Conversation(session, limits) |> ok
 
                         match history.Head with
-                        | TranscriptItem.UserInput(_, content) ->
+                        | TranscriptItem.Input(_, content) ->
                             Expect.stringContains
                                 (Content.preview content)
                                 "Model summary unavailable"

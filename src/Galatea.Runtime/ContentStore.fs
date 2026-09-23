@@ -26,7 +26,13 @@ module ContentStore =
             invalidOp "Content digest does not match the reference."
 
     let private prepare root maximumBytes mediaType preview (bytes: byte[]) =
-        let digest = ContentDigest.compute maximumBytes bytes |> Database.require
+        if maximumBytes < 0L then
+            invalidOp "Content byte limit must be nonnegative."
+
+        if bytes.LongLength > maximumBytes then
+            invalidOp "Content exceeds its byte limit."
+
+        let digest = ContentDigest.compute bytes
 
         let reference =
             ExactContentRef.tryCreate digest mediaType bytes.LongLength preview
@@ -191,7 +197,7 @@ module ContentStore =
             match this.RetainContent(limits.maxReferencedBytes, mediaType, preview, bytes) with
             | Ok reference -> reference
             | Error _ ->
-                let digest = ContentDigest.compute Int64.MaxValue bytes |> Database.require
+                let digest = ContentDigest.compute bytes
 
                 let problem =
                     ContentPreview.text
@@ -228,7 +234,7 @@ module ContentStore =
                 |> List.tryHead)
 
         member this.PresentContent(limits: ContentLimits, inlineBytes: int64, value: AgentContent) =
-            let original = AgentContent.content value
+            let original = AgentContent.parts value
 
             let totalText =
                 original
@@ -270,7 +276,7 @@ module ContentStore =
                             with
                             | Ok reference -> reference
                             | Error _ ->
-                                let digest = ContentDigest.compute Int64.MaxValue bytes |> Database.require
+                                let digest = ContentDigest.compute bytes
 
                                 let problem =
                                     ContentPreview.text

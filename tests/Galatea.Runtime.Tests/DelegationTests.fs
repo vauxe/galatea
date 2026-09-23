@@ -136,7 +136,7 @@ let private start (store: Store) (call: Call) =
         { objective = exact "Produce a useful result."
           inputs = body "Selected context."
           binding = call.binding
-          requirements = Set.empty
+          requiredChecks = Set.empty
           goal = false
           deadline = None }
 
@@ -155,7 +155,7 @@ let private noRevision: DelegationRevision =
       workingDirectory = None
       readScope = None
       writeScope = None
-      requirements = None
+      requiredChecks = None
       goal = None
       deadline = None }
 
@@ -254,7 +254,7 @@ let tests =
                             { objective = exact "Finish the artifact"
                               inputs = body "Evidence"
                               binding = call.binding
-                              requirements = Set.empty
+                              requiredChecks = Set.empty
                               goal = true
                               deadline = None }
 
@@ -376,7 +376,7 @@ let tests =
                             { objective = exact "Inspect the artifact"
                               inputs = body "Evidence"
                               binding = call.binding
-                              requirements = set [ "tests" ]
+                              requiredChecks = set [ "tests" ]
                               goal = false
                               deadline = None }
 
@@ -418,7 +418,7 @@ let tests =
                         let details =
                             AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok
 
-                        let version = ContentDigest.compute 1024L (Utf8.encode "subject") |> ok
+                        let version = ContentDigest.compute (Utf8.encode "subject")
 
                         let result =
                             CheckResults.content
@@ -471,7 +471,7 @@ let tests =
                             { objective = exact "Original task"
                               inputs = body "Evidence"
                               binding = calls[0].binding
-                              requirements = set [ "tests" ]
+                              requiredChecks = set [ "tests" ]
                               goal = true
                               deadline = Some(Instant 100L) }
 
@@ -502,7 +502,7 @@ let tests =
                             "Revised task"
                             "goal reads new objective"
 
-                        Expect.equal goal.definition.requirements brief.requirements "checks persist"
+                        Expect.equal goal.definition.requiredChecks brief.requiredChecks "checks persist"
                         store.ClaimCall(limits, calls[2].id, Instant 6L) |> ok |> ignore
 
                         Expect.isError
@@ -513,7 +513,7 @@ let tests =
                                 body "Skip tests",
                                 Some
                                     { noRevision with
-                                        requirements = Some Set.empty }
+                                        requiredChecks = Some Set.empty }
                             ))
                             "steering cannot weaken the assignment"
 
@@ -530,7 +530,7 @@ let tests =
                                 { objective = exact "Original"
                                   inputs = body "Original context"
                                   binding = calls[0].binding
-                                  requirements = Set.empty
+                                  requiredChecks = Set.empty
                                   goal = false
                                   deadline = None }
 
@@ -613,7 +613,7 @@ let tests =
                         Expect.isTrue
                             (request.conversation
                              |> List.exists (function
-                                 | TranscriptItem.UserInput(_, value) ->
+                                 | TranscriptItem.Input(_, value) ->
                                      (Content.preview value).Contains("Final objective")
                                      && (Content.preview value).Contains("New evidence")
                                  | _ -> false))
@@ -716,7 +716,7 @@ let tests =
                                 { objective = exact "Analyze the evidence."
                                   inputs = body "Evidence A."
                                   binding = calls.Head.binding
-                                  requirements = Set.empty
+                                  requiredChecks = Set.empty
                                   goal = false
                                   deadline = None }
 
@@ -750,7 +750,7 @@ let tests =
                             Expect.isTrue
                                 (request.conversation
                                  |> List.exists (function
-                                     | TranscriptItem.UserInput(_, content) ->
+                                     | TranscriptItem.Input(_, content) ->
                                          (Content.preview content).Contains("Analyze the evidence.")
                                      | _ -> false))
                                 "authorized brief reaches the request"
@@ -1068,7 +1068,7 @@ let tests =
                             { objective = exact "Review notes"
                               inputs = body "context"
                               deadline = None
-                              requirements = Set.empty
+                              requiredChecks = Set.empty
                               goal = false
                               binding =
                                 { calls[0].binding with
@@ -1127,7 +1127,7 @@ let tests =
                             { objective = exact "Inspect."
                               inputs = body "context"
                               binding = binding
-                              requirements = Set.empty
+                              requiredChecks = Set.empty
                               goal = false
                               deadline = None }
 
@@ -1173,7 +1173,7 @@ let tests =
 
                         let goal =
                             { objective = exact "First objective"
-                              requirements = Set.empty
+                              requiredChecks = Set.empty
                               deadline = None }
 
                         let parent, calls = prepareWithGoal store root 1 (Some goal)
@@ -1233,7 +1233,7 @@ let tests =
                             { objective = exact "Work before the deadline."
                               inputs = body "context"
                               binding = calls[1].binding
-                              requirements = Set.empty
+                              requiredChecks = Set.empty
                               goal = false
                               deadline = Some(Instant 5L) }
 

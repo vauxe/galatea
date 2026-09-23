@@ -16,15 +16,14 @@ module SessionStore =
             |> Database.require
 
         let meaning =
-            Canonical.fields
+            Canonical.encodeFields
                 [ Serialization.encode admission.source |> Convert.ToBase64String
                   admission.selector
-                  Canonical.optional admission.requestedWorkdir
+                  Canonical.encodeOptionalString admission.requestedWorkdir
                   Serialization.encode admission.content |> Convert.ToBase64String
-                  Canonical.fields attachments ]
+                  Canonical.encodeFields attachments ]
             |> Utf8.encode
-            |> ContentDigest.compute Int64.MaxValue
-            |> Database.require
+            |> ContentDigest.compute
             |> ContentDigest.toText
 
         session, input, meaning
@@ -38,7 +37,7 @@ module SessionStore =
                 then
                     invalidOp "Request identity and Session selector are required."
 
-                Admission.message limits admission.source (AgentContent.content admission.content)
+                Admission.message limits admission.source (AgentContent.parts admission.content)
                 |> Database.require
                 |> ignore
 
@@ -357,8 +356,7 @@ module SessionStore =
 
                 let meaning =
                     Serialization.encode (sessionId, source, control)
-                    |> ContentDigest.compute System.Int64.MaxValue
-                    |> Database.require
+                    |> ContentDigest.compute
                     |> ContentDigest.toText
 
                 match

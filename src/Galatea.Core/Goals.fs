@@ -27,7 +27,7 @@ type ReviewSubject =
 
 type GoalDefinition =
     { objective: ExactText
-      requirements: Set<string>
+      requiredChecks: Set<string>
       deadline: Instant option }
 
 [<RequireQualifiedAccess>]
@@ -53,7 +53,7 @@ type Goal =
 
 type GoalAssessment =
     { revision: int64
-      stop: AttemptId
+      assessedAttempt: AttemptId
       guidance: InputId list
       evidence: CheckEvidence list
       results: (CallId * int64) list
@@ -79,7 +79,7 @@ module Goals =
     let validateDefinition (available: Set<string>) (definition: GoalDefinition) =
         if String.IsNullOrWhiteSpace(ExactText.value definition.objective) then
             Error "A goal requires an objective."
-        elif not (Set.isSubset definition.requirements available) then
+        elif not (Set.isSubset definition.requiredChecks available) then
             Error "Every required check must be configured."
         elif definition.deadline |> Option.exists (fun (Instant value) -> value < 0L) then
             Error "A goal deadline must be a UTC instant."
@@ -133,7 +133,7 @@ module Goals =
                     || selectedEvidence.Length <> selected.Length
                 then
                     Error "Completion must cite distinct available check results."
-                elif goal.definition.requirements |> Set.exists (satisfied >> not) then
+                elif goal.definition.requiredChecks |> Set.exists (satisfied >> not) then
                     Error "Required checks must pass for the reported output version."
                 else
                     Ok()

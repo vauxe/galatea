@@ -67,8 +67,7 @@ module RecallStore =
 
                 let identity =
                     Serialization.encode (session, filter, offset, maximumBytes)
-                    |> ContentDigest.compute Int64.MaxValue
-                    |> Database.require
+                    |> ContentDigest.compute
                     |> ContentDigest.toText
 
                 let maximum =

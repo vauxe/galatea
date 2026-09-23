@@ -197,10 +197,7 @@ module internal StoreRecords =
         let bytes = Serialization.encode value
 
         Database.blob
-            {| digest =
-                ContentDigest.compute Int64.MaxValue bytes
-                |> Database.require
-                |> ContentDigest.toText
+            {| digest = ContentDigest.compute bytes |> ContentDigest.toText
                byteLength = bytes.LongLength
                principal =
                 source
@@ -294,7 +291,7 @@ module internal StoreRecords =
     let recordAttemptEvidence transaction (attempt: Attempt) =
         let transcript =
             List.choose (function
-                | TranscriptItem.UserInput(_, body)
+                | TranscriptItem.Input(_, body)
                 | TranscriptItem.AssistantText body
                 | TranscriptItem.ToolResult(_, body) -> Some body
                 | _ -> None)
@@ -321,7 +318,7 @@ module internal StoreRecords =
             | Some(CallOutcome.Refused problem)
             | Some(CallOutcome.Failed problem)
             | Some(CallOutcome.RetryAt(_, problem))
-            | Some(CallOutcome.Indeterminate problem) -> [ Problem.detail problem ]
+            | Some(CallOutcome.Indeterminate problem) -> [ problem.detail ]
             | None -> []
 
         rememberContent transaction "attempt" (AttemptId.toText attempt.id) (request @ outcome)
@@ -459,10 +456,7 @@ module internal StoreRecords =
         let binding = (effectiveSessionIn transaction session |> Option.get).binding
 
         let bindingDigest =
-            Serialization.encode binding
-            |> ContentDigest.compute Int64.MaxValue
-            |> Database.require
-            |> ContentDigest.toText
+            Serialization.encode binding |> ContentDigest.compute |> ContentDigest.toText
 
         let summary =
             query
@@ -705,7 +699,8 @@ module internal StoreRecords =
                 outcome = Some outcome
                 usage =
                     (match outcome with
-                     | CallOutcome.Returned(AttemptOutput.Model response) -> Usage.merge attempt.usage response.usage
+                     | CallOutcome.Returned(AttemptOutput.Model response) ->
+                         ModelUsage.merge attempt.usage response.usage
                      | _ -> attempt.usage) }
 
         let changed =
@@ -771,12 +766,7 @@ module internal StoreRecords =
               kind = kind
               content = body }
 
-        appendInput
-            transaction
-            input
-            (ContentDigest.compute Int64.MaxValue (Serialization.encode input)
-             |> Database.require
-             |> ContentDigest.toText)
+        appendInput transaction input (ContentDigest.compute (Serialization.encode input) |> ContentDigest.toText)
 
         let controls = dispatchControlsIn transaction session
         let call, _ = callIn transaction sourceCall

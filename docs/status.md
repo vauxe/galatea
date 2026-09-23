@@ -52,6 +52,7 @@ process detachment; macOS and Windows remain unqualified for that path.
 
 | contract | correction and regression evidence |
 |---|---|
+| Core types | Content validation shares one error type. Hashing only computes digests; receiving boundaries enforce byte limits. Unused wrappers and public helpers were removed, and `Problem` is a record. Internal names and stored JSON changed; earlier development stores are not migrated. [Core tests](../tests/Galatea.Core.Tests/DomainTests.fs) check validation errors; [content tests](../tests/Galatea.Runtime.Tests/ContentTests.fs) check retention limits before writing. |
 | Requests and retries | Store validates the binding used to prepare both the request and its notes presentation. Stale preparation rolls back. Retries preserve Call identity and check the original adapter fingerprint while using the current binding; compaction retains its cut and assessment retains valid evidence. [Execution tests](../tests/Galatea.Runtime.Tests/ContractTests.fs) cover concurrent changes, model switching across retries and reopening, and an explicit compaction model. |
 | Tool results | The execution loop retains large content before committing its outcome. Retention failure preserves `Returned`, digest, and length without repeating the action. The same tests exercise ordinary results and check evidence through actual model requests. `tools.inline_result_bytes` is configurable, with a 16,384-byte default. |
 | Compaction and goals | Recorded presentations restore the exact current goal, requirements, deadline, source, and bounded unfinished-work references. Goal revisions stay outside the prefix. Tests verify stable prefixes and a pending timer's visibility after failed compaction and store reopening. Repeated A → B → A binding changes create distinct presentation records. |
@@ -96,7 +97,7 @@ substitute for the missing measurements or human qualification.
 ## Verification
 
 On 2026-09-23, the solution graph build, formatting, and required string-analyzer
-rules passed. The deterministic suites passed: **Core 13, Runtime 103, App 121**.
+rules passed. The deterministic suites passed: **Core 13, Runtime 104, App 121**.
 The terminal PTY and shared-host process regressions now run as F# integration
 tests in the App suite. Evaluation-runner checks passed.
 The [process regression](../tests/Galatea.App.Tests/HostProcessTests.fs)

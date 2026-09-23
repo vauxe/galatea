@@ -174,7 +174,7 @@ let tests =
                         match invoke """{"operation":"resource","name":"example","path":"large.txt"}""" with
                         | CallOutcome.Returned(Some content) ->
                             let reference =
-                                AgentContent.content content
+                                AgentContent.parts content
                                 |> List.choose (function
                                     | ContentPart.Reference value -> Some value
                                     | _ -> None)

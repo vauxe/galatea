@@ -100,7 +100,7 @@ module internal ClientControl =
                                 |> ExactText.tryCreate limits.maxInlineUtf8Bytes
                                 |> require
 
-                            let requirements =
+                            let requiredChecks =
                                 match request.TryGetProperty "requirements" with
                                 | false, _ -> Set.empty
                                 | true, value when value.ValueKind = JsonValueKind.Array ->
@@ -137,7 +137,7 @@ module internal ClientControl =
                             SessionControl.Goal(
                                 Some
                                     { objective = objective
-                                      requirements = requirements
+                                      requiredChecks = requiredChecks
                                       deadline = deadline }
                             )
                     | "bind" ->

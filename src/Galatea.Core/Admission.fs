@@ -46,7 +46,7 @@ module Admission =
         let folder (seen, admitted) (index, item) =
             match item with
             | ModelItem.Text content ->
-                match ContentPart.validate limits (AgentContent.content content) with
+                match ContentPart.validateAll limits (AgentContent.parts content) with
                 | Ok() -> seen, ItemAdmission.Reply(index, content) :: admitted
                 | Error _ -> seen, ItemAdmission.Diagnostic "Assistant text exceeds content limits." :: admitted
             | ModelItem.Invalid reason -> seen, ItemAdmission.Diagnostic reason :: admitted
@@ -87,7 +87,7 @@ module Transcript =
         | InputKind.Message
         | InputKind.Continuation
         | InputKind.Presentation
-        | InputKind.Summary _ -> TranscriptItem.UserInput(input.source, input.content)
+        | InputKind.Summary _ -> TranscriptItem.Input(input.source, input.content)
 
     let response (items: ItemAdmission list) =
         items

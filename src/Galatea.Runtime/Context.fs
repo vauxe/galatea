@@ -34,7 +34,7 @@ module Context =
             |> bytes
 
         let content body =
-            AgentContent.content body
+            AgentContent.parts body
             |> List.sumBy (function
                 | ContentPart.Text text -> framing + ExactText.utf8ByteLength text
                 | ContentPart.Reference reference -> framing + referenceText reference
@@ -54,17 +54,17 @@ module Context =
         let covered = Array.create items.Length false
 
         let bounded (envelope: NativeEnvelope) =
-            envelope.at >= 0
-            && envelope.at <= items.Length
+            envelope.startIndex >= 0
+            && envelope.startIndex <= items.Length
             && envelope.itemCount >= 0
-            && envelope.itemCount <= items.Length - envelope.at
+            && envelope.itemCount <= items.Length - envelope.startIndex
 
         let overlaps (left: NativeEnvelope) (right: NativeEnvelope) =
             bounded right
             && left.itemCount > 0
             && right.itemCount > 0
-            && left.at < right.at + right.itemCount
-            && right.at < left.at + left.itemCount
+            && left.startIndex < right.startIndex + right.itemCount
+            && right.startIndex < left.startIndex + left.itemCount
 
         let envelopes = List.indexed request.envelopes
 
@@ -77,7 +77,7 @@ module Context =
                     && bounded envelope
                     && (envelopes
                         |> List.forall (fun (other, value) -> index = other || not (overlaps envelope value)))
-                    && (seq { envelope.at .. envelope.at + envelope.itemCount - 1 }
+                    && (seq { envelope.startIndex .. envelope.startIndex + envelope.itemCount - 1 }
                         |> Seq.forall (fun position ->
                             match items[position] with
                             | TranscriptItem.AssistantText _
@@ -86,7 +86,7 @@ module Context =
 
                 match envelope.outputTokens with
                 | Some tokens when tokens > 0L && measured ->
-                    for position in envelope.at .. envelope.at + envelope.itemCount - 1 do
+                    for position in envelope.startIndex .. envelope.startIndex + envelope.itemCount - 1 do
                         covered[position] <- true
 
                     // Prior output usage estimates replay of this exact response.
@@ -112,7 +112,7 @@ module Context =
                else
                    framing
                    + match item with
-                     | TranscriptItem.UserInput(attribution, body) -> source attribution + content body
+                     | TranscriptItem.Input(attribution, body) -> source attribution + content body
                      | TranscriptItem.AssistantText body -> content body
                      | TranscriptItem.ToolCall call ->
                          bytes call.providerCallId

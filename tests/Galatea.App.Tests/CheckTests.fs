@@ -23,8 +23,7 @@ let private limits =
 let private text value = ExactText.tryCreate 65536L value |> ok
 let private body value = Content.text limits value |> ok
 
-let private version =
-    ContentDigest.compute 4096L (Utf8.encode "checked artifact") |> ok
+let private version = ContentDigest.compute (Utf8.encode "checked artifact")
 
 let private receipt verdict =
     JsonSerializer.Serialize
@@ -226,7 +225,7 @@ let tests =
                 testCase "equivalent MCP text and structured receipts describe one observation"
                 <| fun () ->
                     fixture (fun store _ context ->
-                        let parts = AgentContent.content (receipt "pass")
+                        let parts = AgentContent.parts (receipt "pass")
                         let returned = AgentContent.tryCreate limits (parts @ parts) |> ok
 
                         let adapter =
@@ -383,7 +382,7 @@ let tests =
                                                          (CheckResults.decode limits content).verdict = CheckVerdict.Pass
                                                      with _ ->
                                                          false
-                                                 | TranscriptItem.UserInput(_, content) ->
+                                                 | TranscriptItem.Input(_, content) ->
                                                      try
                                                          (CheckResults.decode limits content).verdict = CheckVerdict.Pass
                                                      with _ ->

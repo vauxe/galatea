@@ -67,11 +67,9 @@ module internal ClientPresentation =
             | Some(CallOutcome.Returned(AttemptOutput.Content body)) -> body |> Option.map preview, None, None
             | Some(CallOutcome.Refused detail)
             | Some(CallOutcome.Failed detail)
-            | Some(CallOutcome.Indeterminate detail) -> None, Some(preview (Problem.detail detail)), None
+            | Some(CallOutcome.Indeterminate detail) -> None, Some(preview (detail.detail)), None
             | Some(CallOutcome.RetryAt(Instant due, detail)) ->
-                None,
-                Some(preview (Problem.detail detail)),
-                Some(DateTimeOffset.FromUnixTimeMilliseconds(due).ToString("O"))
+                None, Some(preview (detail.detail)), Some(DateTimeOffset.FromUnixTimeMilliseconds(due).ToString("O"))
             | _ -> None, None, None
 
         { session = SessionId.toText call.session
