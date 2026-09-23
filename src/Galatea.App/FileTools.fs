@@ -178,7 +178,7 @@ module internal FileTools =
                 |> ContentDigest.toText
 
             { declaration = declaration
-              requiresWrite = name = "apply_patch"
+              isAvailable = fun binding -> name <> "apply_patch" || ToolAdapter.writable binding
               bind = ToolAdapter.binding (identity) policy ((fun _ _ -> Ok None))
               reconcile = None
               execute =

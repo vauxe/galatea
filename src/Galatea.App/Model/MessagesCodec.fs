@@ -172,30 +172,16 @@ module internal MessagesCodec =
             | "pause_turn" -> StopReason.OutputLimit
             | _ -> raise (InvalidResponse "Unsupported Messages stop reason.")
 
-        let calls =
-            result
-            |> Seq.choose (function
-                | ModelItem.ToolCall call -> Some call.providerCallId
-                | _ -> None)
-            |> Seq.toList
+        let response =
+            { items = Seq.toList result
+              envelope = None
+              stopReason = stop
+              usage = usage root }
 
-        let safeEnvelope =
-            not (
-                result
-                |> Seq.exists (function
-                    | ModelItem.Invalid _ -> true
-                    | _ -> false)
-            )
-            && calls.Length = (Set.ofList calls).Count
-
-        { items = Seq.toList result
-          envelope =
-            if continuity.Count = 0 || not safeEnvelope then
-                None
-            else
-                Some(envelope configuration request (continuity.ToJsonString()))
-          stopReason = stop
-          usage = usage root }
+        if continuity.Count = 0 then
+            response
+        else
+            withEnvelope limits configuration request (continuity.ToJsonString()) response
 
     type private Block =
         { value: JsonObject

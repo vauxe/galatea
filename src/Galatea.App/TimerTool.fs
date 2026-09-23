@@ -21,7 +21,7 @@ module internal TimerTool =
             | Error reason -> invalidOp (sprintf "%A" reason)
 
         { declaration = declaration
-          requiresWrite = false
+          isAvailable = fun _ -> true
           bind = ToolAdapter.binding (declaration.contractKey) ReplayPolicy.Repeatable (fun _ _ -> Ok None)
           reconcile = None
           execute =

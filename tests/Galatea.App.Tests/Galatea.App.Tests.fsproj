@@ -34,6 +34,7 @@
     <Compile Include="HttpInputTests.fs" />
     <Compile Include="TuiTests.fs" />
     <Compile Include="AttachmentTests.fs" />
+    <Compile Include="StatusTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

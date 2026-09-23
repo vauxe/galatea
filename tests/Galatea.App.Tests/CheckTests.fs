@@ -44,7 +44,7 @@ let private call = ToolRequest.ofNative native
 
 let private checker write policy execute =
     { declaration = BuiltinTools.declaration "verify" "Configured checker" "{}"
-      requiresWrite = write
+      isAvailable = fun binding -> not write || ToolAdapter.writable binding
       bind = ToolAdapter.binding "checker:v1" policy (fun _ _ -> Ok(Some "fixture"))
       reconcile = None
       execute = execute }

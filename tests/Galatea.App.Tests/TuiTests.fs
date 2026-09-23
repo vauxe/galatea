@@ -120,6 +120,209 @@ let tests =
                         request.workdir
                         (Some "/tmp/chosen")
                         "new root retains client directory after rejection"
+                testCase
+                    "uncreated selectors retain their own directories and new defaults use the invocation directory"
+                <| fun _ ->
+                    let submit id body state =
+                        ClientState.update (ClientEvent.Submitted(id, body)) state
+
+                    let sentMessage effects =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Message message) -> Some message
+                            | _ -> None)
+
+                    let initial = ClientState.create "/tmp/invocation" "initial"
+                    let alpha, _ = submit "new-alpha" "/new alpha /tmp/alpha" initial
+                    let beta, _ = submit "new-beta" "/new beta /tmp/beta" alpha
+                    let back, _ = submit "select-alpha" "/session alpha" beta
+                    let alphaPending, alphaEffects = submit "alpha-message" "hello alpha" back
+
+                    Expect.equal
+                        (sentMessage alphaEffects).workdir
+                        (Some "/tmp/alpha")
+                        "switching back to an uncreated selector retains its directory"
+
+                    let betaSelected, _ = submit "select-beta" "/session beta" alphaPending
+                    let betaPending, betaEffects = submit "beta-message" "hello beta" betaSelected
+
+                    Expect.equal
+                        (sentMessage betaEffects).workdir
+                        (Some "/tmp/beta")
+                        "the second selector keeps its own directory"
+
+                    let defaultSelected, _ = submit "new-default" "/new default" betaPending
+                    let _, defaultEffects = submit "default-message" "hello default" defaultSelected
+
+                    Expect.equal
+                        (sentMessage defaultEffects).workdir
+                        (Some "/tmp/invocation")
+                        "an omitted directory uses the invocation directory"
+
+                    let known, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Session
+                                    { session with
+                                        selector = "existing"
+                                        binding =
+                                            { session.binding with
+                                                workdir = "/tmp/saved" } }
+                            ))
+                            defaultSelected
+
+                    let selectedKnown, _ = submit "new-existing" "/new existing /tmp/ignored" known
+                    let _, knownEffects = submit "known-message" "hello existing" selectedKnown
+
+                    Expect.isNone (sentMessage knownEffects).workdir "an existing Session keeps its saved binding"
+                testCase "creation refusal restores the draft and directory after switching selectors"
+                <| fun _ ->
+                    let submit id body state =
+                        ClientState.update (ClientEvent.Submitted(id, body)) state
+
+                    let initial = ClientState.create "/tmp/invocation" "initial"
+                    let alpha, _ = submit "new-alpha" "/new alpha /tmp/alpha" initial
+                    let first, _ = submit "first" "first draft" alpha
+                    let beta, _ = submit "new-beta" "/new beta /tmp/beta" first
+                    let back, _ = submit "select-alpha" "/session alpha" beta
+                    let queued, _ = submit "second" "second draft" back
+
+                    let refused, effects =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some "first"
+                                      text = "creation refused" }
+                            ))
+                            queued
+
+                    Expect.contains
+                        effects
+                        (ClientEffect.RestoreDraft("alpha", "first draft\nsecond draft"))
+                        "both drafts return to alpha"
+
+                    let _, retryEffects = submit "retry" "first draft\nsecond draft" refused
+
+                    let retried =
+                        retryEffects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Message message) -> Some message
+                            | _ -> None)
+
+                    Expect.equal retried.session "alpha" "retry stays with alpha"
+                    Expect.equal retried.workdir (Some "/tmp/alpha") "retry keeps alpha's directory"
+                testCase "messages wait for creation and rejected creation restores all text"
+                <| fun _ ->
+                    let initial = ClientState.create "/tmp/chosen" "new"
+                    let first, _ = ClientState.update (ClientEvent.Submitted("one", "first")) initial
+
+                    let second, effects =
+                        ClientState.update (ClientEvent.Submitted("two", "second")) first
+
+                    Expect.isEmpty effects "no dependent request before the receipt"
+                    Expect.isFalse (second.known.Contains "new") "sending is not admission"
+
+                    let refused, effects =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some "one"
+                                      text = "workdir unavailable" }
+                            ))
+                            second
+
+                    Expect.isTrue
+                        (effects |> List.contains (ClientEffect.RestoreDraft("new", "first\nsecond")))
+                        "both messages restored"
+
+                    Expect.isEmpty refused.queued "restored messages cannot be sent later accidentally"
+                    Expect.equal refused.workdir "/tmp/chosen" "directory is preserved"
+
+                    let accepted, effects =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Accepted("one", "session-id", "input-id", 1L)))
+                            second
+
+                    let message =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Message message) -> Some message
+                            | _ -> None)
+
+                    Expect.equal message.id "two" "queued identity preserved"
+                    Expect.equal message.text "second" "queued content preserved"
+                    Expect.isNone message.workdir "creation succeeded before omitting workdir"
+                    Expect.isTrue (accepted.known.Contains "new") "receipt establishes the selector"
+                testCase "disconnect restores every message without an admission receipt"
+                <| fun _ ->
+                    let submit id body state =
+                        ClientState.update (ClientEvent.Submitted(id, body)) state |> fst
+
+                    let newSession = ClientState.create "/tmp" "new"
+                    let first = submit "first" "first" newSession
+                    let waiting = submit "second" "second" first
+                    let selected = submit "select" "/session existing" waiting
+
+                    let known, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session { session with selector = "existing" }))
+                            selected
+
+                    let sent = submit "third" "third" known
+
+                    let disconnected, effects =
+                        ClientState.update (ClientEvent.Disconnected "socket closed") sent
+
+                    Expect.contains
+                        effects
+                        (ClientEffect.RestoreDraft("new", "first\nsecond"))
+                        "the unconfirmed creation and unsent dependent message return to their editor"
+
+                    Expect.contains
+                        effects
+                        (ClientEffect.RestoreDraft("existing", "third"))
+                        "an unconfirmed message to a known Session also returns"
+
+                    Expect.isTrue
+                        (effects
+                         |> List.exists (function
+                             | ClientEffect.Print notice -> notice.Contains "Admission of pending messages is unknown"
+                             | _ -> false))
+                        "a successful socket write is not described as admission"
+
+                    Expect.isEmpty disconnected.queued "no restored message can later send automatically"
+                    Expect.isEmpty disconnected.creating "no creation waits on a closed connection"
+
+                    let _, late =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Accepted("first", "new-session", "input", 1L)))
+                            disconnected
+
+                    Expect.isEmpty late "late receipt cannot send a restored draft"
+                testCase "a rejected queued message returns to the editor after creation succeeds"
+                <| fun _ ->
+                    let initial = ClientState.create "/tmp" "new"
+                    let first, _ = ClientState.update (ClientEvent.Submitted("first", "first")) initial
+                    let second, _ = ClientState.update (ClientEvent.Submitted("second", "second")) first
+
+                    let admitted, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Accepted("first", "s", "i", 1L))) second
+
+                    let refused, effects =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some "second"
+                                      text = "rejected" }
+                            ))
+                            admitted
+
+                    Expect.contains
+                        effects
+                        (ClientEffect.RestoreDraft("new", "second"))
+                        "the dependent message did not receive an admission receipt"
+
+                    Expect.isEmpty refused.queued "the rejected message is restored exactly once"
                 testCase "ended and older attempts cannot repopulate provisional text"
                 <| fun _ ->
                     let receive packet state =
@@ -215,6 +418,12 @@ let tests =
 
                             let ui = ClientState.create root "main"
                             let afterFirst, _ = ClientState.update (ClientEvent.Submitted("first", "hello")) ui
+
+                            let afterFirst, _ =
+                                ClientState.update
+                                    (ClientEvent.Received(Notification.Accepted("first", "s", "i", 1L)))
+                                    afterFirst
+
 
                             let _, effects =
                                 ClientState.update (ClientEvent.Submitted("two", "again")) afterFirst

@@ -135,7 +135,7 @@ module McpTools =
             BuiltinTools.declaration declaration.publicName declaration.description declaration.schema
 
         { declaration = definition
-          requiresWrite = options.writes
+          isAvailable = fun binding -> not options.writes || ToolAdapter.writable binding
           bind =
             ToolAdapter.binding
                 (BuiltinTools.fingerprint (definition.contractKey :: declaration.serverName :: mountIdentity options))

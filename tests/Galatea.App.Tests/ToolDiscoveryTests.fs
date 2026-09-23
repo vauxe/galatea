@@ -46,7 +46,7 @@ let tests =
                                             ("tool_" + string index)
                                             "Fixture tool"
                                             "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
-                                      requiresWrite = false
+                                      isAvailable = fun _ -> true
                                       bind =
                                         ToolAdapter.binding ("fixture") ReplayPolicy.Repeatable (fun _ _ -> Ok None)
                                       reconcile = None

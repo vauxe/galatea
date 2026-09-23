@@ -35,7 +35,21 @@ let tests =
         "native"
         [ testList
               "unit"
-              [ testCase "HTTP configuration fixes non-operator identities and loopback listener"
+              [ testCase "inline result configuration has a working default and positive override"
+                <| fun () ->
+                    Expect.equal (Config.parse """{"model":{"kind":"stub"}}""" |> ok).inlineResultBytes 16384L "default"
+
+                    Expect.equal
+                        (Config.parse """{"model":{"kind":"stub"},"tools":{"inline_result_bytes":4096}}"""
+                         |> ok)
+                            .inlineResultBytes
+                        4096L
+                        "override"
+
+                    Expect.isError
+                        (Config.parse """{"model":{"kind":"stub"},"tools":{"inline_result_bytes":0}}""")
+                        "positive bound"
+                testCase "HTTP configuration fixes non-operator identities and loopback listener"
                 <| fun () ->
                     let configuration http =
                         Config.parse ("{\"model\":{\"kind\":\"stub\"},\"inputs\":{\"http\":" + http + "}}")

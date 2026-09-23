@@ -97,15 +97,10 @@ module internal ShellCommandCheck =
             AgentContent.tryCreate limits (parts @ [ ContentPart.Reference reference ])
             |> require
 
-        let dispatch (context: AttemptContext) call (cancellation: CancellationToken) =
+        let dispatch recovering (context: AttemptContext) call (cancellation: CancellationToken) =
             task {
                 try
                     let command, requested = request call
-
-                    let current =
-                        store.Session context.session
-                        |> require
-                        |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
                     let root = LocalAuthority.root (ShellAuthority.local authority)
 
@@ -114,67 +109,91 @@ module internal ShellCommandCheck =
                         && (binding.readScope |> List.exists (fun scope -> LocalFilePath.within scope root))
                         && (binding.writeScope |> List.exists (fun scope -> LocalFilePath.within scope root))
 
-                    if not (permits context.binding && permits current.binding) then
-                        return
-                            CallOutcome.Refused(
-                                problem "Command checks require shell authority over the entire sandbox workspace."
-                            )
-                    else
-                        let directory =
-                            LocalFiles.resolve
-                                localLimits
-                                (ShellAuthority.local authority)
-                                context.binding.workingDirectory
-                                (Option.defaultValue "." requested)
-                            |> Result.mapError (fun failure -> sprintf "%A" failure.reason)
-                            |> require
+                    let session = ShellWorker.deriveSession context.callId
 
-                        if not (System.IO.Directory.Exists directory) then
-                            invalidOp "Command check working directory does not exist."
+                    let! launched =
+                        task {
+                            if recovering then
+                                match store.Call context.callId with
+                                | Ok original when original.session = context.session ->
+                                    if backend.SessionExists session then
+                                        return Ok()
+                                    else
+                                        return
+                                            Error(
+                                                ShellBackendFailure.Indeterminate
+                                                    "The command check's shell session record is unavailable."
+                                            )
+                                | _ ->
+                                    return
+                                        Error(
+                                            ShellBackendFailure.Indeterminate
+                                                "The original command check Call is unavailable."
+                                        )
+                            else
+                                let current =
+                                    store.Session context.session
+                                    |> require
+                                    |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
-                        let session = ShellWorker.deriveSession context.callId
-
-                        let! launched =
-                            task {
-                                if backend.SessionExists session then
-                                    return Ok()
+                                if not (permits context.binding && permits current.binding) then
+                                    return
+                                        Error(
+                                            ShellBackendFailure.Refused
+                                                "Command checks require shell authority over the entire sandbox workspace."
+                                        )
                                 else
-                                    let! started =
-                                        backend.StartAsync(context.callId, directory, command, 0, cancellation)
+                                    let directory =
+                                        LocalFiles.resolve
+                                            localLimits
+                                            (ShellAuthority.local authority)
+                                            context.binding.workingDirectory
+                                            (Option.defaultValue "." requested)
+                                        |> Result.mapError (fun failure -> sprintf "%A" failure.reason)
+                                        |> require
 
-                                    return started |> Result.map ignore
-                            }
+                                    if not (System.IO.Directory.Exists directory) then
+                                        invalidOp "Command check working directory does not exist."
 
-                        match launched with
+                                    if backend.SessionExists session then
+                                        return Ok()
+                                    else
+                                        let! started =
+                                            backend.StartAsync(context.callId, directory, command, 0, cancellation)
+
+                                        return started |> Result.map ignore
+                        }
+
+                    match launched with
+                    | Error(ShellBackendFailure.Refused reason) -> return CallOutcome.Refused(problem reason)
+                    | Error(ShellBackendFailure.Indeterminate reason) ->
+                        return CallOutcome.Indeterminate(problem reason)
+                    | Ok() ->
+                        let mutable completed = None
+
+                        while completed.IsNone do
+                            cancellation.ThrowIfCancellationRequested()
+                            let! observed = backend.CompletionAsync(context.callId, session, cancellation)
+
+                            match observed with
+                            | Ok None -> ()
+                            | other -> completed <- Some other
+
+                        match completed.Value with
+                        | Ok(Some snapshot) ->
+                            match ShellSnapshot.commandState snapshot with
+                            | ShellCommandState.Lost reason -> return CallOutcome.Indeterminate(problem reason)
+                            | _ -> return CallOutcome.Returned(Some(result snapshot))
                         | Error(ShellBackendFailure.Refused reason) -> return CallOutcome.Refused(problem reason)
                         | Error(ShellBackendFailure.Indeterminate reason) ->
                             return CallOutcome.Indeterminate(problem reason)
-                        | Ok() ->
-                            let mutable completed = None
-
-                            while completed.IsNone do
-                                cancellation.ThrowIfCancellationRequested()
-                                let! observed = backend.CompletionAsync(context.callId, session, cancellation)
-
-                                match observed with
-                                | Ok None -> ()
-                                | other -> completed <- Some other
-
-                            match completed.Value with
-                            | Ok(Some snapshot) ->
-                                match ShellSnapshot.commandState snapshot with
-                                | ShellCommandState.Lost reason -> return CallOutcome.Indeterminate(problem reason)
-                                | _ -> return CallOutcome.Returned(Some(result snapshot))
-                            | Error(ShellBackendFailure.Refused reason) -> return CallOutcome.Refused(problem reason)
-                            | Error(ShellBackendFailure.Indeterminate reason) ->
-                                return CallOutcome.Indeterminate(problem reason)
-                            | _ -> return CallOutcome.Indeterminate(problem "Command completion is unavailable.")
+                        | _ -> return CallOutcome.Indeterminate(problem "Command completion is unavailable.")
                 with failure ->
                     return CallOutcome.Indeterminate(problem failure.Message)
             }
 
         { declaration = declaration
-          requiresWrite = true
+          isAvailable = ToolAdapter.writable
           bind =
             fun id call ->
                 try
@@ -193,5 +212,5 @@ module internal ShellCommandCheck =
                     )
                 with failure ->
                     Error failure.Message
-          reconcile = Some dispatch
-          execute = dispatch }
+          reconcile = Some(dispatch true)
+          execute = dispatch false }

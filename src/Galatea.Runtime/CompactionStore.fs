@@ -63,16 +63,26 @@ module CompactionStore =
                     let consumesResults = count > historyLength
                     let history = if consumesResults then closedHistory else history
                     let covered, retained = history |> List.splitAt count
+                    let prefix = content limits Context.instruction
+
+                    // Prefix, declarations and Inputs outside the cut do not change.
+                    // Compare the affected conversation under the same estimate as
+                    // model dispatch, including replay that compaction discards.
+                    let originalTokens =
+                        Context.estimate
+                            { request with
+                                prefix = prefix
+                                tools = []
+                                conversation = history
+                                inputs = [] }
 
                     let cut =
                         { position = position
                           itemCount = count
                           retained = retained
-                          originalBytes = int64 (Serialization.encode history).LongLength
+                          originalTokens = originalTokens
                           retainedTurns =
                             candidates |> List.filter (fun (_, boundary) -> boundary > count) |> List.length }
-
-                    let prefix = content limits Context.instruction
 
                     let compact =
                         { request with
@@ -96,8 +106,10 @@ module CompactionStore =
                     else
                         None))
 
-        member this.ClaimCompaction(request: TurnRequest, fingerprint, now) =
+        member this.ClaimCompaction(request: TurnRequest, fingerprint, now, ?expectedBinding: SessionBinding) =
             this.Transact(fun transaction ->
+                validateBinding transaction request.session (defaultArg expectedBinding request.binding)
+
                 match request.purpose with
                 | ModelPurpose.Compact _ -> ()
                 | _ -> invalidOp "Expected a compaction request."
@@ -274,7 +286,14 @@ module CompactionStore =
 
                     let rebuilt = TranscriptItem.UserInput(source, body) :: cut.retained
 
-                    if int64 (Serialization.encode rebuilt).LongLength >= cut.originalBytes then
+                    let rebuiltTokens =
+                        Context.estimate
+                            { request with
+                                conversation = rebuilt
+                                envelopes = []
+                                inputs = [] }
+
+                    if rebuiltTokens >= cut.originalTokens then
                         execute
                             transaction
                             "UPDATE calls SET state = 'blocked' WHERE id = @id;"

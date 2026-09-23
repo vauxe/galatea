@@ -365,6 +365,8 @@ module GoalStore =
 
         member this.ClaimAssessment(request: TurnRequest, fingerprint, now) =
             this.Transact(fun transaction ->
+                validateBinding transaction request.session request.binding
+
                 let basis =
                     match request.purpose with
                     | ModelPurpose.Assess basis -> basis

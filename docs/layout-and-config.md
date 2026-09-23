@@ -118,8 +118,14 @@ Strict mode is used only when it preserves the tool's original schema.
 
 ## Context and compaction
 
-`model.context_window` bounds the request and reserved output. Runtime uses a
-conservative UTF-8 estimate that includes tool schemas and preserved envelopes.
+`model.context_window` bounds the request and reserved output. For a retained
+response from the same model and dialect, Runtime estimates replay from its
+reported output tokens plus framing; it does not count the native and neutral
+copies twice. Unmeasured content uses one token per original UTF-8 byte, with
+128 tokens per request, declaration, transcript item, and content part for
+framing. Database wrappers and storage escaping are excluded. Image allowances
+follow [Context and memory](memory.md#content). These are estimates, not exact
+input tokenization; reported input usage replaces the reservation.
 The optional `compaction` object accepts:
 
 | field | default | accepted values |
@@ -172,6 +178,8 @@ host-file scope. See [Durable shell](shell.md).
 
 `tools.result_window_ms` defaults to 1,000. It controls how long Runtime waits
 for tool results before allowing a useful Input to continue the model loop.
+`tools.inline_result_bytes` defaults to 16,384 and must be positive. Larger
+text results are saved by reference; `open` reads their full content.
 
 ## Session execution settings
 

@@ -34,15 +34,20 @@ let private json value =
     use document = JsonDocument.Parse(value: string) in document.RootElement.Clone()
 
 let private configuration kind =
-    Config.parse (
-        JsonSerializer.Serialize
-            {| model =
-                {| kind = kind
-                   model = "fixture-model"
-                   key_env = "GALATEA_PROVIDER_TEST_KEY" |} |}
-    )
-    |> ok
-    |> _.model
+    let source =
+        if kind = "openai-chatgpt" || kind = "openai-chatgpt-lite" then
+            JsonSerializer.Serialize
+                {| model =
+                    {| kind = kind
+                       model = "fixture-model" |} |}
+        else
+            JsonSerializer.Serialize
+                {| model =
+                    {| kind = kind
+                       model = "fixture-model"
+                       key_env = "GALATEA_PROVIDER_TEST_KEY" |} |}
+
+    Config.parse source |> ok |> _.model
 
 let private session = SessionId.derive [ "fixture" ] |> ok
 
@@ -100,6 +105,83 @@ let private responseJson =
 let private messageJson =
     """{"type":"message","content":[{"type":"thinking","thinking":"brief","signature":"signed"},{"type":"text","text":"Checking"},{"type":"tool_use","id":"native-call","name":"sum","input":{"value":42}}],"stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":8,"cache_read_input_tokens":10,"cache_creation_input_tokens":5}}"""
 
+let private conformanceCases =
+    [ "openai-responses",
+      "responses",
+      "cipher",
+      """{"status":"completed","output":[{"type":"reasoning","id":"r1","encrypted_content":"cipher","summary":[]},{"type":"message","content":[{"type":"output_text","text":"Working"}]},{"type":"function_call","call_id":"a","name":"sum","arguments":"{\"value\":1}","status":"completed"},{"type":"function_call","call_id":"b","name":"sum","arguments":"{\"value\":2}","status":"completed"}],"usage":{"input_tokens":20,"output_tokens":8,"input_tokens_details":{"cached_tokens":10}}}"""
+      "anthropic",
+      "messages",
+      "signed",
+      """{"type":"message","content":[{"type":"thinking","thinking":"brief","signature":"signed"},{"type":"text","text":"Working"},{"type":"tool_use","id":"a","name":"sum","input":{"value":1}},{"type":"tool_use","id":"b","name":"sum","input":{"value":2}}],"stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":8,"cache_read_input_tokens":10,"cache_creation_input_tokens":5}}"""
+      "openai-chat",
+      "chat",
+      "continuity-marker",
+      """{"object":"chat.completion","choices":[{"message":{"content":"Working","reasoning_content":"continuity-marker","tool_calls":[{"id":"a","type":"function","function":{"name":"sum","arguments":"{\"value\":1}"}},{"id":"b","type":"function","function":{"name":"sum","arguments":"{\"value\":2}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":10}}}""" ]
+
+let private malformedCases =
+    [ "openai-responses",
+      "responses",
+      """{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"progress"}]},{"type":"function_call","call_id":"same","name":"sum","arguments":"{\"value\":1}","status":"completed"},{"type":"function_call","call_id":"same","name":"sum","arguments":"{\"value\":2}","status":"completed"},{"type":"function_call","call_id":"good","name":"sum","arguments":"{\"value\":3}","status":"completed"},{"type":"function_call","call_id":"partial","name":"sum","arguments":"{","status":"incomplete"}]}"""
+      "anthropic",
+      "messages",
+      """{"type":"message","content":[{"type":"text","text":"progress"},{"type":"tool_use","id":"same","name":"sum","input":{"value":1}},{"type":"tool_use","id":"same","name":"sum","input":{"value":2}},{"type":"tool_use","id":"good","name":"sum","input":{"value":3}},{"type":"tool_use","name":"sum","input":{}}],"stop_reason":"tool_use"}"""
+      "openai-chat",
+      "chat",
+      """{"object":"chat.completion","choices":[{"message":{"content":"progress","tool_calls":[{"type":"function","id":"same","function":{"name":"sum","arguments":"{\"value\":1}"}},{"type":"function","id":"same","function":{"name":"sum","arguments":"{\"value\":2}"}},{"type":"function","id":"good","function":{"name":"sum","arguments":"{\"value\":3}"}},{"type":"function","id":"partial","function":{"name":"sum","arguments":"{"}}]},"finish_reason":"tool_calls"}]}""" ]
+
+let private sharedConformanceCases =
+    let _, _, marker, payload = List.head conformanceCases
+
+    conformanceCases
+    @ [ "openai-chatgpt", "responses", marker, payload
+        "openai-chatgpt-lite", "responses", marker, payload ]
+
+let private sharedMalformedCases =
+    let _, _, payload = List.head malformedCases
+
+    malformedCases
+    @ [ "openai-chatgpt", "responses", payload
+        "openai-chatgpt-lite", "responses", payload ]
+
+let private isCodex kind =
+    kind = "openai-chatgpt" || kind = "openai-chatgpt-lite"
+
+let private conformanceConfiguration kind =
+    let config = configuration kind
+
+    if kind = "openai-chat" then
+        { config with
+            capabilities =
+                { config.capabilities with
+                    reasoningReplay = ReasoningReplay.SameModel
+                    reasoningField = Some "reasoning_content" } }
+    else
+        config
+
+let private returned =
+    function
+    | CallOutcome.Returned response -> response
+    | other -> failtestf "Expected returned provider turn, got %A" other
+
+let private pairedTurn (first: TurnRequest) (response: TurnResponse) =
+    let calls =
+        response.items
+        |> List.choose (function
+            | ModelItem.ToolCall call -> Some call.providerCallId
+            | _ -> None)
+
+    Expect.equal calls [ "a"; "b" ] "fixture returns two ordered native calls"
+
+    { first with
+        conversation =
+            first.conversation
+            @ (Admission.items limits first.tools response |> Transcript.response)
+            @ [ TranscriptItem.ToolResult("a", body "one")
+                TranscriptItem.ToolResult("b", body "two")
+                TranscriptItem.UserInput(source, body "continue") ]
+        envelopes = response.envelope |> Option.toList }
+
 let private serve status (headers: (string * string) list) contentType responseBody action =
     use port = new TcpListener(IPAddress.Loopback, 0)
     port.Start()
@@ -133,12 +215,210 @@ let private serve status (headers: (string * string) list) contentType responseB
     let sent = server.GetAwaiter().GetResult()
     value, sent
 
+let private codexAuth =
+    let claims =
+        "{\"https://api.openai.com/auth\":{\"chatgpt_user_id\":\"fixture-user\",\"chatgpt_plan_type\":\"plus\"}}"
+
+    let token =
+        "header."
+        + Convert.ToBase64String(Encoding.UTF8.GetBytes claims).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+        + ".signature"
+
+    JsonSerializer.Serialize
+        {| auth_mode = "chatgpt"
+           last_refresh = DateTimeOffset.UtcNow.ToString("O")
+           tokens =
+            {| id_token = token
+               access_token = "fixture-access"
+               refresh_token = "fixture-refresh"
+               account_id = "fixture-account" |} |}
+
+let private serveCodex status (headers: (string * string) list) responseBody kind action =
+    let authPath =
+        Path.Combine(Path.GetTempPath(), "galatea-auth-" + Guid.NewGuid().ToString("N") + ".json")
+
+    File.WriteAllText(authPath, codexAuth)
+
+    try
+        use port = new TcpListener(IPAddress.Loopback, 0)
+        port.Start()
+        let number = (port.LocalEndpoint :?> IPEndPoint).Port
+        port.Stop()
+        let endpoint = $"http://127.0.0.1:{number}"
+        use listener = new HttpListener()
+        listener.Prefixes.Add(endpoint + "/")
+        listener.Start()
+        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+
+        let server =
+            task {
+                let! upgrade = listener.GetContextAsync().WaitAsync deadline.Token
+
+                Expect.equal
+                    (upgrade.Request.RawUrl |> Option.ofObj |> Option.defaultValue "")
+                    "/responses"
+                    "Codex WebSocket endpoint"
+
+                upgrade.Response.StatusCode <- 426
+                upgrade.Response.Close()
+                let! incoming = listener.GetContextAsync().WaitAsync deadline.Token
+                Expect.equal incoming.Request.HttpMethod "POST" "Codex fallback request"
+
+                let liteHeader = incoming.Request.Headers["x-openai-internal-codex-responses-lite"]
+
+                Expect.equal
+                    (liteHeader |> Option.ofObj)
+                    (if kind = "openai-chatgpt-lite" then Some "true" else None)
+                    "Codex Lite header follows the selected kind"
+
+                Expect.equal
+                    (incoming.Request.Headers["Content-Encoding"] |> Option.ofObj)
+                    (Some "zstd")
+                    "Codex fallback request is compressed"
+
+                use compressed = new MemoryStream()
+                do! incoming.Request.InputStream.CopyToAsync(compressed, deadline.Token)
+                use decompressor = new ZstdSharp.Decompressor()
+
+                let decompressed =
+                    decompressor.Unwrap(ReadOnlySpan<byte>(compressed.ToArray())).ToArray()
+
+                let payload = Encoding.UTF8.GetString decompressed
+                incoming.Response.StatusCode <- status
+
+                incoming.Response.ContentType <-
+                    if status = 200 then
+                        "text/event-stream"
+                    else
+                        "application/json"
+
+                for name, value in headers do
+                    incoming.Response.Headers[name] <- value
+
+                let result =
+                    if status = 200 then
+                        "data: {\"type\":\"response.completed\",\"response\":" + responseBody + "}\n\n"
+                    else
+                        responseBody
+
+                let bytes = Encoding.UTF8.GetBytes result
+                incoming.Response.ContentLength64 <- int64 bytes.Length
+                do! incoming.Response.OutputStream.WriteAsync(bytes.AsMemory(), deadline.Token)
+                incoming.Response.Close()
+                return payload, incoming.Request.RawUrl
+            }
+
+        let value = action endpoint authPath deadline.Token
+        value, server.GetAwaiter().GetResult()
+    finally
+        File.Delete authPath
+
+let private serveAdapter status headers payload (config: ProviderConfiguration) (turn: TurnRequest) observe =
+    if isCodex config.kind then
+        serveCodex status headers payload config.kind (fun endpoint authPath token ->
+            let selected =
+                { config with
+                    baseUrl = endpoint
+                    authFile = Some authPath }
+
+            let model = ProviderFactory.create limits noMedia selected
+
+            model.turn (context ignore observe) turn token
+            |> fun work -> work.GetAwaiter().GetResult())
+    else
+        serve status headers "application/json" payload (fun endpoint token ->
+            let model = ProviderFactory.create limits noMedia { config with baseUrl = endpoint }
+
+            model.turn (context ignore observe) turn token
+            |> fun work -> work.GetAwaiter().GetResult())
+
+let private invoke (config: ProviderConfiguration) (turn: TurnRequest) payload =
+    let observed = ResizeArray<ModelUsage>()
+    let outcome, (sent, path) = serveAdapter 200 [] payload config turn observed.Add
+
+    outcome, sent, (path |> Option.ofObj |> Option.defaultValue ""), List.ofSeq observed
+
+let private nativePairs kind sent =
+    let wire = json sent
+
+    match kind with
+    | "openai-responses"
+    | "openai-chatgpt"
+    | "openai-chatgpt-lite" ->
+        wire.GetProperty("input").EnumerateArray()
+        |> Seq.choose (fun item ->
+            match item.TryGetProperty("type") with
+            | true, kind when kind.GetString() = "function_call" ->
+                Some("call:" + (item.GetProperty("call_id").GetString() |> nonNull))
+            | true, kind when kind.GetString() = "function_call_output" ->
+                Some("result:" + (item.GetProperty("call_id").GetString() |> nonNull))
+            | _ -> None)
+        |> Seq.toList
+    | "anthropic" ->
+        wire.GetProperty("messages").EnumerateArray()
+        |> Seq.collect (fun message -> message.GetProperty("content").EnumerateArray())
+        |> Seq.choose (fun item ->
+            match item.TryGetProperty("type") with
+            | true, kind when kind.GetString() = "tool_use" ->
+                Some("call:" + (item.GetProperty("id").GetString() |> nonNull))
+            | true, kind when kind.GetString() = "tool_result" ->
+                Some("result:" + (item.GetProperty("tool_use_id").GetString() |> nonNull))
+            | _ -> None)
+        |> Seq.toList
+    | _ ->
+        wire.GetProperty("messages").EnumerateArray()
+        |> Seq.collect (fun message ->
+            match message.GetProperty("role").GetString() with
+            | "assistant" ->
+                match message.TryGetProperty("tool_calls") with
+                | true, calls ->
+                    calls.EnumerateArray()
+                    |> Seq.map (fun call -> "call:" + (call.GetProperty("id").GetString() |> nonNull))
+                | _ -> Seq.empty
+            | "tool" -> Seq.singleton ("result:" + (message.GetProperty("tool_call_id").GetString() |> nonNull))
+            | _ -> Seq.empty)
+        |> Seq.toList
+
 let tests =
     testList
         "providers"
         [ testList
               "unit"
-              [ testCase "all dialects send retained image bytes and preserve tool result ordering"
+              [ testCase "Responses cache keys fit the API limit and remain stable within a session"
+                <| fun () ->
+                    for kind in [ "openai-responses"; "openai-chatgpt"; "openai-chatgpt-lite" ] do
+                        let cacheKey (input: TurnRequest) =
+                            use payload =
+                                JsonDocument.Parse(
+                                    ResponsesCodec.render (configuration kind) (noMedia input.session) input
+                                )
+
+                            payload.RootElement.GetProperty("prompt_cache_key").GetString()
+                            |> Option.ofObj
+                            |> Option.get
+
+                        let initial = request kind
+                        let key = cacheKey initial
+
+                        Expect.isTrue
+                            ((SessionId.toText initial.session).Length > 64)
+                            "fixture reproduces real Session IDs"
+
+                        Expect.isTrue (key.Length > 0 && key.Length <= 64) "provider key length limit"
+
+                        let following =
+                            { initial with
+                                conversation = initial.conversation @ [ TranscriptItem.AssistantText(body "reply") ] }
+
+                        Expect.equal (cacheKey following) key "conversation changes preserve session affinity"
+
+                        Expect.notEqual
+                            (cacheKey
+                                { initial with
+                                    session = SessionId.derive [ "another-session" ] |> ok })
+                            key
+                            "sessions have distinct keys"
+                testCase "all dialects send retained image bytes and preserve tool result ordering"
                 <| fun _ ->
                     let bytes =
                         Convert.FromBase64String
@@ -510,6 +790,189 @@ let tests =
                     Expect.isFalse
                         (rendered.GetProperty("tools").[0].GetProperty("strict").GetBoolean())
                         "strict mode is disabled when it would change the contract"
+                testCase "Responses replays complete native messages and accounts for cache writes"
+                <| fun () ->
+                    let raw =
+                        """{"status":"completed","output":[{"type":"reasoning","id":"rs_a","encrypted_content":"opaque","summary":[]},{"type":"message","id":"msg_a","role":"assistant","phase":"commentary","status":"completed","content":[{"type":"output_text","text":"Checking ","annotations":[]},{"type":"output_text","text":"the file.","annotations":[]}]},{"type":"function_call","id":"fc_a","call_id":"native-call","name":"sum","arguments":"{\"value\":42}","status":"completed"},{"type":"message","id":"msg_b","role":"assistant","phase":"final_answer","status":"completed","content":[{"type":"refusal","refusal":"Cannot continue."}]}],"usage":{"input_tokens":1200,"output_tokens":10,"input_tokens_details":{"cached_tokens":1000,"cache_write_tokens":200}}}"""
+
+                    for kind in [ "openai-responses"; "openai-chatgpt"; "openai-chatgpt-lite" ] do
+                        let config = configuration kind
+                        let first = request "responses"
+                        let decoded = ResponsesCodec.decode limits config first (json raw)
+                        let following = next first decoded
+                        let original = (json raw).GetProperty("output").EnumerateArray() |> Seq.toList
+
+                        let replay cfg (req: TurnRequest) =
+                            let wire = ResponsesCodec.render cfg (noMedia req.session) req |> json
+
+                            wire.GetProperty("input").EnumerateArray()
+                            |> Seq.filter (fun item ->
+                                match item.TryGetProperty "id" with
+                                | true, id ->
+                                    [ "rs_a"; "msg_a"; "fc_a"; "msg_b" ]
+                                    |> List.contains (id.GetString() |> nonNull)
+                                | _ -> false)
+                            |> Seq.toList
+
+                        let normalized (item: JsonElement) =
+                            System.Text.Json.Nodes.JsonNode.Parse(item.GetRawText())
+                            |> nonNull
+                            |> _.ToJsonString()
+
+                        Expect.equal decoded.usage.cacheWriteTokens (Some 200L) "cache-write usage survives decoding"
+
+                        Expect.equal
+                            (replay config following |> List.map normalized)
+                            (original |> List.map normalized)
+                            "one original message per span; phase, parts, refusals and IDs round-trip"
+
+                        for cfg, req in
+                            [ config,
+                              { following with
+                                  prefixDigest = "changed-prefix" }
+                              { config with
+                                  capabilities =
+                                      { config.capabilities with
+                                          reasoningReplay = ReasoningReplay.None } },
+                              following ] do
+                            Expect.equal
+                                (replay cfg req |> List.map normalized)
+                                (List.tail original |> List.map normalized)
+                                "dropping reasoning does not drop assistant phase or call metadata"
+                testCase "Responses retains admitted work when native continuity exceeds its limit"
+                <| fun () ->
+                    let config =
+                        { configuration "openai-responses" with
+                            maxEnvelopeBytes = 128 }
+
+                    let first = request "responses"
+                    let response = ResponsesCodec.decode limits config first (json responseJson)
+                    Expect.isNone response.envelope "oversized continuity is not stored"
+                    Expect.equal response.usage.inputTokens (Some 20L) "usage remains accounted"
+
+                    match Admission.items limits first.tools response with
+                    | [ ItemAdmission.Reply(_, text); ItemAdmission.Tool(_, call); ItemAdmission.Diagnostic detail ] ->
+                        Expect.equal (Content.preview text) "Checking" "valid text is retained"
+                        Expect.equal call.providerCallId "native-call" "valid tool remains admitted"
+                        Expect.stringContains detail "max_model_envelope_bytes" "omission is reported explicitly"
+                    | other -> failtestf "Unexpected admissions %A" other
+                testCase "Responses Lite moves its stable prefix into developer input items"
+                <| fun () ->
+                    let config = configuration "openai-chatgpt-lite"
+                    let first = request "responses"
+
+                    let render (req: TurnRequest) =
+                        ResponsesCodec.render config (noMedia req.session) req |> json
+
+                    let wire = render first
+                    let input = wire.GetProperty("input")
+                    Expect.equal (wire.GetProperty("instructions").GetString()) "" "no duplicate top-level instructions"
+                    Expect.isFalse (wire.TryGetProperty "tools" |> fst) "no duplicate top-level tools"
+
+                    Expect.equal
+                        (input.[0].GetProperty("type").GetString())
+                        "additional_tools"
+                        "tools are a developer item"
+
+                    Expect.equal (input.[0].GetProperty("role").GetString()) "developer" "tool declaration authority"
+                    Expect.equal (input.[0].GetProperty("tools").GetArrayLength()) 1 "exact offered declarations"
+
+                    Expect.equal
+                        (input.[1].GetProperty("content").[0].GetProperty("text").GetString())
+                        "instructions"
+                        "developer instructions"
+
+                    Expect.isFalse (wire.GetProperty("parallel_tool_calls").GetBoolean()) "Lite protocol preference"
+
+                    Expect.equal
+                        (wire.GetProperty("reasoning").GetProperty("context").GetString())
+                        "all_turns"
+                        "Lite persisted reasoning"
+
+                    let following =
+                        render
+                            { first with
+                                conversation =
+                                    first.conversation @ [ TranscriptItem.UserInput(source, body "continue") ] }
+
+                    for index in [ 0; 1 ] do
+                        Expect.equal
+                            (following.GetProperty("input").[index].GetRawText())
+                            (input.[index].GetRawText())
+                            "stable prefix identity"
+                testCase "Responses assembles done items with metadata-only terminal events"
+                <| fun () ->
+                    for kind in [ "openai-responses"; "openai-chatgpt"; "openai-chatgpt-lite" ] do
+                        let observed = ResizeArray<ModelUsage>()
+
+                        let stream =
+                            ResponsesCodec.Stream(
+                                limits,
+                                configuration kind,
+                                request "responses",
+                                context ignore observed.Add
+                            )
+
+                        stream.Receive
+                            """{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_a","call_id":"native-call","name":"sum","arguments":"{\"value\":42}"}}"""
+                        |> ignore
+
+                        stream.Receive
+                            """{"type":"response.completed","response":{"id":"resp_a","usage":{"input_tokens":12,"output_tokens":3,"input_tokens_details":{"cache_write_tokens":5}}}}"""
+                        |> ignore
+
+                        let response = stream.Finish()
+
+                        match response.items with
+                        | [ ModelItem.ToolCall call ] ->
+                            Expect.equal
+                                call.providerCallId
+                                "native-call"
+                                "completed tool survives minimal terminal event"
+                        | other -> failtestf "Unexpected items %A" other
+
+                        Expect.equal response.usage.cacheWriteTokens (Some 5L) "terminal usage is observed"
+                        Expect.equal (observed |> Seq.toList) [ response.usage ] "one complete usage observation"
+                testCase "Responses prefers final done reasoning and rejects gaps in output"
+                <| fun () ->
+                    let make () =
+                        ResponsesCodec.Stream(
+                            limits,
+                            configuration "openai-responses",
+                            request "responses",
+                            context ignore ignore
+                        )
+
+                    let stream = make ()
+
+                    stream.Receive
+                        """{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_a","summary":[],"encrypted_content":"complete"}}"""
+                    |> ignore
+
+                    stream.Receive
+                        """{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","id":"rs_a","summary":[],"encrypted_content":"partial"}]}}"""
+                    |> ignore
+
+                    let envelope =
+                        stream.Finish().envelope |> Option.get |> _.content |> ExactText.value
+
+                    Expect.stringContains envelope "complete" "done event carries final encrypted content"
+
+                    Expect.isFalse
+                        (envelope.Contains "partial")
+                        "terminal placeholder does not overwrite completed reasoning"
+
+                    let broken = make ()
+
+                    broken.Receive
+                        """{"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","summary":[]}}"""
+                    |> ignore
+
+                    Expect.throws
+                        (fun () ->
+                            broken.Receive """{"type":"response.completed","response":{"output":[]}}"""
+                            |> ignore)
+                        "missing output is an error, not silent truncation"
                 testCase "Messages keeps signed thinking and groups tool results before guidance"
                 <| fun () ->
                     let configuration = configuration "anthropic"
@@ -681,7 +1144,172 @@ let tests =
                     | _ -> failtest "Expected one native tool call" ]
           testList
               "integration"
-              [ testCase "native adapters send real HTTP requests and decode SSE or JSON"
+              [ testCase "shared HTTP conformance replays native pairs and handles prefix and compaction cuts"
+                <| fun () ->
+                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                    try
+                        for kind, dialect, marker, payload in sharedConformanceCases do
+                            let config = conformanceConfiguration kind
+                            let first = request dialect
+                            let outcome, _, path, observed = invoke config first payload
+                            let response = returned outcome
+
+                            let endpoint =
+                                if kind = "anthropic" then "/messages"
+                                elif kind = "openai-chat" then "/chat/completions"
+                                else "/responses"
+
+                            Expect.stringContains path endpoint "dialect endpoint"
+                            Expect.equal response.usage.inputTokens (Some 20L) (kind + " total input usage")
+                            Expect.equal response.usage.outputTokens (Some 8L) (kind + " output usage")
+                            Expect.equal response.usage.cacheReadTokens (Some 10L) (kind + " cache read usage")
+                            Expect.equal observed [ response.usage ] (kind + " usage reaches Attempt observer")
+                            Expect.isSome response.envelope (kind + " retains native continuity")
+
+                            let following = pairedTurn first response
+                            let second, sent, _, _ = invoke config following payload
+                            returned second |> ignore
+                            Expect.stringContains sent marker (kind + " replays continuity")
+
+                            Expect.equal
+                                (nativePairs kind sent)
+                                [ "call:a"; "call:b"; "result:a"; "result:b" ]
+                                (kind + " sends each native result in call order")
+
+                            let wire = json sent
+
+                            let prefix =
+                                if kind = "anthropic" then
+                                    wire.GetProperty("system").[0].GetProperty("text").GetString()
+                                elif kind = "openai-chat" then
+                                    wire.GetProperty("messages").[0].GetProperty("content").GetString()
+                                elif kind = "openai-chatgpt-lite" then
+                                    wire
+                                        .GetProperty("input")
+                                        .[1].GetProperty("content")
+                                        .[0].GetProperty("text")
+                                        .GetString()
+                                else
+                                    wire.GetProperty("instructions").GetString()
+
+                            Expect.equal prefix "instructions" (kind + " prefix stays stable across turns")
+                            Expect.stringContains sent "continue" (kind + " trailing guidance survives")
+
+                            let changed =
+                                { following with
+                                    prefix = body "revised instructions"
+                                    prefixDigest = "revised-prefix" }
+
+                            let _, changedWire, _, _ = invoke config changed payload
+
+                            Expect.isFalse
+                                (changedWire.Contains(marker, StringComparison.Ordinal))
+                                (kind + " changed prefix drops continuity")
+
+                            Expect.equal
+                                (nativePairs kind changedWire)
+                                (nativePairs kind sent)
+                                (kind + " prefix change keeps native pairs")
+
+                            Expect.stringContains
+                                changedWire
+                                "revised instructions"
+                                (kind + " changed prefix reaches provider")
+
+                            let compacted =
+                                { following with
+                                    conversation =
+                                        [ TranscriptItem.UserInput(source, body "summary of earlier work")
+                                          yield! List.tail following.conversation
+                                          TranscriptItem.UserInput(source, body "new work") ]
+                                    envelopes = [] }
+
+                            let _, cutWire, _, _ = invoke config compacted payload
+
+                            Expect.isFalse
+                                (cutWire.Contains(marker, StringComparison.Ordinal))
+                                (kind + " cut removes old continuity")
+
+                            Expect.equal
+                                (nativePairs kind cutWire)
+                                [ "call:a"; "call:b"; "result:a"; "result:b" ]
+                                (kind + " cut keeps the complete retained tool round")
+
+                            Expect.stringContains cutWire "summary of earlier work" (kind + " cut retains summary")
+                            Expect.stringContains cutWire "new work" (kind + " cut retains new input")
+                    finally
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                testCase "shared HTTP conformance admits valid siblings around duplicate and partial calls"
+                <| fun () ->
+                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                    try
+                        for kind, dialect, payload in sharedMalformedCases do
+                            let config = conformanceConfiguration kind
+                            let turn = request dialect
+                            let outcome, _, _, observed = invoke config turn payload
+                            let response = returned outcome
+
+                            let admitted = Admission.items limits turn.tools response
+
+                            let calls =
+                                admitted
+                                |> List.choose (function
+                                    | ItemAdmission.Tool(_, call) -> Some call.providerCallId
+                                    | _ -> None)
+
+                            Expect.equal calls [ "good" ] (kind + " only admits the complete unambiguous call")
+
+                            Expect.equal
+                                (admitted
+                                 |> List.filter (function
+                                     | ItemAdmission.Diagnostic _ -> true
+                                     | _ -> false)
+                                 |> List.length)
+                                2
+                                (kind + " reports duplicate and partial calls separately")
+
+                            Expect.isTrue
+                                (admitted
+                                 |> List.exists (function
+                                     | ItemAdmission.Reply _ -> true
+                                     | _ -> false))
+                                (kind + " preserves completed text")
+
+                            Expect.equal response.usage ModelUsage.unknown (kind + " does not invent missing usage")
+                            Expect.equal observed [ ModelUsage.unknown ] (kind + " observes unknown usage honestly")
+                    finally
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                testCase "shared HTTP conformance maps retryable statuses for every dialect"
+                <| fun () ->
+                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                    try
+                        for kind, dialect, _, _ in sharedConformanceCases do
+                            for status in [ 408; 425; 429; 503 ] do
+                                let outcome, _ =
+                                    serveAdapter
+                                        status
+                                        [ "Retry-After", "2" ]
+                                        "{}"
+                                        (conformanceConfiguration kind)
+                                        (request dialect)
+                                        ignore
+
+                                match outcome with
+                                | CallOutcome.RetryAt(Instant due, _) ->
+                                    Expect.isGreaterThan
+                                        due
+                                        (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+                                        (kind + " retry respects Retry-After on HTTP " + string status)
+                                | other -> failtestf "%s HTTP %d should retry, got %A" kind status other
+                    finally
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                testCase "native adapters send real HTTP requests and decode SSE or JSON"
                 <| fun () ->
                     let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
                     Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")

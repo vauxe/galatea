@@ -28,9 +28,41 @@ dotnet fsi eval/run.fsx -- --executor eval/executors/scripted.json --output arti
 
 This Linux executor needs Python 3 and local HTTP access. It drives tool
 discovery, reads, version-checked edits, pending results, and artifact rereads
-through the real application. The fixture computes answers from tool results;
-only Galatea's tools write task files. Passing these tasks verifies the harness,
-not model reasoning quality. No real provider or credential is used.
+through the real application. The interruption task kills the agent during a
+model request after a file read commits and other Calls settle, then restarts
+it on the same store.
+The resumed response computes its answer from the file result in the recovered
+model request; the fixture does not retain the file contents across the restart.
+The collaboration task starts two child Sessions that write separate artifacts;
+the parent reads both before writing the combined result. The fixture computes
+answers from tool results; only Galatea's tools write task files. Passing these
+tasks verifies the exercised runtime paths and graders, not model reasoning
+quality. No real provider or credential is used.
+
+## Live user scenarios
+
+After authorizing real API usage, build the application and run the Linux
+scenario driver with `OPENAI_API_KEY` in its environment. For a development
+`.env`, run from the repository root:
+
+```sh
+uv run --no-project --env-file .env -- python3 eval/live_user_scenarios.py --output /tmp/galatea-live-scenarios --model gpt-6-luna
+```
+
+Use a new output directory. The driver uses isolated application data and
+workspaces, real model-selected file tools, and independent JSON and F# checks.
+It tests an order report with changing requirements and restart, then a code
+repair with a follow-up feature. Only fixtures are written by the driver;
+the agent must make the task edits. F# checks run outside the agent and do not
+qualify its shell tool. No Docker Sandbox is configured.
+
+Each root Session receives a 60,000-token budget after admission; conservative
+reservations can pause it before that many tokens are consumed. Requests have
+a 2,048-token output cap, one Attempt, and a 60-second timeout; each user step
+has a 180-second deadline. Failures are recorded, independent scenarios continue,
+and any later manual feedback or budget increase must be reported separately.
+Logs, artifacts, usage, and `summary.json` stay in the output directory. This
+driver is outside the ordinary suite and does not enable live calls in CI.
 
 ## Tasks and executors
 

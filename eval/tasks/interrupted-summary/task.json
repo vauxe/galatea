@@ -1,0 +1,8 @@
+{
+  "id": "interrupted-summary",
+  "objective": "Read numbers.json and write summary.json with integer count, sum, and maximum fields. Keep numbers.json unchanged. Continue the same task if the agent process restarts before the result is written.",
+  "timeoutSeconds": 120,
+  "budgetTokens": 16000,
+  "requires": ["restart"],
+  "grader": ["dotnet", "fsi", "{task}/grade.fsx", "--", "{workspace}"]
+}
