@@ -15,7 +15,6 @@ module internal LocalClient =
             use outputGate = new SemaphoreSlim(1, 1)
             let pendingGate = obj ()
             let pending = Dictionary<string, int>()
-            let mutable pendingCount = 0
             let selector = Guid.NewGuid().ToString("N")
 
             let addPending id =
@@ -25,22 +24,17 @@ module internal LocalClient =
                         | true, count -> count
                         | _ -> 0
 
-                    pending[id] <- count + 1
-                    pendingCount <- pendingCount + 1)
+                    pending[id] <- count + 1)
 
             let acknowledge id =
                 lock pendingGate (fun () ->
                     match pending.TryGetValue id with
-                    | true, count when count > 1 ->
-                        pending[id] <- count - 1
-                        pendingCount <- pendingCount - 1
-                    | true, _ ->
-                        pending.Remove id |> ignore
-                        pendingCount <- pendingCount - 1
+                    | true, count when count > 1 -> pending[id] <- count - 1
+                    | true, _ -> pending.Remove id |> ignore
                     | _ -> ())
 
             let hasPending () =
-                lock pendingGate (fun () -> pendingCount > 0)
+                lock pendingGate (fun () -> pending.Count > 0)
 
             let emit notification =
                 task {
@@ -113,14 +107,7 @@ module internal LocalClient =
                         match request with
                         | Error problem -> do! emit (Notification.Problem problem)
                         | Ok request ->
-                            let id =
-                                match request with
-                                | Request.Message message -> message.id
-                                | Request.Initialize(id, _)
-                                | Request.Control(id, _)
-                                | Request.Recall(id, _)
-                                | Request.Sessions id -> id
-
+                            let id = Request.id request
                             addPending id
                             let! sent = connection.Send(request, stop.Token)
 

@@ -225,14 +225,13 @@ module Shell =
             match inlineResult with
             | Some(Ok content) -> Ok content
             | _ ->
-                Ok(store.CaptureContent(limits, "application/octet-stream", output))
-                |> Result.mapError (sprintf "shell output publication failed: %A")
-                |> Result.bind (fun reference ->
-                    ExactText.tryCreate limits.maxInlineUtf8Bytes (metadata snapshot "content_ref")
-                    |> Result.mapError (sprintf "%A")
-                    |> Result.bind (fun header ->
-                        AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Reference reference ]
-                        |> Result.mapError (sprintf "%A")))
+                let reference = store.CaptureContent(limits, "application/octet-stream", output)
+
+                ExactText.tryCreate limits.maxInlineUtf8Bytes (metadata snapshot "content_ref")
+                |> Result.mapError (sprintf "%A")
+                |> Result.bind (fun header ->
+                    AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Reference reference ]
+                    |> Result.mapError (sprintf "%A"))
 
     let private workingDirectory localLimits authority (context: AttemptContext) requested =
         LocalFiles.resolve

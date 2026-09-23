@@ -187,8 +187,9 @@ let ``activation fails closed on overlap or a changed binding`` () =
 
         let overlapping = { config with workspace = agent }
 
-        Expect.isError
-            (DockerSandbox.activateWith changed agent overlapping)
+        Expect.equal
+            (DockerSandbox.activateWith changed agent overlapping |> Result.map ignore)
+            (Error DockerSandboxFailure.AgentDirectoryOverlap)
             "the agent directory cannot enter the model-selected workspace"
     finally
         Directory.Delete(root, true)

@@ -152,27 +152,15 @@ module RecoveryStore =
                     |> Database.require
                     |> ContentDigest.toText
 
-                let existing =
-                    query
+                match
+                    MessageReceipt.duplicateIn
                         transaction
-                        "SELECT id, session_id, position, meaning_digest FROM inputs WHERE id = @id;"
-                        [ "@id", box (InputId.toText inputId) ]
-                        (fun reader ->
-                            {| id = InputId.tryParse (reader.GetString 0) |> Database.require
-                               session = SessionId.tryParse (reader.GetString 1) |> Database.require
-                               position = reader.GetInt64 2 |},
-                            reader.GetString 3)
-                    |> List.tryHead
-
-                match existing with
-                | Some(input, digest) ->
-                    if digest <> meaning then
-                        invalidOp "Request identity was reused for different evidence."
-
-                    { input = input.id
-                      session = input.session
-                      position = input.position
-                      duplicate = true }
+                        inputId
+                        meaning
+                        None
+                        "Request identity was reused for different evidence."
+                with
+                | Some receipt -> receipt
                 | None ->
                     let call, state = callIn transaction id
 

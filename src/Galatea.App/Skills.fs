@@ -419,11 +419,15 @@ module Skills =
                                 with :? DecoderFallbackException ->
                                     None
 
+                            let reference mediaType =
+                                let captured = store.CaptureContent(limits, mediaType, bytes)
+
+                                AgentContent.tryCreate limits [ ContentPart.Reference captured ]
+                                |> Result.mapError (sprintf "%A")
+
                             match inlineText with
                             | Some body ->
-                                ContentDigest.compute bytes.LongLength bytes
-                                |> Result.mapError (sprintf "%A")
-                                |> Result.bind (fun resourceDigest ->
+                                let presentation =
                                     "source="
                                     + JsonSerializer.Serialize path
                                     + "\nskill_digest="
@@ -432,13 +436,12 @@ module Skills =
                                     + ContentDigest.toText resourceDigest
                                     + "\n"
                                     + body
-                                    |> content limits)
-                            | None ->
-                                Ok(store.CaptureContent(limits, mediaType path, bytes))
-                                |> Result.mapError (sprintf "%A")
-                                |> Result.bind (fun reference ->
-                                    AgentContent.tryCreate limits [ ContentPart.Reference reference ]
-                                    |> Result.mapError (sprintf "%A"))
+
+                                if int64 (Utf8.byteCount presentation) <= limits.maxInlineUtf8Bytes then
+                                    content limits presentation
+                                else
+                                    reference "text/plain; charset=utf-8"
+                            | None -> reference (mediaType path)
                     with
                     | :? InvalidOperationException as failure -> Error failure.Message
                     | :? InvalidDataException as failure -> Error failure.Message

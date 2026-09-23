@@ -22,6 +22,15 @@ type Request =
     | Sessions of id: string
     | Recall of id: string * body: JsonElement
 
+module Request =
+    let id =
+        function
+        | Request.Message message -> message.id
+        | Request.Initialize(id, _)
+        | Request.Control(id, _)
+        | Request.Sessions id
+        | Request.Recall(id, _) -> id
+
 type GoalSnapshot =
     { revision: int64
       state: string

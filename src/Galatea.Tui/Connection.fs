@@ -13,12 +13,12 @@ open Galatea.Protocol
 type Connection private (stream: Stream, output: StreamWriter) =
     let writeGate = new SemaphoreSlim(1, 1)
     let reader = LineReader(stream, 8 * 1024 * 1024)
-    let initial = Queue<Result<Notification, string>>()
+    let initial = Queue<Notification>()
 
     member _.Read cancellation =
         task {
             if initial.Count > 0 then
-                return Some(initial.Dequeue())
+                return Some(Ok(initial.Dequeue()))
             else
                 let! line = reader.Read cancellation
                 return line |> Option.map (Result.bind (ClientProtocol.decode (8 * 1024 * 1024)))
@@ -29,17 +29,9 @@ type Connection private (stream: Stream, output: StreamWriter) =
             let line = ClientProtocol.encode request
 
             if Encoding.UTF8.GetByteCount line > 1_048_576 then
-                let id =
-                    match request with
-                    | Request.Message message -> message.id
-                    | Request.Initialize(id, _)
-                    | Request.Control(id, _)
-                    | Request.Sessions id
-                    | Request.Recall(id, _) -> id
-
                 return
                     Error
-                        { id = Some id
+                        { id = Some(Request.id request)
                           text = "Input line exceeds its byte limit." }
             else
                 do! writeGate.WaitAsync cancellation
@@ -77,7 +69,7 @@ type Connection private (stream: Stream, output: StreamWriter) =
                 | Some(Ok(Notification.Query("ready", received, _))) when received = id -> ready <- true
                 | Some(Ok(Notification.Problem problem)) when problem.id = Some id ->
                     raise (InvalidOperationException problem.text)
-                | Some(Ok notification) -> initial.Enqueue(Ok notification)
+                | Some(Ok notification) -> initial.Enqueue notification
                 | Some(Error detail) -> raise (InvalidDataException detail)
                 | None -> raise (IOException "Backend closed during connection setup.")
         }

@@ -265,10 +265,7 @@ module internal AgentHost =
                     else
                         [ CheckTool.create
                               (shell |> Option.map snd)
-                              (if fileAuthorities.IsEmpty then
-                                   None
-                               else
-                                   Some(ReviewCheck.create limits store fileAuthorities dynamicExcluded config.presets))
+                              (Some(ReviewCheck.create limits store fileAuthorities dynamicExcluded config.presets))
                               limits
                               store
                               (mounted |> Seq.collect _.registrations |> Seq.toList)
@@ -518,13 +515,9 @@ module internal AgentHost =
                                             )
                                         )
 
-                                        let session = store.Session receipt.session |> require |> Option.get
-
-                                        publishSession session.id
+                                        publishSession receipt.session
 
                                         execution.Wake()
-
-                                        publishSession session.id
                                 | Ok(Request.Control(id, request)) ->
                                     match
                                         ClientControl.admit
@@ -548,15 +541,13 @@ module internal AgentHost =
                                             )
                                         )
 
-                                        let session = store.Session receipt.session |> require |> Option.get
+                                        publishSession receipt.session
 
-                                        publishSession session.id
-
-                                        match store.Goal session.id |> require with
+                                        match store.Goal receipt.session |> require with
                                         | Some goal when Goals.isOpen goal && not receipt.duplicate ->
                                             publish (
                                                 Notification.Goal(
-                                                    SessionId.toText session.id,
+                                                    SessionId.toText receipt.session,
                                                     receipt.position,
                                                     GoalPresentation.snapshot goal
                                                 )

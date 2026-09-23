@@ -168,6 +168,29 @@ let tests =
                                 "confined resource is readable without workspace authority"
                         | value -> failtestf "unexpected resource result %A" value
 
+                        let large = String.replicate 20_000 "x"
+                        File.WriteAllText(Path.Combine(skill, "large.txt"), large)
+
+                        match invoke """{"operation":"resource","name":"example","path":"large.txt"}""" with
+                        | CallOutcome.Returned(Some content) ->
+                            let reference =
+                                AgentContent.content content
+                                |> List.choose (function
+                                    | ContentPart.Reference value -> Some value
+                                    | _ -> None)
+                                |> List.exactlyOne
+
+                            Expect.equal
+                                (ExactContentRef.mediaType reference)
+                                "text/plain; charset=utf-8"
+                                "large text keeps its media type"
+
+                            Expect.equal
+                                (store.ReadContent(reference, 0L, large.Length, large.Length) |> ok)
+                                (Utf8.encode large)
+                                "large text is retained exactly"
+                        | value -> failtestf "unexpected large resource result %A" value
+
                         match invoke """{"operation":"resource","name":"example","path":"../outside.txt"}""" with
                         | CallOutcome.Refused _ -> ()
                         | value -> failtestf "traversal was accepted %A" value
