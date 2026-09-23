@@ -91,15 +91,11 @@ module internal DelegateTool =
                         Canonical.optional (preset.readScope |> Option.map Canonical.fields)
                         Canonical.optional (preset.writeScope |> Option.map Canonical.fields) ])
               |> Canonical.fields
-              tools
-              |> List.filter _.requiresWrite
-              |> List.map _.declaration.name
-              |> List.sort
-              |> Canonical.fields ]
+              tools |> List.map _.declaration.name |> List.sort |> Canonical.fields ]
             |> BuiltinTools.fingerprint
 
         { declaration = declaration
-          requiresWrite = false
+          isAvailable = fun _ -> true
           bind = ToolAdapter.binding (fingerprint) ReplayPolicy.Repeatable (fun _ _ -> Ok None)
           reconcile = None
           execute =
@@ -171,16 +167,6 @@ module internal DelegateTool =
                                         let offered =
                                             strings "tools" (defaults _.tools (Set.toList parent.binding.tools))
                                             |> Set.ofList
-
-                                        let offered =
-                                            if write.IsEmpty then
-                                                offered
-                                                |> Set.filter (fun name ->
-                                                    tools
-                                                    |> List.tryFind (fun tool -> tool.declaration.name = name)
-                                                    |> Option.forall (fun tool -> not tool.requiresWrite))
-                                            else
-                                                offered
 
                                         let binding =
                                             { parent.binding with

@@ -189,7 +189,19 @@ module internal AgentHost =
 
                 for options in config.mcp do
                     let! result = McpTools.mount limits store options
-                    mounted.Add(require result)
+                    let mount = require result
+
+                    mounted.Add(
+                        { mount with
+                            registrations =
+                                mount.registrations
+                                |> List.map (fun tool ->
+                                    { tool with
+                                        isAvailable =
+                                            fun binding ->
+                                                not options.writes
+                                                || ClientBinding.workspaceWritable localAuthority binding }) }
+                    )
 
                 let shell =
                     config.sandbox
@@ -217,8 +229,10 @@ module internal AgentHost =
                         |> Result.mapError (sprintf "%A")
                         |> require)
 
+                let mutable catalog = []
+
                 let tools =
-                    BuiltinTools.create limits store
+                    BuiltinTools.create limits store (fun () -> catalog)
                     @ [ RecallTool.create limits store; TimerTool.create limits store ]
                     @ FileTools.create limits store fileAuthorities
                     @ (shell |> Option.map fst |> Option.toList)
@@ -247,6 +261,7 @@ module internal AgentHost =
                     tools @ [ DelegateTool.create limits store tools config.presets localAuthority ]
 
                 let tools = tools @ [ ToolDiscovery.create limits store tools ]
+                catalog <- tools
 
                 let validateBinding =
                     ClientBinding.validate config.model localAuthority fileAuthorities tools
@@ -271,7 +286,7 @@ module internal AgentHost =
                           notify = notify
                           clock = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
                           attemptTimeout = config.attemptTimeout
-                          inlineResultBytes = 16_384L
+                          inlineResultBytes = config.inlineResultBytes
                           resultWindow = config.resultWindow
                           limits = config.limits }
                     )

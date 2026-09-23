@@ -285,20 +285,19 @@ module Shell =
                 return complete result
             }
 
-        let recover context action input cancellation =
+        let recover action input cancellation =
             task {
                 let! result =
                     match input with
-                    | Run(command, requested, wait, false) ->
+                    | Run(_, _, wait, false) ->
                         let session = ShellWorker.deriveSession action
 
                         if backend.SessionExists session then
                             backend.SnapshotAsync(action, session, wait, cancellation)
                         else
-                            match workingDirectory localLimits authority context requested with
-                            | Ok directory -> backend.StartAsync(action, directory, command, wait, cancellation)
-                            | Error failure ->
-                                System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Refused failure))
+                            System.Threading.Tasks.Task.FromResult(
+                                Error(ShellBackendFailure.Indeterminate "the shell session record is unavailable")
+                            )
                     | Interact(session, bytes, eof, wait) ->
                         match backend.OperationState(session, action) with
                         | ShellOperationState.Applied -> backend.SnapshotAsync(action, session, wait, cancellation)
@@ -342,17 +341,17 @@ module Shell =
                  + ". Commands use pipes; terminal mode is unavailable. A running session remains addressable across turns and host restart.")
                 """{"type":"object","properties":{"operation":{"type":"string","enum":["run","interact","terminate"]},"command":{"type":"string"},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000},"terminal":{"type":"boolean"},"session":{"type":"string"},"input":{"type":"string"},"eof":{"type":"boolean"}},"required":["operation"],"additionalProperties":false}"""
 
+        let fullScope (binding: SessionBinding) =
+            let root = LocalAuthority.root (ShellAuthority.local authority)
+
+            binding.readScope |> List.exists (fun scope -> LocalFilePath.within scope root)
+            && binding.writeScope |> List.exists (fun scope -> LocalFilePath.within scope root)
+
         let validate (context: AttemptContext) input =
             let current =
                 store.Session context.session
                 |> Result.defaultWith invalidOp
                 |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
-
-            let root = LocalAuthority.root (ShellAuthority.local authority)
-
-            let fullScope (binding: SessionBinding) =
-                binding.readScope |> List.exists (fun scope -> LocalFilePath.within scope root)
-                && binding.writeScope |> List.exists (fun scope -> LocalFilePath.within scope root)
 
             if not (fullScope context.binding && fullScope current.binding) then
                 Error
@@ -369,22 +368,37 @@ module Shell =
                         | Ok call when call.session = context.session -> Ok()
                         | _ -> Error "The shell session belongs to another Session."
 
+        let validateRecovery (context: AttemptContext) input =
+            match store.Call context.callId with
+            | Ok original when original.session = context.session ->
+                match input with
+                | Run _ -> Ok()
+                | Interact(session, _, _, _)
+                | Terminate(session, _) ->
+                    match backend.LaunchCall session with
+                    | None -> Error(ShellBackendFailure.Indeterminate "the shell session record is unavailable")
+                    | Some launch ->
+                        match store.Call launch with
+                        | Ok owner when owner.session = context.session -> Ok()
+                        | _ -> Error(ShellBackendFailure.Refused "the shell session belongs to another Session")
+            | _ -> Error(ShellBackendFailure.Indeterminate "the original shell Call is unavailable")
+
         let dispatch recovering context call cancellation =
             task {
-                match
-                    parse call.arguments
-                    |> Result.bind (fun input -> validate context input |> Result.map (fun () -> input))
-                with
+                match parse call.arguments with
                 | Error reason -> return CallOutcome.Refused(diagnostic contentLimits "refused" reason)
+                | Ok input when recovering ->
+                    match validateRecovery context input with
+                    | Error failure -> return complete (Error failure)
+                    | Ok() -> return! recover context.callId input cancellation
                 | Ok input ->
-                    if recovering then
-                        return! recover context context.callId input cancellation
-                    else
-                        return! invoke context context.callId input cancellation
+                    match validate context input with
+                    | Error reason -> return CallOutcome.Refused(diagnostic contentLimits "refused" reason)
+                    | Ok() -> return! invoke context context.callId input cancellation
             }
 
         { declaration = declaration
-          requiresWrite = true
+          isAvailable = fullScope
           bind =
             ToolAdapter.binding
                 (BuiltinTools.fingerprint (

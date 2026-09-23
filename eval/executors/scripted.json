@@ -3,7 +3,7 @@
   "model": "scripted-fixture",
   "reasoning": "none",
   "measurement": "harness",
-  "capabilities": [],
+  "capabilities": ["restart", "delegation"],
   "platforms": ["linux"],
   "command": ["python3", "{repo}/eval/scripted.py", "{repo}", "{task}"],
   "environment": { "XDG_DATA_HOME": "{run}/data" }

@@ -6,6 +6,14 @@ open Galatea.Core
 open Galatea.Runtime
 
 module internal ClientBinding =
+    let workspaceWritable (workspace: LocalAuthority option) (binding: SessionBinding) =
+        workspace
+        |> Option.exists (fun authority ->
+            binding.writeScope
+            |> List.exists (fun path ->
+                LocalFiles.resolve FileTools.limits authority (LocalAuthority.root authority) path
+                |> Result.isOk))
+
     let validate
         (configuration: ProviderConfiguration)
         (workspace: LocalAuthority option)
@@ -64,28 +72,10 @@ module internal ClientBinding =
             if not (Set.isSubset binding.tools available) then
                 invalidOp "The binding selects an unavailable tool."
 
-            let workspaceWrite =
-                workspace
-                |> Option.exists (fun authority ->
-                    writes
-                    |> List.exists (fun requested ->
-                        LocalFiles.resolve FileTools.limits authority (LocalAuthority.root authority) requested
-                        |> Result.isOk))
-
-            let offered =
-                binding.tools
-                |> Set.filter (fun name ->
-                    let adapter = tools |> List.find (fun tool -> tool.declaration.name = name)
-
-                    not adapter.requiresWrite
-                    || (name = "apply_patch" && not writes.IsEmpty)
-                    || workspaceWrite)
-
             Ok
                 { binding with
                     workingDirectory = working
                     readScope = reads
-                    writeScope = writes
-                    tools = offered }
+                    writeScope = writes }
         with failure ->
             Error failure.Message

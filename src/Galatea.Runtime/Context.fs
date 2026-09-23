@@ -1,6 +1,7 @@
 namespace Galatea.Runtime
 
 open Galatea.Core
+open System.Text.Json
 
 type ContextPolicy =
     { windowTokens: int64
@@ -16,28 +17,110 @@ module ContextPolicy =
           summaryBytes = 4096L }
 
 module Context =
-    // One UTF-8 byte per token deliberately overestimates ordinary text. Include
-    // schema and framing overhead; provider-specific tokenizers may refine this.
+    // Count the content sent to models, not the persistence encoding of F# records.
+    // One token per UTF-8 byte and 128 per structured item are conservative
+    // heuristics for text and native framing, not exact provider tokenization.
     let estimate (request: TurnRequest) =
-        let media content =
-            AgentContent.content content
-            |> List.sumBy (function
-                | ContentPart.Media _ -> 8192L
-                | _ -> 0L)
+        let bytes value = int64 (Utf8.byteCount value)
+        let framing = 128L
 
-        let imageAllowance =
-            media request.prefix
-            + (request.conversation
-               |> List.sumBy (function
-                   | TranscriptItem.UserInput(_, content)
-                   | TranscriptItem.AssistantText content
-                   | TranscriptItem.ToolResult(_, content) -> media content
-                   | TranscriptItem.ToolCall _ -> 0L))
-        // Media cost depends on the model and dimensions. This allowance keeps
-        // image-bearing turns out of the text-only estimate; observed usage still
-        // replaces it, including any excess. It is not a provider spending cap.
-        int64 (Serialization.encode (request.prefix, request.tools, request.conversation, request.envelopes)).LongLength
-        + imageAllowance
+        let referenceText reference =
+            let preview =
+                ExactContentRef.preview reference
+                |> Option.map ExactText.value
+                |> Option.defaultValue ""
+
+            $"[content sha256:%s{ContentDigest.toText (ExactContentRef.digest reference)}; %d{ExactContentRef.byteLength reference} bytes; %s{ExactContentRef.mediaType reference}]\n%s{preview}"
+            |> bytes
+
+        let content body =
+            AgentContent.content body
+            |> List.sumBy (function
+                | ContentPart.Text text -> framing + ExactText.utf8ByteLength text
+                | ContentPart.Reference reference -> framing + referenceText reference
+                // Image cost depends on the model and dimensions. Reported usage
+                // replaces this allowance, including any excess.
+                | ContentPart.Media reference -> framing + referenceText reference + 8192L)
+
+        let source (value: InputSource) =
+            // Adapters present attribution as text, so its JSON is model-visible.
+            JsonSerializer.Serialize
+                {| principal = value.principal
+                   channel = value.channel
+                   origin = sprintf "%A" value.origin |}
+            |> fun attribution -> bytes ("Source: " + attribution + "\n")
+
+        let items = List.toArray request.conversation
+        let covered = Array.create items.Length false
+
+        let bounded (envelope: NativeEnvelope) =
+            envelope.at >= 0
+            && envelope.at <= items.Length
+            && envelope.itemCount >= 0
+            && envelope.itemCount <= items.Length - envelope.at
+
+        let overlaps (left: NativeEnvelope) (right: NativeEnvelope) =
+            bounded right
+            && left.itemCount > 0
+            && right.itemCount > 0
+            && left.at < right.at + right.itemCount
+            && right.at < left.at + left.itemCount
+
+        let envelopes = List.indexed request.envelopes
+
+        let replay =
+            envelopes
+            |> List.sumBy (fun (index, envelope) ->
+                let measured =
+                    envelope.model = request.binding.model
+                    && envelope.dialect = request.binding.dialect
+                    && bounded envelope
+                    && (envelopes
+                        |> List.forall (fun (other, value) -> index = other || not (overlaps envelope value)))
+                    && (seq { envelope.at .. envelope.at + envelope.itemCount - 1 }
+                        |> Seq.forall (fun position ->
+                            match items[position] with
+                            | TranscriptItem.AssistantText _
+                            | TranscriptItem.ToolCall _ -> true
+                            | _ -> false))
+
+                match envelope.outputTokens with
+                | Some tokens when tokens > 0L && measured ->
+                    for position in envelope.at .. envelope.at + envelope.itemCount - 1 do
+                        covered[position] <- true
+
+                    // Prior output usage estimates replay of this exact response.
+                    // Input framing may differ; this is not token-count equality.
+                    tokens + framing * (1L + int64 envelope.itemCount)
+                | _ ->
+                    // Unknown usage or changed model keeps the conservative raw
+                    // estimate, including neutral items that remain uncovered.
+                    ExactText.utf8ByteLength envelope.content)
+
+        framing
+        + content request.prefix
+        + (request.tools
+           |> List.sumBy (fun tool ->
+               framing
+               + bytes tool.name
+               + bytes tool.description
+               + ExactText.utf8ByteLength tool.inputSchema))
+        + (items
+           |> Array.mapi (fun index item ->
+               if covered[index] then
+                   0L
+               else
+                   framing
+                   + match item with
+                     | TranscriptItem.UserInput(attribution, body) -> source attribution + content body
+                     | TranscriptItem.AssistantText body -> content body
+                     | TranscriptItem.ToolCall call ->
+                         bytes call.providerCallId
+                         + bytes call.name
+                         + ExactText.utf8ByteLength call.arguments
+                     | TranscriptItem.ToolResult(id, body) -> bytes id + content body)
+           |> Array.sum)
+        + replay
 
     // Native results and recorded presentations must stay with their context.
     // Ordinary messages can wait for another turn, but cannot be silently cut.

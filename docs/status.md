@@ -1,11 +1,16 @@
 # Implementation status
 
-The code replacement in the [refactoring plan](refactoring-plan.md) is complete
-on `refactor/native-agent`. The old execution loop and database format have been
-removed. The implementation opens schema 10 only; it has no migration or
-compatibility path. [Architecture](../ARCHITECTURE.md) defines the design.
+The old execution loop and database format have been replaced on
+`refactor/native-agent`. The implementation opens schema 11 only, with no
+migration or compatibility path. The audit corrections below are implemented.
+The [refactoring plan](refactoring-plan.md) still has
+outstanding acceptance work; deterministic tests do not establish live-provider
+compatibility or real-terminal usability.
+[Architecture](../ARCHITECTURE.md) defines the design.
 
-## Implemented
+## Implementation overview
+
+These subsystems are connected. Verification and deployment limits follow.
 
 | area | behavior |
 |---|---|
@@ -22,13 +27,111 @@ The default TUI, `--request`, `open`, `serve`, `backup`, and `restore` are wired
 through App. See [configuration](layout-and-config.md) and
 [operations](operations.md) for commands and deployment settings.
 
+## Audit corrections
+
+| contract | correction and regression evidence |
+|---|---|
+| Requests and retries | Store validates the binding used to prepare both the request and its notes presentation. Stale preparation rolls back. Retries preserve Call identity and check the original adapter fingerprint while using the current binding; compaction retains its cut and assessment retains valid evidence. [Execution tests](../tests/Galatea.Runtime.Tests/ContractTests.fs) cover concurrent changes, model switching across retries and reopening, and an explicit compaction model. |
+| Tool results | The execution loop retains large content before committing its outcome. Retention failure preserves `Returned`, digest, and length without repeating the action. The same tests exercise ordinary results and check evidence through actual model requests. `tools.inline_result_bytes` is configurable, with a 16,384-byte default. |
+| Compaction and goals | Recorded presentations restore the exact current goal, requirements, deadline, source, and bounded unfinished-work references. Goal revisions stay outside the prefix. Tests verify stable prefixes and a pending timer's visibility after failed compaction and store reopening. Repeated A → B → A binding changes create distinct presentation records. |
+| Tool authority | The saved tool selection survives scope changes. Publication, discovery, checks, and dispatch share adapter availability rules. [Binding tests](../tests/Galatea.App.Tests/BindingTests.fs) cover read-only → write, notes-only access, and withheld external writers. |
+| Session creation | The TUI queues messages until creation is acknowledged and retains each new selector's directory. Refusal or disconnect restores unacknowledged messages to drafts; a new selector without an override uses the invocation directory. [Client tests](../tests/Galatea.App.Tests/TuiTests.fs) cover switching selectors and retrying refused creation; the [PTY regression](../tests/terminal/smoke.py) covers draft recovery in the real client. |
+| Shell recovery and backup | Reconciliation can read prior worker evidence after scope narrows or the working directory disappears. Missing records leave effects unknown; reconciliation cannot relaunch a command or command check. Portable backup refuses running or blocked shell Calls, including zero-output effects. [Shell tests](../tests/Galatea.App.Tests/ShellTests.fs) cover interruption before commit, backup admission, and paused restore; [command-check tests](../tests/Galatea.App.Tests/CommandCheckTests.fs) cover missing worker evidence. |
+| Agent status | The model-facing snapshot includes the binding, remaining root budget, capacity, and effectively offered tools. [Status tests](../tests/Galatea.App.Tests/StatusTests.fs) inspect the result received through the execution loop. |
+
+Responses replay now preserves original messages, phases, content parts, tool
+items, and reasoning through the existing native envelope. Tests cover replay
+without duplicate items, changed prefixes, disabled reasoning, malformed
+admission, metadata-only terminal events, and oversized continuity. Cache-write
+usage is decoded. Codex Lite uses developer prefix items and its WebSocket
+marker; headers and metadata use the durable Session identity, with shared
+credential refresh. HTTP and WebSocket now share bounded 401 recovery: a
+successful credential refresh resends the current request instead of blocking
+its Call. Local tests cover recovery through both transports, a second rejection,
+refresh failure, and cancellation after token rotation. ChatGPT Lite endpoint
+compatibility still needs live qualification.
+
+Context estimates exclude database wrappers and storage escaping. A native
+envelope records its neutral span and reported output usage, so replay does not
+count the same response twice. Unknown or incompatible measurements keep the
+conservative content estimate. Regression tests cover span boundaries, model
+changes, unknown usage, reservations, and replacement by actual usage. The
+compaction shrink check uses the same estimate, so storage escaping cannot make
+a larger summary appear smaller. The record format requires schema 11; older
+stores are refused without migration.
+Guidance asks the model to avoid repeating an answer when a late result only
+confirms it; Runtime still delivers the result.
+
+## Outstanding acceptance
+
+- Phase 7 has checks and continuation tests, but no evaluation-runner comparison
+  of continuation and review strategies.
+- Phase 8 still needs real-terminal IME, selection, copying, and scrollback
+  qualification. PTY checks establish protocol and input behavior only.
+
+These items keep phase 9 open. The implementation corrections above do not
+substitute for the missing measurements or human qualification.
+
 ## Verification
 
-On 2026-09-22, the solution graph build and locked restore passed. The complete
-deterministic suites passed: **Core 13, Runtime 83, App 91**. Formatting,
-evaluation-runner checks, and required string-analyzer rules passed. The package
-audit reported no known vulnerabilities in the eight projects. Other analyzer
-findings remain advisory.
+On 2026-09-23, the solution graph build, formatting, and required string-analyzer
+rules passed. The deterministic suites passed: **Core 13, Runtime 100, App 117**.
+Evaluation-runner checks and the terminal PTY regression passed. The five native
+artifact tasks each passed five trials. These scripted runs measure harness
+behavior, not model capability. Locked restore
+and the package audit passed on 2026-09-22; dependencies have not changed since.
+Other analyzer findings remain advisory.
+
+An authorized live smoke test on 2026-09-23 used `gpt-6-luna` through Galatea's
+Responses adapter, with low reasoning effort and a 512-token output cap. The
+first request exposed an oversized `prompt_cache_key`; the adapter now hashes
+the Session identity to a stable 64-character key, covered by a regression test.
+After the fix, one model Attempt returned `GALATEA_LUNA_OK 323` for 17 × 19 in
+2.32 seconds end to end and recorded 1,211 input and 12 output tokens. This
+qualifies basic API authentication, text replies, and usage recording only.
+
+The subsequent [live user scenarios](../eval/baselines/2026-09-23-live-luna.json)
+used the same model at low reasoning effort with a 2,048-token output cap.
+They exercised order reports, refunds, follow-up requirements, process restart,
+conversation recall, and F# file edits. Across the preliminary run and continued
+sessions, 41 model Calls and 35 tool Calls recorded 149,034 input tokens
+(132,095 cached) and 3,122 output tokens.
+
+Initial autonomous results failed: the order total was 16,300 and then 10,300
+instead of 8,300, despite claimed verification; the F# repair did not compile
+because it lacked a numeric type constraint. File reads supplied the correct
+data. The order Session also paused when its next reservation exceeded the
+remaining budget. After raising that budget and continuing the original stores,
+refund updates, a new order, and recall after restart passed artifact checks.
+After explicit compiler feedback, the code repair and a further discount
+requirement passed independent F# checks. All five continuation checks passed;
+the initial failures remain failures. The model had file tools but no shell;
+the test driver supplied compiler feedback. These runs do not establish
+autonomous task reliability, live shell/MCP/delegation behavior, or TUI usability.
+
+The [provider-fix regression](../eval/baselines/2026-09-23-provider-fixes.json)
+retains the intermediate failures: the order total was 12,700 instead of 8,300,
+the order flow paused on an inflated reservation, and the F# repair failed to
+compile. Offline reconstruction after removing duplicate replay accounting
+reduces that reservation from 37,469 to 27,123 against 30,747 remaining tokens.
+
+The final schema-11 build passed a separate three-message `gpt-6-luna`/low
+workflow: edit a JSON field, update another field in the same conversation,
+then restart and recall both changes without tools. It used 10 model Calls and
+7 tool Calls under the original 60,000-token budget, recording 23,648 input,
+532 output, 20,396 cache-read, and 3,222 cache-write tokens. The three assistant
+`final_answer` phases and all 10 replay spans were retained. An independent
+ledger replay matched every request, result, content digest, and client reply.
+This validates the repaired path; it does not turn the earlier task failures
+into passes or establish broad task reliability.
+
+The shared [provider conformance tests](../tests/Galatea.App.Tests/ProviderTests.fs)
+exercise all five non-stub provider kinds against local fake servers: native
+call/result pairing, prefix stability and changes, retained rounds after a
+compaction cut, malformed items, usage, and retries. [Codex transport tests](../tests/Galatea.App.Tests/CodexTransportTests.fs)
+also exercise WebSocket replay and compressed HTTP SSE fallback. These tests
+supply the compaction cut at the adapter boundary; Runtime composition has
+separate tests. They do not establish live endpoint compatibility.
 
 The tests exercise admission rollback and redelivery, native call/result
 pairing, concurrency, cancellation, shared budgets, unknown effects, retries,
@@ -44,6 +147,11 @@ goal only after the combined file passes its version-bound check. Fresh-data
 CLI verification also passed initialization, Chinese echo, redelivery, backup,
 and paused restore.
 
+That fixture retains the large result explicitly and keeps child identities and
+the content reference in test variables across reopening. It does not establish
+automatic large-result conversion or that a resumed model can recover all
+required work from its request alone.
+
 The [terminal PTY regression](../tests/terminal/smoke.py) drives the real client
 with Chinese multiline paste, editing during streaming and repeated replies,
 resize, cancellation, and exit. It checks input and protocol behavior; it does
@@ -57,10 +165,25 @@ tasks with five trials each. It uses real Galatea tools to produce artifacts
 and records the revision and fixture digests. CI runs one trial per task.
 These measurements qualify the harness and grading, not model capability.
 
+The [2026-09-23 scripted baseline](../eval/baselines/2026-09-23-scripted.json)
+records five tasks with five passing trials each, including interruption and
+collaboration. A precommit rerun exposed a fixture race: it also interrupted an
+unconfirmed reply. The baseline preserves that failure. After making the fixture
+wait for non-model Calls to settle, all 25 trials passed again. The interruption
+task kills the agent during a model request
+and restarts the same store; the resumed request supplies the earlier file
+read without reinjecting the objective. The collaboration task uses two child
+Sessions, their deferred reports, and parent reads of their separate artifacts
+before integration. The independent graders check the resulting files. This
+fixture does not force compaction or compare continuation and review strategies.
+Token usage and cost are unmeasured; the runner does not enforce task budgets.
+
 ## Deployment limits
 
-- Real-provider capability, cost, latency, and endpoint compatibility have not
-  been measured. Live calls require separate authorization.
+- Live coverage is limited to the smoke test and user scenarios above, which
+  include initial task failures. Broad compatibility, task reliability, and
+  representative cost and latency remain unqualified. Further live-provider
+  qualification requires separate authorization.
 - Real-window IME, selection, copying, and scrollback across terminal emulators
   need human qualification. PTY results do not substitute for it.
 - Docker deployment and HTTP operation behind a TLS proxy have not been

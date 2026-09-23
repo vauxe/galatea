@@ -32,7 +32,7 @@ module internal BuiltinTools =
           inputSchema = ExactText.tryCreate 65_536L schema |> require
           contractKey = hash }
 
-    let create contentLimits (store: Store) =
+    let create contentLimits (store: Store) (catalog: unit -> ToolAdapter list) =
         let status =
             declaration
                 "status"
@@ -40,7 +40,7 @@ module internal BuiltinTools =
                 "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 
         [ { declaration = status
-            requiresWrite = false
+            isAvailable = fun _ -> true
             bind = ToolAdapter.binding (status.contractKey) ReplayPolicy.Repeatable (fun _ _ -> Ok None)
             reconcile = None
             execute =
@@ -55,6 +55,15 @@ module internal BuiltinTools =
                                   Problem.create (Content.text contentLimits "status accepts no arguments." |> require)
                               )
                       | Ok _ ->
+                          let session = store.Session context.session |> require |> Option.get
+                          let resources = store.Resources context.session |> require
+
+                          let offered =
+                              ToolAdapter.offered
+                                  (store.ToolSelection context.session |> require)
+                                  session.binding
+                                  (catalog ())
+
                           let calls =
                               store.ActiveCalls()
                               |> require
@@ -63,7 +72,11 @@ module internal BuiltinTools =
                           let value =
                               {| state = store.SessionState context.session |> require
                                  goal = store.Goal context.session |> require |> Option.map GoalPresentation.snapshot
-                                 tokens_charged = store.BudgetUsage context.session |> require
+                                 binding = session.binding
+                                 balance = resources.balance
+                                 tokens_charged = resources.tokens_charged
+                                 capacity = resources.capacity
+                                 offered_tools = offered |> List.map _.name
                                  pending_completions = store.DeferredResults context.session |> require
                                  calls =
                                   calls
@@ -75,6 +88,15 @@ module internal BuiltinTools =
 
                           return
                               CallOutcome.Returned(
-                                  Some(Content.text contentLimits (JsonSerializer.Serialize value) |> require)
+                                  Some(
+                                      store.TransactWithContent(fun transaction ->
+                                          store.TextContentIn(
+                                              transaction,
+                                              contentLimits,
+                                              "application/json",
+                                              JsonSerializer.Serialize value
+                                          ))
+                                      |> require
+                                  )
                               )
                   } } ]

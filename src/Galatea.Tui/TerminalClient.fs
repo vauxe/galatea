@@ -234,31 +234,51 @@ module TerminalClient =
                 task {
                     let! app, workload = ready.Task.WaitAsync reading.Token
 
+                    let restoreDraft selector text =
+                        let editor =
+                            match editors.TryGetValue selector with
+                            | true, editor -> editor
+                            | _ ->
+                                let editor = EditorState(Hex1bDocument(""))
+                                editors.Add(selector, editor)
+                                editor
+
+                        let current = editor.Document.GetText()
+                        editor.SelectAll()
+                        editor.InsertText(text + (if current = "" then "" else "\n" + current))
+
                     while not stopped && not cancellation.IsCancellationRequested do
                         let! event = events.Reader.ReadAsync reading.Token
                         let next, effects = ClientState.update event state
                         state <- next
 
+                        let mutable processing = true
+
                         for effect in effects do
-                            match effect with
-                            | ClientEffect.Print text -> do! workload.Print(safeText text, reading.Token)
-                            | ClientEffect.Quit -> stopped <- true
-                            | ClientEffect.Send request ->
-                                try
-                                    do!
-                                        connection
-                                            .Send(request, cancellation)
-                                            .WaitAsync(TimeSpan.FromSeconds(10.0), cancellation)
-                                with error ->
-                                    let disconnected, notices =
-                                        ClientState.update (ClientEvent.Disconnected error.Message) state
+                            if processing then
+                                match effect with
+                                | ClientEffect.Print text -> do! workload.Print(safeText text, reading.Token)
+                                | ClientEffect.Quit -> stopped <- true
+                                | ClientEffect.RestoreDraft(selector, text) -> restoreDraft selector text
+                                | ClientEffect.Send request ->
+                                    try
+                                        do!
+                                            connection
+                                                .Send(request, cancellation)
+                                                .WaitAsync(TimeSpan.FromSeconds(10.0), cancellation)
+                                    with error ->
+                                        let disconnected, notices =
+                                            ClientState.update (ClientEvent.Disconnected error.Message) state
 
-                                    state <- disconnected
+                                        state <- disconnected
+                                        processing <- false
 
-                                    for notice in notices do
-                                        match notice with
-                                        | ClientEffect.Print text -> do! workload.Print(safeText text, reading.Token)
-                                        | _ -> ()
+                                        for notice in notices do
+                                            match notice with
+                                            | ClientEffect.Print text ->
+                                                do! workload.Print(safeText text, reading.Token)
+                                            | ClientEffect.RestoreDraft(selector, text) -> restoreDraft selector text
+                                            | _ -> ()
 
                         app.Invalidate()
 

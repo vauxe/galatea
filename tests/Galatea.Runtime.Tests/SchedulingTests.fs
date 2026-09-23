@@ -128,7 +128,7 @@ let private emptyModel =
 
 let private tool policy key execute =
     { declaration = declaration
-      requiresWrite = false
+      isAvailable = fun _ -> true
       bind = ToolAdapter.binding ("work-v1") policy (key)
       reconcile = None
       execute = execute }
@@ -230,7 +230,13 @@ let tests =
 
                         let first = requests.ToArray().[0]
 
-                        match first.conversation with
+                        let taskItems =
+                            first.conversation
+                            |> List.filter (function
+                                | TranscriptItem.UserInput({ origin = InputOrigin.Runtime "context" }, _) -> false
+                                | _ -> true)
+
+                        match taskItems with
                         | [ TranscriptItem.UserInput(_, original)
                             TranscriptItem.ToolCall call
                             TranscriptItem.ToolResult(id, pending)

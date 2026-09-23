@@ -58,6 +58,8 @@ A `bind` control changes only the supplied fields: `model`, `reasoning_effort`,
 `workdir`, `tools`, `read_scope`, and `write_scope`. Omitted fields retain their
 values; `reasoning_effort: null` clears that override. Scope arrays replace the
 corresponding scope. The resulting binding must fit configured authority.
+The tool selection remains saved when scope narrows; only tools available
+under the current scope are offered or executed.
 The control is refused while a model request is running. Retrying an accepted
 request returns its original receipt without reapplying it over later changes.
 Controls and `recall` may use a selector or a Session identity.
@@ -208,6 +210,8 @@ overwrite the current view.
 A user request is not its outcome: sending `cancel` shows that cancellation
 was requested; subsequent server events report what stopped and what is still
 running. A failed or disconnected transport does not establish execution state.
+On disconnection, unacknowledged messages return to their Session drafts with
+an admission-unknown notice. The client does not resend them automatically.
 
 UI updates preserve the draft, focus, cursor, selection, and undo history
 unless a user action changes them. Rendering neither starts agent work nor

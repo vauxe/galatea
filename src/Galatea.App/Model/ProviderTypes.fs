@@ -177,15 +177,37 @@ module internal ProviderJson =
         | "openai-chat" -> "chat"
         | _ -> "stub"
 
-    let envelope (configuration: ProviderConfiguration) (request: TurnRequest) content =
-        ExactText.tryCreate (int64 configuration.maxEnvelopeBytes) content
-        |> Result.map (fun content ->
-            { at = request.conversation.Length
-              dialect = dialect configuration
-              model = configuration.model
-              prefixDigest = request.prefixDigest
-              content = content })
-        |> require
+    let withEnvelope
+        limits
+        (configuration: ProviderConfiguration)
+        (request: TurnRequest)
+        content
+        (response: TurnResponse)
+        =
+        let admitted = Admission.items limits request.tools response |> Transcript.response
+
+        // Removed items invalidate native positions. Keep their existing diagnostics.
+        if admitted.Length <> response.items.Length then
+            response
+        else
+            match ExactText.tryCreate (int64 configuration.maxEnvelopeBytes) content with
+            | Ok content ->
+                { response with
+                    envelope =
+                        Some
+                            { at = request.conversation.Length
+                              itemCount = admitted.Length
+                              outputTokens = response.usage.outputTokens
+                              dialect = dialect configuration
+                              model = configuration.model
+                              prefixDigest = request.prefixDigest
+                              content = content } }
+            | Error _ ->
+                { response with
+                    items =
+                        response.items
+                        @ [ ModelItem.Invalid
+                                "Provider continuity exceeds max_model_envelope_bytes; native replay data was not retained." ] }
 
     let reusable (configuration: ProviderConfiguration) (request: TurnRequest) (envelope: NativeEnvelope) =
         envelope.dialect = dialect configuration

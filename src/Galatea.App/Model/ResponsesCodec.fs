@@ -8,63 +8,98 @@ open Galatea.Runtime
 open ProviderJson
 
 module internal ResponsesCodec =
-    let private node (fields: (string * (JsonNode | null)) list) =
-        let value = JsonObject()
-
-        for key, content in fields do
-            value[key] <- content
-
+    let private digest value =
         value
+        |> Utf8.encode
+        |> ContentDigest.compute Int64.MaxValue
+        |> require
+        |> ContentDigest.toText
 
     let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let transcript = JsonArray()
-        let envelopes = request.envelopes |> List.filter (reusable configuration request)
 
-        let continuity index =
-            for envelope in envelopes do
+        let envelopes =
+            request.envelopes
+            |> List.filter (fun saved ->
+                saved.dialect = dialect configuration
+                && saved.at <= request.conversation.Length
+                && (saved.model = configuration.model || reusable configuration request saved))
+
+        let native =
+            envelopes
+            |> List.collect (fun envelope ->
                 use document = JsonDocument.Parse(ExactText.value envelope.content)
 
-                for entry in document.RootElement.EnumerateArray() do
-                    let offset = entry.GetProperty("offset").GetInt32()
+                document.RootElement.EnumerateArray()
+                |> Seq.filter (fun entry ->
+                    stringField (entry.GetProperty("item")) "type" <> "reasoning"
+                    || reusable configuration request envelope)
+                |> Seq.map (fun entry ->
+                    envelope.at + entry.GetProperty("offset").GetInt32(),
+                    (entry.GetProperty("item").Clone(), int (count entry "length" |> Option.defaultValue 0L)))
+                |> Seq.toList)
+            |> List.groupBy fst
+            |> List.map (fun (index, entries) -> index, List.map snd entries)
+            |> Map.ofList
 
-                    if envelope.at + offset = index then
-                        let item = JsonNode.Parse(entry.GetProperty("item").GetRawText()) |> nonNull
+        // Native messages replace the neutral spans they produced. Reasoning
+        // inserts at a boundary without consuming a neutral item.
+        let continuity index =
+            native
+            |> Map.tryFind index
+            |> Option.defaultValue []
+            |> List.sumBy (fun (saved, length) ->
+                let item = JsonNode.Parse(saved.GetRawText()) |> nonNull
 
-                        if
-                            configuration.kind = "openai-chatgpt"
-                            || configuration.kind = "openai-chatgpt-lite"
-                        then
+                if
+                    configuration.kind = "openai-chatgpt"
+                    || configuration.kind = "openai-chatgpt-lite"
+                then
+                    match item["id"] with
+                    | null -> ()
+                    | id ->
+                        let value = id.GetValue<string>()
+                        let separator = value.IndexOf('_')
+
+                        if separator <= 0 || separator = value.Length - 1 then
                             item.AsObject().Remove("id") |> ignore
 
-                        transcript.Add item
+                transcript.Add item
+                length)
+
+        let mutable replacedUntil = 0
 
         request.conversation
         |> List.iteri (fun index item ->
-            continuity index
+            if index >= replacedUntil then
+                let length = continuity index
 
-            let rendered =
-                match item with
-                | TranscriptItem.UserInput(source, body) ->
-                    node
-                        [ "role", text "user"
-                          "content", ProviderMedia.value "responses" resolve (Some source) body ]
-                | TranscriptItem.AssistantText body ->
-                    node [ "role", text "assistant"; "content", text (Content.preview body) ]
-                | TranscriptItem.ToolCall call ->
-                    node
-                        [ "type", text "function_call"
-                          "call_id", text call.providerCallId
-                          "name", text call.name
-                          "arguments", text (ExactText.value call.arguments) ]
-                | TranscriptItem.ToolResult(id, body) ->
-                    node
-                        [ "type", text "function_call_output"
-                          "call_id", text id
-                          "output", ProviderMedia.value "responses" resolve None body ]
+                if length > 0 then
+                    replacedUntil <- index + length
+                else
+                    let rendered =
+                        match item with
+                        | TranscriptItem.UserInput(source, body) ->
+                            node
+                                [ "role", text "user"
+                                  "content", ProviderMedia.value "responses" resolve (Some source) body ]
+                        | TranscriptItem.AssistantText body ->
+                            node [ "role", text "assistant"; "content", text (Content.preview body) ]
+                        | TranscriptItem.ToolCall call ->
+                            node
+                                [ "type", text "function_call"
+                                  "call_id", text call.providerCallId
+                                  "name", text call.name
+                                  "arguments", text (ExactText.value call.arguments) ]
+                        | TranscriptItem.ToolResult(id, body) ->
+                            node
+                                [ "type", text "function_call_output"
+                                  "call_id", text id
+                                  "output", ProviderMedia.value "responses" resolve None body ]
 
-            transcript.Add rendered)
+                    transcript.Add rendered)
 
-        continuity request.conversation.Length
+        continuity request.conversation.Length |> ignore
 
         let tools =
             request.tools
@@ -81,16 +116,49 @@ module internal ResponsesCodec =
                 :> JsonNode)
             |> array
 
+        let lite = configuration.kind = "openai-chatgpt-lite"
+        let session = SessionId.toText request.session
+        // The API limits cache keys to 64 characters; derived Session IDs are longer.
+        let cacheKey = digest session
+
         let root =
             node
                 [ "model", text configuration.model
-                  "instructions", text (Content.preview request.prefix)
                   "input", transcript
-                  "tools", tools
                   "stream", boolean true
                   "store", boolean false
-                  "parallel_tool_calls", boolean configuration.capabilities.parallelTools
-                  "prompt_cache_key", text (SessionId.toText request.session) ]
+                  "parallel_tool_calls", boolean (configuration.capabilities.parallelTools && not lite)
+                  "prompt_cache_key", text cacheKey ]
+
+        let instructions = Content.preview request.prefix
+
+        if lite then
+            let prefixId kind value =
+                text (kind + "_" + digest (Canonical.fields [ session; value ]))
+
+            let declarations =
+                node
+                    [ "type", text "additional_tools"
+                      "id", prefixId "at" (tools.ToJsonString())
+                      "role", text "developer"
+                      "tools", tools ]
+
+            transcript.Insert(0, declarations)
+
+            if not (String.IsNullOrEmpty instructions) then
+                transcript.Insert(
+                    1,
+                    node
+                        [ "type", text "message"
+                          "id", prefixId "msg" instructions
+                          "role", text "developer"
+                          "content", array [ node [ "type", text "input_text"; "text", text instructions ] ] ]
+                )
+
+            root["instructions"] <- text ""
+        else
+            root["instructions"] <- text instructions
+            root["tools"] <- tools
 
         if configuration.kind = "openai-responses" then
             root["max_output_tokens"] <- number configuration.maxOutputTokens
@@ -99,6 +167,9 @@ module internal ResponsesCodec =
             root["include"] <- array [ text "reasoning.encrypted_content" ]
 
         let reasoning = JsonObject()
+
+        if lite then
+            reasoning["context"] <- text "all_turns"
 
         configuration.reasoningEffort
         |> Option.iter (fun effort -> reasoning["effort"] <- text effort)
@@ -111,7 +182,7 @@ module internal ResponsesCodec =
 
         root.ToJsonString()
 
-    let decode limits configuration request (root: JsonElement) =
+    let decode limits configuration (request: TurnRequest) (root: JsonElement) =
         ProviderHttp.checkResponseError root
 
         let output =
@@ -124,6 +195,8 @@ module internal ResponsesCodec =
         let mutable hasTools = false
 
         for item in output do
+            let offset = result.Count
+
             try
                 match stringField item "type" with
                 | "message" ->
@@ -149,14 +222,16 @@ module internal ResponsesCodec =
 
                     result.Add(ModelItem.ToolCall call)
                     hasTools <- true
-                | "reasoning" ->
-                    let saved =
-                        node
-                            [ "offset", number (int64 result.Count)
-                              "item", JsonNode.Parse(item.GetRawText()) ]
-
-                    continuity.Add saved
+                | "reasoning" -> ()
                 | _ -> result.Add(ModelItem.Invalid "Unsupported provider output item.")
+
+                let saved =
+                    node [ "offset", number (int64 offset); "item", JsonNode.Parse(item.GetRawText()) ]
+
+                if result.Count > offset then
+                    saved["length"] <- number (int64 (result.Count - offset))
+
+                continuity.Add saved
             with
             | InvalidResponse detail -> result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
             | :? JsonException -> result.Add(ModelItem.Invalid "Malformed provider item.")
@@ -170,7 +245,9 @@ module internal ResponsesCodec =
                   cacheReadTokens =
                     field value "input_tokens_details"
                     |> Option.bind (fun details -> count details "cached_tokens")
-                  cacheWriteTokens = None }
+                  cacheWriteTokens =
+                    field value "input_tokens_details"
+                    |> Option.bind (fun details -> count details "cache_write_tokens") }
             | None -> ModelUsage.unknown
 
         let stop =
@@ -185,32 +262,16 @@ module internal ResponsesCodec =
                 | _ -> raise (InvalidResponse "Response ended without a supported stopping reason.")
             | _ -> raise (InvalidResponse "Response is not terminal.")
 
-        let calls =
-            result
-            |> Seq.choose (function
-                | ModelItem.ToolCall call -> Some call.providerCallId
-                | _ -> None)
-            |> Seq.toList
+        let response =
+            { items = result |> Seq.toList
+              envelope = None
+              stopReason = stop
+              usage = usage }
 
-        let safeEnvelope =
-            not (
-                result
-                |> Seq.exists (function
-                    | ModelItem.Invalid _ -> true
-                    | _ -> false)
-            )
-            && calls.Length = (Set.ofList calls).Count
-
-        let saved =
-            if continuity.Count = 0 || not safeEnvelope then
-                None
-            else
-                Some(envelope configuration request (continuity.ToJsonString()))
-
-        { items = result |> Seq.toList
-          envelope = saved
-          stopReason = stop
-          usage = usage }
+        if continuity.Count = 0 then
+            response
+        else
+            withEnvelope limits configuration request (continuity.ToJsonString()) response
 
     type Stream(limits, configuration, request, context: AttemptContext) =
         let mutable terminal = None
@@ -230,17 +291,45 @@ module internal ResponsesCodec =
                       reasoning = kind = "response.reasoning_summary_text.delta"
                       text = stringField event "delta" }
             | "response.output_item.done" ->
-                completed[event.GetProperty("output_index").GetInt32()] <- event.GetProperty("item").Clone()
-            | "response.completed"
-            | "response.incomplete" ->
-                let root = JsonNode.Parse(event.GetProperty("response").GetRawText()) |> nonNull
+                let index =
+                    field event "output_index"
+                    |> Option.map _.GetInt32()
+                    |> Option.defaultValue completed.Count
 
-                match root["output"] with
-                | :? JsonArray as output ->
-                    for pair in completed do
-                        if pair.Key >= 0 && pair.Key < output.Count then
-                            output[pair.Key] <- JsonNode.Parse(pair.Value.GetRawText())
-                | _ -> ()
+                if index < 0 then
+                    raise (InvalidResponse "Negative response output index.")
+
+                completed[index] <- event.GetProperty("item").Clone()
+            | "response.completed"
+            | "response.incomplete" as terminalEvent ->
+                let root = JsonNode.Parse(event.GetProperty("response").GetRawText()) |> nonNull
+                let assembled = Collections.Generic.SortedDictionary<int, JsonElement>()
+
+                match field (event.GetProperty("response")) "output" with
+                | Some output -> output |> items |> List.iteri (fun index item -> assembled[index] <- item)
+                | None -> ()
+
+                // Done items carry the final encrypted reasoning; a Codex terminal
+                // event may contain only response metadata rather than repeat output.
+                for pair in completed do
+                    assembled[pair.Key] <- pair.Value
+
+                if assembled.Keys |> Seq.mapi (fun index key -> index = key) |> Seq.exists not then
+                    raise (InvalidResponse "Response output has missing items.")
+
+                root["output"] <-
+                    assembled.Values
+                    |> Seq.map (fun item -> JsonNode.Parse(item.GetRawText()))
+                    |> array
+
+                if isNull root["status"] then
+                    root["status"] <-
+                        text (
+                            if terminalEvent = "response.completed" then
+                                "completed"
+                            else
+                                "incomplete"
+                        )
 
                 use document = JsonDocument.Parse(root.ToJsonString())
                 let decoded = decode limits configuration request document.RootElement

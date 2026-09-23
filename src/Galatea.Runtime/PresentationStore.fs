@@ -5,39 +5,52 @@ open Galatea.Core
 open StoreRecords
 
 module private Presentation =
-    let epoch transaction session =
-        let summary =
-            query
-                transaction
-                "SELECT id FROM inputs WHERE session_id = @session AND kind = 'summary' AND retired = 0 ORDER BY position DESC LIMIT 1;"
-                [ "@session", box (SessionId.toText session) ]
-                (fun reader -> reader.GetString 0)
-            |> List.tryHead
-            |> Option.defaultValue "initial"
+    let work transaction session =
+        let rows sql read =
+            query transaction sql [ "@session", box (SessionId.toText session) ] read
 
-        let restored =
-            query
-                transaction
-                "SELECT id FROM inputs WHERE session_id = @session AND kind = 'control' AND meaning_digest = 'restore' ORDER BY position DESC LIMIT 1;"
-                [ "@session", box (SessionId.toText session) ]
-                (fun reader -> reader.GetString 0)
-            |> List.tryHead
+        let calls =
+            rows
+                "SELECT id, kind, state FROM calls WHERE session_id = @session AND kind <> 'model' AND state <> 'settled' ORDER BY position LIMIT 33;"
+                (fun reader ->
+                    {| call = reader.GetString 0
+                       kind = reader.GetString 1
+                       state = reader.GetString 2 |})
 
-        let epoch =
-            restored
-            |> Option.map (fun id -> summary + ":restore:" + id)
-            |> Option.defaultValue summary
+        let deferred =
+            rows
+                "SELECT call_id, kind, due_at FROM deferred_results WHERE session_id = @session AND state = 'pending' ORDER BY due_at, call_id LIMIT 33;"
+                (fun reader ->
+                    {| call = reader.GetString 0
+                       kind = reader.GetString 1
+                       due = if reader.IsDBNull 2 then None else Some(reader.GetInt64 2) |})
 
-        match sessionIn transaction session |> Option.bind _.assignment with
-        | None -> epoch
-        | Some assignment -> epoch + ":brief:" + string (assignment.revision: int64)
+        let inputs =
+            rows
+                "SELECT id, kind FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND kind <> 'presentation' ORDER BY position LIMIT 33;"
+                (fun reader ->
+                    {| input = reader.GetString 0
+                       kind = reader.GetString 1 |})
+
+        if calls.IsEmpty && deferred.IsEmpty then
+            None
+        else
+            Some(
+                "Work still recorded by Runtime; use status and recall for current details.\n"
+                + (Serialization.encode
+                    {| calls = List.truncate 32 calls
+                       deferred = List.truncate 32 deferred
+                       inputs = List.truncate 32 inputs
+                       more = calls.Length > 32 || deferred.Length > 32 || inputs.Length > 32 |}
+                   |> Utf8.decode)
+            )
 
 [<AutoOpen>]
 module PresentationStore =
     type Store with
         member this.PresentationEpoch(session) =
             this.Transact(fun transaction ->
-                let epoch = Presentation.epoch transaction session
+                let epoch = presentationEpochIn transaction session
 
                 let presented =
                     scalar
@@ -47,10 +60,14 @@ module PresentationStore =
 
                 if presented = box epoch then None else Some epoch)
 
-        member this.RecordPresentation(limits, session, epoch, presentation: AgentContent option) =
-            this.Transact(fun transaction ->
-                if Presentation.epoch transaction session <> epoch then
-                    invalidOp "Context changed before its presentation could be recorded."
+        member this.RecordPresentation
+            (limits, session, epoch, presentation: AgentContent option, ?expectedBinding: SessionBinding)
+            =
+            this.TransactWithContent(fun transaction ->
+                expectedBinding |> Option.iter (validateBinding transaction session)
+
+                if presentationEpochIn transaction session <> epoch then
+                    invalidOp staleRequest
 
                 let presented =
                     scalar
@@ -59,21 +76,38 @@ module PresentationStore =
                         [ "@session", box (SessionId.toText session) ]
 
                 if presented <> box epoch then
-                    let assignment = sessionIn transaction session |> Option.bind _.assignment
+                    let presentations =
+                        [ match sessionIn transaction session |> Option.bind _.assignment with
+                          | Some assignment -> yield "brief", Delegation.presentation limits assignment
+                          | None -> ()
+                          match GoalRecords.read transaction session |> Option.filter Goals.isOpen with
+                          | Some goal ->
+                              let deadline =
+                                  goal.definition.deadline
+                                  |> Option.map (fun (Instant value) ->
+                                      DateTimeOffset.FromUnixTimeMilliseconds(value).ToString("O"))
+                                  |> Option.defaultValue "none"
 
-                    let presentation =
-                        match assignment, presentation with
-                        | Some assignment, notes ->
-                            let brief = Delegation.presentation limits assignment
+                              let header =
+                                  "Authorized goal revision "
+                                  + string goal.revision
+                                  + " from Input "
+                                  + InputId.toText goal.source
+                                  + "\nRequired checks: "
+                                  + String.concat ", " (Set.toList goal.definition.requirements)
+                                  + "\nDeadline: "
+                                  + deadline
+                                  + "\nObjective:\n"
 
-                            Some(
-                                AgentContent.tryCreate
-                                    limits
-                                    (AgentContent.content brief
-                                     @ (notes |> Option.map AgentContent.content |> Option.defaultValue []))
-                                |> Database.require
-                            )
-                        | None, _ -> presentation
+                              yield "goal", content limits (header + ExactText.value goal.definition.objective)
+                          | None -> ()
+                          match presentation with
+                          | Some notes -> yield "notes", notes
+                          | None -> ()
+                          match Presentation.work transaction session with
+                          | Some work ->
+                              yield "work", this.TextContentIn(transaction, limits, "text/plain; charset=utf-8", work)
+                          | None -> () ]
 
                     let controls = dispatchControlsIn transaction session
 
@@ -86,16 +120,17 @@ module PresentationStore =
                         [ "@session", box (SessionId.toText session) ]
                     |> ignore
 
-                    presentation
-                    |> Option.iter (fun body ->
+                    presentations
+                    |> List.iter (fun (name, body) ->
                         ContentPart.validate limits (AgentContent.content body) |> Database.require
+                        let position = nextPosition transaction
 
                         let input =
                             { id =
-                                InputId.derive [ "presentation"; SessionId.toText session; epoch ]
+                                InputId.derive [ "presentation"; SessionId.toText session; string position; name ]
                                 |> Database.require
                               session = session
-                              position = nextPosition transaction
+                              position = position
                               source =
                                 { principal = "runtime"
                                   channel = "context"

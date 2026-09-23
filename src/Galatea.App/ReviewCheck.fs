@@ -216,7 +216,7 @@ module internal ReviewCheck =
             }
 
         { declaration = declaration
-          requiresWrite = false
+          isAvailable = fun _ -> true
           bind = ToolAdapter.binding fingerprint ReplayPolicy.Repeatable (fun _ _ -> Ok None)
           reconcile = Some execute
           execute = execute }

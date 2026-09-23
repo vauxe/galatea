@@ -29,7 +29,9 @@ The adapter assembles complete response items and streams deltas when the
 provider supports them. Streaming improves responsiveness for long turns; a
 complete-response transport follows the same commit contract. Text and available
 reasoning summaries go to the sink as they arrive. They remain provisional
-until the turn commits.
+until the turn commits. Responses assembly uses completed output items and
+terminal metadata; a Codex terminal event need not repeat the output array.
+Completed item events supply the final encrypted reasoning.
 
 The adapter maps provider responses to a common outcome:
 
@@ -46,6 +48,10 @@ Decoding never infers retryability from exception text. Caller cancellation
 propagates through the token. Runtime records the observed outcome separately
 from the [cancellation decision](../ARCHITECTURE.md#session-state); an already
 started request is not `Refused` merely because it was cancelled.
+
+An explicit HTTP or WebSocket-handshake 401 may recover the rejected credential
+and resend the same request once within its Attempt. HTTP fallback shares that
+allowance. Failed recovery or a second 401 ends the request as `Refused`.
 
 ## Images
 
@@ -110,6 +116,12 @@ an abandoned turn Attempt indeterminate. It retries only if Session controls
 still permit that work; cancelled Calls remain settled. The stored request
 remains evidence.
 
+A retry keeps the Call's identity and admitted adapter fingerprint. Runtime checks
+that fingerprint against the original binding to detect a changed installation.
+Each new Attempt uses the current Session binding; an explicit compaction model
+still overrides model selection. Compaction retries retain their cut, and
+assessment retries retain their evidence snapshot while it remains valid.
+
 ## Two representations
 
 Runtime stores two representations of every turn.
@@ -126,12 +138,22 @@ unchanged to the adapter that produced it:
 
 | dialect | envelope content |
 |---|---|
-| Responses | reasoning items with encrypted content, item identities, provider call identities |
+| Responses | original message, function-call, and reasoning items, including assistant phase, content parts, identities, and encrypted content |
 | Messages | `thinking` and `redacted_thinking` blocks with signatures, `tool_use` identities |
 | Chat Completions | `tool_calls` identities; a reasoning field when the endpoint returns one |
 
-Each envelope records the dialect, model, and prefix digest that produced it.
-Text and tool items always render from the neutral transcript.
+Each envelope records the dialect, model, prefix digest, neutral item span, and
+reported output-token usage of its response. Runtime uses that measurement to
+estimate replay of the same model's response once, rather than count both its
+native and neutral representations. Unknown usage uses the conservative content
+estimate.
+Core uses the neutral transcript to admit actions. When a Responses envelope is
+valid, its original items replace the neutral spans they produced; they are not
+appended as duplicate messages or calls. If admission removes malformed or
+duplicate items, the adapter discards that response's envelope because its
+positions no longer match. An oversized envelope also leaves the
+valid text, calls, and usage intact, and reports the continuity omission to the
+model. Without a valid envelope, the adapter renders the neutral transcript.
 
 ## Envelope validity
 
@@ -150,6 +172,10 @@ by its declared replay rule:
 - a piece bound to the request prefix or to earlier items, such as a Messages
   thinking block, is dropped when the prefix digest differs or when a
   compaction cut removed items before it.
+
+Responses message and function-call metadata remain reusable for the same model
+when the prefix changes or reasoning replay is disabled. Those changes discard
+reasoning, not assistant phase or native message boundaries.
 
 Dropping a piece loses only continuity data; text and tools remain in the
 neutral transcript. Prefix changes may reduce cache reuse but do not require
@@ -178,10 +204,10 @@ turn contract and does not branch on provider names:
 
 | capability | Responses | Responses over Codex | Messages | Chat Completions |
 |---|---|---|---|---|
-| reasoning replay | `store=false`, `include: reasoning.encrypted_content`, items resent under the replay rule | same, item identities omitted on resend | thinking blocks resent unmodified; dropped after a prefix change or a cut that removed items before them | `none`, or the endpoint's field under the declared replay rule |
+| reasoning replay | `store=false`, `include: reasoning.encrypted_content`, items resent under the replay rule | same; unprefixed item identities omitted on resend; Lite requests reasoning across all turns | thinking blocks resent unmodified; dropped after a prefix change or a cut that removed items before them | `none`, or the endpoint's field under the declared replay rule |
 | reasoning summary | `reasoning.summary` requested; summary deltas streamed to the sink | same | `thinking.display: summarized`; thinking deltas streamed to the sink | the endpoint's field when it streams one, else `none` |
-| prompt caching | automatic; `prompt_cache_key` is the Session identity | automatic | explicit `cache_control` breakpoints after the system content and after the last conversation item | automatic where the endpoint offers it |
-| parallel tool calls | yes | yes | yes | per endpoint |
+| prompt caching | automatic; `prompt_cache_key` is a stable hash of the Session identity | automatic | explicit `cache_control` breakpoints after the system content and after the last conversation item | automatic where the endpoint offers it |
+| parallel tool calls | yes | enabled for ordinary Responses, disabled for Lite | yes | per endpoint |
 | strict tool schema | when the declared schema qualifies | yes | when the declared schema qualifies | per endpoint, default off |
 
 Provider-managed state and compaction may be adapter optimizations when the
@@ -194,11 +220,17 @@ endpoints: `parallel_tool_calls`, `strict_schema`, `reasoning_replay` with
 the field name and one of `none`, `same_model`, or `always`, and
 `reasoning_summary` with a field name or `none`. Defaults are conservative.
 
+Codex requests use the durable Session identity for their `session-id` and
+`thread-id` headers and WebSocket metadata. Credential refresh is shared;
+conversation identity is not. Responses Lite also carries its WebSocket marker
+and puts tool declarations and instructions in developer input items, with
+stable identities, instead of top-level tools and instructions.
+
 The adapter renders the request parts into its dialect:
 
 | part | Responses | Messages | Chat Completions |
 |---|---|---|---|
-| prefix | `instructions` and `tools` | `tools`, then `system` with a cache breakpoint | system message and `tools` |
+| prefix | `instructions` and `tools`; developer input items for Lite | `tools`, then `system` with a cache breakpoint | system message and `tools` |
 | conversation | items in order with envelopes merged back | messages in order with envelopes merged back | messages in order |
 | results and other Inputs | call output items, then user items | one trailing user message, `tool_result` blocks first | tool messages, then one user message |
 
@@ -232,7 +264,8 @@ The instruction teaches a few working habits:
 - Gather the context needed for the next action, then verify its result.
   Plan and keep notes when they help the work survive steps or context changes.
 - Report results, evidence, and blockers honestly. A failed action is
-  information; change the approach rather than repeat it unchanged.
+  information; change the approach rather than repeat it unchanged. A late tool
+  result that only confirms an answer does not need another reply.
 - Delegate bounded work when the expected benefit justifies coordination.
   Share useful findings, respect write ownership, and integrate results.
 - Read detailed context and tool descriptions on demand. Use `status` and

@@ -119,8 +119,7 @@ let tests =
                         Expect.isNone binding.reasoningEffort "explicit null clears provider reasoning override"
                         let duplicate = control store validate "one" "\"model\":\"other\"" |> ok
                         Expect.equal duplicate.position first.position "restart preserves original receipt")
-                testCase
-                    "binding validates configured authority and removes write adapters when only notes are writable"
+                testCase "scope changes preserve grants while publication follows workspace and notes authority"
                 <| fun () ->
                     temporary (fun root ->
                         let work = Path.Combine(root, "work")
@@ -137,7 +136,7 @@ let tests =
 
                         let writer: ToolAdapter =
                             { declaration = BuiltinTools.declaration "mcp_write" "External writer" "{}"
-                              requiresWrite = true
+                              isAvailable = ClientBinding.workspaceWritable (Some local)
                               bind = ToolAdapter.binding "writer" ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
                               execute = (fun _ _ _ -> failtest "must not execute")
                               reconcile = None }
@@ -159,13 +158,41 @@ let tests =
 
                         let binding = (store.Session session |> ok |> Option.get).binding
 
+                        Expect.isTrue (binding.tools.Contains "mcp_write") "scope changes preserve the tool grant"
+
                         Expect.isFalse
-                            (binding.tools.Contains "mcp_write")
+                            (ToolAdapter.available binding writer)
                             "notes access does not grant external writes"
 
                         Expect.isTrue
-                            (binding.tools.Contains "apply_patch")
+                            (ToolAdapter.offered None binding tools
+                             |> List.exists (fun tool -> tool.name = "apply_patch"))
                             "authorized note editing remains available"
+
+                        control store validate "read-only" "\"write_scope\":[]" |> ok |> ignore
+                        let readOnly = (store.Session session |> ok |> Option.get).binding
+                        Expect.equal readOnly.tools binding.tools "omitted tools remain unchanged"
+                        Expect.isFalse (ToolAdapter.available readOnly writer) "external writes withheld"
+
+                        Expect.isFalse
+                            (ToolAdapter.offered None readOnly tools
+                             |> List.exists (fun tool -> tool.name = "apply_patch"))
+                            "patch withheld"
+
+                        let restore = JsonSerializer.Serialize {| write_scope = [ work; notes ] |}
+
+                        control store validate "write" (restore.Substring(1, restore.Length - 2))
+                        |> ok
+                        |> ignore
+
+                        let writable = (store.Session session |> ok |> Option.get).binding
+                        Expect.equal writable.tools binding.tools "scope restoration never invents grants"
+                        Expect.isTrue (ToolAdapter.available writable writer) "external writes restored"
+
+                        Expect.isTrue
+                            (ToolAdapter.offered None writable tools
+                             |> List.exists (fun tool -> tool.name = "apply_patch"))
+                            "patch restored"
 
                         let forbiddenScope = JsonSerializer.Serialize {| read_scope = [ forbidden ] |}
 

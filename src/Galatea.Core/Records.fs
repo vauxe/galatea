@@ -127,6 +127,8 @@ type TranscriptItem =
 
 type NativeEnvelope =
     { at: int
+      itemCount: int
+      outputTokens: int64 option
       dialect: string
       model: string
       prefixDigest: string
@@ -136,7 +138,7 @@ type CompactionCut =
     { position: int64
       itemCount: int
       retained: TranscriptItem list
-      originalBytes: int64
+      originalTokens: int64
       retainedTurns: int }
 
 [<RequireQualifiedAccess>]

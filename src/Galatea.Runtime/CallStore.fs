@@ -27,6 +27,8 @@ module CallStore =
 
                 validateTurnInputs transaction request
 
+                validateBinding transaction request.session request.binding
+
                 let cause =
                     request.inputs
                     |> List.tryFind (fun id ->
@@ -245,7 +247,7 @@ module CallStore =
                     [ "@session", box (SessionId.toText session); "@now", box now ]
                     (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)))
 
-        member this.ClaimCall(contentLimits, id, now, ?retryRequest: TurnRequest) =
+        member this.ClaimCall(contentLimits, id, now, ?retryRequest: TurnRequest, ?expectedBinding: SessionBinding) =
             this.Transact(fun transaction ->
                 let call, _ = callIn transaction id
 
@@ -259,12 +261,24 @@ module CallStore =
                             (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
                         |> List.tryPick _.request
                         |> Option.map (fun original ->
+                            let selected = defaultArg retryRequest original
+                            validateBinding transaction call.session (defaultArg expectedBinding selected.binding)
+
+                            if
+                                original.purpose <> ModelPurpose.Respond
+                                && ({ selected with
+                                        binding = original.binding }
+                                    <> original)
+                            then
+                                invalidOp "Retry must retain its compaction cut or assessment snapshot."
+
                             match original.purpose, retryRequest with
                             | ModelPurpose.Respond, Some fresh ->
                                 if fresh.session <> call.session || fresh.purpose <> ModelPurpose.Respond then
                                     invalidOp "Retry request does not match this Call."
 
                                 validateTurnInputs transaction fresh
+                                validateBinding transaction fresh.session fresh.binding
                                 fresh
                             | ModelPurpose.Assess basis, _ ->
                                 if not (GoalSnapshots.current transaction call.session basis) then
@@ -288,7 +302,7 @@ module CallStore =
                                     | _ -> []
 
                                 if errors.IsEmpty then
-                                    original
+                                    selected
                                 else
                                     let feedback =
                                         TranscriptItem.UserInput(
@@ -301,15 +315,15 @@ module CallStore =
                                         )
 
                                     let conversation =
-                                        original.conversation
+                                        selected.conversation
                                         |> List.filter (function
                                             | TranscriptItem.UserInput({ origin = InputOrigin.Runtime "assessment-feedback" },
                                                                        _) -> false
                                             | _ -> true)
 
-                                    { original with
+                                    { selected with
                                         conversation = conversation @ [ feedback ] }
-                            | _ -> original)
+                            | _ -> selected)
                     | _ -> None
 
                 call, claimIn transaction call request now)

@@ -225,6 +225,22 @@ let tests =
                         use store = Store.openDirectory data |> ok
                         let tool = adapter store work command
 
+                        store.ApplyControl(
+                            limits,
+                            call.session,
+                            "narrow-before-reconcile",
+                            { principal = "owner"
+                              channel = "test"
+                              origin = InputOrigin.Principal },
+                            SessionControl.Bind
+                                { BindingChange.empty with
+                                    workingDirectory = Some(Path.Combine(root, "removed-workdir"))
+                                    writeScope = Some [] },
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
                         let _, attempt =
                             store.ClaimReconciliation(call.id, call.adapterFingerprint, now ()) |> ok
 
@@ -255,4 +271,62 @@ let tests =
                             |> ok
 
                         Expect.equal evidence.Length 1 "confirmed observation supersedes prior unknown for this Call"
-                        Expect.equal evidence.Head.verdict CheckVerdict.Pass "goal policy sees the confirmed version") ] ]
+                        Expect.equal evidence.Head.verdict CheckVerdict.Pass "goal policy sees the confirmed version")
+                testCase "a command check with missing worker evidence cannot relaunch or enter a portable backup"
+                <| fun () ->
+                    temporary (fun root ->
+                        AgentDirectory.installDefaults root
+                        let work = Path.Combine(root, "work")
+                        Directory.CreateDirectory work |> ignore
+                        let data = Path.Combine(root, "store")
+                        let command = "printf x >> launches"
+                        let marker = Path.Combine(work, "launches")
+
+                        do
+                            use store = Store.openDirectory data |> ok
+                            let tool = adapter store work command
+                            let call = admit store work tool
+                            let _, attempt = store.ClaimCall(limits, call.id, now ()) |> ok
+                            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                            let outcome =
+                                tool.execute (context call attempt) (request call) timeout.Token
+                                |> fun running -> running.GetAwaiter().GetResult()
+
+                            Expect.equal
+                                (report outcome).verdict
+                                CheckVerdict.Unknown
+                                "execution returned without a receipt"
+
+                            Expect.equal (File.ReadAllText marker) "x" "the command executed once"
+
+                            // Lose the worker evidence after external completion and before the outcome commits.
+                            Directory.Delete(
+                                Path.Combine(data, "shell-sessions", ShellWorker.deriveSession call.id),
+                                true
+                            )
+
+                            store.AbandonRunning(limits, now ()) |> ok
+
+                            let _, attempt =
+                                store.ClaimReconciliation(call.id, call.adapterFingerprint, now ()) |> ok
+
+                            let outcome =
+                                tool.reconcile.Value (context call attempt) (request call) timeout.Token
+                                |> fun running -> running.GetAwaiter().GetResult()
+
+                            match outcome with
+                            | CallOutcome.Indeterminate _ -> ()
+                            | other -> failtestf "Missing evidence must stay unknown: %A" other
+
+                            store.CompleteCall(limits, attempt.id, outcome, now ()) |> ok |> ignore
+                            Expect.equal (File.ReadAllText marker) "x" "reconciliation does not rerun the checker"
+
+                            Expect.equal
+                                (store.CallState call.id |> ok)
+                                "blocked"
+                                "the principal must resolve the effect"
+
+                        Expect.isError
+                            (Maintenance.backup root (Path.Combine(root, "archive")))
+                            "the saved shell exclusion key protects checks even without worker records or current check configuration") ] ]

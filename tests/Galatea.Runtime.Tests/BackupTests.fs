@@ -197,6 +197,21 @@ let tests =
                               inputSchema = ExactText.tryCreate 4096L "{}" |> ok
                               contractKey = "work" }
 
+                        store.ApplyControl(
+                            limits,
+                            receipt.session,
+                            "grant-work",
+                            { principal = "owner"
+                              channel = "test"
+                              origin = InputOrigin.Principal },
+                            SessionControl.Bind
+                                { BindingChange.empty with
+                                    tools = Some(set [ "work" ]) },
+                            Instant 0L
+                        )
+                        |> ok
+                        |> ignore
+
                         let session = store.Session receipt.session |> ok |> Option.get
                         let inputs = store.PendingInputs session.id |> ok
 
@@ -246,7 +261,7 @@ let tests =
 
                         let adapter =
                             { declaration = declaration
-                              requiresWrite = false
+                              isAvailable = fun _ -> true
                               bind = ToolAdapter.binding ("tool") ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
                               execute = fun _ _ _ -> failwith "unexpected execution"
                               reconcile =

@@ -97,6 +97,10 @@ request. Runtime saves those values with the Call and requires them to match
 before execution or reconciliation after restart. A named check can therefore
 use its selected checker's execution conditions.
 
+`isAvailable` checks whether the current Session binding permits the tool.
+Publication, discovery, and dispatch use the same check. Narrowing scope
+withholds tools without deleting the Session's authorized tool selection.
+
 The adapter receives a `ToolRequest` containing the name and arguments. A
 model-issued Call separately retains the provider's tool-call identity for
 native result pairing. Runtime-issued checks have no provider identity and
@@ -270,6 +274,7 @@ When a tool result exceeds `tools.inline_result_bytes`, Runtime saves its full
 content separately. The model receives a preview and a reference containing
 the digest, byte length, and media type; `open` can read the needed range.
 This limit applies to all tools, including MCP results and shell output slices.
+Check receipts remain inline as Runtime evidence; their large details use references.
 Text previews show the beginning and end, with the omitted byte range stated.
 
 `open` accepts either a content reference or a local path, plus an offset and

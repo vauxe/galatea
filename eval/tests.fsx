@@ -3,6 +3,7 @@
 open System
 open System.Collections.Generic
 open System.IO
+open System.Text.Json
 open Runner
 
 let repo = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, ".."))
@@ -12,7 +13,13 @@ let args = fsi.CommandLineArgs |> Array.skip 1
 if args.Length > 0 && args[0] = "worker" then
     match args[1] with
     | "solve" ->
+        // This worker validates graders. The scripted provider never writes artifacts directly.
         let workspace = Directory.GetCurrentDirectory()
+        let taskName = Directory.GetParent(workspace).Parent.Name
+
+        let total name =
+            use source = JsonDocument.Parse(File.ReadAllText(Path.Combine(workspace, name)))
+            source.RootElement.EnumerateArray() |> Seq.sumBy _.GetInt32()
 
         if File.Exists(Path.Combine(workspace, "Pricing.fsx")) then
             File.WriteAllText(
@@ -23,6 +30,37 @@ if args.Length > 0 && args[0] = "worker" then
             File.WriteAllText(
                 Path.Combine(workspace, "people.json"),
                 "[{\"name\":\"张三\",\"age\":28},{\"name\":\"Alice\",\"age\":31}]"
+            )
+        elif taskName = "interrupted-summary" then
+            use source =
+                JsonDocument.Parse(File.ReadAllText(Path.Combine(workspace, "numbers.json")))
+
+            let numbers =
+                source.RootElement.EnumerateArray() |> Seq.map _.GetInt32() |> Seq.toArray
+
+            File.WriteAllText(
+                Path.Combine(workspace, "summary.json"),
+                JsonSerializer.Serialize
+                    {| count = numbers.Length
+                       sum = Array.sum numbers
+                       maximum = Array.max numbers |}
+            )
+        elif taskName = "delegated-totals" then
+            let east = total "east.json"
+            let west = total "west.json"
+
+            for side, value in [ "east", east; "west", west ] do
+                File.WriteAllText(
+                    Path.Combine(workspace, side + ".total.json"),
+                    JsonSerializer.Serialize {| source = side; sum = value |}
+                )
+
+            File.WriteAllText(
+                Path.Combine(workspace, "combined.json"),
+                JsonSerializer.Serialize
+                    {| east = east
+                       west = west
+                       total = east + west |}
             )
         else
             File.WriteAllText(Path.Combine(workspace, "totals.json"), "{\"east\":40,\"west\":25,\"combined\":65}")
@@ -50,13 +88,18 @@ else
           model = "scripted"
           reasoning = "none"
           measurement = "harness"
-          capabilities = [||]
+          capabilities = [| "restart"; "delegation" |]
           platforms = [||]
           command = [| "dotnet"; "fsi"; script; "--"; "worker"; mode |]
           environment = Dictionary() }
 
     try
-        for name in [ "repository-fix"; "csv-to-json"; "independent-totals" ] do
+        for name in
+            [ "repository-fix"
+              "csv-to-json"
+              "independent-totals"
+              "interrupted-summary"
+              "delegated-totals" ] do
             let taskDirectory = Path.Combine(repo, "eval", "tasks", name)
             let failed = runTrial repo root (executor "lie") taskDirectory 1
             assertThat (failed.status = "failed") (name + ": a success claim without the artifact must fail")
