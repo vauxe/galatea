@@ -89,10 +89,7 @@ module CompactionStore =
                             purpose = ModelPurpose.Compact cut
                             prefix = prefix
                             prefixDigest =
-                                Serialization.encode prefix
-                                |> ContentDigest.compute Int64.MaxValue
-                                |> Database.require
-                                |> ContentDigest.toText
+                                Serialization.encode prefix |> ContentDigest.compute |> ContentDigest.toText
                             conversation = covered
                             envelopes = []
                             tools = []
@@ -128,10 +125,7 @@ module CompactionStore =
                     invalidOp "Session already has model work."
 
                 let identity =
-                    Serialization.encode request
-                    |> ContentDigest.compute Int64.MaxValue
-                    |> Database.require
-                    |> ContentDigest.toText
+                    Serialization.encode request |> ContentDigest.compute |> ContentDigest.toText
 
                 let call =
                     { id =
@@ -208,7 +202,7 @@ module CompactionStore =
                                 | ModelItem.Text body -> Some body
                                 | _ -> None)
 
-                        let parts = texts |> List.collect AgentContent.content
+                        let parts = texts |> List.collect AgentContent.parts
 
                         if texts.Length <> response.items.Length || parts.IsEmpty then
                             None
@@ -237,7 +231,7 @@ module CompactionStore =
 
                 let tooLarge =
                     match outcome with
-                    | CallOutcome.Refused problem -> Problem.kind problem = ProblemKind.TooLarge
+                    | CallOutcome.Refused problem -> problem.kind = ProblemKind.TooLarge
                     | _ -> false
 
                 let terminal = cancelled || summary.IsSome || exhausted || tooLarge
@@ -284,7 +278,7 @@ module CompactionStore =
                           channel = "context"
                           origin = InputOrigin.Call call.id }
 
-                    let rebuilt = TranscriptItem.UserInput(source, body) :: cut.retained
+                    let rebuilt = TranscriptItem.Input(source, body) :: cut.retained
 
                     let rebuiltTokens =
                         Context.estimate

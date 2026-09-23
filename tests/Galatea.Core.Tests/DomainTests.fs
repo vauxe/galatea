@@ -8,6 +8,11 @@ let private requireOk =
     | Ok value -> value
     | Error error -> failtestf "expected valid target value: %A" error
 
+let private expectContentError expected result =
+    match result with
+    | Error actual -> Expect.equal actual expected "the content error identifies the failed invariant"
+    | Ok _ -> failtestf "expected content error %A" expected
+
 let private limits: ContentLimits =
     { maxParts = 2
       maxInlineUtf8Bytes = 6L
@@ -15,7 +20,7 @@ let private limits: ContentLimits =
       maxPreviewUtf8Bytes = 3L }
 
 let private contentRef byteLength preview =
-    let digest = ContentDigest.compute 64L (Utf8.encode "exact bytes") |> requireOk
+    let digest = ContentDigest.compute (Utf8.encode "exact bytes")
 
     let previewText = preview |> Option.map (ExactText.tryCreate 64L >> requireOk)
 
@@ -23,10 +28,7 @@ let private contentRef byteLength preview =
     |> requireOk
 
 let ``content digests use canonical lower-case SHA-256`` () =
-    let digest =
-        ContentDigest.compute 5L (Utf8.encode "hello")
-        |> requireOk
-        |> ContentDigest.toText
+    let digest = ContentDigest.compute (Utf8.encode "hello") |> ContentDigest.toText
 
     Expect.equal
         digest
@@ -34,39 +36,41 @@ let ``content digests use canonical lower-case SHA-256`` () =
         "the digest identifies the exact bytes"
 
     Expect.isOk (ContentDigest.tryParse digest) "the canonical representation parses"
-    Expect.isError (ContentDigest.tryParse (digest.ToUpperInvariant())) "uppercase is not canonical"
-    Expect.isError (ContentDigest.compute 4L (Utf8.encode "hello")) "hashing respects its byte limit"
-    Expect.isError (ContentDigest.compute -1L [||]) "a negative hashing limit fails closed"
+    expectContentError ContentError.InvalidDigest (ContentDigest.tryParse (digest.ToUpperInvariant()))
 
 let ``exact content references reject malformed metadata`` () =
-    let digest = ContentDigest.compute 1L [| 0uy |] |> requireOk
+    let digest = ContentDigest.compute [| 0uy |]
 
-    Expect.isError (ExactContentRef.tryCreate digest "" 1L None) "a content reference requires a media type"
+    expectContentError ContentError.InvalidMediaType (ExactContentRef.tryCreate digest "" 1L None)
 
-    Expect.isError
+    expectContentError
+        ContentError.NegativeByteLength
         (ExactContentRef.tryCreate digest "application/octet-stream" -1L None)
-        "a content reference cannot have a negative length"
 
-    Expect.isError (ExactText.tryCreate 10L null) "null is not exact text"
+    expectContentError ContentError.MissingText (ExactText.tryCreate 10L null)
 
-    Expect.isError (ExactText.tryCreate 10L (System.String(char 0xD800, 1))) "text must encode as strict UTF-8"
+    expectContentError ContentError.InvalidText (ExactText.tryCreate 10L (System.String(char 0xD800, 1)))
 
     Expect.isOk (ExactText.tryCreate 3L "界") "text accepts its exact UTF-8 byte boundary"
-    Expect.isError (ExactText.tryCreate 2L "界") "text rejects an oversized UTF-8 value"
-    Expect.isError (ExactText.tryCreate -1L "") "a negative text limit fails closed"
+
+    expectContentError (ContentError.LimitExceeded ContentLimit.TextUtf8Bytes) (ExactText.tryCreate 2L "界")
+
+    expectContentError (ContentError.InvalidLimit ContentLimit.TextUtf8Bytes) (ExactText.tryCreate -1L "")
 
 let ``content validation bounds part count and inline UTF-8 bytes`` () =
     let one = ExactText.tryCreate 6L "a" |> requireOk |> ContentPart.Text
     let threeBytes = ExactText.tryCreate 6L "界" |> requireOk |> ContentPart.Text
     let sixBytes = ExactText.tryCreate 6L "界界" |> requireOk |> ContentPart.Text
 
-    Expect.isError (AgentContent.tryCreate limits [ one; one; one ]) "the content part count is finite"
+    expectContentError
+        (ContentError.LimitExceeded ContentLimit.Parts)
+        (AgentContent.tryCreate limits [ sixBytes; one; one ])
 
     Expect.isOk (AgentContent.tryCreate limits [ sixBytes ]) "the exact inline UTF-8 boundary is accepted"
 
-    Expect.isError
+    expectContentError
+        (ContentError.LimitExceeded ContentLimit.InlineUtf8Bytes)
         (AgentContent.tryCreate limits [ sixBytes; threeBytes ])
-        "inline text is measured in aggregate UTF-8 bytes"
 
 let ``content validation bounds referenced bytes and previews`` () =
     let tenBytes = contentRef 10L (Some "界") |> ContentPart.Reference
@@ -75,16 +79,34 @@ let ``content validation bounds referenced bytes and previews`` () =
 
     Expect.isOk (AgentContent.tryCreate limits [ tenBytes ]) "the exact reference and preview boundaries are accepted"
 
-    Expect.isError (AgentContent.tryCreate limits [ elevenBytes ]) "referenced exact bytes are bounded"
+    expectContentError
+        (ContentError.LimitExceeded ContentLimit.ReferencedBytes)
+        (AgentContent.tryCreate limits [ elevenBytes ])
 
-    Expect.isError
+    expectContentError
+        (ContentError.LimitExceeded ContentLimit.PreviewUtf8Bytes)
         (AgentContent.tryCreate limits [ longPreview ])
-        "bounded previews cannot hide an oversized model projection"
 
 let ``content validation rejects invalid limits`` () =
-    let invalid = { limits with maxParts = -1 }
+    let invalid =
+        { limits with
+            maxParts = -1
+            maxInlineUtf8Bytes = -1L
+            maxReferencedBytes = -1L
+            maxPreviewUtf8Bytes = -1L }
 
-    Expect.isError (AgentContent.tryCreate invalid []) "misconfigured limits fail closed"
+    expectContentError ContentError.EmptyContent (AgentContent.tryCreate invalid [])
+
+    let invalidConfigurations =
+        [ { limits with maxParts = -1 }, ContentLimit.Parts
+          { limits with maxInlineUtf8Bytes = -1L }, ContentLimit.InlineUtf8Bytes
+          { limits with maxReferencedBytes = -1L }, ContentLimit.ReferencedBytes
+          { limits with
+              maxPreviewUtf8Bytes = -1L },
+          ContentLimit.PreviewUtf8Bytes ]
+
+    for invalid, limit in invalidConfigurations do
+        expectContentError (ContentError.InvalidLimit limit) (ContentPart.validateAll invalid [])
 
 let tests =
     testList

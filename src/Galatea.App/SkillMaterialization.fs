@@ -5,9 +5,6 @@ open System.IO
 open Galatea.Core
 
 module internal SkillMaterialization =
-    let private require =
-        Result.defaultWith (fun failure -> invalidOp (sprintf "%A" failure))
-
     let private noLinks path =
         let rec check (path: string) =
             if File.Exists path || Directory.Exists path then
@@ -70,13 +67,10 @@ module internal SkillMaterialization =
         |> List.collect (fun (name, bytes, executable) ->
             let mode = if executable then "x" else "-"
 
-            [ name
-              ContentDigest.compute Int64.MaxValue bytes |> require |> ContentDigest.toText
-              mode ])
-        |> Canonical.fields
+            [ name; ContentDigest.compute bytes |> ContentDigest.toText; mode ])
+        |> Canonical.encodeFields
         |> Utf8.encode
-        |> ContentDigest.compute Int64.MaxValue
-        |> require
+        |> ContentDigest.compute
 
     /// Versioned directories avoid replacing resources used by an already running shell.
     let create root name source =
@@ -133,7 +127,7 @@ module internal SkillMaterialization =
 
         let versions =
             files
-            |> List.map (fun (name, bytes, _) -> name, ContentDigest.compute Int64.MaxValue bytes |> require)
+            |> List.map (fun (name, bytes, _) -> name, ContentDigest.compute bytes)
             |> Map.ofList
 
         destination, version, versions

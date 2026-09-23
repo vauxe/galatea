@@ -69,9 +69,9 @@ module internal WorkspaceCopy =
             [ "workspace-copy-v1"
               CallId.toText context.callId
               source
-              Canonical.fields binding.readScope
-              Canonical.fields binding.writeScope ]
-            |> Canonical.fields
+              Canonical.encodeFields binding.readScope
+              Canonical.encodeFields binding.writeScope ]
+            |> Canonical.encodeFields
 
         let receipt = Path.Combine(directory, "receipt")
 

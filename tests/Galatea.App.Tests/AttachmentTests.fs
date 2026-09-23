@@ -134,7 +134,7 @@ let tests =
                         let content = Attachments.capture limits store root body [ path ] |> ok
 
                         Expect.isTrue
-                            (AgentContent.content content
+                            (AgentContent.parts content
                              |> List.exists (function
                                  | ContentPart.Media reference -> ExactContentRef.mediaType reference = "image/png"
                                  | _ -> false))

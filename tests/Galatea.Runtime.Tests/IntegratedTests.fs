@@ -156,7 +156,7 @@ let tests =
                                 SessionControl.Goal(
                                     Some
                                         { objective = exact "Produce total.txt with the verified total."
-                                          requirements = set [ "total" ]
+                                          requiredChecks = set [ "total" ]
                                           deadline = None }
                                 ),
                                 now ()
@@ -205,7 +205,7 @@ let tests =
                                               binding =
                                                 { call.binding with
                                                     tools = set [ "write" ] }
-                                              requirements = Set.empty
+                                              requiredChecks = Set.empty
                                               goal = false
                                               deadline = None }
                                         )
@@ -313,7 +313,7 @@ let tests =
                         let totalPath = Path.Combine(root, "total.txt")
 
                         let version () =
-                            ContentDigest.compute 4096L (File.ReadAllBytes totalPath) |> ok
+                            ContentDigest.compute (File.ReadAllBytes totalPath)
 
                         let merge =
                             { declaration = declaration "merge"

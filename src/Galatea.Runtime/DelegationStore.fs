@@ -17,14 +17,11 @@ module internal Delegation =
                  + ". Objective:\n"
                  + ExactText.value assignment.brief.objective)
 
-        AgentContent.tryCreate limits (AgentContent.content heading @ AgentContent.content assignment.brief.inputs)
+        AgentContent.tryCreate limits (AgentContent.parts heading @ AgentContent.parts assignment.brief.inputs)
         |> Database.require
 
     let meaning value =
-        Serialization.encode value
-        |> ContentDigest.compute Int64.MaxValue
-        |> Database.require
-        |> ContentDigest.toText
+        Serialization.encode value |> ContentDigest.compute |> ContentDigest.toText
 
     let validateDeadline parent child =
         match parent, child with
@@ -43,14 +40,17 @@ module internal Delegation =
 
     let goalDefinition (brief: DelegationBrief) : GoalDefinition =
         { objective = brief.objective
-          requirements = brief.requirements
+          requiredChecks = brief.requiredChecks
           deadline = brief.deadline }
 
     let validateBrief transaction (brief: DelegationBrief) =
         Goals.validateDefinition transaction.checks (goalDefinition brief)
         |> Database.require
 
-        if not brief.requirements.IsEmpty && not (Set.contains "check" brief.binding.tools) then
+        if
+            not brief.requiredChecks.IsEmpty
+            && not (Set.contains "check" brief.binding.tools)
+        then
             invalidOp "Required checks need the check tool in the child's scope."
 
     let validateReferences transaction parent body =
@@ -231,7 +231,7 @@ module DelegationStore =
                                 let checkIds =
                                     state.latest
                                     |> Option.map (fun attempt ->
-                                        state.assignment.brief.requirements
+                                        state.assignment.brief.requiredChecks
                                         |> Set.map (fun name ->
                                             CallId.derive
                                                 [ "child-check"
@@ -296,7 +296,7 @@ module DelegationStore =
                         |> unbox<int64>
 
                     if exists = 0L then
-                        ContentPart.validate limits (AgentContent.content body) |> Database.require
+                        ContentPart.validateAll limits (AgentContent.parts body) |> Database.require
 
                         let pending =
                             scalar
@@ -402,7 +402,7 @@ module DelegationStore =
                                   CallId.toText assignment.call
                                   string assignment.revision
                                   AttemptId.toText stopped.id ]
-                                assignment.brief.requirements
+                                assignment.brief.requiredChecks
                                 (canCheck && not controls.paused && not controls.budgetPaused)
                                 bind
                         else
@@ -412,7 +412,7 @@ module DelegationStore =
 
                     let checksSettled =
                         not canCheck
-                        || (checks.Length = assignment.brief.requirements.Count
+                        || (checks.Length = assignment.brief.requiredChecks.Count
                             && (checks |> List.forall (GoalChecks.pending transaction >> not)))
 
                     let workSettled =
@@ -476,7 +476,7 @@ module DelegationStore =
                         let evidence = GoalSnapshots.evidence transaction child.id bind
 
                         let checks =
-                            assignment.brief.requirements
+                            assignment.brief.requiredChecks
                             |> Set.toList
                             |> List.map (fun name ->
                                 let latest =
@@ -551,7 +551,7 @@ module DelegationStore =
                                       details =
                                         AgentContent.tryCreate
                                             limits
-                                            (AgentContent.content report
+                                            (AgentContent.parts report
                                              @ (AgentContent.references assignment.brief.inputs
                                                 |> List.map ContentPart.Reference))
                                         |> Database.require }
@@ -584,7 +584,7 @@ module DelegationStore =
 
                         let checkContent =
                             evidence
-                            |> List.filter (fun item -> Set.contains item.requirement assignment.brief.requirements)
+                            |> List.filter (fun item -> Set.contains item.requirement assignment.brief.requiredChecks)
                             |> List.collect (fun item -> GoalSnapshots.resultContent transaction item.position)
 
                         for body in checkContent do
@@ -658,7 +658,7 @@ module DelegationStore =
                     then
                         invalidOp "The review subject must match its configured check."
 
-                    if brief.goal || not brief.requirements.IsEmpty then
+                    if brief.goal || not brief.requiredChecks.IsEmpty then
                         invalidOp "A configured review cannot recursively require further checks."
                 | _ -> ()
 
@@ -789,7 +789,7 @@ module DelegationStore =
             this.Transact(fun transaction ->
                 let child = Delegation.target transaction sourceCall handle
 
-                ContentPart.validate limits (AgentContent.content body) |> Database.require
+                ContentPart.validateAll limits (AgentContent.parts body) |> Database.require
                 let parent = child.assignment.Value.parent
                 let id = InputId.derive [ CallId.toText sourceCall; "steer" ] |> Database.require
 
@@ -834,7 +834,8 @@ module DelegationStore =
                                 objective = revision.objective |> Option.defaultValue previous.objective
                                 inputs = revision.inputs |> Option.defaultValue previous.inputs
                                 binding = binding
-                                requirements = revision.requirements |> Option.defaultValue previous.requirements
+                                requiredChecks =
+                                    revision.requiredChecks |> Option.defaultValue previous.requiredChecks
                                 goal = revision.goal |> Option.defaultValue previous.goal
                                 deadline = revision.deadline |> Option.orElse previous.deadline }
 
@@ -843,7 +844,7 @@ module DelegationStore =
 
                         Delegation.validateBrief transaction brief
 
-                        if not (Set.isSubset previous.requirements brief.requirements) then
+                        if not (Set.isSubset previous.requiredChecks brief.requiredChecks) then
                             invalidOp "A revision cannot remove assigned requirements."
 
                         let caller = Delegation.admittedSource transaction (set [ "delegate" ]) sourceCall

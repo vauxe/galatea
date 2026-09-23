@@ -10,23 +10,22 @@ module internal ProviderFactory =
     let private fingerprint configuration =
         let capabilities = configuration.capabilities
 
-        Canonical.fields
+        Canonical.encodeFields
             [ "native-provider-v3-codex-session"
               configuration.kind
               configuration.model
               configuration.baseUrl
-              Canonical.optional configuration.keyEnvironment
-              Canonical.optional configuration.authFile
+              Canonical.encodeOptionalString configuration.keyEnvironment
+              Canonical.encodeOptionalString configuration.authFile
               string (configuration.maxOutputTokens: int64)
-              Canonical.optional configuration.reasoningEffort
+              Canonical.encodeOptionalString configuration.reasoningEffort
               string (capabilities.parallelTools: bool)
               string (capabilities.strictSchema: bool)
               sprintf "%A" capabilities.reasoningReplay
-              Canonical.optional capabilities.reasoningField
-              Canonical.optional capabilities.reasoningSummary ]
+              Canonical.encodeOptionalString capabilities.reasoningField
+              Canonical.encodeOptionalString capabilities.reasoningSummary ]
         |> Utf8.encode
-        |> ContentDigest.compute Int64.MaxValue
-        |> require
+        |> ContentDigest.compute
         |> ContentDigest.toText
 
     let private createAuthorizer (configuration: ProviderConfiguration) : SessionId -> ProviderHttp.RequestAuthorizer =
@@ -88,7 +87,7 @@ module internal ProviderFactory =
                 fun context request _ ->
                     let body =
                         match List.tryLast request.conversation with
-                        | Some(TranscriptItem.UserInput(source, body)) when source.origin = InputOrigin.Principal ->
+                        | Some(TranscriptItem.Input(source, body)) when source.origin = InputOrigin.Principal ->
                             Some body
                         | _ -> None
 

@@ -195,7 +195,7 @@ module internal ProviderJson =
                 { response with
                     envelope =
                         Some
-                            { at = request.conversation.Length
+                            { startIndex = request.conversation.Length
                               itemCount = admitted.Length
                               outputTokens = response.usage.outputTokens
                               dialect = dialect configuration
@@ -212,7 +212,7 @@ module internal ProviderJson =
     let reusable (configuration: ProviderConfiguration) (request: TurnRequest) (envelope: NativeEnvelope) =
         envelope.dialect = dialect configuration
         && envelope.prefixDigest = request.prefixDigest
-        && envelope.at <= request.conversation.Length
+        && envelope.startIndex <= request.conversation.Length
         && (match configuration.capabilities.reasoningReplay with
             | ReasoningReplay.None -> false
             | ReasoningReplay.SameModel -> envelope.model = configuration.model

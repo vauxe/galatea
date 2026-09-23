@@ -176,9 +176,6 @@ let ``search is ordered paginated and refuses a changed snapshot`` () =
     | Error { reason = LocalFileFailure.SnapshotChanged } -> ()
     | outcome -> failtestf "a changed search snapshot was not refused: %A" outcome
 
-let private contentDigest bytes =
-    ContentDigest.compute 65_536L bytes |> requireOk "content digest"
-
 let ``apply_patch validates all work and exposes an indeterminate partial write`` () =
     let root = tempRoot ()
     let work = Path.Combine(root, "work")
@@ -198,13 +195,13 @@ let ``apply_patch validates all work and exposes an indeterminate partial write`
         { changes =
             [ LocalPatchChange.Update(
                   "first.txt",
-                  contentDigest firstBytes,
+                  ContentDigest.compute firstBytes,
                   [ { offset = 6L
                       oldText = "beta"
                       newText = "BETA" } ]
               )
               LocalPatchChange.Create("created.txt", "created\n")
-              LocalPatchChange.Delete("delete.txt", contentDigest deleteBytes) ] }
+              LocalPatchChange.Delete("delete.txt", ContentDigest.compute deleteBytes) ] }
 
     match LocalFiles.applyPatch limits authority work request with
     | LocalPatchOutcome.Applied report ->
@@ -222,7 +219,7 @@ let ``apply_patch validates all work and exposes an indeterminate partial write`
         { changes =
             [ LocalPatchChange.Update(
                   "race.txt",
-                  contentDigest (File.ReadAllBytes racePath),
+                  ContentDigest.compute (File.ReadAllBytes racePath),
                   [ { offset = 0L
                       oldText = "original"
                       newText = "ours" } ]
@@ -245,14 +242,14 @@ let ``apply_patch validates all work and exposes an indeterminate partial write`
         { changes =
             [ LocalPatchChange.Update(
                   "partial-one.txt",
-                  contentDigest (File.ReadAllBytes partialOne),
+                  ContentDigest.compute (File.ReadAllBytes partialOne),
                   [ { offset = 0L
                       oldText = "one"
                       newText = "ONE" } ]
               )
               LocalPatchChange.Update(
                   "partial-two.txt",
-                  contentDigest (File.ReadAllBytes partialTwo),
+                  ContentDigest.compute (File.ReadAllBytes partialTwo),
                   [ { offset = 0L
                       oldText = "two"
                       newText = "TWO" } ]

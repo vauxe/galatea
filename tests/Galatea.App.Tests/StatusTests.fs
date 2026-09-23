@@ -97,7 +97,7 @@ let tests =
                                     for item in request.conversation do
                                         match item with
                                         | TranscriptItem.ToolResult(_, value)
-                                        | TranscriptItem.UserInput({ origin = InputOrigin.Call _ }, value) ->
+                                        | TranscriptItem.Input({ origin = InputOrigin.Call _ }, value) ->
                                             let raw = Content.preview value
 
                                             if raw.StartsWith("{", StringComparison.Ordinal) then

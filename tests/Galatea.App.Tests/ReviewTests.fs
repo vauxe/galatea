@@ -185,7 +185,7 @@ let tests =
                             SessionControl.Goal(
                                 Some
                                     { objective = text "Produce reviewed output"
-                                      requirements = set [ "correctness"; "quality" ]
+                                      requiredChecks = set [ "correctness"; "quality" ]
                                       deadline = None }
                             ),
                             now ()

@@ -105,7 +105,7 @@ let tests =
                                            max_bytes = count |})
                                 |> fun pending -> pending.GetAwaiter().GetResult()
                             with
-                            | CallOutcome.Returned(Some content) -> AgentContent.content content
+                            | CallOutcome.Returned(Some content) -> AgentContent.parts content
                             | value -> failtestf "Expected retained image: %A" value
 
                         let complete = read 256
@@ -151,11 +151,7 @@ let tests =
                         let path = Path.Combine(work, "file.txt")
                         File.WriteAllText(path, "old tail")
 
-                        let digest =
-                            File.ReadAllBytes path
-                            |> ContentDigest.compute 1024L
-                            |> ok
-                            |> ContentDigest.toText
+                        let digest = File.ReadAllBytes path |> ContentDigest.compute |> ContentDigest.toText
 
                         let patch oldText newText =
                             {| changes =

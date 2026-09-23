@@ -48,7 +48,7 @@ For continue, include next: a concrete next action. For wait, include next: the 
                 response.items
                 |> List.collect (function
                     | ModelItem.Text body ->
-                        AgentContent.content body
+                        AgentContent.parts body
                         |> List.map (function
                             | ContentPart.Text text -> ExactText.value text
                             | _ -> invalidOp "An assessment must return JSON text.")

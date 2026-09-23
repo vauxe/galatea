@@ -28,7 +28,7 @@ module internal ChatCodec =
                 let value = node [ "role", text "assistant"; "content", text "" ]
 
                 for envelope in request.envelopes |> List.filter (reusable configuration request) do
-                    if envelope.at = index then
+                    if envelope.startIndex = index then
                         let saved = parse (ExactText.value envelope.content)
                         let field = stringField saved "field"
 
@@ -85,7 +85,7 @@ module internal ChatCodec =
                         |> array
 
                     images.Add(node [ "role", text "user"; "content", imageBlocks ])
-            | TranscriptItem.UserInput(source, body) ->
+            | TranscriptItem.Input(source, body) ->
                 assistant <- None
 
                 messages.Add(
@@ -229,7 +229,7 @@ module internal ChatCodec =
 
                 match field event "usage" with
                 | Some value when value.ValueKind = JsonValueKind.Object ->
-                    observed <- Usage.merge observed (usage event)
+                    observed <- ModelUsage.merge observed (usage event)
                     usageNode <- JsonNode.Parse(value.GetRawText())
                     context.observeUsage observed
                 | _ -> ()

@@ -136,8 +136,8 @@ let tests =
                                                 | _, None ->
                                                     for item in request.conversation do
                                                         match item with
-                                                        | TranscriptItem.UserInput({ origin = InputOrigin.Session child },
-                                                                                   _) -> progress.Add child
+                                                        | TranscriptItem.Input({ origin = InputOrigin.Session child }, _) ->
+                                                            progress.Add child
                                                         | _ -> ()
 
                                                     return [ ModelItem.Text(body "Integrated results.") ]

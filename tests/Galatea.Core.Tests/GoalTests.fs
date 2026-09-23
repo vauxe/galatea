@@ -10,7 +10,7 @@ let private ok =
 let private text value = ExactText.tryCreate 4096L value |> ok
 
 let private version value =
-    ContentDigest.compute 4096L (Utf8.encode value) |> ok
+    ContentDigest.compute (Utf8.encode value)
 
 let private call value = CallId.derive [ value ] |> ok
 
@@ -19,7 +19,7 @@ let private goal =
       source = InputId.derive [ "goal" ] |> ok
       definition =
         { objective = text "Produce the artifact."
-          requirements = set [ "tests" ]
+          requiredChecks = set [ "tests" ]
           deadline = None }
       state = GoalState.Active
       reason = text "Authorized."
@@ -91,7 +91,7 @@ let tests =
                         { goal with
                             definition =
                                 { goal.definition with
-                                    requirements = set [ "tests"; "review" ] } }
+                                    requiredChecks = set [ "tests"; "review" ] } }
 
                     Expect.isOk
                         (Goals.validateDecision
@@ -136,7 +136,7 @@ let tests =
                         { goal with
                             definition =
                                 { goal.definition with
-                                    requirements = Set.empty } }
+                                    requiredChecks = Set.empty } }
 
                     let complete =
                         { decision (GoalAction.Complete(Map.empty, [])) with

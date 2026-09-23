@@ -510,10 +510,7 @@ let tests =
                             let session = store.Sessions() |> ok |> List.exactlyOne
 
                             let digest =
-                                Galatea.Core.ContentDigest.compute
-                                    1024L
-                                    (Galatea.Core.Utf8.encode "original attachment")
-                                |> ok
+                                Galatea.Core.ContentDigest.compute (Galatea.Core.Utf8.encode "original attachment")
 
                             Expect.isTrue
                                 (store.CanReadContent(session.id, digest) |> ok)

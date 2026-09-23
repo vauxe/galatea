@@ -40,7 +40,7 @@ let private temporary action =
 
 let private define deadline =
     { objective = text "Finish the task"
-      requirements = Set.empty
+      requiredChecks = Set.empty
       deadline = deadline }
 
 let private control (store: Store) session id value =
@@ -357,8 +357,8 @@ let tests =
                                                 Expect.isTrue
                                                     (request.conversation
                                                      |> List.exists (function
-                                                         | TranscriptItem.UserInput({ origin = InputOrigin.Runtime "assessment-feedback" },
-                                                                                    _) -> true
+                                                         | TranscriptItem.Input({ origin = InputOrigin.Runtime "assessment-feedback" },
+                                                                                _) -> true
                                                          | _ -> false))
                                                     "retry includes rejection"
 

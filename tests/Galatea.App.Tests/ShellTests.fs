@@ -142,7 +142,7 @@ let tests =
                             |> List.last
 
                         let metadata =
-                            AgentContent.content result
+                            AgentContent.parts result
                             |> List.head
                             |> function
                                 | ContentPart.Text text -> ExactText.value text

@@ -62,9 +62,7 @@ module RecoveryStore =
                         attempt.kind = AttemptKind.Reconcile
                         && attempt.completedAt.IsSome
                         && (match attempt.outcome with
-                            | Some(CallOutcome.Indeterminate problem) when
-                                Problem.kind problem = ProblemKind.Interrupted
-                                ->
+                            | Some(CallOutcome.Indeterminate problem) when problem.kind = ProblemKind.Interrupted ->
                                 false
                             | _ -> true))
                 then
@@ -148,8 +146,7 @@ module RecoveryStore =
 
                 let meaning =
                     Serialization.encode (id, source, resolution)
-                    |> ContentDigest.compute System.Int64.MaxValue
-                    |> Database.require
+                    |> ContentDigest.compute
                     |> ContentDigest.toText
 
                 match
@@ -170,17 +167,17 @@ module RecoveryStore =
                     let evidence =
                         match resolution with
                         | BlockedCallResolution.Retry problem
-                        | BlockedCallResolution.Failed problem -> Problem.detail problem
+                        | BlockedCallResolution.Failed problem -> problem.detail
                         | BlockedCallResolution.Returned value ->
                             value
                             |> Option.defaultWith (fun () -> invalidOp "Resolution requires result evidence.")
 
-                    Admission.message contentLimits source (AgentContent.content evidence)
+                    Admission.message contentLimits source (AgentContent.parts evidence)
                     |> Database.require
                     |> ignore
 
                     if
-                        AgentContent.content evidence
+                        AgentContent.parts evidence
                         |> List.forall (function
                             | ContentPart.Text text -> System.String.IsNullOrWhiteSpace(ExactText.value text)
                             | _ -> false)

@@ -117,7 +117,7 @@ let private temporary action =
 let private text (request: TurnRequest) =
     request.conversation
     |> List.choose (function
-        | TranscriptItem.UserInput(_, value) -> Some(Content.preview value)
+        | TranscriptItem.Input(_, value) -> Some(Content.preview value)
         | _ -> None)
     |> String.concat "\n"
 
@@ -149,7 +149,7 @@ let tests =
                                         for item in request.conversation do
                                             match item with
                                             | TranscriptItem.ToolResult(_, value)
-                                            | TranscriptItem.UserInput({ origin = InputOrigin.Call _ }, value) ->
+                                            | TranscriptItem.Input({ origin = InputOrigin.Call _ }, value) ->
                                                 AgentContent.references value |> List.iter references.Add
 
                                                 Expect.isLessThan
@@ -169,8 +169,7 @@ let tests =
                                                 CheckResults.content
                                                     limits
                                                     { requirement = "artifact"
-                                                      version =
-                                                        Some(ContentDigest.compute Int64.MaxValue [| 1uy |] |> ok)
+                                                      version = Some(ContentDigest.compute [| 1uy |])
                                                       verdict = CheckVerdict.Pass
                                                       details = body returned }
                                             else
@@ -186,7 +185,7 @@ let tests =
 
                                 Expect.equal
                                     (ExactContentRef.digest reference)
-                                    (ContentDigest.compute Int64.MaxValue (Utf8.encode returned) |> ok)
+                                    (ContentDigest.compute (Utf8.encode returned))
                                     "exact identity"
 
                                 if unavailable then
@@ -339,7 +338,7 @@ let tests =
                             |> ok
                             |> fst
                             |> List.filter (function
-                                | TranscriptItem.UserInput({ channel = "context" }, value) ->
+                                | TranscriptItem.Input({ channel = "context" }, value) ->
                                     Content.preview value = "Current notes."
                                 | _ -> false)
 
@@ -526,7 +525,7 @@ let tests =
                             (SessionControl.Goal(
                                 Some
                                     { objective = exact "Need user guidance"
-                                      requirements = Set.empty
+                                      requiredChecks = Set.empty
                                       deadline = None }
                             ))
 
@@ -629,7 +628,7 @@ let tests =
                                 (SessionControl.Goal(
                                     Some
                                         { objective = exact objective
-                                          requirements = Set.empty
+                                          requiredChecks = Set.empty
                                           deadline = Some(Instant due) }
                                 ))
 
