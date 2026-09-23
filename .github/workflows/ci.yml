@@ -110,6 +110,8 @@ jobs:
           dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list e2e
           dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list e2e
           dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list e2e
+      - name: Shared host regression
+        run: python3 tests/terminal/host_smoke.py
       - name: Terminal PTY regression
         run: python3 tests/terminal/smoke.py
       - name: Native artifact regressions

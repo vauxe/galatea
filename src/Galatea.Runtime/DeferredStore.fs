@@ -147,3 +147,12 @@ module DeferredStore =
                            kind = reader.GetString 1
                            due = if reader.IsDBNull 2 then None else Some(reader.GetInt64 2)
                            state = reader.GetString 3 |}))
+
+        member this.HasPendingTimer() =
+            this.Transact(fun transaction ->
+                scalar
+                    transaction
+                    "SELECT EXISTS(SELECT 1 FROM deferred_results d JOIN calls c ON c.id = d.call_id WHERE d.kind = 'timer' AND d.state = 'pending' AND c.state = 'settled' AND c.initial_result = 1);"
+                    []
+                |> unbox<int64>
+                <> 0L)

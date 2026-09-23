@@ -21,11 +21,36 @@ let private parseLines (text: string) =
 
 let private kind (value: JsonElement) = value.GetProperty("kind").GetString()
 
-let private run directory text =
-    use input = new MemoryStream(Encoding.UTF8.GetBytes(text: string))
+let private run (directory: string) text =
+    let selector = Guid.NewGuid().ToString("N")
+
+    let text =
+        (text: string).Split('\n')
+        |> Array.map (fun line ->
+            if line = "" then
+                line
+            elif line.TrimStart().StartsWith("{") then
+                match Protocol.decode 1_048_576 line with
+                | Ok request -> request |> ClientProtocol.encode
+                | Error _ -> line
+            else
+                Request.Message
+                    { id = Guid.NewGuid().ToString("N")
+                      session = selector
+                      text = line
+                      workdir = None
+                      attachments = [] }
+                |> ClientProtocol.encode)
+        |> String.concat "\n"
+
+    let initialize =
+        Request.Initialize("fixture-ready", Path.GetDirectoryName directory |> Option.ofObj |> Option.get)
+        |> ClientProtocol.encode
+
+    use input = new MemoryStream(Encoding.UTF8.GetBytes(initialize + "\n" + text))
     use output = new StringWriter()
 
-    AgentHost.run directory directory input output CancellationToken.None
+    AgentHost.run directory input output CancellationToken.None
     |> fun work -> work.GetAwaiter().GetResult() |> ok
 
     parseLines (output.ToString())
@@ -157,7 +182,7 @@ let tests =
                         "unknown fields are rejected" ]
           testList
               "e2e"
-              [ testCase "stdio EOF drains concurrent replies before closing the store"
+              [ testCase "host fixture drains concurrent replies before closing the store"
                 <| fun () ->
                     let directory =
                         Path.Combine(Path.GetTempPath(), "galatea-eof-" + Guid.NewGuid().ToString("N"))
@@ -177,7 +202,11 @@ let tests =
 
                         let notifications = run directory (messages + "\n")
                         let replies = notifications |> Array.filter (fun item -> kind item = "reply")
-                        Expect.equal replies.Length 32 "every accepted conversation reaches its reply before EOF exits"
+
+                        Expect.equal
+                            replies.Length
+                            32
+                            "every accepted conversation reaches its reply before the fixture exits"
 
                         Expect.equal
                             (replies
@@ -348,7 +377,7 @@ let tests =
                             "queries never invoke the model"
                     finally
                         Directory.Delete(directory, true)
-                testCase "stdio redelivery returns one durable receipt and one reply"
+                testCase "host fixture redelivery returns one durable receipt and one reply"
                 <| fun () ->
                     let directory =
                         Path.Combine(Path.GetTempPath(), "galatea-host-" + Guid.NewGuid().ToString("N"))

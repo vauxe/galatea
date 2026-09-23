@@ -131,7 +131,7 @@ let tests =
                         let directory = Path.Combine(root, "data")
                         let path = Path.Combine(directory, "clients.socket")
                         use stop = new CancellationTokenSource()
-                        let server = AgentHost.serve directory root stop.Token
+                        let server = AgentHost.serve directory stop.Token
 
                         try
                             waitSocket server path
@@ -143,7 +143,9 @@ let tests =
                                     "socket is owner-only"
 
                             let message =
-                                """{"kind":"message","id":"message-one","session":"main","text":"hello from A"}"""
+                                "{\"kind\":\"message\",\"id\":\"message-one\",\"session\":\"main\",\"text\":\"hello from A\",\"workdir\":"
+                                + JsonSerializer.Serialize(root)
+                                + "}"
 
                             let accepted =
                                 use first = connect path
@@ -225,7 +227,7 @@ let tests =
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
 
                         Expect.isError
-                            (AgentHost.serve directory root timeout.Token
+                            (AgentHost.serve directory timeout.Token
                              |> fun task -> task.GetAwaiter().GetResult())
                             "ordinary file is not treated as a stale socket"
 

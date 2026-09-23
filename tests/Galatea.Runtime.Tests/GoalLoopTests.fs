@@ -307,7 +307,36 @@ let tests =
                         execution.Recover()
                         run execution session
                         Expect.equal assessments 1 "same stopping point is not reassessed"
-                        Expect.isFalse execution.IsBusy "waiting does not spin")
+                        Expect.isFalse execution.IsBusy "waiting does not spin"
+                        Expect.isFalse execution.HasPendingWork "waiting for the user does not keep the host")
+                testCase "a waiting goal deadline keeps the host until its automatic transition"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+
+                        let config =
+                            settings
+                                (fun _ request _ ->
+                                    let answer =
+                                        match request.purpose with
+                                        | ModelPurpose.Respond -> "Please provide the file."
+                                        | ModelPurpose.Assess _ -> decision "wait"
+                                        | _ -> failtest "No compaction"
+
+                                    Task.FromResult(CallOutcome.Returned(response answer)))
+                                (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
+                                (fun () -> Instant 5L)
+
+                        let session = prepare store root (Some(Instant 100L))
+                        let execution = Execution(store, config)
+                        run execution session
+
+                        Expect.equal (store.Goal session |> ok |> Option.get).state GoalState.Waiting "goal waits"
+                        Expect.isTrue execution.HasPendingWork "future deadline can fail the waiting goal"
+
+                        control store session "clear" (SessionControl.Goal None)
+                        run execution session
+                        Expect.isFalse execution.HasPendingWork "clearing the goal removes its deadline")
                 testCase "invalid assessment retries with feedback then blocks without consuming guidance"
                 <| fun () ->
                     temporary (fun root ->
@@ -343,6 +372,7 @@ let tests =
                         Expect.equal assessments 2 "bounded retries"
                         Expect.equal (store.SessionState session |> ok) "blocked" "assessment blocks at cap"
                         Expect.isFalse execution.IsBusy "blocked assessment does not spin"
+                        Expect.isFalse execution.HasPendingWork "blocked assessment does not keep the host"
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state

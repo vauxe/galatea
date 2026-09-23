@@ -81,7 +81,7 @@ let tests =
                         File.WriteAllText(path, "Follow the project checks.")
 
                         let prefix () =
-                            AgentContext.prefix limits data (Some workspace) (LocalAuthority.root notes) session
+                            AgentContext.prefix limits data (Some workspace) None (LocalAuthority.root notes) session
 
                         let first = prefix ()
                         Expect.equal (prefix ()) first "same sources produce the exact same prefix"
@@ -93,6 +93,103 @@ let tests =
 
                         File.WriteAllText(path, "Use the revised checks.")
                         Expect.notEqual (prefix ()) first "source changes take effect on the next request")
+                testCase "dynamic file tools keep local workspaces separate and share notes"
+                <| fun () ->
+                    temporary (fun data work _ notes ->
+                        let other =
+                            Path.Combine(Path.GetDirectoryName work |> Option.ofObj |> Option.get, "other")
+
+                        Directory.CreateDirectory other |> ignore
+                        let firstFile = Path.Combine(work, "first.txt")
+                        let secondFile = Path.Combine(other, "second.txt")
+                        let note = Path.Combine(LocalAuthority.root notes, "index.md")
+                        File.WriteAllText(firstFile, "first")
+                        File.WriteAllText(secondFile, "second")
+                        File.WriteAllText(note, "shared")
+
+                        use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
+                        let first = admit store work notes
+
+                        let second =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = "second"
+                                  selector = "other"
+                                  requestedWorkdir = Some other
+                                  source =
+                                    { principal = "owner"
+                                      channel = "test"
+                                      origin = InputOrigin.Principal }
+                                  binding =
+                                    { model = "test"
+                                      dialect = "test"
+                                      reasoningEffort = None
+                                      workingDirectory = other
+                                      tools = set [ "open" ]
+                                      readScope = [ other; LocalAuthority.root notes ]
+                                      writeScope = [ other; LocalAuthority.root notes ] }
+                                  content = body "Task" }
+                            )
+                            |> ok
+
+                        let binding = (store.Session second.session |> ok |> Option.get).binding
+                        let tools = FileTools.create limits store [ notes ] (Some [ data ])
+                        let openTool = tools |> List.find (fun tool -> tool.declaration.name = "open")
+
+                        let context =
+                            { session = second.session
+                              binding = binding
+                              callId = CallId.derive [ "dynamic-open" ] |> ok
+                              attemptId = AttemptId.derive [ "dynamic-open" ] |> ok
+                              kind = AttemptKind.Execute
+                              deadline = Instant Int64.MaxValue
+                              stream = ignore
+                              observeUsage = ignore }
+
+                        let openPath context path =
+                            let args = JsonSerializer.Serialize {| path = path |}
+
+                            openTool.execute
+                                context
+                                { name = "open"
+                                  arguments = ExactText.tryCreate 65536L args |> ok }
+                                CancellationToken.None
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                        match openPath context secondFile with
+                        | CallOutcome.Returned _ -> ()
+                        | outcome -> failtestf "own workspace read was refused: %A" outcome
+
+                        match openPath context firstFile with
+                        | CallOutcome.Refused _ -> ()
+                        | outcome -> failtestf "another workspace was readable: %A" outcome
+
+                        match openPath context note with
+                        | CallOutcome.Returned _ -> ()
+                        | outcome -> failtestf "shared notes read was refused: %A" outcome
+
+                        let http =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = "old-http"
+                                  selector = "old-http"
+                                  requestedWorkdir = None
+                                  source =
+                                    { principal = "remote"
+                                      channel = "http"
+                                      origin = InputOrigin.Principal }
+                                  binding = binding
+                                  content = body "Task" }
+                            )
+                            |> ok
+
+                        let httpContext = { context with session = http.session }
+
+                        match openPath httpContext secondFile with
+                        | CallOutcome.Refused _ -> ()
+                        | outcome -> failtestf "HTTP gained dynamic workspace authority: %A" outcome
+
+                        Expect.notEqual first.session second.session "the roots are independent")
                 testCase "recorded notes survive restart and refresh after compaction"
                 <| fun () ->
                     temporary (fun data work workspace notes ->
@@ -120,6 +217,7 @@ let tests =
                                         limits
                                         data
                                         (Some workspace)
+                                        None
                                         (LocalAuthority.root notes)
                                         session
                                   prefixDigest = "prefix"
@@ -215,7 +313,7 @@ let tests =
                         let session = store.Session receipt.session |> ok |> Option.get
                         let note = Path.Combine(LocalAuthority.root notes, "index.md")
                         File.WriteAllText(note, "old note")
-                        let tools = FileTools.create limits store [ workspace; notes ]
+                        let tools = FileTools.create limits store [ workspace; notes ] None
                         let patch = tools |> List.find (fun tool -> tool.declaration.name = "apply_patch")
 
                         let badDigest =

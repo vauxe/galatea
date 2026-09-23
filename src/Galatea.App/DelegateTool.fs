@@ -13,6 +13,7 @@ module internal DelegateTool =
         (tools: ToolAdapter list)
         (presets: Map<string, DelegationPreset>)
         (workspace: LocalAuthority option)
+        (dynamicExcluded: string list option)
         =
         let declaration =
             BuiltinTools.declaration
@@ -78,6 +79,7 @@ module internal DelegateTool =
               |> Option.map (fun authority ->
                   Canonical.fields (LocalAuthority.root authority :: LocalAuthority.excluded authority))
               |> Option.defaultValue ""
+              dynamicExcluded |> Option.map Canonical.fields |> Canonical.optional
               presets
               |> Map.toList
               |> List.map (fun (name, preset) ->
@@ -188,7 +190,11 @@ module internal DelegateTool =
                                         let binding =
                                             if preset |> Option.exists _.isolated then
                                                 let authority =
-                                                    workspace
+                                                    FileTools.authorityFor
+                                                        (Option.toList workspace)
+                                                        (if parent.channel = "http" then None else dynamicExcluded)
+                                                        parent.binding
+                                                        binding.workingDirectory
                                                     |> Option.defaultWith (fun () ->
                                                         invalidOp
                                                             "Isolated delegation needs local workspace authority.")

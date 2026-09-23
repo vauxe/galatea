@@ -66,6 +66,8 @@
     <Compile Include="Attachments.fs" />
     <Compile Include="AgentHost.fs" />
     <Compile Include="Maintenance.fs" />
+    <Compile Include="HostProcess.fs" />
+    <Compile Include="LocalClient.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

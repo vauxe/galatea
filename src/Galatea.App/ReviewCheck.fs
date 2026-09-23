@@ -11,7 +11,13 @@ module internal ReviewCheck =
         | Ok value -> value
         | Error error -> invalidOp (sprintf "%A" error)
 
-    let create limits (store: Store) (authorities: LocalAuthority list) (presets: Map<string, DelegationPreset>) =
+    let create
+        limits
+        (store: Store)
+        (authorities: LocalAuthority list)
+        (dynamicExcluded: string list option)
+        (presets: Map<string, DelegationPreset>)
+        =
         let declaration =
             BuiltinTools.declaration "delegate" "Run a configured review of saved file contents." "{}"
 
@@ -22,7 +28,8 @@ module internal ReviewCheck =
                   authorities
                   |> List.map (fun authority ->
                       Canonical.fields (LocalAuthority.root authority :: LocalAuthority.excluded authority))
-                  |> Canonical.fields ]
+                  |> Canonical.fields
+                  dynamicExcluded |> Option.map Canonical.fields |> Canonical.optional ]
 
         let execute (context: AttemptContext) (call: ToolRequest) _ =
             task {
@@ -96,10 +103,11 @@ module internal ReviewCheck =
                                         invalidOp "Review file is outside the current or admitted read scope."
 
                                     let authority =
-                                        authorities
-                                        |> List.sortByDescending (LocalAuthority.root >> String.length)
-                                        |> List.tryFind (fun authority ->
-                                            LocalFilePath.within (LocalAuthority.root authority) path)
+                                        FileTools.authorityFor
+                                            authorities
+                                            (if parent.channel = "http" then None else dynamicExcluded)
+                                            context.binding
+                                            path
                                         |> Option.defaultWith (fun () ->
                                             invalidOp "Review file is outside local authority.")
 
@@ -107,7 +115,7 @@ module internal ReviewCheck =
                                         LocalFiles.openPath
                                             FileTools.limits
                                             authority
-                                            context.binding.workingDirectory
+                                            (LocalAuthority.root authority)
                                             { path = path
                                               offset = 0L
                                               maximumBytes = None }

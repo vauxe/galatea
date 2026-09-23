@@ -11,6 +11,11 @@ module ClientProtocol =
         match request with
         | Request.Control(_, body)
         | Request.Recall(_, body) -> body.GetRawText()
+        | Request.Initialize(id, workdir) ->
+            JsonSerializer.Serialize
+                {| kind = "initialize"
+                   id = id
+                   workdir = workdir |}
         | Request.Sessions id -> JsonSerializer.Serialize {| kind = "sessions"; id = id |}
         | Request.Message message ->
             let root =
@@ -89,6 +94,7 @@ module ClientProtocol =
                     { id = optional "id"
                       text = text "text" }
             | "sessions"
+            | "ready"
             | "recall" as kind -> Notification.Query(kind, text "id", root.GetProperty("items").Clone())
             | _ -> invalidOp "Unknown notification kind."
             |> Ok

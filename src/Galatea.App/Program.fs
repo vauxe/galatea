@@ -2,53 +2,48 @@ module Galatea.App.Program
 
 open System
 open System.IO
-open System.Diagnostics
-open Galatea.Tui
 open System.Threading
+open System.Runtime.InteropServices
+open Galatea.Tui
 open Galatea.App
 
-let private client request =
-    let start () =
-        let executable =
-            Environment.ProcessPath
-            |> Option.ofObj
-            |> Option.defaultWith (fun () -> invalidOp "Cannot locate the agent executable.")
-
-        let info = ProcessStartInfo(executable)
-
-        if String.Equals(Path.GetFileNameWithoutExtension executable, "dotnet", StringComparison.OrdinalIgnoreCase) then
-            info.ArgumentList.Add(typeof<HostConfiguration>.Assembly.Location)
-
-        info.ArgumentList.Add "open"
-        info
-
+let private client request relay =
     task {
         let directory = AgentDirectory.defaultPath ()
-        let! connection = Connection.Connect(Path.Combine(directory, "clients.socket"), start, CancellationToken.None)
+        let workdir = Directory.GetCurrentDirectory()
+
+        let! connection =
+            Connection.Connect(
+                Path.Combine(directory, "clients.socket"),
+                workdir,
+                HostProcess.startInfo,
+                CancellationToken.None
+            )
+
         let mutable failure = None
 
         try
-            match request with
-            | Some json ->
-                let! result = TerminalClient.request connection (1024 * 1024) json CancellationToken.None
+            match request, relay with
+            | Some json, _ ->
+                let! result = TerminalClient.request connection 1_048_576 json CancellationToken.None
 
                 match result with
                 | Ok response -> printfn "%s" response
                 | Error detail -> failure <- Some detail
-            | None ->
+            | None, true ->
+                use input = Console.OpenStandardInput()
+                do! LocalClient.relay connection input Console.Out CancellationToken.None
+            | None, false ->
                 do!
                     TerminalClient.run
-                        (Directory.GetCurrentDirectory())
+                        workdir
                         ("session-" + Guid.NewGuid().ToString("N"))
                         connection
                         CancellationToken.None
         with error ->
             failure <- Some error.Message
 
-        try
-            do! connection.Close()
-        with error ->
-            failure <- Some error.Message
+        do! connection.Close()
 
         return
             match failure with
@@ -56,9 +51,60 @@ let private client request =
             | Some detail -> Error detail
     }
 
+let private serve idleExit detach =
+    let directory = AgentDirectory.defaultPath ()
+    AgentDirectory.initialize directory
+
+    use detached =
+        if detach then
+            HostProcess.detach directory
+        else
+            { new IDisposable with
+                member _.Dispose() = () }
+
+    use shutdown = new CancellationTokenSource()
+
+    let cancel =
+        ConsoleCancelEventHandler(fun _ event ->
+            event.Cancel <- true
+            shutdown.Cancel())
+
+    Console.CancelKeyPress.AddHandler cancel
+
+    let termination =
+        if OperatingSystem.IsWindows() then
+            None
+        else
+            Some(
+                PosixSignalRegistration.Create(
+                    PosixSignal.SIGTERM,
+                    fun context ->
+                        context.Cancel <- true
+                        shutdown.Cancel()
+                )
+            )
+
+    try
+        match
+            AgentHost.start directory idleExit shutdown.Token
+            |> fun task -> task.GetAwaiter().GetResult()
+        with
+        | Ok true -> 0
+        | Ok false ->
+            if not detach then
+                eprintfn "galatea: another backend owns this store."
+
+            75
+        | Error detail ->
+            eprintfn "galatea: %s" detail
+            2
+    finally
+        termination |> Option.iter _.Dispose()
+        Console.CancelKeyPress.RemoveHandler cancel
+
 let private run arguments =
-    let complete result =
-        match result with
+    let complete =
+        function
         | Ok() -> 0
         | Error detail ->
             eprintfn "galatea: %s" detail
@@ -69,46 +115,18 @@ let private run arguments =
     | [| "restore"; source |] -> Maintenance.restore (AgentDirectory.defaultPath ()) source |> complete
     | [||] when Console.IsInputRedirected || Console.IsOutputRedirected ->
         complete (Error "The terminal client needs an interactive terminal. Use open for JSONL or --request <json>.")
-    | [||] -> client None |> fun work -> work.GetAwaiter().GetResult() |> complete
-    | [| "--request"; json |] -> client (Some json) |> fun work -> work.GetAwaiter().GetResult() |> complete
-    | [| "open" |]
-    | [| "serve" |] ->
-        use input = Console.OpenStandardInput()
-
-        use output =
-            new StreamWriter(Console.OpenStandardOutput(), Text.UTF8Encoding(false), 4096, true)
-
-        use shutdown = new CancellationTokenSource()
-
-        let cancel =
-            ConsoleCancelEventHandler(fun _ event ->
-                event.Cancel <- true
-                shutdown.Cancel())
-
-        Console.CancelKeyPress.AddHandler cancel
-
-        try
-            match
-                (if arguments = [| "serve" |] then
-                     AgentHost.serve (AgentDirectory.defaultPath ()) (Directory.GetCurrentDirectory()) shutdown.Token
-                 else
-                     AgentHost.run
-                         (AgentDirectory.defaultPath ())
-                         (Directory.GetCurrentDirectory())
-                         input
-                         output
-                         shutdown.Token)
-                    .GetAwaiter()
-                    .GetResult()
-            with
-            | Ok() -> 0
-            | Error detail ->
-                eprintfn "galatea: %s" detail
-                2
-        finally
-            Console.CancelKeyPress.RemoveHandler cancel
+    | [||] -> client None false |> fun task -> task.GetAwaiter().GetResult() |> complete
+    | [| "open" |] -> client None true |> fun task -> task.GetAwaiter().GetResult() |> complete
+    | [| "--request"; json |] ->
+        client (Some json) false
+        |> fun task -> task.GetAwaiter().GetResult() |> complete
+    | [| "serve" |] -> serve false false
+    | [| "serve"; "--idle-exit" |] -> serve true false
+    | [| "serve"; "--idle-exit"; "--detach" |] -> serve true true
     | _ ->
-        eprintfn "Usage: galatea [open | serve | --request <json> | backup <destination> | restore <source>]"
+        eprintfn
+            "Usage: galatea [open | serve [--idle-exit] | --request <json> | backup <destination> | restore <source>]"
+
         1
 
 [<EntryPoint>]

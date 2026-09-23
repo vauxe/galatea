@@ -95,7 +95,8 @@ or grant authority. Stored timestamps use UTC.
 
 The new implementation starts with a new store and does not preserve old data
 formats, APIs, or configuration. It has no migration or compatibility layer.
-Runtime records the schema version and opens only the matching schema;
+The schema version identifies both table structure and serialized record format.
+Runtime opens only a matching version and schema;
 a mismatch fails without modifying the store. Restart and backup recovery
 operate within that format.
 
@@ -393,12 +394,34 @@ Sessions per store, and pending Inputs per Session. Runtime counts work from
 its records and refuses or delays new work at the limit. These limits do not
 restrict how many tasks the agent can complete over its lifetime.
 
-## Clients
+## Local executor and clients
 
-Local clients use one JSON Lines protocol over `open` stdio or the `serve`
-socket and carry operator authority. Remote principals enter through the HTTP
-input adapter. [Client protocol and terminal client](docs/client.md) owns the
-wire objects, stream presentation, and terminal behavior.
+Each application data store has one executor process. It holds the existing
+exclusive store lock and runs recovery and scheduling. Local clients share its
+Unix socket. A client may start a candidate when no ready executor exists; the
+lock owner handles the socket and readiness, while contenders connect to it.
+Only the lock owner may remove a stale socket. The startup handshake and
+bounded failure behavior are defined by
+[Client protocol and terminal client](docs/client.md).
+
+Connections do not own work. Disconnecting a client does not cancel admitted
+Inputs or interrupt Calls. With idle exit enabled, the executor exits only
+after the last local client disconnects and no runnable or running work, future
+retry, timer, or deferred work requires execution. Paused, blocked, or
+user-waiting Sessions alone do not keep it alive. A configured HTTP listener
+or explicit persistent hosting keeps it alive. An HTTP event stream ending
+does not cancel admitted work.
+
+The `open` command is a stdio JSON Lines client of the same executor. Plain
+lines become messages using that client's selected Session and invocation
+directory. A new local Session uses the originating client's working directory
+unless it supplies another allowed `workdir`; an existing Session keeps its
+saved binding. The backend's startup directory does not choose every client's
+default. `serve` remains the explicit foreground host for persistent use.
+
+Local clients carry operator authority. Remote principals enter through the
+HTTP input adapter. [Client protocol and terminal client](docs/client.md) owns
+the wire objects, stream presentation, and terminal behavior.
 
 Monitoring tools can read the recorded history to produce metrics, logs, and
 alerts. Their configuration belongs to the deployment.
@@ -409,7 +432,7 @@ alerts. Their configuration belongs to the deployment.
 |---|---|
 | `Galatea.Core` | record types, bounded content, admission rules, derived states, request composition, validation of neutral model items and requested Calls |
 | `Galatea.Runtime` | the SQLite ledger, durable order, goal continuation, scheduling, Attempts, recovery, budgets, retention, and backup |
-| `Galatea.App` | configuration, credentials, model adapters, call adapters, input adapters, packages, processes, networks, automatic initialization, and the `open` and `serve` process modes |
+| `Galatea.App` | configuration, credentials, model adapters, call adapters, input adapters, packages, processes, networks, automatic initialization, and shared host lifecycle |
 | `Galatea.Protocol` | the client protocol: wire types, codec, and bounded line framing |
 | `Galatea.Tui` | the terminal client |
 

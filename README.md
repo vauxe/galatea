@@ -21,16 +21,17 @@ First launch initializes the [application data directory](docs/layout-and-config
 with a local echo model that needs no credentials. Type in the terminal client
 and press Enter to send; Alt+Enter inserts a newline and Ctrl+C leaves the
 client. Use `/sessions` and `/session <selector>` to resume a conversation.
-The client connects to a running service or starts `open` automatically.
-For scripts, use `open` for a persistent JSONL connection, or
-`--request '<json>'` for one admission receipt or query response; see the
+The client connects to the shared backend or starts it automatically. Closing
+the client does not cancel admitted work. For scripts, use `open` for a JSONL
+connection or `--request '<json>'` for one admission receipt or query response; see the
 [client protocol](docs/client.md).
 
-Use `dotnet run --project src/Galatea.App -- serve` to keep the agent running
-while local clients connect through its Unix socket.
+Use `dotnet run --project src/Galatea.App -- serve` to keep the backend running
+in the foreground, or `serve --idle-exit` to stop after clients and pending work
+are gone.
 
-File tools use the invocation directory by default. See the operations guide
-for [a real model](docs/operations.md#use-a-real-model-provider) and
+New local Sessions use the client's current directory for file tools by default.
+See the operations guide for [a real model](docs/operations.md#use-a-real-model-provider) and
 [tool configuration](docs/operations.md#give-the-agent-local-file-access).
 
 ## Documentation

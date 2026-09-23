@@ -11,27 +11,35 @@ identity instructions, history, provider envelopes, content objects, and shell
 records. `agent.lock` allows one scheduler to own the store.
 
 App initializes missing data and validates configuration, opens the exact store
-schema, then records abandoned running Attempts as indeterminate. It activates
+schema, then records abandoned running Attempts as indeterminate. The backend
+reads configuration and environment credentials at startup. It activates
 the provider, selected Skills and plugins, MCP mounts, and any configured
 sandbox. Recovery compares adapter fingerprints before reopening or reconciling
 Calls. A failed activation does not reset stored work.
 
 ## Local clients
 
-`open` and `serve` use the same local operator identity. Socket filesystem
-permissions grant full operator authority, including controls on all Sessions;
-request text cannot choose another identity. `serve` sets `clients.socket` to
+The terminal client, `open`, and `--request` connect to the same socket backend
+and start it when needed. `serve` runs it in the foreground. An automatically
+started backend detaches from its client and records diagnostics in `host.log`.
+Disconnecting the last client does not cancel admitted work. Its idle policy
+waits until no client is connected and no work can progress without new input;
+configured HTTP input keeps it running. All local clients use the same operator
+identity. Socket filesystem permissions grant full operator authority, including
+controls on all Sessions; request text cannot choose another identity. `serve` sets `clients.socket` to
 owner read/write on Unix after acquiring store ownership. Keep the application
 directory private. Clients have bounded output queues and do not own scheduler
 lifetime. Slow or disconnected clients cannot block other clients or task work.
 
 ## HTTP clients
 
-HTTP is opt-in and listens on loopback. A configured bearer token establishes a
-principal on the `http` channel, with access to configured tools and its own
+HTTP is opt-in and listens on loopback, including when a local client starts the
+backend automatically. A configured bearer token establishes a principal on
+the `http` channel, with access to configured tools and its own
 Sessions. HTTP clients cannot become the operator, inspect another principal's
-history, or upload server files by path. Notifications are filtered by principal
-and channel. A reverse proxy supplies TLS for remote deployment; HTTP supplies
+history, or upload server files by path. Without `tools.local.root`, they can
+access notes but receive no local workspace file scope. Notifications are
+filtered by principal and channel. A reverse proxy supplies TLS for remote deployment; HTTP supplies
 no additional process or filesystem isolation.
 
 ## Docker Sandbox shell
@@ -53,7 +61,7 @@ Local file exclusions do not themselves establish a process sandbox policy.
 
 | adapter | effective boundary |
 |---|---|
-| local file tools | configured root, exclusions, Session scopes, link checks, and OS permissions |
+| local file tools | each local Session's working directory by default, any configured root ceiling, exclusions, Session scopes, link checks, and OS permissions |
 | model provider | selected endpoint, credential principal, TLS, and host egress policy |
 | stdio MCP | configured command running under the host process account |
 | HTTP MCP | configured endpoint, TLS, and host egress policy |

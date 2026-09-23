@@ -108,12 +108,53 @@ let private settle (store: Store) attempt =
     |> ok
     |> ignore
 
+let private executionSettings =
+    { context = ContextPolicy.defaults
+      contentLimits = limits
+      model =
+        fun _ ->
+            { adapter = "model"
+              turn = fun _ _ _ -> failtest "No model work expected" }
+      compactionModel = None
+      tools = []
+      prefix = fun _ -> body "instructions"
+      presentation = fun _ -> None
+      reply = fun _ _ _ _ -> failtest "No reply expected"
+      notify = ignore
+      clock = fun () -> Instant 10L
+      attemptTimeout = TimeSpan.FromSeconds 3.
+      inlineResultBytes = 4096L
+      resultWindow = TimeSpan.Zero
+      limits = ExecutionLimits.defaults }
+
 let tests =
     testList
         "deferred results"
         [ testList
               "integration"
-              [ testCase "timer acknowledgement does not wake the model and due delivery survives restart exactly once"
+              [ testCase "host liveness includes an owed timer even when its Session is paused"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session, call, attempt = timer store "main" "start"
+                        store.ScheduleTimer(limits, call.id, Instant 100L, body "wake later") |> ok
+                        settle store attempt.id
+
+                        let execution = Execution(store, executionSettings)
+                        Expect.isTrue execution.HasPendingWork "future timer completion remains owed"
+
+                        store.ApplyControl(limits, session, "pause", source, SessionControl.Pause, Instant 5L)
+                        |> ok
+                        |> ignore
+
+                        Expect.isTrue execution.HasPendingWork "pause does not cancel a timer"
+
+                        store.ApplyControl(limits, session, "cancel", source, SessionControl.Cancel, Instant 6L)
+                        |> ok
+                        |> ignore
+
+                        Expect.isFalse execution.HasPendingWork "cancel removes the timer obligation")
+                testCase "timer acknowledgement does not wake the model and due delivery survives restart exactly once"
                 <| fun () ->
                     temporary (fun root ->
                         let session, call =
@@ -137,6 +178,11 @@ let tests =
                             session, call.id
 
                         use reopened = Store.openDirectory root |> ok
+
+                        Expect.isTrue
+                            (Execution(reopened, executionSettings).HasPendingWork)
+                            "the owed timer keeps a restarted host alive"
+
                         Expect.equal (reopened.DeliverDueTimers(session, Instant 100L) |> ok) 1 "due notice commits"
 
                         Expect.equal
