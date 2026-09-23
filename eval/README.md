@@ -28,11 +28,23 @@ dotnet fsi eval/run.fsx -- --executor eval/executors/scripted.json --output arti
 
 This Linux executor needs Python 3 and local HTTP access. It drives tool
 discovery, reads, version-checked edits, pending results, and artifact rereads
-through the real application. The interruption task kills the agent during a
-model request after a file read commits and other Calls settle, then restarts
-it on the same store.
-The resumed response computes its answer from the file result in the recovered
-model request; the fixture does not retain the file contents across the restart.
+through the real application. It starts a foreground backend with
+`dotnet src/Galatea.App/bin/Debug/net10.0/Galatea.App.dll serve --idle-exit`,
+waits for its socket readiness handshake, then sends the objective through
+`open` as JSON Lines. EOF waits for the admission receipt and disconnects the
+client; it does not wait for the task or stop the backend. The driver keeps a
+ready connection open until the `open` receipt arrives, then waits for the
+backend's one-second idle exit before it runs the grader. Normal TUI and `open`
+clients start `serve --idle-exit --detach` automatically; the driver starts its
+own foreground process so it can observe task completion.
+
+The interruption task kills the backend during a model request after a file
+read commits and other Calls settle, then starts a new backend on the same
+store without resending the objective. The restarted backend recovers its own
+transcript and issues the request again. The grader and its artifact checks are
+unchanged. Existing baseline JSON files are frozen records of earlier runner
+versions; create a new output directory for this lifecycle change instead of
+rewriting those baselines.
 The collaboration task starts two child Sessions that write separate artifacts;
 the parent reads both before writing the combined result. The fixture computes
 answers from tool results; only Galatea's tools write task files. Passing these
@@ -63,6 +75,14 @@ has a 180-second deadline. Failures are recorded, independent scenarios continue
 and any later manual feedback or budget increase must be reported separately.
 Logs, artifacts, usage, and `summary.json` stay in the output directory. This
 driver is outside the ordinary suite and does not enable live calls in CI.
+
+Each scenario instance owns a foreground `serve --idle-exit` backend and an
+`open` JSONL client. The client stays connected while the driver waits for
+replies and settled Calls. Closing it only disconnects; the driver then waits
+for the idle-exit backend to stop. The order scenario starts a fresh backend on
+the same store before continuing the existing Session, so its restart check
+covers a real executor process restart. Failure cleanup stops every backend
+started by the driver.
 
 ## Tasks and executors
 

@@ -1027,6 +1027,49 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                 |> require
                                 |> List.exists (fun (call, state) -> call.session = session.id && state = "admitted")))))))
 
+    /// Work that can progress without another client request, including future retries,
+    /// deadlines, and deferred completions. This also covers startup before the first scan.
+    member this.HasPendingWork =
+        lock transitionGate (fun () ->
+            completionNeedsScan
+            || not running.IsEmpty
+            || (physical.Values |> Seq.exists (fun (_, work) -> not work.IsCompleted))
+            || (store.HasPendingTimer() |> require)
+            || (store.Sessions()
+                |> require
+                |> List.exists (fun session ->
+                    store.Goal session.id
+                    |> require
+                    |> Option.exists (fun goal -> Goals.isOpen goal && goal.definition.deadline.IsSome)))
+            || (store.ActiveCalls()
+                |> require
+                |> List.exists (fun (call, state) ->
+                    if state = "running" then
+                        true
+                    elif state = "blocked" then
+                        match call.target with
+                        | CallTarget.Tool(tool, _) ->
+                            tools
+                            |> Map.tryFind tool.name
+                            |> Option.exists (fun adapter ->
+                                adapter.reconcile.IsSome && ToolAdapter.matches call tool adapter)
+                        | _ -> false
+                    elif state = "admitted" && not (store.CallCancelled call.id |> require) then
+                        let controls = store.Controls call.session |> require
+
+                        (StoreRecords.isGoalNotice call
+                         && (store.CanDeliverReply call.session |> require))
+                        || (not controls.ended
+                            && not controls.paused
+                            && not controls.budgetPaused
+                            && (match call.target with
+                                | CallTarget.Reply _ -> store.CanDeliverReply call.session |> require
+                                | _ -> true))
+                    else
+                        false))
+            || (store.HasPendingChildReport(settings.clock ()) |> require)
+            || this.IsBusy)
+
     member _.Drain() =
         task {
             let active = running.Values |> Seq.toArray

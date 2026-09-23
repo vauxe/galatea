@@ -6,18 +6,27 @@ open Galatea.Core
 open Galatea.Runtime
 
 module internal ClientBinding =
-    let workspaceWritable (workspace: LocalAuthority option) (binding: SessionBinding) =
-        workspace
-        |> Option.exists (fun authority ->
-            binding.writeScope
-            |> List.exists (fun path ->
-                LocalFiles.resolve FileTools.limits authority (LocalAuthority.root authority) path
-                |> Result.isOk))
+    let workspaceWritable
+        (workspace: LocalAuthority option)
+        (dynamicExcluded: string list option)
+        (notes: LocalAuthority)
+        (binding: SessionBinding)
+        =
+        binding.writeScope
+        |> List.exists (fun path ->
+            if LocalFilePath.within (LocalAuthority.root notes) path then
+                false
+            else
+                FileTools.authorityFor (Option.toList workspace) dynamicExcluded binding path
+                |> Option.exists (fun authority ->
+                    LocalFiles.resolve FileTools.limits authority (LocalAuthority.root authority) path
+                    |> Result.isOk))
 
     let validate
         (configuration: ProviderConfiguration)
         (workspace: LocalAuthority option)
         (authorities: LocalAuthority list)
+        (dynamicExcluded: string list option)
         (tools: ToolAdapter list)
         (binding: SessionBinding)
         =
@@ -55,9 +64,7 @@ module internal ClientBinding =
                 let requested = Path.GetFullPath requested
 
                 let authority =
-                    allowed
-                    |> List.sortByDescending (LocalAuthority.root >> String.length)
-                    |> List.tryFind (fun authority -> LocalFilePath.within (LocalAuthority.root authority) requested)
+                    FileTools.authorityFor allowed dynamicExcluded binding requested
                     |> Option.defaultWith (fun () -> invalidOp "Path is outside configured file authority.")
 
                 LocalFiles.resolve FileTools.limits authority (LocalAuthority.root authority) requested
@@ -65,6 +72,7 @@ module internal ClientBinding =
 
             let working = Path.GetFullPath binding.workingDirectory
             workspace |> Option.iter (fun authority -> path [ authority ] working |> ignore)
+
             let reads = binding.readScope |> List.map (path authorities) |> List.distinct
             let writes = binding.writeScope |> List.map (path authorities) |> List.distinct
             let available = tools |> List.map (fun tool -> tool.declaration.name) |> Set.ofList

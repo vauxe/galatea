@@ -39,7 +39,14 @@ module internal AgentContext =
         Directory.CreateDirectory path |> ignore
         LocalAuthority.tryCreate path [] |> require
 
-    let prefix limits directory (workspace: LocalAuthority option) notes (session: Session) =
+    let prefix
+        limits
+        directory
+        (workspace: LocalAuthority option)
+        (dynamicExcluded: string list option)
+        notes
+        (session: Session)
+        =
         let fragments = ResizeArray<string>()
         fragments.Add operatingInstruction
         fragments.Add("Working directory: " + session.binding.workingDirectory)
@@ -63,7 +70,11 @@ module internal AgentContext =
 
         includeFile "Identity instructions" (Path.Combine(directory, "seed.md"))
 
-        workspace
+        FileTools.authorityFor
+            (Option.toList workspace)
+            (if session.channel = "http" then None else dynamicExcluded)
+            session.binding
+            session.binding.workingDirectory
         |> Option.iter (fun authority ->
             let root = LocalAuthority.root authority
             let working = session.binding.workingDirectory

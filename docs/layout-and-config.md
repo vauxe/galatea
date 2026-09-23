@@ -22,6 +22,7 @@ skills/<skill>/SKILL.md
 plugins/<package>/plugin.json
 plugins/<package>/skills/<skill>/SKILL.md
 clients.socket
+host.log
 store/agent.sqlite
 store/agent.lock
 store/content/<sha256>
@@ -32,25 +33,33 @@ First launch installs missing bundled configuration and seed files and creates
 a fresh store. Existing data is preserved. Missing configuration for an
 existing store is an error. `seed.md` supplies identity instructions and is
 reread for each model request. App combines it with operating guidance,
-working paths, and readable workspace `AGENTS.md` files from the configured
-root to the working directory. The combined instruction text is bounded at
-64 KiB; unchanged sources produce the same prefix.
+working paths, and readable workspace `AGENTS.md` files from the Session's
+authorized workspace root to its working directory. The combined text is
+bounded at 64 KiB; unchanged sources produce the same prefix.
 
 ## Commands
 
-`dotnet run --project src/Galatea.App -- open` reads plain lines or JSONL
-requests from stdin and schedules their work. EOF drains currently runnable
-work; Ctrl-C interrupts the host. With no arguments, an interactive terminal
-opens the TUI. It attaches to `serve` or starts `open` as a child process.
-`--request '<json>'` prints the correlated admission receipt or query response.
-When the client started `open`, exiting closes stdin and waits for that process
-to drain durable work; it does not kill the agent after printing a receipt.
-A live shell process can outlast the host and be reconnected later.
+With no arguments, Galatea opens the terminal client. `open` reads plain lines
+or JSONL requests from stdin, and `--request '<json>'` sends one request and
+prints its correlated admission receipt or query response. All three connect
+to the shared backend at `clients.socket`, starting it automatically if needed.
+The started backend detaches from the client's terminal and writes diagnostics
+to `host.log` using an internal `serve --idle-exit --detach` invocation. It
+reads configuration and environment credentials at startup; restart it after
+changing either. EOF on `open` waits for outstanding admission
+receipts and query responses, not for task completion. Client exit leaves
+admitted work running, including shell work.
 
-`serve` runs the same scheduler behind a Unix domain socket at `clients.socket`.
-Clients can disconnect while work continues, and reconnect to saved Session
-snapshots. `limits.max_clients` defaults to 32. The socket is owner-only on Unix;
-its containing application directory must remain private. Startup holds the
+`serve` runs the backend in the foreground until stopped. `serve --idle-exit`
+exits after local clients disconnect and no work can progress without new
+input. Future timers, retries, deadlines, and ready deferred completions keep it
+running; paused or waiting-for-user Sessions alone do not. An automatically
+started backend uses this idle policy. Configured HTTP input keeps the backend
+running even when it was started automatically. Clients can reconnect to saved
+Session snapshots.
+
+`limits.max_clients` defaults to 32. The socket is owner-only on Unix; its
+containing application directory must remain private. Startup holds the
 store lock before replacing a stale socket and refuses ordinary files or links
 at that path. Normal shutdown removes its socket.
 
@@ -59,17 +68,20 @@ queue or a write that takes more than ten seconds disconnects that client.
 Receipts and queries go only to the requesting connection; live notifications
 go to connected local clients. No connection replays provisional output.
 
-Plain input starts a new conversation on each launch. JSON messages with the
-same `session` selector resume its stored working directory. A message's
-optional absolute `workdir` applies when creating that Session and must be
-inside the configured workspace root when workspace access is enabled. See the
-[client protocol](client.md#inbound-objects).
+Plain input starts a new conversation on each `open` invocation. JSON messages
+with the same `session` selector resume its stored working directory. Each
+local connection initializes its default working directory from that client's
+current directory. A message can supply a different absolute `workdir` when
+creating a Session; an existing Session keeps its binding. When local workspace
+access is enabled with `tools.local.root`, the selected directory must fit that
+root. See the [client protocol](client.md#local-connection-handshake).
 
 ## Top-level configuration
 
 `config.json` is a UTF-8 JSON object, at most 1 MiB. Duplicate and unknown
 fields are rejected. `model` is required; `limits`, `tools`, `sandbox`, `mcp`,
-`plugins`, `presets`, `compaction`, and `inputs` are optional. Restart after changing configuration.
+`plugins`, `presets`, `compaction`, and `inputs` are optional. Restart after
+changing configuration.
 
 ```json
 {"model":{"kind":"stub"}}
@@ -149,12 +161,15 @@ See [Context and memory](memory.md#compaction) for the lifecycle.
 
 ## Docker Sandbox and local tools
 
-File tools are enabled by default within the invocation directory. Optional
-`tools.local.root` selects another absolute root; `enabled: false` disables
-workspace file access. Notes and retained content references remain available.
-`excluded` is a list of absolute paths. The application data directory is
-excluded from workspace access. Path traversal and links are refused. Session scopes can
-narrow this authority.
+File tools are enabled by default in each new local Session's requested working
+directory. `tools.local.root` sets an absolute ceiling for local workspace
+access; it does not make every directory beneath it a new Session's default
+scope. `enabled: false` disables workspace file access. Notes and retained
+content references remain available. `excluded` is a list of absolute paths;
+the application data directory is also excluded from workspace access. Path
+traversal and links are refused. A `bind` control can change a local Session's
+scope within configured authority; child Sessions can only narrow it. When no
+root is configured, HTTP Sessions receive notes access only.
 
 ```json
 {
@@ -168,9 +183,11 @@ narrow this authority.
 }
 ```
 
-`sandbox` enables the durable shell. Its workspace must equal the local root
-and must not overlap application data. Activation verifies the existing `shell`
-sandbox and policy through the configured CLI; it never creates a sandbox.
+`sandbox` enables the durable shell. Its configured `workspace` supplies the
+shell's fixed filesystem root. If `tools.local.root` is set, the two paths must
+match. The sandbox workspace must not overlap application data. Activation
+verifies the existing `shell` sandbox and policy through the configured CLI;
+it never creates a sandbox.
 Linux/Android and `/usr/bin/setsid` are required. A Windows `sbx.exe` can be
 selected from WSL; workspace paths remain Linux paths. The shell needs the
 Session's full sandbox workspace scope because it cannot enforce a narrower
@@ -361,7 +378,8 @@ Direct Skills under `skills/` are discovered at startup. Each has a UTF-8
 and reads confined resources. Changed instructions require reactivation.
 Invalid discovered Skills produce notices; duplicate names keep the first.
 Set `tools.skills.materialize` to `true` to copy packages into the workspace for
-shell use. Each package is limited to 1,024 entries, 32 directory levels,
+shell use. This requires an explicit `tools.local.root`. Each package is limited
+to 1,024 entries, 32 directory levels,
 1 MiB per file, and 16 MiB total. Copies contain no links. Resource changes
 produce a new version; old copies remain until the operator removes them after
 related shell work ends. The default is `false`; loading instructions needs no
@@ -482,7 +500,8 @@ replaces a filesystem backup of the workspace.
 
 ## HTTP input
 
-`serve` enables HTTP only when `inputs.http` is configured:
+The shared backend enables HTTP when `inputs.http` is configured, whether it was
+started with `serve` or automatically by a local client:
 
 ```json
 {"inputs":{"http":{"listen":"http://127.0.0.1:7341/","principals":{"automation":"GALATEA_AUTOMATION_TOKEN"}}}}
@@ -496,6 +515,7 @@ root path; place a TLS reverse proxy in front for remote access.
 
 Requests are limited to 1 MiB and 10 seconds; responses and event queues to
 8 MiB. `limits.max_clients` also bounds concurrent HTTP requests and event
-streams, independently of local socket clients. `open` does not start HTTP.
+streams, independently of local socket clients. With no `tools.local.root`, new
+HTTP Sessions can use notes but receive no local workspace file scope.
 The [HTTP protocol](client.md#http-input) uses the same durable admission and
 history as local clients.

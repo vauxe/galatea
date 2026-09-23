@@ -23,15 +23,14 @@ module internal AgentHost =
 
     let private runCore
         directory
-        workdir
         (config: HostConfiguration)
+        (store: Store)
         (transport: ClientTransport)
+        idleExit
         (cancellation: CancellationToken)
         =
         task {
             try
-                use store = Store.openDirectory (Path.Combine(directory, "store")) |> require
-
                 let publish notification =
                     let identity =
                         match notification with
@@ -130,11 +129,9 @@ module internal AgentHost =
                     }
 
                 let localAuthority =
-                    if config.localEnabled then
+                    if config.localEnabled && config.localRoot.IsSome then
                         Some(
-                            LocalAuthority.tryCreate
-                                (config.localRoot |> Option.defaultValue workdir)
-                                (directory :: config.localExcluded)
+                            LocalAuthority.tryCreate config.localRoot.Value (directory :: config.localExcluded)
                             |> Result.mapError (sprintf "%A")
                             |> require
                         )
@@ -143,10 +140,15 @@ module internal AgentHost =
 
                 let notes = AgentContext.activateNotes directory config.notesRoot
                 let fileAuthorities = Option.toList localAuthority @ [ notes ]
-                let scope = fileAuthorities |> List.map LocalAuthority.root
+
+                let dynamicExcluded =
+                    if config.localEnabled && config.localRoot.IsNone then
+                        Some(directory :: config.localExcluded)
+                    else
+                        None
 
                 let prefix =
-                    AgentContext.prefix limits directory localAuthority (LocalAuthority.root notes)
+                    AgentContext.prefix limits directory localAuthority dynamicExcluded (LocalAuthority.root notes)
 
                 let plugins =
                     AgentPlugins.activate (Path.Combine(directory, "plugins")) config.plugins
@@ -164,7 +166,15 @@ module internal AgentHost =
                     Skills.activate
                         (Path.Combine(directory, "skills") :: plugins.skillDirectories)
                         (if config.materializeSkills then
-                             Some(Path.Combine(config.localRoot |> Option.defaultValue workdir, ".galatea", "skills"))
+                             Some(
+                                 Path.Combine(
+                                     config.localRoot
+                                     |> Option.defaultWith (fun () ->
+                                         invalidOp "Skill materialization requires tools.local.root."),
+                                     ".galatea",
+                                     "skills"
+                                 )
+                             )
                          else
                              None)
                         limits
@@ -200,7 +210,11 @@ module internal AgentHost =
                                         isAvailable =
                                             fun binding ->
                                                 not options.writes
-                                                || ClientBinding.workspaceWritable localAuthority binding }) }
+                                                || ClientBinding.workspaceWritable
+                                                    localAuthority
+                                                    dynamicExcluded
+                                                    notes
+                                                    binding }) }
                     )
 
                 let shell =
@@ -208,7 +222,13 @@ module internal AgentHost =
                     |> Option.map (fun configuration ->
                         let local =
                             localAuthority
-                            |> Option.defaultWith (fun () -> invalidOp "The sandbox requires local file authority.")
+                            |> Option.defaultWith (fun () ->
+                                if not config.localEnabled then
+                                    invalidOp "The sandbox requires local file authority."
+
+                                LocalAuthority.tryCreate configuration.workspace (directory :: config.localExcluded)
+                                |> Result.mapError (sprintf "%A")
+                                |> require)
 
                         let binding =
                             DockerSandbox.activate directory configuration
@@ -234,7 +254,7 @@ module internal AgentHost =
                 let tools =
                     BuiltinTools.create limits store (fun () -> catalog)
                     @ [ RecallTool.create limits store; TimerTool.create limits store ]
-                    @ FileTools.create limits store fileAuthorities
+                    @ FileTools.create limits store fileAuthorities dynamicExcluded
                     @ (shell |> Option.map fst |> Option.toList)
                     @ Option.toList skills.registration
                     @ (mounted |> Seq.collect _.registrations |> Seq.toList)
@@ -248,7 +268,7 @@ module internal AgentHost =
                               (if fileAuthorities.IsEmpty then
                                    None
                                else
-                                   Some(ReviewCheck.create limits store fileAuthorities config.presets))
+                                   Some(ReviewCheck.create limits store fileAuthorities dynamicExcluded config.presets))
                               limits
                               store
                               (mounted |> Seq.collect _.registrations |> Seq.toList)
@@ -258,13 +278,19 @@ module internal AgentHost =
                 let tools = tools @ checks
 
                 let tools =
-                    tools @ [ DelegateTool.create limits store tools config.presets localAuthority ]
+                    tools
+                    @ [ DelegateTool.create limits store tools config.presets localAuthority dynamicExcluded ]
 
                 let tools = tools @ [ ToolDiscovery.create limits store tools ]
                 catalog <- tools
 
-                let validateBinding =
-                    ClientBinding.validate config.model localAuthority fileAuthorities tools
+                let validateBinding isOperator =
+                    ClientBinding.validate
+                        config.model
+                        localAuthority
+                        fileAuthorities
+                        (if isOperator then dynamicExcluded else None)
+                        tools
 
                 let execution =
                     Execution(
@@ -341,11 +367,10 @@ module internal AgentHost =
                 use schedulerStop = CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 let scheduler = execution.Run schedulerStop.Token
 
-                let selector = Guid.NewGuid().ToString("N")
-
                 let processInput (connection: ClientConnection) =
                     task {
                         let source = connection.source
+                        let mutable defaultWorkdir: string option = None
 
                         let visible (session: Session) =
                             connection.isOperator
@@ -364,35 +389,82 @@ module internal AgentHost =
                             | None -> reading <- false
                             | Some(Error detail) -> connection.send (Notification.Problem { id = None; text = detail })
                             | Some(Ok line) ->
-                                let request =
-                                    if line.TrimStart().StartsWith("{", StringComparison.Ordinal) then
-                                        Protocol.decode 1_048_576 line
-                                    else
-                                        Ok(
-                                            Request.Message
-                                                { id = Guid.NewGuid().ToString("N")
-                                                  session = selector
-                                                  text = line
-                                                  workdir = None
-                                                  attachments = [] }
-                                        )
+                                let request = Protocol.decode 1_048_576 line
 
                                 match request with
                                 | Error problem -> connection.send (Notification.Problem problem)
+                                | Ok(Request.Initialize(id, workdir)) ->
+                                    try
+                                        if not connection.isOperator then
+                                            invalidOp "Only a local client may initialize its workdir."
+
+                                        if defaultWorkdir.IsSome then
+                                            invalidOp "This connection is already initialized."
+
+                                        if
+                                            not (Path.IsPathFullyQualified workdir) || not (Directory.Exists workdir)
+                                        then
+                                            invalidOp "workdir must be an existing absolute directory."
+
+                                        let selected = Path.GetFullPath workdir
+                                        defaultWorkdir <- Some selected
+
+                                        connection.send (
+                                            Notification.Query(
+                                                "ready",
+                                                id,
+                                                JsonSerializer.SerializeToElement([||]: string array)
+                                            )
+                                        )
+                                    with failure ->
+                                        connection.send (Notification.Problem { id = Some id; text = failure.Message })
                                 | Ok(Request.Message message) ->
                                     let admitted =
                                         try
                                             if not connection.isOperator && not message.attachments.IsEmpty then
                                                 invalidOp "HTTP input cannot upload local file paths."
 
-                                            let workingDirectory = message.workdir |> Option.defaultValue workdir
-
                                             let target =
                                                 SessionId.derive [ source.principal; source.channel; message.session ]
                                                 |> Result.mapError (sprintf "%A")
                                                 |> require
 
+                                            let existing = store.Session target |> require
+
+                                            let workingDirectory =
+                                                match existing with
+                                                | Some session -> session.binding.workingDirectory
+                                                | None when connection.isOperator ->
+                                                    message.workdir
+                                                    |> Option.orElse defaultWorkdir
+                                                    |> Option.defaultWith (fun () ->
+                                                        invalidOp "New local Sessions require the client's workdir.")
+                                                | None -> config.localRoot |> Option.defaultValue directory
+
+                                            let workspaceScope =
+                                                if not config.localEnabled then
+                                                    []
+                                                elif connection.isOperator then
+                                                    [ Path.GetFullPath workingDirectory ]
+                                                else
+                                                    localAuthority
+                                                    |> Option.map (LocalAuthority.root >> List.singleton)
+                                                    |> Option.defaultValue []
+
+                                            let scope = workspaceScope @ [ LocalAuthority.root notes ]
+
                                             let body = Content.text limits message.text |> require
+
+                                            let binding =
+                                                { model = config.model.model
+                                                  dialect = ProviderJson.dialect config.model
+                                                  reasoningEffort = config.model.reasoningEffort
+                                                  workingDirectory = Path.GetFullPath workingDirectory
+                                                  tools =
+                                                    tools |> List.map (fun tool -> tool.declaration.name) |> Set.ofList
+                                                  readScope = scope
+                                                  writeScope = scope }
+
 
                                             store.AdmitMessage(
                                                 limits,
@@ -400,17 +472,7 @@ module internal AgentHost =
                                                   selector = message.session
                                                   requestedWorkdir = message.workdir
                                                   source = source
-                                                  binding =
-                                                    { model = config.model.model
-                                                      dialect = ProviderJson.dialect config.model
-                                                      reasoningEffort = config.model.reasoningEffort
-                                                      workingDirectory = Path.GetFullPath workingDirectory
-                                                      tools =
-                                                        tools
-                                                        |> List.map (fun tool -> tool.declaration.name)
-                                                        |> Set.ofList
-                                                      readScope = scope
-                                                      writeScope = scope }
+                                                  binding = binding
                                                   content = body },
                                                 attachments = message.attachments,
                                                 capture =
@@ -423,17 +485,9 @@ module internal AgentHost =
                                                                 invalidOp
                                                                     "workdir must be an existing absolute directory."
 
-                                                            match localAuthority with
-                                                            | Some authority when
-                                                                not (
-                                                                    LocalFilePath.within
-                                                                        (LocalAuthority.root authority)
-                                                                        (Path.GetFullPath workingDirectory)
-                                                                )
-                                                                ->
-                                                                invalidOp
-                                                                    "workdir must be within the configured workspace root."
-                                                            | _ -> ()
+                                                            validateBinding connection.isOperator binding
+                                                            |> require
+                                                            |> ignore
 
                                                         let attachmentDirectory =
                                                             store.Session target
@@ -478,7 +532,7 @@ module internal AgentHost =
                                             store
                                             source
                                             connection.isOperator
-                                            validateBinding
+                                            (validateBinding connection.isOperator)
                                             id
                                             request
                                     with
@@ -545,7 +599,15 @@ module internal AgentHost =
                 let! outcome =
                     task {
                         try
-                            do! transport.Run(processInput, cancellation)
+                            do!
+                                transport.Run(
+                                    processInput,
+                                    (if idleExit then
+                                         Some(fun () -> not execution.HasPendingWork)
+                                     else
+                                         None),
+                                    cancellation
+                                )
 
                             while execution.IsBusy
                                   && not cancellation.IsCancellationRequested
@@ -571,26 +633,42 @@ module internal AgentHost =
                 return Error failure.Message
         }
 
-    let private withTransport directory workdir create cancellation =
+    let private withTransport directory idleExit create cancellation =
         task {
             try
                 AgentDirectory.initialize directory
                 let config = Config.load directory |> require
-                use transport: ClientTransport = create config
-                let! result = runCore directory workdir config transport cancellation
-                do! transport.Complete()
-                return result
+
+                match Store.tryOpenDirectory (Path.Combine(directory, "store")) |> require with
+                | None -> return Ok false
+                | Some owned ->
+                    use store = owned
+                    use transport: ClientTransport = create config
+                    let! result = runCore directory config store transport idleExit cancellation
+                    do! transport.Complete()
+                    return result |> Result.map (fun () -> true)
             with failure ->
                 return Error failure.Message
         }
 
-    let run directory workdir input output cancellation =
-        withTransport directory workdir (fun _ -> ClientTransports.stdio input output cancellation) cancellation
+    let run directory input output cancellation =
+        task {
+            let! result =
+                withTransport directory false (fun _ -> ClientTransports.stdio input output cancellation) cancellation
 
-    let serve directory workdir cancellation =
+            return
+                result
+                |> Result.bind (fun started ->
+                    if started then
+                        Ok()
+                    else
+                        Error "Another backend owns this store.")
+        }
+
+    let start directory idleExit cancellation =
         withTransport
             directory
-            workdir
+            idleExit
             (fun config ->
                 let local = ClientTransports.socket directory config.maxClients
 
@@ -603,3 +681,16 @@ module internal AgentHost =
                         local.Dispose()
                         raise failure)
             cancellation
+
+    let serve directory cancellation =
+        task {
+            let! result = start directory false cancellation
+
+            return
+                result
+                |> Result.bind (fun started ->
+                    if started then
+                        Ok()
+                    else
+                        Error "Another backend owns this store.")
+        }

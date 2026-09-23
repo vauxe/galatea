@@ -8,11 +8,14 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
+import socket
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 repo = Path(sys.argv[1]).resolve()
@@ -28,6 +31,141 @@ inputs = {
 state = {"step": 0, "requests": 0, "failure": None, "roles": {}, "phases": {}, "children": set()}
 interruption_requested = threading.Event()
 restart_ready = threading.Event()
+backend_processes = set()
+backend_logs = {}
+
+
+def signal_backend(process, value):
+    try:
+        os.killpg(process.pid, value)
+    except ProcessLookupError:
+        pass
+
+
+def stop_backend(process):
+    if process is None:
+        return
+    signal_backend(process, signal.SIGKILL)
+    if process.poll() is None:
+        process.wait(timeout=5)
+    backend_processes.discard(process)
+    log = backend_logs.pop(process, None)
+    if log is not None:
+        log.close()
+
+
+def cleanup_backends():
+    for process in list(backend_processes):
+        stop_backend(process)
+
+
+def wait_socket_ready(data, workspace, process, timeout=20):
+    socket_path = data / "clients.socket"
+    deadline = time.monotonic() + timeout
+    last_error = None
+
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("Backend exited before socket readiness")
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.settimeout(0.2)
+        connected = False
+        try:
+            connection.connect(str(socket_path))
+            connected = True
+            identity = "eval-ready-" + uuid.uuid4().hex
+            request = {"kind": "initialize", "id": identity, "workdir": str(workspace.resolve())}
+            connection.sendall((json.dumps(request) + "\n").encode())
+            buffer = bytearray()
+            attempt_deadline = min(deadline, time.monotonic() + 2)
+            while time.monotonic() < attempt_deadline:
+                try:
+                    chunk = connection.recv(4096)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    raise ConnectionError("Backend closed the readiness connection")
+                buffer.extend(chunk)
+                while b"\n" in buffer:
+                    line, _, remaining = buffer.partition(b"\n")
+                    buffer = bytearray(remaining)
+                    event = json.loads(line)
+                    if event.get("kind") == "ready" and event.get("id") == identity:
+                        return connection
+                    if event.get("kind") == "problem" and event.get("id") == identity:
+                        raise RuntimeError(event.get("text", "Backend rejected initialization"))
+            last_error = TimeoutError("Backend did not acknowledge initialization")
+        except (OSError, ValueError, ConnectionError) as error:
+            last_error = error
+        connection.close()
+        if not connected:
+            time.sleep(0.05)
+
+    raise TimeoutError(f"Backend socket did not become ready within {timeout} seconds: {last_error}")
+
+
+def start_backend(data, workspace, environment, log_path):
+    log = log_path.open("w")
+    process = subprocess.Popen(
+        ["dotnet", str(repo / "src/Galatea.App/bin/Debug/net10.0/Galatea.App.dll"), "serve", "--idle-exit"],
+        cwd=workspace,
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    backend_processes.add(process)
+    backend_logs[process] = log
+
+    try:
+        connection = wait_socket_ready(data, workspace, process)
+        return process, connection
+    except Exception:
+        stop_backend(process)
+        raise
+
+
+def open_client(workspace, environment, request, log_path, timeout=15):
+    completed = subprocess.run(
+        ["dotnet", str(repo / "src/Galatea.App/bin/Debug/net10.0/Galatea.App.dll"), "open"],
+        cwd=workspace,
+        env=environment,
+        input=json.dumps(request, ensure_ascii=False) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        start_new_session=True,
+    )
+    log_path.write_text(completed.stdout + "\n--- stderr ---\n" + completed.stderr)
+    if completed.returncode != 0:
+        raise RuntimeError(f"open client failed with {completed.returncode}; see {log_path}")
+
+    events = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
+    if any(event.get("kind") == "problem" for event in events):
+        raise RuntimeError(f"open client received a protocol problem; see {log_path}")
+    identity = request["id"]
+    expected_kind = "accepted" if request["kind"] in ("message", "control") else request["kind"]
+    if not any(event.get("kind") == expected_kind and event.get("id") == identity for event in events):
+        raise RuntimeError(f"open client did not receive {expected_kind} for {identity}; see {log_path}")
+    return completed
+
+
+def wait_backend(process, timeout, log_path):
+    try:
+        result = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        stop_backend(process)
+        raise TimeoutError(f"Backend did not reach idle exit; see {log_path}") from error
+
+    backend_processes.discard(process)
+    log = backend_logs.pop(process, None)
+    if log is not None:
+        log.close()
+    if result != 0:
+        raise RuntimeError(f"Backend exited with {result}; see {log_path}")
+    return result
 
 
 def call(identity, name, arguments):
@@ -306,34 +444,65 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
     environment = dict(os.environ, GALATEA_FIXTURE_KEY="local-fixture")
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
+    trial_started = time.monotonic()
+    trial_deadline = trial_started + task["timeoutSeconds"] - 5
+    backend = None
+    readiness = None
     try:
-        command = ["dotnet", str(repo / "src/Galatea.App/bin/Debug/net10.0/Galatea.App.dll"), "open"]
+        backend, readiness = start_backend(data, Path.cwd(), environment, data / "backend-first.log")
         if task["id"] == "interrupted-summary":
-            first = subprocess.Popen(command, stdin=subprocess.PIPE, text=True, env=environment)
-            try:
-                first.stdin.write(objective + "\n")
-                first.stdin.close()
-                assert interruption_requested.wait(45), "First agent did not reach the controlled interruption"
-                # Interrupt only the held model request. A progress reply can still be committing;
-                # killing that at-most-once delivery would require separate operator resolution.
-                deadline = time.monotonic() + 10
-                with sqlite3.connect(data / "store/agent.sqlite") as database:
-                    while database.execute(
-                        "SELECT COUNT(*) FROM calls WHERE kind <> 'model' AND state <> 'settled'"
-                    ).fetchone()[0]:
-                        assert time.monotonic() < deadline, "Non-model Calls did not settle before interruption"
-                        time.sleep(0.01)
-            finally:
-                first.kill()
-                first.wait(timeout=5)
-                restart_ready.set()
-            completed = subprocess.run(command, input="", text=True, env=environment,
-                                       timeout=task["timeoutSeconds"] - 50)
-            print("Interrupted a running model request and restarted the same store.")
+            open_client(
+                Path.cwd(), environment,
+                {"kind": "message", "id": "scripted-objective", "session": "scripted-session", "text": objective},
+                data / "open-initial.log",
+            )
+            readiness.close()
+            readiness = None
+            assert interruption_requested.wait(45), "First backend did not reach the controlled interruption"
+            # Interrupt only the held model request. Other Calls must settle first.
+            deadline = time.monotonic() + 10
+            with sqlite3.connect(data / "store/agent.sqlite") as database:
+                while database.execute(
+                    "SELECT COUNT(*) FROM calls WHERE kind <> 'model' AND state <> 'settled'"
+                ).fetchone()[0]:
+                    assert time.monotonic() < deadline, "Non-model Calls did not settle before interruption"
+                    time.sleep(0.01)
+
+            # Kill the executor, not the open client that already disconnected after its receipt.
+            stop_backend(backend)
+            backend = None
+            restart_ready.set()
+            remaining = trial_deadline - time.monotonic()
+            assert remaining > 0, "No time remains for backend recovery"
+            backend, readiness = start_backend(data, Path.cwd(), environment, data / "backend-restarted.log")
+            open_client(
+                Path.cwd(), environment,
+                {"kind": "sessions", "id": "restart-ready"},
+                data / "open-restart-check.log",
+            )
+            readiness.close()
+            readiness = None
+            wait_backend(backend, trial_deadline - time.monotonic(), data / "backend-restarted.log")
+            backend = None
+            print("Interrupted the backend during a model request and restarted the same store without resending the objective.")
         else:
-            completed = subprocess.run(command, input=objective, text=True, env=environment,
-                                       timeout=task["timeoutSeconds"] - 5)
+            open_client(
+                Path.cwd(), environment,
+                {"kind": "message", "id": "scripted-objective", "session": "scripted-session", "text": objective},
+                data / "open-initial.log",
+            )
+            readiness.close()
+            readiness = None
+            wait_backend(backend, trial_deadline - time.monotonic(), data / "backend-first.log")
+            backend = None
     finally:
+        if readiness is not None:
+            readiness.close()
+        if backend is not None:
+            stop_backend(backend)
+        # Release a provider handler waiting for the controlled restart on every exit path.
+        restart_ready.set()
+        cleanup_backends()
         server.shutdown()
         worker.join()
     finished = (state["phases"] and all(phase == 7 if role == "parent" else phase == 4
@@ -344,4 +513,4 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         print(f"Scripted fixture failed: step={state['step']}, phases={state['phases']}, "
               f"children={state['children']}, error={state['failure']}", file=sys.stderr)
         sys.exit(2)
-    sys.exit(completed.returncode)
+    sys.exit(0)

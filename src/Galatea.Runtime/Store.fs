@@ -112,51 +112,75 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
                 ownership.Dispose())
 
 module Store =
-    let openDirectory directory =
+    let tryOpenDirectory directory =
         try
             Directory.CreateDirectory directory |> ignore
 
             let ownership =
-                new FileStream(
-                    Path.Combine(directory, "agent.lock"),
-                    FileMode.OpenOrCreate,
-                    FileAccess.ReadWrite,
-                    FileShare.None
-                )
+                try
+                    Some(
+                        new FileStream(
+                            Path.Combine(directory, "agent.lock"),
+                            FileMode.OpenOrCreate,
+                            FileAccess.ReadWrite,
+                            FileShare.None
+                        )
+                    )
+                with :? IOException as error when
+                    // Unix EAGAIN/EWOULDBLOCK, or Windows sharing/lock violation.
+                    error.HResult = 11
+                    || error.HResult = 35
+                    || (error.HResult &&& 0xFFFF) = 32
+                    || (error.HResult &&& 0xFFFF) = 33 ->
+                    None
 
-            let database = Path.Combine(directory, "agent.sqlite")
+            match ownership with
+            | None -> Ok None
+            | Some ownership ->
+                let database = Path.Combine(directory, "agent.sqlite")
 
-            let connection =
-                new SqliteConnection(SqliteConnectionStringBuilder(DataSource = database, Pooling = false).ToString())
+                let connection =
+                    new SqliteConnection(
+                        SqliteConnectionStringBuilder(DataSource = database, Pooling = false).ToString()
+                    )
 
-            try
-                if not (File.Exists database) then
-                    let staging = database + "." + Guid.NewGuid().ToString("N") + ".tmp"
+                try
+                    if not (File.Exists database) then
+                        let staging = database + "." + Guid.NewGuid().ToString("N") + ".tmp"
 
-                    try
-                        do
-                            use initial =
-                                new SqliteConnection(
-                                    SqliteConnectionStringBuilder(DataSource = staging, Pooling = false).ToString()
-                                )
+                        try
+                            do
+                                use initial =
+                                    new SqliteConnection(
+                                        SqliteConnectionStringBuilder(DataSource = staging, Pooling = false).ToString()
+                                    )
 
-                            initial.Open()
-                            Schema.create initial
+                                initial.Open()
+                                Schema.create initial
 
-                        File.Move(staging, database)
-                    finally
-                        if File.Exists staging then
-                            File.Delete staging
+                            File.Move(staging, database)
+                        finally
+                            if File.Exists staging then
+                                File.Delete staging
 
-                connection.Open()
-                Schema.validate connection |> Database.require |> ignore
-                use command = connection.CreateCommand()
-                command.CommandText <- "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;"
-                command.ExecuteNonQuery() |> ignore
-                Ok(new Store(connection, ownership))
-            with failure ->
-                connection.Dispose()
-                ownership.Dispose()
-                Error failure.Message
+                    connection.Open()
+                    Schema.validate connection |> Database.require |> ignore
+                    use command = connection.CreateCommand()
+
+                    command.CommandText <-
+                        "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;"
+
+                    command.ExecuteNonQuery() |> ignore
+                    Ok(Some(new Store(connection, ownership)))
+                with failure ->
+                    connection.Dispose()
+                    ownership.Dispose()
+                    Error failure.Message
         with failure ->
             Error failure.Message
+
+    let openDirectory directory =
+        match tryOpenDirectory directory with
+        | Ok(Some store) -> Ok store
+        | Ok None -> Error "Another backend owns this store."
+        | Error detail -> Error detail

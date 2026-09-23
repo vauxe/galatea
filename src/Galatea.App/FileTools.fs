@@ -17,6 +17,45 @@ module internal FileTools =
     let limits =
         LocalFileLimits.tryCreate 4096L 262_144L 10_000 16_777_216L 2048 128 512L 32 128 4_194_304L
         |> require
+
+    // A configured workspace is a fixed ceiling. With no configured root, the
+    // local client grants paths through its persisted Session binding instead.
+    // The latter is never inferred from the host process's working directory.
+    let authorityFor
+        (authorities: LocalAuthority list)
+        (dynamicExcluded: string list option)
+        (binding: SessionBinding)
+        (path: string)
+        =
+        let staticAuthority =
+            authorities
+            |> List.sortByDescending (LocalAuthority.root >> String.length)
+            |> List.tryFind (fun authority -> LocalFilePath.within (LocalAuthority.root authority) path)
+
+        match staticAuthority with
+        | Some authority -> Some authority
+        | None ->
+            dynamicExcluded
+            |> Option.bind (fun excluded ->
+                let rec existingDirectory path =
+                    if Directory.Exists path then
+                        Some path
+                    else
+                        Path.GetDirectoryName path |> Option.ofObj |> Option.bind existingDirectory
+
+                binding.readScope @ binding.writeScope
+                |> List.filter Path.IsPathFullyQualified
+                |> List.sortByDescending String.length
+                |> List.tryPick (fun scope ->
+                    if LocalFilePath.within scope path then
+                        existingDirectory scope
+                        |> Option.bind (fun root ->
+                            match Path.GetPathRoot root |> Option.ofObj with
+                            | Some volume when not (LocalFilePath.detectedLink volume root) ->
+                                LocalAuthority.tryCreate root excluded |> Result.toOption
+                            | _ -> None)
+                    else
+                        None))
     // Bounded shared locks cover the entire read/precondition/write operation.
     let private locks = Array.init 257 (fun _ -> obj ())
 
@@ -69,7 +108,7 @@ module internal FileTools =
         MachineJson.parseObject "tool arguments" (ExactText.value call.arguments)
         |> require
 
-    let create contentLimits (store: Store) (authorities: LocalAuthority list) =
+    let create contentLimits (store: Store) (authorities: LocalAuthority list) dynamicExcluded =
         let body text =
             Content.text contentLimits text |> require
 
@@ -82,20 +121,20 @@ module internal FileTools =
                 LocalFilePath.normalized limits context.binding.workingDirectory requested
                 |> Option.defaultWith (fun () -> invalidOp "Invalid file path.")
 
+            let current =
+                store.Session context.session
+                |> require
+                |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
+
+            let dynamic = if current.channel = "http" then None else dynamicExcluded
+
             let authority =
-                authorities
-                |> List.sortByDescending (LocalAuthority.root >> String.length)
-                |> List.tryFind (fun authority -> LocalFilePath.within (LocalAuthority.root authority) requested)
+                authorityFor authorities dynamic context.binding requested
                 |> Option.defaultWith (fun () -> invalidOp "Path is outside local file authority.")
 
             let path =
                 LocalFiles.resolve limits authority (LocalAuthority.root authority) requested
                 |> require
-
-            let current =
-                store.Session context.session
-                |> require
-                |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
             let scopes (binding: SessionBinding) =
                 if writing then binding.writeScope else binding.readScope
@@ -170,7 +209,8 @@ module internal FileTools =
                       Canonical.fields
                           [ LocalAuthority.root authority
                             LocalAuthority.excluded authority |> String.concat "\n" ])
-                  |> Canonical.fields ]
+                  |> Canonical.fields
+                  dynamicExcluded |> Option.map Canonical.fields |> Canonical.optional ]
                 |> Canonical.fields
                 |> Utf8.encode
                 |> ContentDigest.compute Int64.MaxValue
@@ -400,7 +440,7 @@ module internal FileTools =
                         | LocalPatchOutcome.Indeterminate value ->
                             CallOutcome.Indeterminate(Problem.create (report value))))
 
-        if not authorities.IsEmpty then
+        if not authorities.IsEmpty || dynamicExcluded.IsSome then
             [ openTool; searchTool; patchTool ]
         else
             [ openTool ]

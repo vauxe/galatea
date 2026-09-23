@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open System.Collections.Generic
 open System.Diagnostics
 open System.IO
 open System.Net.Sockets
@@ -9,105 +10,205 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Protocol
 
-type Connection private (input: Stream, output: StreamWriter, close: unit -> Task) =
+type Connection private (stream: Stream, output: StreamWriter) =
     let writeGate = new SemaphoreSlim(1, 1)
-    let reader = LineReader(input, 8 * 1024 * 1024)
+    let reader = LineReader(stream, 8 * 1024 * 1024)
+    let initial = Queue<Result<Notification, string>>()
 
     member _.Read cancellation =
         task {
-            let! line = reader.Read cancellation
-            return line |> Option.map (Result.bind (ClientProtocol.decode (8 * 1024 * 1024)))
+            if initial.Count > 0 then
+                return Some(initial.Dequeue())
+            else
+                let! line = reader.Read cancellation
+                return line |> Option.map (Result.bind (ClientProtocol.decode (8 * 1024 * 1024)))
         }
 
     member _.Send(request, cancellation: CancellationToken) =
         task {
-            do! writeGate.WaitAsync cancellation
+            let line = ClientProtocol.encode request
 
-            try
-                do! output.WriteLineAsync((ClientProtocol.encode request).AsMemory(), cancellation)
-                do! output.FlushAsync cancellation
-            finally
-                writeGate.Release() |> ignore
+            if Encoding.UTF8.GetByteCount line > 1_048_576 then
+                let id =
+                    match request with
+                    | Request.Message message -> message.id
+                    | Request.Initialize(id, _)
+                    | Request.Control(id, _)
+                    | Request.Sessions id
+                    | Request.Recall(id, _) -> id
+
+                return
+                    Error
+                        { id = Some id
+                          text = "Input line exceeds its byte limit." }
+            else
+                do! writeGate.WaitAsync cancellation
+
+                try
+                    do! output.WriteLineAsync(line.AsMemory(), cancellation)
+                    do! output.FlushAsync cancellation
+                    return Ok()
+                finally
+                    writeGate.Release() |> ignore
         }
 
-    member _.Close() = close ()
+    member _.Close() =
+        output.Dispose()
+        stream.Dispose()
+        Task.CompletedTask
 
-    static member Connect(socketPath: string, start: unit -> ProcessStartInfo, cancellation: CancellationToken) =
+    // A connected socket can still belong to a host finishing idle shutdown.
+    // Establish readiness with a read-only request before sending user work.
+    member private this.Ready workdir cancellation =
         task {
-            let socket =
-                new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+            let id = Guid.NewGuid().ToString("N")
+            let! sent = this.Send(Request.Initialize(id, workdir), cancellation)
+
+            match sent with
+            | Error problem -> raise (InvalidOperationException problem.text)
+            | Ok() -> ()
+
+            let mutable ready = false
+
+            while not ready do
+                let! line = reader.Read cancellation
+
+                match line |> Option.map (Result.bind (ClientProtocol.decode (8 * 1024 * 1024))) with
+                | Some(Ok(Notification.Query("ready", received, _))) when received = id -> ready <- true
+                | Some(Ok(Notification.Problem problem)) when problem.id = Some id ->
+                    raise (InvalidOperationException problem.text)
+                | Some(Ok notification) -> initial.Enqueue(Ok notification)
+                | Some(Error detail) -> raise (InvalidDataException detail)
+                | None -> raise (IOException "Backend closed during connection setup.")
+        }
+
+    static member Connect
+        (socketPath: string, workdir: string, start: unit -> ProcessStartInfo, cancellation: CancellationToken)
+        =
+        task {
+            use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            timeout.CancelAfter(TimeSpan.FromSeconds 15.)
+            let mutable child: Process option = None
+            let mutable diagnostics: Task<string> option = None
+            let mutable connected = None
+            let mutable failure = "Backend did not become ready."
+            let mutable lostOwnerAt: DateTime option = None
 
             try
-                do! socket.ConnectAsync(UnixDomainSocketEndPoint socketPath, cancellation)
-                let stream = new NetworkStream(socket, true)
-                let writer = new StreamWriter(stream, UTF8Encoding(false), 4096, true)
+                try
+                    while connected.IsNone do
+                        timeout.Token.ThrowIfCancellationRequested()
 
-                return
-                    new Connection(
-                        stream,
-                        writer,
-                        fun () ->
-                            task {
-                                writer.Dispose()
-                                stream.Dispose()
-                            }
-                    )
-            with
-            | :? SocketException as error when
-                error.SocketErrorCode = SocketError.AddressNotAvailable
-                || error.SocketErrorCode = SocketError.ConnectionRefused
-                ->
-                socket.Dispose()
-                let info = start ()
-                info.UseShellExecute <- false
-                info.RedirectStandardInput <- true
-                info.RedirectStandardOutput <- true
-                info.RedirectStandardError <- true
+                        let socket =
+                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
 
-                let child =
-                    Process.Start info
-                    |> Option.ofObj
-                    |> Option.defaultWith (fun () -> invalidOp "Cannot start the agent.")
-                // Drain diagnostics independently so a full stderr pipe cannot stop the agent.
-                let diagnostics =
-                    task {
-                        let buffer = Array.zeroCreate<char> 4096
-                        let mutable tail = ""
-                        let mutable ended = false
+                        let mutable connection: Connection option = None
 
-                        while not ended do
-                            let! count = child.StandardError.ReadAsync(buffer.AsMemory(), cancellation)
+                        let closeCandidate () =
+                            match connection with
+                            | Some value -> value.Close() |> ignore
+                            | None -> socket.Dispose()
 
-                            if count = 0 then
-                                ended <- true
-                            else
-                                tail <- tail + String(buffer, 0, count)
+                        try
+                            do! socket.ConnectAsync(UnixDomainSocketEndPoint socketPath, timeout.Token)
+                            let stream = new NetworkStream(socket, true)
 
-                                if tail.Length > 16384 then
-                                    tail <- tail[tail.Length - 16384 ..]
+                            let candidate =
+                                new Connection(stream, new StreamWriter(stream, UTF8Encoding(false), 4096, true))
 
-                        return tail
-                    }
+                            connection <- Some candidate
+                            do! candidate.Ready workdir timeout.Token
+                            connected <- Some candidate
+                        with
+                        | :? SocketException as error when
+                            error.SocketErrorCode = SocketError.AddressNotAvailable
+                            || error.SocketErrorCode = SocketError.ConnectionRefused
+                            || error.SocketErrorCode = SocketError.ConnectionReset
+                            ->
+                            failure <- error.Message
+                        | :? IOException as error -> failure <- error.Message
+                        | error ->
+                            closeCandidate ()
+                            raise error
 
-                return
-                    new Connection(
-                        child.StandardOutput.BaseStream,
-                        child.StandardInput,
-                        fun () ->
-                            task {
-                                child.StandardInput.Close()
-                                // EOF lets open finish its durable work. Drain output until it exits.
-                                do! child.StandardOutput.BaseStream.CopyToAsync(Stream.Null)
-                                do! child.WaitForExitAsync()
-                                let! detail = diagnostics
-                                let code = child.ExitCode
-                                child.Dispose()
+                        if connected.IsNone then
+                            closeCandidate ()
 
-                                if code <> 0 then
-                                    invalidOp ("Agent exited: " + detail)
-                            }
-                    )
-            | error ->
-                socket.Dispose()
-                return raise error
+                            let restart =
+                                match child with
+                                | None -> true
+                                | Some value when value.HasExited && (value.ExitCode = 75 || value.ExitCode = 0) ->
+                                    match lostOwnerAt with
+                                    | None ->
+                                        lostOwnerAt <- Some DateTime.UtcNow
+                                        false
+                                    | Some since -> DateTime.UtcNow - since >= TimeSpan.FromSeconds 1.
+                                | Some value when value.HasExited && value.ExitCode <> 0 ->
+                                    let detail =
+                                        diagnostics
+                                        |> Option.map (fun task -> task.GetAwaiter().GetResult())
+                                        |> Option.defaultValue ""
+
+                                    let detail =
+                                        if String.IsNullOrWhiteSpace detail then
+                                            let directory =
+                                                Path.GetDirectoryName socketPath
+                                                |> Option.ofObj
+                                                |> Option.defaultValue "."
+
+                                            "See " + Path.Combine(directory, "host.log") + "."
+                                        else
+                                            detail.Trim()
+
+                                    raise (InvalidOperationException("Cannot start the backend: " + detail))
+                                | _ -> false
+
+                            if restart then
+                                child |> Option.iter _.Dispose()
+                                lostOwnerAt <- None
+                                let info = start ()
+                                info.UseShellExecute <- false
+                                info.CreateNoWindow <- true
+                                info.RedirectStandardInput <- true
+                                info.RedirectStandardOutput <- true
+                                info.RedirectStandardError <- true
+
+                                let launched =
+                                    Process.Start info
+                                    |> Option.ofObj
+                                    |> Option.defaultWith (fun () -> invalidOp "Cannot start the backend.")
+
+                                child <- Some launched
+                                launched.StandardInput.Close()
+                                launched.StandardOutput.Close()
+
+                                diagnostics <-
+                                    Some(
+                                        task {
+                                            let buffer = Array.zeroCreate<char> 4096
+                                            let mutable tail = ""
+                                            let mutable reading = true
+
+                                            while reading do
+                                                let! count = launched.StandardError.ReadAsync(buffer.AsMemory())
+
+                                                if count = 0 then
+                                                    reading <- false
+                                                else
+                                                    tail <- tail + String(buffer, 0, count)
+
+                                                    if tail.Length > 16384 then
+                                                        tail <- tail.Substring(tail.Length - 16384)
+
+                                            return tail
+                                        }
+                                    )
+
+                            do! Task.Delay(50, timeout.Token)
+
+                    return connected.Value
+                with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
+                    return raise (TimeoutException("Cannot connect to the backend: " + failure))
+            finally
+                child |> Option.iter _.Dispose()
         }

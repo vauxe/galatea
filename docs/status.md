@@ -1,8 +1,8 @@
 # Implementation status
 
 The old execution loop and database format have been replaced on
-`refactor/native-agent`. The implementation opens schema 11 only, with no
-migration or compatibility path. The audit corrections below are implemented.
+`refactor/native-agent`. The unreleased schema numbering has been reset to 1;
+earlier development stores are not migrated. The audit corrections below are implemented.
 The [refactoring plan](refactoring-plan.md) still has
 outstanding acceptance work; deterministic tests do not establish live-provider
 compatibility or real-terminal usability.
@@ -21,11 +21,32 @@ These subsystems are connected. Verification and deployment limits follow.
 | tools | scoped files and version-checked patches, durable Docker Sandbox shell, Skills and supported plugin components, versioned Skill copies, MCP, tool discovery, status, and recall |
 | context | recorded instructions and notes, bounded request composition, compaction and fallback, retained exact content, retention, and portable backup |
 | delegation and goals | concurrent child Sessions, independent file copies, briefs and steering, deferred reports and timers, goal continuation, executable checks, snapshot reviews, and evidence-bound outcomes |
-| clients | JSONL stdio, bounded Unix sockets, authenticated HTTP input with principal-specific routing, durable file attachments, controls and queries, and a Hex1b terminal client through `Galatea.Protocol` |
+| clients | shared executor with automatic startup and idle exit, JSONL stdio clients, bounded Unix sockets, authenticated HTTP input with principal-specific routing, durable file attachments, controls and queries, and a Hex1b terminal client through `Galatea.Protocol` |
 
 The default TUI, `--request`, `open`, `serve`, `backup`, and `restore` are wired
 through App. See [configuration](layout-and-config.md) and
 [operations](operations.md) for commands and deployment settings.
+
+## Shared local executor
+
+The TUI, `open`, and `--request` connect to one backend per data store and start
+it automatically when needed. The store lock selects the owner. A connection
+handshake establishes readiness and supplies the client's default directory;
+it does not change message identity. New local Sessions use that directory,
+and existing Sessions keep their saved bindings. File authority follows each
+Session unless configuration sets an explicit root.
+
+Disconnecting a client leaves admitted work running. Automatic hosts exit when
+no local clients or work needing execution remain, including future retries,
+timers, deadlines, and child reports. Paused or user-waiting Sessions alone do
+not prevent idle exit. Explicit `serve` and configured HTTP listeners persist.
+`open` waits for receipts at EOF, not task completion.
+
+The [shared-host follow-up](refactoring-plan.md#shared-local-executor-follow-up)
+has been implemented without a schema change. Its process regression uses a
+local fake model and real client/backend processes; it does not qualify live
+providers or terminal usability. Linux is the platform exercised for automatic
+process detachment; macOS and Windows remain unqualified for that path.
 
 ## Audit corrections
 
@@ -57,8 +78,7 @@ count the same response twice. Unknown or incompatible measurements keep the
 conservative content estimate. Regression tests cover span boundaries, model
 changes, unknown usage, reservations, and replacement by actual usage. The
 compaction shrink check uses the same estimate, so storage escaping cannot make
-a larger summary appear smaller. The record format requires schema 11; older
-stores are refused without migration.
+a larger summary appear smaller.
 Guidance asks the model to avoid repeating an answer when a late result only
 confirms it; Runtime still delivers the result.
 
@@ -75,9 +95,18 @@ substitute for the missing measurements or human qualification.
 ## Verification
 
 On 2026-09-23, the solution graph build, formatting, and required string-analyzer
-rules passed. The deterministic suites passed: **Core 13, Runtime 100, App 117**.
-Evaluation-runner checks and the terminal PTY regression passed. The five native
-artifact tasks each passed five trials. These scripted runs measure harness
+rules passed. The deterministic suites passed: **Core 13, Runtime 103, App 119**.
+Evaluation-runner checks, the terminal PTY regression, and the
+[shared-host process regression](../tests/terminal/host_smoke.py) passed.
+The process regression covers separate client directories, client exit during
+work, idle-boundary reconnection, delayed timers, duplicate receipts, malformed
+input, half-closed sockets, and persistent foreground hosting.
+[Client tests](../tests/Galatea.App.Tests/TuiTests.fs) force two startup candidates
+to launch together and reject oversized encoded requests without losing their
+request IDs or disconnecting the client. Binding tests also cover removing all
+workspace access while retaining the working directory. The five native
+artifact tasks each passed five trials. After the final client fixes, the
+schema-1 build also passed one additional trial per task. These scripted runs measure harness
 behavior, not model capability. Locked restore
 and the package audit passed on 2026-09-22; dependencies have not changed since.
 Other analyzer findings remain advisory.
@@ -115,7 +144,7 @@ the order flow paused on an inflated reservation, and the F# repair failed to
 compile. Offline reconstruction after removing duplicate replay accounting
 reduces that reservation from 37,469 to 27,123 against 30,747 remaining tokens.
 
-The final schema-11 build passed a separate three-message `gpt-6-luna`/low
+A build before the schema numbering reset passed a separate three-message `gpt-6-luna`/low
 workflow: edit a JSON field, update another field in the same conversation,
 then restart and recall both changes without tools. It used 10 model Calls and
 7 tool Calls under the original 60,000-token budget, recording 23,648 input,

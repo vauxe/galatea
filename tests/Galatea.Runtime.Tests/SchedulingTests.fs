@@ -151,7 +151,45 @@ let tests =
         "scheduling"
         [ testList
               "e2e"
-              [ testCase "independent work overlaps while work sharing an exclusion key waits"
+              [ testCase "host liveness includes queued work and future retries but excludes paused work"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let session, calls =
+                            prepare store directory [ toolCall "queued" ] ReplayPolicy.Repeatable None
+
+                        let execution =
+                            Execution(
+                                store,
+                                settings
+                                    [ tool ReplayPolicy.Repeatable (fun _ _ -> Ok None) (fun _ _ _ ->
+                                          Task.FromResult(CallOutcome.Returned None)) ]
+                                    emptyModel
+                            )
+
+                        Expect.isTrue execution.HasPendingWork "admitted tool can run without another client"
+
+                        let _, attempt = store.ClaimCall(contentLimits, calls.Head.id, now ()) |> ok
+                        let (Instant current) = now ()
+
+                        store.CompleteCall(
+                            contentLimits,
+                            attempt.id,
+                            CallOutcome.RetryAt(Instant(current + 60000L), Problem.create (body "Retry later.")),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.isTrue execution.HasPendingWork "a future retry still requires the host"
+
+                        store.ApplyControl(contentLimits, session, "pause", source, SessionControl.Pause, now ())
+                        |> ok
+                        |> ignore
+
+                        Expect.isFalse execution.HasPendingWork "paused retry cannot advance")
+                testCase "independent work overlaps while work sharing an exclusion key waits"
                 <| fun () ->
                     for key in [ None; Some "resource" ] do
                         temporary (fun directory ->

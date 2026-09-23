@@ -379,7 +379,7 @@ let tests =
                     Expect.equal requested.sessions answered.sessions "request does not invent runtime state" ]
           testList
               "integration"
-              [ testCase "missing service starts open and EOF preserves admitted work"
+              [ testCase "simultaneous candidates share a host and disconnect preserves admitted work"
                 <| fun _ ->
                     if OperatingSystem.IsLinux() then
                         let root =
@@ -389,16 +389,39 @@ let tests =
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
                         try
+                            use candidates = new Barrier(2)
+                            let mutable launches = 0
+
                             let start () =
+                                let count = Interlocked.Increment(&launches)
+
+                                if count <= 2 then
+                                    Expect.isTrue
+                                        (candidates.SignalAndWait(TimeSpan.FromSeconds 5., timeout.Token))
+                                        "both clients decide to launch before either candidate starts"
+
                                 let info = ProcessStartInfo("dotnet")
                                 info.ArgumentList.Add(typeof<HostConfiguration>.Assembly.Location)
-                                info.ArgumentList.Add "open"
+                                info.ArgumentList.Add "serve"
+                                info.ArgumentList.Add "--idle-exit"
+                                info.ArgumentList.Add "--detach"
                                 info.Environment["XDG_DATA_HOME"] <- root
                                 info.WorkingDirectory <- root
                                 info
 
                             let path = Path.Combine(root, "galatea", "clients.socket")
-                            let client = Connection.Connect(path, start, timeout.Token).GetAwaiter().GetResult()
+
+                            let firstConnection =
+                                Task.Run<Connection>(fun () -> Connection.Connect(path, root, start, timeout.Token))
+
+                            let secondConnection =
+                                Task.Run<Connection>(fun () -> Connection.Connect(path, root, start, timeout.Token))
+
+                            let connections =
+                                Task.WhenAll(firstConnection, secondConnection).GetAwaiter().GetResult()
+
+                            let client, otherClient = connections[0], connections[1]
+                            Expect.isGreaterThanOrEqual launches 2 "both initial candidate hosts were launched"
 
                             File.WriteAllText(Path.Combine(root, "attachment.txt"), "original attachment")
 
@@ -406,7 +429,9 @@ let tests =
                                 TerminalClient.request
                                     client
                                     1024
-                                    "{\"kind\":\"message\",\"id\":\"one\",\"session\":\"main\",\"text\":\"hello\",\"attachments\":[\"attachment.txt\"]}"
+                                    ("{\"kind\":\"message\",\"id\":\"one\",\"session\":\"main\",\"text\":\"hello\",\"attachments\":[\"attachment.txt\"],\"workdir\":"
+                                     + JsonSerializer.Serialize(root)
+                                     + "}")
                                     timeout.Token
 
                             use receipt = JsonDocument.Parse(response.GetAwaiter().GetResult() |> ok)
@@ -446,9 +471,39 @@ let tests =
 
                             client.Close().WaitAsync(timeout.Token).GetAwaiter().GetResult()
 
-                            use store =
-                                Galatea.Runtime.Store.openDirectory (Path.Combine(root, "galatea", "store"))
+                            let stillConnected =
+                                TerminalClient.request
+                                    otherClient
+                                    1024
+                                    "{\"kind\":\"sessions\",\"id\":\"still-connected\"}"
+                                    timeout.Token
+                                |> fun work -> work.GetAwaiter().GetResult()
                                 |> ok
+                                |> ClientProtocol.decode 1_048_576
+                                |> ok
+
+                            match stillConnected with
+                            | Notification.Query("sessions", "still-connected", _) -> ()
+                            | other -> failtestf "Remaining client lost the shared host: %A" other
+
+                            otherClient.Close().WaitAsync(timeout.Token).GetAwaiter().GetResult()
+                            let until = DateTime.UtcNow.AddSeconds 5.
+
+                            let mutable released = None
+
+                            while released.IsNone && DateTime.UtcNow < until do
+                                released <-
+                                    Galatea.Runtime.Store.tryOpenDirectory (Path.Combine(root, "galatea", "store"))
+                                    |> ok
+
+                                if released.IsNone then
+                                    Thread.Sleep 10
+
+                            use store =
+                                released
+                                |> Option.defaultWith (fun () -> failtest "idle host did not release its store")
+
+                            Expect.isFalse (File.Exists path) "idle host removed its socket before releasing ownership"
 
                             Expect.isGreaterThan ((store.Sessions() |> ok).Length) 0 "store survives client exit"
                             File.Delete(Path.Combine(root, "attachment.txt"))
@@ -485,7 +540,7 @@ let tests =
                                 "admitted messages reached durable replies before child exited"
                         finally
                             Directory.Delete(root, true)
-                testCase "one-shot client correlates responses over local socket"
+                testCase "local clients refuse oversized serialized input and keep the socket usable"
                 <| fun _ ->
                     if not (OperatingSystem.IsWindows()) then
                         let path =
@@ -499,14 +554,50 @@ let tests =
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
 
                         try
-                            let client =
-                                Connection
-                                    .Connect(path, (fun () -> failtest "must connect existing server"), timeout.Token)
-                                    .GetAwaiter()
-                                    .GetResult()
+                            let connecting =
+                                Connection.Connect(
+                                    path,
+                                    Path.GetTempPath(),
+                                    (fun () -> failtest "must connect existing server"),
+                                    timeout.Token
+                                )
 
                             use peer = listener.Accept()
                             use stream = new NetworkStream(peer, false)
+                            let reader = LineReader(stream, 1024)
+                            let hello = reader.Read(timeout.Token).GetAwaiter().GetResult() |> Option.get |> ok
+
+                            let helloId =
+                                match Protocol.decode 1024 hello |> ok with
+                                | Request.Initialize(id, workdir) ->
+                                    Expect.equal workdir (Path.GetTempPath()) "client directory in handshake"
+                                    id
+                                | other -> failtestf "Unexpected handshake: %A" other
+
+                            stream.Write(
+                                Encoding.UTF8.GetBytes("{\"kind\":\"ready\",\"id\":\"" + helloId + "\",\"items\":[]}\n")
+                            )
+
+                            let client = connecting.GetAwaiter().GetResult()
+
+                            let oversized =
+                                "{\"kind\":\"message\",\"id\":\"oversized\",\"session\":\"main\",\"text\":\""
+                                + String('中', 180000)
+                                + "\"}"
+
+                            Expect.isLessThan (Encoding.UTF8.GetByteCount oversized) 1_048_576 "raw input fits"
+
+                            let refused =
+                                TerminalClient.request client 1_048_576 oversized timeout.Token
+                                |> fun work -> work.WaitAsync(TimeSpan.FromSeconds 1.).GetAwaiter().GetResult()
+                                |> ok
+                                |> ClientProtocol.decode 1_048_576
+                                |> ok
+
+                            match refused with
+                            | Notification.Problem problem ->
+                                Expect.equal problem.id (Some "oversized") "local refusal retains request identity"
+                            | other -> failtestf "Expected local refusal, got %A" other
 
                             let pending =
                                 TerminalClient.request
@@ -515,7 +606,6 @@ let tests =
                                     "{\"kind\":\"sessions\",\"id\":\"mine\"}"
                                     timeout.Token
 
-                            let reader = LineReader(stream, 1024)
                             let line = reader.Read(timeout.Token).GetAwaiter().GetResult() |> Option.get |> ok
                             Expect.equal (Protocol.decode 1024 line |> ok) (Request.Sessions "mine") "request arrived"
 
@@ -532,6 +622,41 @@ let tests =
                                 (document.RootElement.GetProperty("id").GetString())
                                 "mine"
                                 "response correlated"
+
+                            use relayInput =
+                                new MemoryStream(
+                                    Encoding.UTF8.GetBytes(
+                                        oversized + "\n{\"kind\":\"sessions\",\"id\":\"relay-small\"}\n"
+                                    )
+                                )
+
+                            use relayOutput = new StringWriter()
+                            let relaying = LocalClient.relay client relayInput relayOutput timeout.Token
+
+                            let relayed =
+                                reader.Read(timeout.Token).GetAwaiter().GetResult() |> Option.get |> ok
+
+                            Expect.equal
+                                (Protocol.decode 1024 relayed |> ok)
+                                (Request.Sessions "relay-small")
+                                "only the small relay request reaches the backend"
+
+                            stream.Write(
+                                Encoding.UTF8.GetBytes("{\"kind\":\"sessions\",\"id\":\"relay-small\",\"items\":[]}\n")
+                            )
+
+                            relaying.WaitAsync(TimeSpan.FromSeconds 1.).GetAwaiter().GetResult()
+
+                            let notifications =
+                                relayOutput.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                                |> Array.map (ClientProtocol.decode 1_048_576 >> ok)
+
+                            Expect.equal notifications.Length 2 "relay emits both local refusal and backend response"
+
+                            match notifications[0], notifications[1] with
+                            | Notification.Problem problem, Notification.Query("sessions", "relay-small", _) ->
+                                Expect.equal problem.id (Some "oversized") "relay correlates local refusal"
+                            | other -> failtestf "Unexpected relay output: %A" other
 
                             client.Close().GetAwaiter().GetResult()
                         finally

@@ -86,6 +86,9 @@ def run():
             def emit(packet):
                 peer.sendall((json.dumps(packet, ensure_ascii=False) + "\n").encode())
 
+            handshake = next_request()
+            assert handshake["kind"] == "initialize", handshake
+            emit({"kind": "ready", "id": handshake["id"], "items": []})
             until(lambda: b"new session" in output, "initial render")
             os.write(primary, b"hello\r")
             first = next_request()
