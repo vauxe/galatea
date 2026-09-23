@@ -1,26 +1,8 @@
 module Galatea.TestSupport
 
-// Shared support for the Expecto suites (linked into all three test projects): the cross-platform skip guard and
-// the FsCheck configuration. Assertions are native Expecto `Expect.*` at the call sites.
+// Shared runner configuration, linked into all three test projects.
 
-open System
 open Expecto
-open FsCheck
-open FsCheck.FSharp
-open Galatea.Core
-
-// --- cross-platform ---
-// The run / session tests drive Unix shell commands (echo, head, /dev/zero, sleep), so they are Unix-only.
-// `unixCase` runs the test on Unix and skips it elsewhere — reported as Ignored, never a failure, on a
-// non-Unix host. (`run` itself resolves the shell per platform; only these command strings are Unix-bound.)
-let isUnix = not (OperatingSystem.IsWindows())
-
-let unixCase (name: string) (body: unit -> unit) : Test =
-    testCase name (fun () ->
-        if isUnix then
-            body ()
-        else
-            skiptest "Unix-only: drives a Unix shell command")
 
 let validateKnownTestFilter (argv: string[]) : int option =
     let known = set [ "unit"; "integration"; "e2e"; "live" ]
@@ -46,16 +28,3 @@ let validateKnownTestFilter (argv: string[]) : int option =
     | None -> None
 
 let expectoDefaults = [ Sequenced; No_Spinner; Colours 0 ]
-
-// --- FsCheck ---
-// FsCheck is a .NET boundary and may emit a CLR null despite the non-null F# annotation. Keep those values out of
-// properties whose inputs represent already validated domain strings.
-type Generators =
-    static member String() =
-        ArbMap.defaults
-        |> ArbMap.arbitrary<string>
-        |> Arb.filter (fun value -> not (obj.ReferenceEquals(value, null)))
-
-let fsConfig =
-    { FsCheckConfig.defaultConfig with
-        arbitrary = [ typeof<Generators> ] }

@@ -2,7 +2,7 @@ version: 2
 updates:
   # NuGet packages are centrally managed and locked. Batch routine updates into
   # one monthly PR; major upgrades stay manual because they may require source
-  # migrations (for example, the FsCheck 3 API change).
+  # migrations.
   - package-ecosystem: nuget
     directory: "/"
     schedule:

@@ -33,6 +33,8 @@
     <Compile Include="ClientTransportTests.fs" />
     <Compile Include="HttpInputTests.fs" />
     <Compile Include="TuiTests.fs" />
+    <Compile Include="HostProcessTests.fs" />
+    <Compile Include="TerminalPtyTests.fs" />
     <Compile Include="AttachmentTests.fs" />
     <Compile Include="StatusTests.fs" />
     <Compile Include="Program.fs" />
@@ -40,8 +42,6 @@
 
   <ItemGroup>
     <PackageReference Include="Expecto" />
-    <PackageReference Include="Expecto.FsCheck" />
-    <PackageReference Include="FsCheck" />
   </ItemGroup>
 
   <ItemGroup>
