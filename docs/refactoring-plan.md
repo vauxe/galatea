@@ -195,17 +195,36 @@ bounded output queues, and origin routing. Add the HTTP input adapter with
 principal mapping and the same admission rules. It must not inherit the local
 client's operator authority.
 
-Choose the TUI framework through the earlier prototype, then implement
-`Galatea.Tui` against `Galatea.Protocol`. Cover startup and attachment,
-Session selection, drafts, streaming, commands, and `--request`. Keep Runtime
-state authoritative and editor state owned in one place.
+Implement the [client architecture](client.md#client-architecture) and
+[interaction contract](client.md#screen) in this order:
+
+1. Specify and test the [client operations](client.md#client-operation-boundary),
+   including explicit child targets, retained-work discovery, workspace access,
+   and settings. Define request schemas and codecs before exposing controls;
+   verify target discrimination, pagination with live events, and mutation receipts.
+2. Implement the [Hex1b conversation view](client.md#rendering), replacing the
+   inline scrollback adapter with an application-owned viewport. Verify paged
+   history, the specified text rendering and selection rules, resize, and view
+   switching. Use the [interaction tests](client.md#tests) to qualify performance
+   and real-terminal behavior before completing this phase.
+3. Separate command parsing and formatting from state transitions. Implement
+   Conversation and Work overview with structured data, persistent drafts,
+   explicit targets, controls, and accurate failure states.
+4. Add Workspace, file/Git previews, references, external editing, task creation,
+   and settings. Validate the complete review-and-follow-up workflow.
+
+Keep Runtime authoritative and each piece of editor state owned in one place.
+Preserve `--request` and multiple independent clients. Keep interaction rules
+independent of the terminal framework; extract a shared library only when another
+client can use it. An embedded editor, Git write UI, and multi-pane monitoring
+are outside this iteration.
 
 **Acceptance:** protocol tests cover reconnect, duplicate requests, slow
-clients, stale responses, and multiple Sessions. Test streaming while editing,
-cancellation, and process exit end to end. Verify Chinese input, multiline
-paste, resize, scrollback, selection, and copying in real terminals; headless
-tests do not establish usability. The TUI depends only on the protocol.
-Contract and prototype criteria: [Client](client.md).
+clients, stale responses, and multiple Sessions. Test work in another directory,
+child history and guidance, diff review, reference selection, external editing,
+streaming while editing, cancellation, and reconnect from another window.
+Complete the [real-terminal acceptance](client.md#tests); headless tests do not
+establish usability. The TUI depends only on the protocol.
 
 ### 9. Qualify the complete implementation
 
