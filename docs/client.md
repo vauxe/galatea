@@ -1,7 +1,7 @@
 # Client protocol and terminal client
 
 Local programs communicate with Galatea through one JSON Lines protocol.
-This document defines its transports, messages, and terminal interface.
+This document defines its transports, messages, client architecture, and terminal interface.
 Remote systems enter through the HTTP input adapter.
 
 ## One protocol
@@ -171,8 +171,9 @@ whose usage is not yet known; descendants share their root's balance.
   object says so. Runtime does not retain these streamed fragments or treat
   them as authorization to execute actions.
 - A `reasoning` delta carries the provider's reasoning summary where the
-  dialect offers one. It is never replayed; a client that wants to keep it
-  prints it into its own scrollback when the turn commits.
+  dialect offers one. A client may keep it in a collapsed conversation block
+  for the current client lifetime. It is not retained history and is not replayed
+  after reconnect; its absence must not look like a missing recorded reply.
 - `call` objects cover every Call target: tools, `reply`, `delegate`, `check`,
   `timer`, turns, compaction, and assessment. A child Session starting or
   reporting is visible through its parent's `delegate` Call and through the
@@ -218,6 +219,71 @@ connection limit. The local socket keeps its own limit.
 See [HTTP configuration](layout-and-config.md#http-input) for credentials and
 listener setup.
 
+## Client architecture
+
+Interactive clients use Elm's Model–View–Update (MVU) pattern: events update
+client state, and views display that state. This separates interaction rules
+from terminal, web, or desktop rendering without requiring Elm or a shared
+widget framework.
+
+```text
+User action / backend notification
+                |
+                v
+      update(state, event)
+          /           \
+     new state      effects
+         |             |
+        view      asynchronous I/O
+                       |
+                  result event
+```
+
+`update` is pure. Effects describe operations such as sending a request; the
+client executes them outside `update` and returns results as events. Independent
+effects may run concurrently while state updates are processed serially. Rendering
+does not start requests or repeat user actions.
+
+| state | owner |
+|---|---|
+| execution facts: work, outcomes, permissions, budgets | Runtime; clients hold display copies |
+| selected Session, loaded conversation, pending requests, open panels | each client |
+| drafts, cursor, selection, undo, scrolling, input composition | that client's editors and view components |
+
+Each piece of state has one owner. Editors may manage their own state rather
+than duplicating it in the application model. Updates preserve drafts, focus,
+and editing history unless a user action changes them. Different clients may
+view the same Session with independent drafts and selection.
+One client can manage many Sessions, and several clients can view the same
+Session. Changing a view or closing a window does not own or stop execution;
+accepted controls affect the Session and become visible to all its clients.
+
+Selection and clipboard access stay in the client. Copying selected content is
+a local effect, never an agent request or a reason to synchronize clipboard data.
+
+Commands, buttons, and menus become explicit actions such as sending a message
+or selecting a model. Replies, tool activity, and notices remain structured
+display data; the view chooses their layout and formatting. Terminal printing
+is a rendering operation, not the interaction model's representation of a reply.
+Loaded history can be paged through `recall`; clients need not load the whole store.
+
+Clients reach the agent through the protocol, with transport and authority
+following the contracts above. They do not access Runtime or its database.
+Responses update their source Session; query replies also match the request
+`id`. Late responses must not overwrite another Session's view. The
+[stream lifecycle](#outbound-objects) governs provisional text and confirmation.
+
+A user request is not its outcome: sending `cancel` shows that cancellation
+was requested; subsequent server events report what stopped and what is still
+running. A failed or disconnected transport does not establish execution state.
+On disconnection, unacknowledged messages return to their Session drafts with
+an admission-unknown notice. The client does not resend them automatically.
+
+Share protocol semantics and interaction test scenarios across clients. Extract common
+state transitions into a library when actual clients can reuse them; keep
+platform rendering, editing, and transport I/O outside it. These are responsibility
+boundaries, not a requirement for new projects or a universal UI abstraction.
+
 ## Terminal client
 
 Running `galatea` opens `Galatea.Tui`, which depends only on `Galatea.Protocol`.
@@ -237,81 +303,332 @@ confirms admission only, not task completion. Scripts that need a later reply
 or task status keep the protocol connection open and read its events. EOF
 disconnects the client; the executor continues any admitted work.
 
-### Structure
-
-The client follows Model–View–Update (MVU): events update UI state, and that
-state determines what the interface displays. State transitions are pure
-functions; I/O runs outside them. The terminal framework handles layout,
-drawing, and input. MVU does not require a particular framework or widget model.
-
-Runtime owns execution state. The client keeps its display copy, the selected
-Session, drafts, and pending user operations. Each piece of editing state has
-one owner, whether a widget or an explicit editor model. The client reaches
-the agent only through protocol objects.
-
-One client event loop processes state changes serially. The framework owns
-its editing and rendering loop. I/O runs asynchronously and returns results
-or failures as events, so streaming output
-does not block editing. Responses update their source Session; query replies
-also match the request `id`. Switching Sessions must not let an old response
-overwrite the current view.
-
-A user request is not its outcome: sending `cancel` shows that cancellation
-was requested; subsequent server events report what stopped and what is still
-running. A failed or disconnected transport does not establish execution state.
-On disconnection, unacknowledged messages return to their Session drafts with
-an admission-unknown notice. The client does not resend them automatically.
-
-UI updates preserve the draft, focus, cursor, selection, and undo history
-unless a user action changes them. Rendering neither starts agent work nor
-repeats user actions. Hex1b reconciles the widget tree while one application instance stays alive.
-An inline terminal adapter places its frames below committed scrollback;
-printing output never restarts the input loop. The client does not implement
-a second widget system.
-
 ### Screen
 
-Committed blocks go into the terminal's normal scrollback and are never
-redrawn: replies, goal outcomes, Call lines with their command, patch, or
-result preview, Session notices, the client's own sent messages, and request
-answers. On attaching to a Session the client renders its latest `recall`
-page first, so a resumed Session is not blank. The live region sits at the
-bottom and updates as UI state or terminal size changes:
+The interface follows the user's work: start a task, provide context, follow
+progress, inspect the result, and continue later. It has three views:
 
-| line | content |
+| view | purpose |
 |---|---|
-| provisional text | the running turn's `delta` stream: the reasoning summary as a collapsed dim block, then the text; replaced by the committed reply or removed with a notice |
-| status | selected Session, derived state, context fill, balance, running and blocked Call counts |
-| editor | the input, one or more lines |
+| Conversation | messages, tool activity, and a persistent multiline editor |
+| Work overview | find and manage independent work and delegated children |
+| Workspace | browse files, inspect changes, and reference content in a message |
 
-The live region adapts to terminal size and multiline input without overwriting
-committed scrollback. Users can scroll, select, and copy history while output
-continues.
+Open Conversation by default. Overview and Workspace are available without
+leaving the client; neither requires a permanent sidebar. Settings, search,
+and action pickers are temporary panels. The header identifies the Session,
+parent path when applicable, and working directory. A compact status line below
+the editor shows the model, execution state, and relevant key hints; detailed
+usage and budgets open on demand. Setup identifies the configured provider,
+including demo mode, and gives a clear action when configuration is missing.
+
+```text
+Galatea · Fix login · ~/project            [Work overview] [Settings]
+[Conversation] [Workspace]
+
+> Login sometimes returns to the sign-in page.
+
+  Read authentication files                 done
+  Run login tests                           running
+
+The state restore can race with login. I am checking...
+
+------------------------------------------------------
+> A draft can be edited while the reply grows.
+------------------------------------------------------
+model · running          Enter send · Alt+Enter newline
+```
+
+Messages, tool activity, and outcomes share this conversation. A streamed
+reply grows in place and becomes the confirmed reply without a duplicate or
+a separate preview box. Apply the [stream lifecycle](#outbound-objects) when
+an Attempt ends; interrupted output gets a notice, not a successful outcome.
+Rendering may separate stable text from a changing tail internally; its layout
+adapts to terminal size while preserving the stream lifecycle and reading position.
+
+Tool activity shows the action, target, state, and a short result. Full logs,
+commands, and diffs open on demand; failures that need attention remain visible.
+Reasoning summaries, when available, are collapsed by default. Final replies
+link to artifacts and report relevant checks and unresolved work.
+
+On opening or reconnecting to a Session, show its latest `recall` page. Users
+can browse, select, and copy history while work continues; new output must not
+pull them away from older content. Closing a detail panel restores the draft
+and reading position.
+Resize preserves readable content and input, dropping secondary status details
+first. Show waiting, failure, and resource limits with their reason and an
+available next action, rather than an indefinite spinner or a false success.
+
+### Rendering
+
+Use Hex1b for terminal input and output, layout, focus, the multiline editor,
+and ordinary controls. Implement the conversation view in F# through its public
+`SurfaceWidget` drawing API and input bindings. This keeps message layout and selection
+under client control while reusing the terminal infrastructure; it does not
+require a framework fork or a general-purpose UI engine.
+
+The client owns the fullscreen conversation viewport, its scrolling, and its
+selection. Load history through `recall` pages and draw only visible rows.
+Keep message text and reading position independently of terminal scrollback;
+do not place the entire history in an unbounded widget or drawing surface.
+
+Render Markdown with a library parser and retain the original text for a
+separate copy-Markdown action. Use these presentation rules:
+
+| content | presentation |
+|---|---|
+| paragraphs, headings, lists, quotes, links | readable styled text; wrap prose to the available width |
+| code blocks | preserve indentation and lines; scroll long lines horizontally within the block |
+| tables | align columns; scroll wide tables horizontally without clipping access to cells |
+| LaTeX formulas | show the literal formula source, inline or in a separate block; preserve it when copying |
+| incomplete or unsupported markup | show readable source until it can be rendered; never hide pending text |
+
+Code and formulas are not executed. The terminal client does not require a
+typesetting engine or image protocol. Formatting changes as streamed markup
+completes must preserve the selected source text and reading position.
+
+Cache completed message layouts and batch stream updates before layout.
+Recompute affected content when text or width changes. Keep a
+mapping between displayed rows and message text for mouse selection, copying,
+and restoring the reading position after reflow. Editor cursor and undo state
+remain in the editor, independently of conversation redraws.
+
+### Input and work controls
+
+Each Session has its own draft. Pasting never submits; attachments show their
+names and can be removed before sending. A long paste may fold visually but
+must not be silently truncated. Enable bracketed paste where available.
+
+Show sending until admission is confirmed, then received. Messages sent while
+work runs are available to a later model request; they do not change an
+in-flight request. Never infer that a specific message was processed from a
+receipt or a generic running state. Rejection preserves the message for editing;
+uncertain admission follows the [reconnect rules](#local-connection-handshake).
+
+| action | meaning |
+|---|---|
+| Pause | stop starting new work; running operations may still finish |
+| Resume | continue when the pause and resource conditions permit |
+| Stop task | send `cancel`; report remaining operations, without implying rollback |
+| Exit | disconnect this client; admitted work continues |
+
+These actions follow [Session controls](../ARCHITECTURE.md#session-state).
+Exit reports continuing work and how to return without requiring a confirmation
+every time. Ordinary messages do not require setting a goal.
+
+### Work overview
+
+Show recognizable work names with directory, current activity, and state.
+These are views of Sessions and their assignments, not another agent lifecycle.
+An idle conversation can accept more work; a returned child report is not proof
+of success. Goal outcomes follow recorded state and checks.
+
+Overview supports search, directory and state filters, and expandable children.
+Prioritize work needing attention, then running work and recent outcomes.
+Retained ended Sessions and children remain discoverable through paged history.
+Other Sessions produce compact attention notices rather than mixed transcripts.
+
+```text
+Work overview                         [+ New task] [Search]
+
+Needs attention
+  Website update       waiting for an answer    ~/site
+Running
+  v Fix login          running tests            ~/app
+      Inspect restore  running
+      Add tests        report returned
+Recent outcomes
+  Update docs          finished                 ~/app
+
+Selected: Fix login / Inspect restore
+[Open conversation] [Workspace] [Pause] [Stop child]
+```
+
+New task accepts an objective, directory, and model selection. The current
+client directory is the default; directory browsing and an explicit create
+directory action support starting elsewhere within authorized access. Report
+directory or model-setting failure before starting work with different settings.
+
+Users can open any authorized root or child to inspect its retained messages,
+tool activity, and outcomes. The header, composer, and controls name the target;
+viewing a child never silently directs an action to its parent. Guidance to an
+active child is a direct message from the authenticated user; it does not
+impersonate a parent `delegate.steer` or revise the assignment or goal by itself.
+Follow-up to an ended child explicitly sends the parent a request for a new
+assignment referencing the old results, under the [delegation contract](subagents.md).
+It does not revive the ended child or claim a new assignment exists before creation.
+Parent controls show their descendant scope. Child reports still return to
+the parent, which is responsible for presenting the combined result.
+
+### Workspace and review
+
+Workspace follows the viewed Session's actual directory, including an isolated
+child directory. It offers Files and Changes navigation beside a preview or
+diff; narrow terminals open the selected file in a separate detail view.
+
+| operation | behavior |
+|---|---|
+| browse | expandable file tree, path search, file preview, and line navigation |
+| inspect changes | list added, modified, deleted, renamed, untracked, and conflicted files; distinguish staged and unstaged changes |
+| read a diff | name both comparison sides; deleted files remain accessible in Changes |
+| edit | open the configured external editor, then refresh content and differences while preserving the draft |
+| add context | add a file, message, log selection, or diff excerpt to the composer for review before sending |
+
+Git status uses labels or symbols as well as color; directories may summarize
+descendant changes. Ignored files are hidden by default with an option to show
+them. Non-Git directories still support browsing and editing. Large files have
+bounded previews with navigation; binary files show metadata and an open action
+when supported, not misleading text. Refresh preserves selection and expanded
+directories. Workspace changes are not attributed to an agent without evidence.
+
+References retain their source and the selected content or version, including
+the comparison basis for a diff. Later changes cannot silently replace what the
+user selected. Adding a reference does not submit it or widen agent authority.
+Conversation and Workspace use the same draft and target. This supports the
+review loop: inspect changes, select evidence, send feedback, edit, and verify.
+
+Browsing, Git queries, directory creation, and editor launch are explicit client
+operations; they do not require model calls. File operations follow authenticated
+user access at the execution host. The UI does not read arbitrary server paths
+or gain access by naming them. A local editor opens only a file actually available
+locally; a remote client must not treat a server path as its own. The first
+implementation uses external editing; an embedded editor and Git write operations
+are outside this iteration.
+
+### Client operation boundary
+
+The following requirements govern protocol extensions for the views above.
+Exact request schemas and codecs must be specified together before wiring the
+corresponding controls. [Implementation status](status.md#outstanding-acceptance)
+records the gaps between these requirements and the existing wire objects.
+Extend the existing messages, queries, and controls where their meaning fits;
+do not create a separate UI-only agent API.
+
+| operation | target and result |
+|---|---|
+| discover work | authorized live and retained ended Sessions, with parent identity and pagination; no known ID required |
+| read conversation | an explicit Session identity, including children; paged retained records and source-qualified live events |
+| send guidance | distinguish a new root selector from an existing Session identity; preserve the user's source and reject ended targets |
+| control work | explicit Session or Call identity, affected scope, admission receipt, and subsequent outcome |
+| start elsewhere | validate the requested directory and model before admission; create a directory only on explicit request |
+| inspect workspace | authorized directory/file queries and Git comparisons; return content identity and limits, not just formatted terminal output |
+| configure | discover available settings, distinguish Session binding from defaults, and report refusal or restart requirements |
+
+Existing root-selector messages must not reinterpret a child ID as a new root.
+Missing or unauthorized targets fail visibly; clients do not redirect the action.
+Target forms must be mutually exclusive: a root selector may create a root,
+whereas a Session identity only addresses existing work. Starting work with a
+chosen model and directory validates and admits both together; it must not send
+the objective first and change its binding afterward.
+
+Paged queries return stable item identities and an opaque continuation token,
+bound to the target and filters. Merging pages with live events must not duplicate
+or skip records. Workspace results identify the content version and diff bases;
+settings results distinguish saved values from effective values and restart needs.
+All responses match the request ID. Mutations specify their receipt and redelivery
+behavior before implementation; a lost response never justifies a blind retry.
+
+### Settings
+
+Common settings use small pickers; the settings view groups model connection,
+tools and access, and interface preferences. Advanced configuration links to
+the [configuration reference](layout-and-config.md), rather than exposing every
+field in a form. Credentials follow that reference and never enter chat history.
+
+Every change states its scope and when it takes effect. Current-Session model
+and access changes use `bind`; a running model request prevents application,
+so the picker explains this and preserves the choice for an explicit retry.
+Do not report success before acceptance. Defaults apply to new Sessions;
+backend configuration changes that require restart are labelled accordingly
+and never silently restart other users' work. The permissions view shows actual
+access and tools; it offers only controls the backend can enforce.
+
+### Mouse and copying
+
+| gesture | behavior |
+|---|---|
+| drag over text | select across lines and message blocks; scroll at the view edge |
+| release a nonempty text selection | automatically copy the selection as plain text |
+| double-click text | select a word and copy it |
+| click the editor | focus it and place the cursor |
+| click a control or link | perform its labelled action; dragging to select does not activate it |
+| scroll wheel | scroll the pointed conversation, editor, or open panel without changing keyboard focus |
+
+Copy on selection is enabled by default and can be disabled in interface
+preferences. It targets the system clipboard used by ordinary Paste. Only a
+user selection gesture triggers it: empty clicks, streaming, redraws, and
+programmatic selection changes do not overwrite the clipboard. Application-owned
+selection copies visible text without UI decorations or formatting markers,
+preserving real newlines and code indentation. A soft wrap is a display break
+caused by the available width; it must not add a newline to copied text.
+Separate selected messages with a blank line. Preserve literal punctuation in
+code and formulas. Selection boundaries never split a user-perceived character,
+including a combining sequence or joined emoji; screen columns account for
+wide characters independently of text offsets.
+
+Store selection endpoints as positions in message text, with stable message
+identities, rather than screen rows and columns. Keep that identity when a
+streamed reply is confirmed. After resize, highlight the same text in its new
+position; appending new characters neither clears the selection nor extends it.
+If streamed code points complete the last selected character, include the whole
+character without extending selection to subsequent characters.
+If confirmation changes existing source text, or cancellation or
+failure removes provisional text, clear any selection touching that text and
+show the change or interruption notice. Never transfer selection to a retry.
+These updates do not change the clipboard. Keep selected content available while
+paging; dragging beyond loaded history loads the next page before extending the
+range, and reports unavailable content rather than skipping it.
+Copy from the selected text ranges, not the terminal cell buffer. Completing
+a selection does not submit input or stop work.
+
+The conversation component owns selection throughout its paged history and
+uses the client's clipboard integration. Preserve the terminal's native mouse
+override where available so users can also select the visible screen. That
+selection follows terminal behavior, not the application's text mapping or
+history paging. Native copying follows the terminal's settings; for example,
+[Windows Terminal provides `copyOnSelect`](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/interaction).
+Do not silently change those settings. If automatic clipboard access is
+unavailable, retain selection and explain the manual copy action without
+claiming success. Platform-owned paste always enters the draft without sending.
 
 ### Keys and commands
 
 | key | effect |
 |---|---|
-| Enter | send the editor as a `message` to the selected Session |
+| Enter | submit the editor, or apply the focused panel action |
 | Alt+Enter, or a trailing `\` | newline inside the editor |
-| Esc | request `cancel` on the selected Session |
-| Ctrl+C | quit the client; the shared executor and admitted work continue |
-| Up, Down | editor history while the editor is empty |
+| Esc | dismiss the current selection or panel, or return to the previous view; never cancel work |
+| Ctrl+C | copy an application-owned selection first; otherwise clear a focused nonempty draft; do not cancel work or exit |
+| Tab, Shift+Tab | move focus between controls; preserve editor-specific completion or indentation behavior |
+| Up, Down | navigate the focused list or editor; browse input history when the editor is empty |
 
-A line starting with `/` is a command. Session selection is local to the
-client; requests and controls use the protocol above. Built-in commands are
+A line starting with `/` opens searchable commands with descriptions. Menus
+and typed commands perform the same actions. Copy shortcuts respect terminal
+selection; when a selection handles Ctrl+C, it does not also clear or cancel.
+Stop controls and `/cancel` explicitly cancel the named task; `/quit` exits.
+Focus is visible, all buttons and tabs support mouse and keyboard activation,
+and unavailable actions explain why. `/help` shows available actions and keys. Basic
+operation does not require enhanced keyboard protocols.
+
+Session selection is local to the client; requests and controls use the
+protocol above. Built-in commands are
 `/new [selector] [workdir]`, `/session <selector>`, `/sessions`,
 `/inspect [session]` and `/search <text>` as views over `recall`, `/pause`,
 `/resume`, `/cancel`, `/close`, `/compact`, `/goal <objective>`,
 `/goal clear`, `/budget <tokens>`,
 `/model <model> [effort]` and `/scope read-only|write` for `bind`, and
-`/resolve <call> ...`. A client may expand a local `commands/<name>.md`
-template into a `message`; the agent process receives only that message.
-Pasted text stays in the editor until submitted. Enable bracketed paste when
-available to distinguish pasted newlines from the send key. Enhanced keyboard
-protocols may improve shortcut handling but are not required for basic use.
+`/resolve <call> ...`, `/settings`, `/help`, and `/quit`. Model and Session
+commands without an argument open their picker. A client may expand a local
+`commands/<name>.md` template into a `message`; the agent process receives only
+that message.
 
 ### Tests
+
+For each operation, test its target, in-progress state, outcome, and recovery.
+Disconnection marks displayed execution state as stale, not stopped. Rejection
+preserves user input; unavailable retained content is labelled, not shown as an
+empty message. External edits refresh stale previews and mark changed reference
+sources without replacing selected content or overwriting the user's draft.
 
 Unit tests cover state transitions, including failed requests and late replies
 after a Session switch. Protocol tests cover repeated admission after reconnect,
@@ -319,8 +636,26 @@ request correlation, slow clients, and deltas from an older Attempt. Shared-host
 regressions cover simultaneous startup and connections, disconnecting the
 originating client while work continues, and idle exit with scheduled work.
 An e2e test connects to a fake protocol server over stdio and exercises
-streaming while editing and cancellation while work runs.
-Headless rendering tests cover layout and resize behavior. Real-terminal checks
-cover Chinese input, multiline paste, scrollback, selection, and copying during
-streaming; headless tests alone do not establish their usability. Test categories
+streaming while editing and cancellation while work runs. Cover panel focus,
+Session drafts, settings refusal, interrupted replies, and admission uncertainty;
+check that completion does not duplicate streamed text or reset the editor.
+Include the complete workflow: create work in another directory, inspect a
+child, review a diff, add a reference, return from external editing, and reconnect
+from another client. Check that controls and messages reach only their named
+target, including ended and unauthorized targets.
+Headless tests cover cross-message ranges, soft wraps versus real newlines,
+code indentation, wide and combining characters, and joined emoji, including
+characters assembled across deltas. Cover
+selection during streaming, changed confirmation, retry, cancellation, resize,
+and history paging, including loading failure. Check incomplete Markdown,
+wide tables, long code lines, and literal formula copying.
+Measure update latency and allocations with increasing history and reply sizes,
+including Markdown, while checking that the latest content
+actually appears and older reading positions stay fixed. Real-terminal checks
+cover Chinese input, multiline paste, and mouse selection and scrolling during
+streaming and resize. Verify selection-to-clipboard contents by pasting into
+another application, including Chinese text, code, and cross-message selections.
+Check native terminal selection, copy-on-select disabled or unavailable, and
+that selection does not activate links or controls. Headless tests alone do not
+establish usability or clipboard interoperability. Test categories
 follow [AGENTS.md](../AGENTS.md#build-test-and-run).

@@ -86,10 +86,32 @@ confirms it; Runtime still delivers the result.
 
 ## Outstanding acceptance
 
+- The [client design](client.md#terminal-client) now covers Conversation, Work
+  overview, and Workspace. The Hex1b implementation still has a four-line stream
+  pane, printed command results, Esc cancellation, and Ctrl+C exit. Structured
+  conversation rendering, overview and settings panels, file/Git browsing,
+  references, external-editor integration, and the revised mouse, clipboard,
+  focus, and key behavior remain to be implemented and qualified.
+- The protocol can query a known child identity through `recall`, but ordinary
+  messages resolve root selectors, and `sessions` lists open roots. It lacks
+  direct user guidance to a child, paged discovery of ended Sessions and children,
+  workspace and directory-creation operations, and settings discovery/default
+  updates. These extensions still need concrete request/response schemas and
+  codecs under the client operation contract. New roots currently require an
+  existing directory. Receipts do not report per-message processing.
+  UI controls must not infer these capabilities.
+- `ClientState.update` separates state transitions from I/O but still parses
+  slash commands and emits formatted `Print` effects. `InlineTerminal` reserves
+  at most 13 live rows and prints older output into terminal scrollback. The
+  selected [Hex1b rendering design](client.md#rendering) replaces this adapter
+  with a dedicated conversation viewport. Its text rendering, paged history,
+  selection through content changes, and complete interaction and performance
+  acceptance remain outstanding. No web or desktop UI is implemented.
 - Phase 7 has checks and continuation tests, but no evaluation-runner comparison
   of continuation and review strategies.
-- Phase 8 still needs real-terminal IME, selection, copying, and scrollback
-  qualification. PTY checks establish protocol and input behavior only.
+- Phase 8 includes the remaining terminal interaction work above and real-terminal
+  IME, selection, copying, and scrollback qualification. Existing PTY checks
+  establish protocol and input behavior only.
 
 These items keep phase 9 open. The implementation corrections above do not
 substitute for the missing measurements or human qualification.
