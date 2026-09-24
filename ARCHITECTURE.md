@@ -430,11 +430,11 @@ alerts. Their configuration belongs to the deployment.
 
 | layer | owns |
 |---|---|
-| `Galatea.Core` | record types, bounded content, admission rules, derived states, request composition, validation of neutral model items and requested Calls |
-| `Galatea.Runtime` | the SQLite ledger, durable order, goal continuation, scheduling, Attempts, recovery, budgets, retention, and backup |
-| `Galatea.App` | configuration, credentials, model adapters, call adapters, input adapters, packages, processes, networks, automatic initialization, and shared host lifecycle |
-| `Galatea.Protocol` | the client protocol: wire types, codec, and bounded line framing |
-| `Galatea.Tui` | the terminal client |
+| [Galatea.Core](src/Galatea.Core/README.md) | record types, bounded content, admission rules, derived states, request composition, validation of neutral model items and requested Calls |
+| [Galatea.Runtime](src/Galatea.Runtime/README.md) | the SQLite ledger, durable order, goal continuation, scheduling, Attempts, recovery, budgets, retention, and backup |
+| [Galatea.App](src/Galatea.App/README.md) | configuration, credentials, model adapters, call adapters, input adapters, packages, processes, networks, automatic initialization, and shared host lifecycle |
+| [Galatea.Protocol](src/Galatea.Protocol/README.md) | the client protocol: wire types, codec, and bounded line framing |
+| [Galatea.Tui](src/Galatea.Tui/README.md) | the terminal client |
 
 Dependencies point inward:
 
