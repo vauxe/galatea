@@ -16,6 +16,7 @@ directory. It reads configuration only from that directory.
 
 ```text
 config.json
+tui.json
 seed.md
 notes/
 skills/<skill>/SKILL.md
@@ -77,6 +78,15 @@ access is enabled with `tools.local.root`, the selected directory must fit that
 root. See the [client protocol](client.md#local-connection-handshake).
 
 ## Top-level configuration
+
+The terminal client saves display and shortcut preferences in `tui.json` in
+the same application directory. Change them through `/settings` →
+Interface. They apply immediately in that client and load when another
+client starts. This file contains no model credentials or backend settings.
+Backend defaults edited through Settings are saved in `config.json`; the
+panel distinguishes saved defaults from active configuration and reports when
+a backend restart is required. Changing a Session binding takes effect for
+that Session without restarting the backend.
 
 `config.json` is a UTF-8 JSON object, at most 1 MiB. Duplicate and unknown
 fields are rejected. `model` is required; `limits`, `tools`, `sandbox`, `mcp`,
@@ -460,9 +470,10 @@ removal, and reports the detail as `unavailable`.
 ## Store and backup
 
 `Store` owns SQLite and content files. [Schema.fs](../src/Galatea.Runtime/Schema.fs)
-contains the complete SQL schema. Opening an incompatible database fails
-without migration. Do not delete a store to resolve a schema error; select
-fresh development data and preserve the original.
+contains the complete SQL schema. SQL structure and stored records must match
+the current build; incompatible data is rejected without migration or field
+defaults. Select fresh development data for an incompatible format and preserve
+the original store.
 
 To inspect a closed store with SQLite:
 

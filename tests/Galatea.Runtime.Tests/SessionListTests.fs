@@ -1,0 +1,331 @@
+module Galatea.Runtime.SessionListTests
+
+open System
+open System.IO
+open System.Text.Json.Nodes
+open System.Text.Json
+open Expecto
+open Galatea.Core
+open Galatea.Runtime
+
+let private ok =
+    function
+    | Ok value -> value
+    | Error error -> failtestf "%A" error
+
+let private limits =
+    { maxParts = 8
+      maxInlineUtf8Bytes = 4096L
+      maxReferencedBytes = 4096L
+      maxPreviewUtf8Bytes = 256L }
+
+let private source =
+    { principal = "owner"
+      channel = "test"
+      origin = InputOrigin.Principal }
+
+let private body value = Content.text limits value |> ok
+
+let private admitText (store: Store) directory selector requestId text contextOnly =
+    let admission =
+        { requestId = requestId
+          selector = selector
+          requestedWorkdir = None
+          source = source
+          binding =
+            { model = "test"
+              dialect = "test"
+              reasoningEffort = None
+              workingDirectory = directory
+              tools = Set.empty
+              readScope = []
+              writeScope = [] }
+          content = body text }
+
+    match contextOnly with
+    | Some label -> store.AdmitMessage(limits, admission, contextOnly = label) |> ok
+    | None -> store.AdmitMessage(limits, admission) |> ok
+
+let private temporary action =
+    let directory =
+        Path.Combine(Path.GetTempPath(), "galatea-session-list-" + Guid.NewGuid().ToString("N"))
+
+    try
+        use store = Store.openDirectory directory |> ok
+
+        let admit selector requestId contextOnly =
+            admitText store directory selector requestId requestId contextOnly
+
+        action store admit directory
+    finally
+        if Directory.Exists directory then
+            Directory.Delete(directory, true)
+
+let private list (store: Store) cursor pageSize =
+    store.ListSessions("owner", "test", false, true, None, None, None, cursor, pageSize)
+    |> ok
+
+let tests =
+    testList
+        "session list"
+        [ testList
+              "integration"
+              [ testCase "manual title persists across reopen and keeps history unchanged"
+                <| fun () ->
+                    temporary (fun store admit directory ->
+                        let receipt = admit "main" "first" None
+                        let before = list store None 10 |> fun page -> page.sessions.Head.lastActivity
+                        let inputsBefore = store.PendingInputs receipt.session |> ok
+
+                        Expect.isNone (store.Session receipt.session |> ok |> Option.get).title "new title is absent"
+                        Expect.isTrue (store.SetSessionTitle(receipt.session, "  Fix login  ") |> ok) "sets title"
+
+                        Expect.isFalse
+                            (store.SetSessionTitle(receipt.session, "Fix login") |> ok)
+                            "saving the same title makes no change"
+
+                        Expect.equal
+                            (store.Session receipt.session |> ok |> Option.get).title
+                            (Some "Fix login")
+                            "title is normalized"
+
+                        Expect.equal (store.PendingInputs receipt.session |> ok) inputsBefore "rename adds no Input"
+
+                        Expect.equal
+                            ((list store None 10).sessions.Head.lastActivity)
+                            before
+                            "rename leaves history position untouched"
+
+                        (store :> IDisposable).Dispose()
+                        use reopened = Store.openDirectory directory |> ok
+
+                        Expect.equal
+                            (reopened.Session receipt.session |> ok |> Option.get).title
+                            (Some "Fix login")
+                            "title survives reopen"
+
+                        Expect.isTrue
+                            (reopened.SetSessionTitle(receipt.session, "Manual second name") |> ok)
+                            "manual rename replaces title")
+                testCase "title validation uses grapheme count and rejects blank or multiline text"
+                <| fun () ->
+                    temporary (fun store admit _ ->
+                        let receipt = admit "main" "first" None
+                        Expect.isError (store.SetSessionTitle(receipt.session, "  ")) "blank rejected"
+                        Expect.isError (store.SetSessionTitle(receipt.session, "one\ntwo")) "newline rejected"
+
+                        Expect.isError
+                            (store.SetSessionTitle(receipt.session, "one\u2028two"))
+                            "line separator rejected"
+
+                        Expect.isError
+                            (store.SetSessionTitle(receipt.session, String.replicate 81 "a"))
+                            "more than 80 elements rejected"
+
+                        Expect.isTrue
+                            (store.SetSessionTitle(receipt.session, String.replicate 80 "👩‍💻") |> ok)
+                            "joined emoji count as graphemes")
+                testCase "preview uses first nonblank ordinary message and survives payload removal"
+                <| fun () ->
+                    temporary (fun store _ directory ->
+                        let first = admitText store directory "main" "context" "shell output" (Some "shell")
+                        Expect.equal (store.SessionPreview first.session |> ok) "" "context-only text is skipped"
+                        admitText store directory "main" "blank" "  \n " None |> ignore
+                        Expect.equal (store.SessionPreview first.session |> ok) "" "blank text is skipped"
+
+                        admitText store directory "main" "actual" "  Fix  login\n   then retry  " None
+                        |> ignore
+
+                        admitText store directory "main" "later" "A later message" None |> ignore
+
+                        Expect.equal
+                            (store.SessionPreview first.session |> ok)
+                            "Fix login then retry"
+                            "first ordinary message provides normalized preview"
+
+                        store.Transact(fun transaction ->
+                            StoreRecords.execute
+                                transaction
+                                "UPDATE inputs SET payload = NULL WHERE session_id = @session AND kind = 'message';"
+                                [ "@session", box (SessionId.toText first.session) ]
+                            |> ignore)
+                        |> ok
+                        |> ignore
+
+                        Expect.equal
+                            (store.SessionPreview first.session |> ok)
+                            "Fix login then retry"
+                            "preview remains in Session after history payload is removed")
+                testCase "Sessions use the current record format and require all fields"
+                <| fun () ->
+                    temporary (fun store admit _ ->
+                        let receipt = admit "main" "first" None
+                        let current = store.Session receipt.session |> ok |> Option.get
+
+                        let session =
+                            { current with
+                                title = None
+                                preview = None }
+
+                        let encoded = Serialization.encode session
+                        Expect.equal (Serialization.decode<Session> encoded) session "None values round-trip as null"
+
+                        let named =
+                            { session with
+                                title = Some "修复登录"
+                                preview = Some "检查验证码" }
+
+                        Expect.equal
+                            (Serialization.encode named |> Serialization.decode<Session>)
+                            named
+                            "populated metadata round-trips"
+
+                        for field in [ "title"; "preview"; "assignment" ] do
+                            let json =
+                                encoded
+                                |> System.Text.Encoding.UTF8.GetString
+                                |> JsonNode.Parse
+                                |> Option.ofObj
+                                |> Option.get
+                                |> fun value -> value.AsObject()
+
+                            Expect.isTrue (json.ContainsKey field) "optional values still have explicit fields"
+                            Expect.isNull json[field] "None is encoded as null"
+                            json.Remove field |> ignore
+
+                            Expect.throwsT<JsonException>
+                                (fun () ->
+                                    json.ToJsonString()
+                                    |> System.Text.Encoding.UTF8.GetBytes
+                                    |> Serialization.decode<Session>
+                                    |> ignore)
+                                "an incomplete record is refused instead of defaulting missing fields")
+                testCase "title and preview are searchable and renames invalidate cursors"
+                <| fun () ->
+                    temporary (fun store _ directory ->
+                        let older = admitText store directory "older" "one" "Coffee grinder repair" None
+                        let newer = admitText store directory "newer" "two" "Check tests" None
+
+                        let query term =
+                            store.ListSessions("owner", "test", false, true, Some term, None, None, None, 10)
+                            |> ok
+
+                        Expect.equal (query "Coffee").sessions.Head.session.id older.session "preview matches"
+                        store.SetSessionTitle(newer.session, "Release checklist") |> ok |> ignore
+                        Expect.equal (query "Release").sessions.Head.session.id newer.session "title matches"
+
+                        let first = list store None 1
+                        store.SetSessionTitle(older.session, "Coffee notes") |> ok |> ignore
+
+                        Expect.isError
+                            (store.ListSessions("owner", "test", false, true, None, None, None, first.continuation, 1))
+                            "rename invalidates cursor")
+                testCase "attention, active work, and recency determine page order"
+                <| fun () ->
+                    temporary (fun store admit _ ->
+                        let attention = admit "attention" "one" None
+                        let active = admit "active" "two" None
+                        let idle = admit "idle" "three" (Some "shell")
+
+                        store.ApplyControl(
+                            limits,
+                            attention.session,
+                            "pause",
+                            source,
+                            SessionControl.Pause,
+                            Instant 1L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let first = list store None 1
+                        let second = list store first.continuation 1
+                        let third = list store second.continuation 1
+
+                        Expect.equal first.sessions.Head.session.id attention.session "attention comes first"
+                        Expect.equal first.sessions.Head.activity "Paused" "attention has an activity summary"
+                        Expect.equal second.sessions.Head.session.id active.session "runnable work follows"
+                        Expect.equal second.sessions.Head.activity "Ready to respond" "runnable activity is visible"
+                        Expect.equal third.sessions.Head.session.id idle.session "idle conversation stays discoverable"
+                        Expect.equal third.sessions.Head.activity "Idle" "idle activity is explicit"
+                        Expect.isNone third.continuation "last page ends"
+
+                        let other = admit "other" "four" None
+                        admit "active" "five" None |> ignore
+                        let reordered = list store None 4
+
+                        Expect.equal
+                            reordered.sessions[1].session.id
+                            active.session
+                            "recent activity wins within running"
+
+                        Expect.equal reordered.sessions[2].session.id other.session "older running Session follows")
+                testCase "running model call supplies current activity and is prioritized"
+                <| fun () ->
+                    temporary (fun store admit _ ->
+                        let running = admit "running" "one" None
+                        let idle = admit "idle" "two" (Some "shell")
+                        let session = store.Session running.session |> ok |> Option.get
+
+                        let input =
+                            store.PendingInputs running.session
+                            |> ok
+                            |> List.find (fun value -> value.id = running.input)
+
+                        let request =
+                            { session = running.session
+                              purpose = ModelPurpose.Respond
+                              binding = session.binding
+                              prefix = body "instructions"
+                              prefixDigest = "prefix"
+                              tools = []
+                              conversation = Transcript.appendInputs [] [ input ]
+                              envelopes = []
+                              inputs = [ running.input ] }
+
+                        store.ClaimTurn(request, "model-v1", Instant 1L) |> ok |> ignore
+
+                        let entries = (list store None 10).sessions
+                        Expect.equal entries.Head.session.id running.session "running work comes before idle"
+                        Expect.equal entries.Head.activity "Running model request" "active Call identifies the work"
+                        Expect.equal entries[1].session.id idle.session "idle Session follows")
+                testCase "cursor excludes sessions created after the first page and binds filters"
+                <| fun () ->
+                    temporary (fun store admit _ ->
+                        admit "old" "one" (Some "shell") |> ignore
+                        admit "middle" "two" (Some "shell") |> ignore
+                        let first = list store None 1
+                        admit "new" "three" None |> ignore
+                        let next = list store first.continuation 1
+                        Expect.equal next.sessions.Head.session.selector "old" "new Session is outside snapshot"
+                        Expect.isNone next.continuation "frozen list ends"
+
+                        Expect.isError
+                            (store.ListSessions(
+                                "owner",
+                                "test",
+                                false,
+                                true,
+                                Some "changed",
+                                None,
+                                None,
+                                first.continuation,
+                                1
+                            ))
+                            "changed search cannot reuse cursor")
+                testCase "changed priority invalidates a cursor instead of skipping a Session"
+                <| fun () ->
+                    temporary (fun store admit _ ->
+                        let older = admit "older" "one" None
+                        let newer = admit "newer" "two" None
+                        let first = list store None 1
+                        Expect.equal first.sessions.Head.session.id newer.session "newer runnable work leads"
+
+                        store.ApplyControl(limits, older.session, "pause", source, SessionControl.Pause, Instant 1L)
+                        |> ok
+                        |> ignore
+
+                        let changed =
+                            store.ListSessions("owner", "test", false, true, None, None, None, first.continuation, 1)
+
+                        Expect.isError changed "priority change requires a refreshed list") ] ]

@@ -713,6 +713,8 @@ module DelegationStore =
                           principal = parent.principal
                           channel = parent.channel
                           selector = "child:" + CallId.toText sourceCall
+                          title = None
+                          preview = None
                           binding = brief.binding
                           assignment = Some assignment }
 

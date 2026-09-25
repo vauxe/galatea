@@ -74,6 +74,7 @@ let private prepare (store: Store) root deadline =
 let private response raw : TurnResponse =
     { items = [ ModelItem.Text(body raw) ]
       envelope = None
+      visibleReasoning = None
       stopReason = StopReason.Natural
       usage =
         { inputTokens = Some 4L

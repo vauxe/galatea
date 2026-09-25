@@ -85,6 +85,7 @@ module Transcript =
         | InputKind.Completion
         | InputKind.Control
         | InputKind.Message
+        | InputKind.ContextOnly _
         | InputKind.Continuation
         | InputKind.Presentation
         | InputKind.Summary _ -> TranscriptItem.Input(input.source, input.content)

@@ -118,6 +118,7 @@ let tests =
                                                 else
                                                     []
                                               envelope = None
+                                              visibleReasoning = None
                                               stopReason = StopReason.Natural
                                               usage =
                                                 { ModelUsage.unknown with

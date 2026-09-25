@@ -10,6 +10,7 @@ open System.Threading.Tasks
 open Expecto
 open Galatea.Protocol
 open Galatea.Runtime
+open Galatea.Tui
 
 let private ok =
     function
@@ -83,7 +84,60 @@ let tests =
         "client transports"
         [ testList
               "unit"
-              [ testCase "a blocked writer cannot hold execution producers or grow its output queue"
+              [ testCase "message targets and first binding survive client codec round-trip"
+                <| fun () ->
+                    let raw =
+                        """{"kind":"message","id":"one","session_id":"session-123","text":"context","context_only":true,"capture":{"command":"printf hi","exit_code":0},"captures":["token"]}"""
+
+                    let request = Protocol.decode 1_048_576 raw |> ok
+                    let again = ClientProtocol.encode request |> Protocol.decode 1_048_576 |> ok
+
+                    match again with
+                    | Request.Message message ->
+                        Expect.equal message.session None "no selector is inferred from a Session ID"
+                        Expect.equal message.session_id (Some "session-123") "explicit target survives"
+                        Expect.isTrue message.context_only "context-only flag survives"
+                        Expect.equal message.captures [ "token" ] "capture tokens survive"
+                    | _ -> failtest "expected message"
+
+                    Expect.isError
+                        (Protocol.decode
+                            1_048_576
+                            """{"kind":"message","id":"two","session":"root","session_id":"child","text":"x"}""")
+                        "mutually exclusive targets are enforced"
+
+                testCase "every query notification kind crosses the client codec"
+                <| fun () ->
+                    for name in [ "ready"; "sessions"; "recall"; "workspace"; "settings" ] do
+                        let payload = JsonSerializer.SerializeToElement {| value = name |}
+                        let encoded = Protocol.encode (Notification.Query(name, "query-id", payload))
+
+                        match ClientProtocol.decode 1_048_576 encoded with
+                        | Ok(Notification.Query(decoded, id, items)) ->
+                            Expect.equal decoded name "query kind survives"
+                            Expect.equal id "query-id" "query receipt survives"
+                            Expect.equal (items.GetProperty("value").GetString()) name "query body survives"
+                        | other -> failtestf "query codec failed for %s: %A" name other
+
+                testCase "an oversized query returns a correlated problem within the client line limit"
+                <| fun () ->
+                    use output = new StringWriter()
+                    use writer = new ClientOutput(output, 2_000_000L, ignore, CancellationToken.None)
+
+                    let payload =
+                        JsonSerializer.SerializeToElement {| text = String.replicate 1_100_000 "x" |}
+
+                    writer.Send(Notification.Query("workspace", "large-query", payload))
+                    writer.Complete().GetAwaiter().GetResult()
+                    let line = output.ToString().Trim()
+                    Expect.isLessThan (Encoding.UTF8.GetByteCount line) 1_048_576 "fallback fits the client decoder"
+
+                    match ClientProtocol.decode 1_048_576 line with
+                    | Ok(Notification.Problem problem) ->
+                        Expect.equal problem.id (Some "large-query") "the error remains correlated"
+                    | other -> failtestf "expected a correlated output-size problem: %A" other
+
+                testCase "a blocked writer cannot hold execution producers or grow its output queue"
                 <| fun () ->
                     let entered =
                         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -214,6 +268,540 @@ let tests =
                             server.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ok
 
                         Expect.isFalse (File.Exists path) "normal shutdown removes its own socket")
+                testCase "context-only admission waits for guidance and retained reply matches stream identity"
+                <| fun () ->
+                    temporary (fun root ->
+                        if not Socket.OSSupportsUnixDomainSockets then
+                            skiptest "Unix domain sockets unavailable"
+
+                        let directory = Path.Combine(root, "data")
+                        let path = Path.Combine(directory, "clients.socket")
+                        use stop = new CancellationTokenSource()
+                        let server = AgentHost.serve directory stop.Token
+
+                        try
+                            waitSocket server path
+                            use client = connect path
+                            let reader = LineReader(client, 16_777_216)
+
+                            send
+                                client
+                                (JsonSerializer.Serialize
+                                    {| kind = "message"
+                                       id = "context"
+                                       session = "one"
+                                       text = "shell output"
+                                       context_only = true
+                                       capture =
+                                        {| command = "printf hi"
+                                           exit_code = 0 |}
+                                       workdir = root |})
+
+                            let accepted =
+                                receive reader (saw "accepted")
+                                |> List.find (fun item -> kind item = "accepted")
+
+                            let sessionId = accepted.GetProperty("session").GetString()
+                            send client """{"kind":"sessions","id":"state"}"""
+
+                            let states =
+                                receive reader (query "state")
+                                |> List.find (fun item -> requestId item = Some "state")
+                                |> fun item ->
+                                    item.GetProperty("items").GetProperty("entries").EnumerateArray() |> Seq.toList
+
+                            let state =
+                                states
+                                |> List.find (fun item -> item.GetProperty("session").GetString() = sessionId)
+                                |> fun item -> item.GetProperty("state").GetString()
+
+                            Expect.equal state "idle" "context-only Input does not schedule a model turn"
+
+                            send
+                                client
+                                (JsonSerializer.Serialize
+                                    {| kind = "message"
+                                       id = "guidance"
+                                       session_id = sessionId
+                                       text = "hello" |})
+
+                            let events = receive reader (fun items -> saw "accepted" items && saw "reply" items)
+                            let reply = events |> List.find (fun item -> kind item = "reply")
+
+                            let expected =
+                                "stream:"
+                                + reply.GetProperty("turn").GetString()
+                                + ":"
+                                + reply.GetProperty("attempt").GetString()
+
+                            send
+                                client
+                                (JsonSerializer.Serialize
+                                    {| kind = "recall"
+                                       id = "history"
+                                       view = "conversation"
+                                       session_id = sessionId |})
+
+                            let history =
+                                receive reader (fun items ->
+                                    items
+                                    |> List.exists (fun item ->
+                                        kind item = "recall" && requestId item = Some "history"))
+                                |> List.find (fun item -> kind item = "recall" && requestId item = Some "history")
+                                |> fun item ->
+                                    item.GetProperty("items").GetProperty("entries").EnumerateArray() |> Seq.toList
+
+                            Expect.isTrue
+                                (history
+                                 |> List.exists (fun item ->
+                                     match item.TryGetProperty "kind" with
+                                     | true, value -> value.GetString() = "context"
+                                     | _ -> failtestf "history entry lacks kind: %s" (item.GetRawText())))
+                                "captured shell output is retained as context"
+
+                            Expect.isTrue
+                                (history
+                                 |> List.exists (fun item -> item.GetProperty("id").GetString() = expected))
+                                "assistant entry has the same ID as its live stream"
+
+                            let user = history |> List.find (fun item -> kind item = "user")
+
+                            Expect.equal
+                                (user.GetProperty("label").GetString())
+                                "You"
+                                "local history matches live user labels"
+                        finally
+                            stop.Cancel()
+                            server.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ok)
+                testCase "large conversation pages preserve every cursor item and offer exact text chunks"
+                <| fun () ->
+                    temporary (fun root ->
+                        if not Socket.OSSupportsUnixDomainSockets then
+                            skiptest "Unix domain sockets unavailable"
+
+                        let directory = Path.Combine(root, "data")
+                        let socket = Path.Combine(directory, "clients.socket")
+                        use stop = new CancellationTokenSource()
+                        let server = AgentHost.serve directory stop.Token
+
+                        try
+                            waitSocket server socket
+                            use client = connect socket
+                            let reader = LineReader(client, 16_777_216)
+                            let body = String.replicate 18_000 "界"
+
+                            let message id target =
+                                let fields =
+                                    match target with
+                                    | None -> [ "session", ClientJson.value "large"; "workdir", ClientJson.value root ]
+                                    | Some session -> [ "session_id", ClientJson.value session ]
+
+                                ClientJson.objectValue (
+                                    [ "kind", ClientJson.value "message"
+                                      "id", ClientJson.value id
+                                      "text", ClientJson.value body
+                                      "context_only", ClientJson.boolean true ]
+                                    @ fields
+                                )
+                                |> _.GetRawText()
+
+                            send client (message "large-0" None)
+
+                            let first =
+                                receive reader (fun items ->
+                                    items
+                                    |> List.exists (fun item ->
+                                        kind item = "accepted" && requestId item = Some "large-0"))
+                                |> List.find (fun item -> kind item = "accepted" && requestId item = Some "large-0")
+
+                            let session =
+                                first.GetProperty("session").GetString()
+                                |> Option.ofObj
+                                |> Option.defaultValue ""
+
+                            let firstInput =
+                                first.GetProperty("input").GetString() |> Option.ofObj |> Option.defaultValue ""
+
+                            for index in 1..15 do
+                                send client (message ("large-" + string index) (Some session))
+
+                            receive reader (fun items ->
+                                items
+                                |> List.filter (fun item ->
+                                    kind item = "accepted"
+                                    && requestId item
+                                       |> Option.exists (_.StartsWith("large-", StringComparison.Ordinal)))
+                                |> List.length = 15)
+                            |> ignore
+
+                            let seen = Collections.Generic.HashSet<string>()
+                            let mutable cursor: string option = None
+                            let mutable paging = true
+                            let mutable pageNumber = 0
+
+                            while paging do
+                                pageNumber <- pageNumber + 1
+                                let id = "page-" + string pageNumber
+
+                                let fields =
+                                    [ "kind", ClientJson.value "recall"
+                                      "id", ClientJson.value id
+                                      "view", ClientJson.value "conversation"
+                                      "session_id", ClientJson.value session
+                                      "page_size", ClientJson.integer 20L ]
+                                    @ (cursor
+                                       |> Option.map (fun value -> [ "cursor", ClientJson.value value ])
+                                       |> Option.defaultValue [])
+
+                                send client (ClientJson.objectValue fields |> _.GetRawText())
+
+                                let reply =
+                                    receive reader (fun items ->
+                                        items
+                                        |> List.exists (fun item -> kind item = "recall" && requestId item = Some id))
+                                    |> List.find (fun item -> kind item = "recall" && requestId item = Some id)
+
+                                Expect.isLessThan
+                                    (Encoding.UTF8.GetByteCount(reply.GetRawText()))
+                                    1_048_576
+                                    "notification fits client line limit"
+
+                                let payload = reply.GetProperty "items"
+
+                                for item in payload.GetProperty("entries").EnumerateArray() do
+                                    let entryId =
+                                        item.GetProperty("id").GetString() |> Option.ofObj |> Option.defaultValue ""
+
+                                    Expect.isTrue (seen.Add entryId) "cursor does not duplicate an item"
+
+                                cursor <-
+                                    match payload.TryGetProperty "cursor" with
+                                    | true, value when value.ValueKind = JsonValueKind.String ->
+                                        value.GetString() |> Option.ofObj
+                                    | _ -> None
+
+                                paging <- cursor.IsSome
+
+                            Expect.equal
+                                seen.Count
+                                16
+                                "every retained context item is visible across byte-bounded pages"
+
+                            Expect.isGreaterThan pageNumber 1 "large output forced multiple pages"
+
+                            send
+                                client
+                                (ClientJson.objectValue
+                                    [ "kind", ClientJson.value "recall"
+                                      "id", ClientJson.value "chunk"
+                                      "view", ClientJson.value "record_text"
+                                      "session_id", ClientJson.value session
+                                      "record", ClientJson.value ("input:" + firstInput)
+                                      "maximum_bytes", ClientJson.integer 16_384L ]
+                                 |> _.GetRawText())
+
+                            let chunk =
+                                receive reader (fun items ->
+                                    items
+                                    |> List.exists (fun item -> kind item = "recall" && requestId item = Some "chunk"))
+                                |> List.find (fun item -> kind item = "recall" && requestId item = Some "chunk")
+                                |> fun item -> item.GetProperty "items"
+
+                            Expect.equal
+                                (chunk.GetProperty("range_end").GetInt32())
+                                16_383
+                                "chunk ends at a UTF-8 boundary"
+
+                            Expect.equal
+                                (chunk.GetProperty("text").GetString())
+                                (String.replicate 5_461 "界")
+                                "chunk has exact text"
+                        finally
+                            stop.Cancel()
+                            server.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ok)
+                testCase "retained content bytes require Session access"
+                <| fun () ->
+                    temporary (fun root ->
+                        if not Socket.OSSupportsUnixDomainSockets then
+                            skiptest "Unix domain sockets unavailable"
+
+                        let directory = Path.Combine(root, "data")
+                        let socket = Path.Combine(directory, "clients.socket")
+                        use stop = new CancellationTokenSource()
+                        let server = AgentHost.serve directory stop.Token
+
+                        try
+                            waitSocket server socket
+                            use client = connect socket
+                            let reader = LineReader(client, 16_777_216)
+
+                            let source =
+                                ClientJson.objectValue
+                                    [ "kind", ClientJson.value "text"; "id", ClientJson.value "sample" ]
+
+                            let sendRequest fields =
+                                send client (ClientJson.objectValue fields |> _.GetRawText())
+
+                            sendRequest
+                                [ "kind", ClientJson.value "message"
+                                  "id", ClientJson.value "owner"
+                                  "session", ClientJson.value "owner"
+                                  "workdir", ClientJson.value root
+                                  "text", ClientJson.value "seed"
+                                  "context_only", ClientJson.boolean true ]
+
+                            let accepted =
+                                receive reader (fun items ->
+                                    items
+                                    |> List.exists (fun item ->
+                                        kind item = "accepted" && requestId item = Some "owner"))
+                                |> List.find (fun item -> kind item = "accepted" && requestId item = Some "owner")
+
+                            let owner =
+                                accepted.GetProperty("session").GetString()
+                                |> Option.ofObj
+                                |> Option.defaultValue ""
+
+                            sendRequest
+                                [ "kind", ClientJson.value "workspace"
+                                  "id", ClientJson.value "capture"
+                                  "operation", ClientJson.value "capture"
+                                  "session_id", ClientJson.value owner
+                                  "text", ClientJson.value "retained secret bytes"
+                                  "source", source ]
+
+                            let captured =
+                                receive reader (fun items ->
+                                    items
+                                    |> List.exists (fun item ->
+                                        kind item = "workspace" && requestId item = Some "capture"))
+                                |> List.find (fun item -> kind item = "workspace" && requestId item = Some "capture")
+                                |> fun item -> item.GetProperty "items"
+
+                            let digest =
+                                captured.GetProperty("digest").GetString()
+                                |> Option.ofObj
+                                |> Option.defaultValue ""
+
+                            let token =
+                                captured.GetProperty("token").GetString()
+                                |> Option.ofObj
+                                |> Option.defaultValue ""
+
+                            sendRequest
+                                [ "kind", ClientJson.value "message"
+                                  "id", ClientJson.value "attach"
+                                  "session_id", ClientJson.value owner
+                                  "text", ClientJson.value "context"
+                                  "context_only", ClientJson.boolean true
+                                  "captures", JsonSerializer.SerializeToElement [ token ] ]
+
+                            receive reader (fun items ->
+                                items
+                                |> List.exists (fun item -> kind item = "accepted" && requestId item = Some "attach"))
+                            |> ignore
+
+                            sendRequest
+                                [ "kind", ClientJson.value "recall"
+                                  "id", ClientJson.value "authorized"
+                                  "view", ClientJson.value "content_bytes"
+                                  "session_id", ClientJson.value owner
+                                  "digest", ClientJson.value digest ]
+
+                            let content =
+                                receive reader (fun items ->
+                                    items
+                                    |> List.exists (fun item ->
+                                        kind item = "recall" && requestId item = Some "authorized"))
+                                |> List.find (fun item -> kind item = "recall" && requestId item = Some "authorized")
+                                |> fun item -> item.GetProperty "items"
+
+                            Expect.equal
+                                (content.GetProperty("text").GetString())
+                                "retained secret bytes"
+                                "owner reads exact retained bytes"
+
+                            let multibyte = String.replicate 6_000 "界"
+
+                            sendRequest
+                                [ "kind", ClientJson.value "workspace"
+                                  "id", ClientJson.value "capture-utf8"
+                                  "operation", ClientJson.value "capture"
+                                  "session_id", ClientJson.value owner
+                                  "text", ClientJson.value multibyte
+                                  "source", source ]
+
+                            let capturedUtf8 =
+                                receive reader (fun items ->
+                                    items
+                                    |> List.exists (fun item ->
+                                        kind item = "workspace" && requestId item = Some "capture-utf8"))
+                                |> List.find (fun item ->
+                                    kind item = "workspace" && requestId item = Some "capture-utf8")
+                                |> fun item -> item.GetProperty "items"
+
+                            let utf8Digest =
+                                capturedUtf8.GetProperty("digest").GetString()
+                                |> Option.ofObj
+                                |> Option.defaultValue ""
+
+                            let utf8Token =
+                                capturedUtf8.GetProperty("token").GetString()
+                                |> Option.ofObj
+                                |> Option.defaultValue ""
+
+                            sendRequest
+                                [ "kind", ClientJson.value "message"
+                                  "id", ClientJson.value "attach-utf8"
+                                  "session_id", ClientJson.value owner
+                                  "text", ClientJson.value "context"
+                                  "context_only", ClientJson.boolean true
+                                  "captures", JsonSerializer.SerializeToElement [ utf8Token ] ]
+
+                            let attached =
+                                receive reader (fun items ->
+                                    items
+                                    |> List.exists (fun item ->
+                                        kind item = "accepted" && requestId item = Some "attach-utf8"))
+                                |> List.find (fun item ->
+                                    kind item = "accepted" && requestId item = Some "attach-utf8")
+
+                            let recordId =
+                                attached.GetProperty("input").GetString() |> Option.ofObj |> Option.get
+
+                            let recordPage id offset maximum =
+                                sendRequest
+                                    [ "kind", ClientJson.value "recall"
+                                      "id", ClientJson.value id
+                                      "view", ClientJson.value "record_text"
+                                      "session_id", ClientJson.value owner
+                                      "record", ClientJson.value recordId
+                                      "maximum_bytes", ClientJson.integer maximum
+                                      "offset", ClientJson.integer offset ]
+
+                                receive reader (fun items ->
+                                    items |> List.exists (fun item -> requestId item = Some id))
+                                |> List.find (fun item -> requestId item = Some id)
+                                |> fun item -> item.GetProperty "items"
+
+                            let firstRecord = recordPage "record-first" 0L 16_384L
+
+                            let nextRecord =
+                                recordPage "record-last" (firstRecord.GetProperty("range_end").GetInt64()) 16_384L
+
+                            let recordText =
+                                (firstRecord.GetProperty("text").GetString() |> Option.ofObj |> Option.get)
+                                + (nextRecord.GetProperty("text").GetString() |> Option.ofObj |> Option.get)
+
+                            Expect.stringContains
+                                recordText
+                                multibyte
+                                "record text resolves retained bytes beyond the preview"
+
+                            Expect.stringStarts recordText "context" "inline source precedes the reference"
+
+                            Expect.isTrue
+                                (nextRecord.GetProperty("complete").GetBoolean())
+                                "all source parts were read"
+
+                            let smallAscii = recordPage "record-ascii" 0L 1L
+
+                            Expect.equal
+                                (ClientJson.text "text" smallAscii)
+                                "c"
+                                "small ASCII ranges honor their byte bound"
+
+                            let unicodeOffset =
+                                int64 (
+                                    Encoding.UTF8.GetByteCount(
+                                        recordText.Substring(0, recordText.IndexOf("界", StringComparison.Ordinal))
+                                    )
+                                )
+
+                            let smallUnicode = recordPage "record-unicode" unicodeOffset 1L
+
+                            Expect.equal
+                                (ClientJson.text "text" smallUnicode)
+                                "界"
+                                "a range smaller than one scalar still makes progress"
+
+                            let contentPage id offset =
+                                sendRequest
+                                    [ "kind", ClientJson.value "recall"
+                                      "id", ClientJson.value id
+                                      "view", ClientJson.value "content_bytes"
+                                      "session_id", ClientJson.value owner
+                                      "digest", ClientJson.value utf8Digest
+                                      "offset", ClientJson.integer offset ]
+
+                                receive reader (fun items ->
+                                    items
+                                    |> List.exists (fun item -> kind item = "recall" && requestId item = Some id))
+                                |> List.find (fun item -> kind item = "recall" && requestId item = Some id)
+                                |> fun item -> item.GetProperty "items"
+
+                            let firstUtf8 = contentPage "utf8-first" 0L
+                            let firstEnd = firstUtf8.GetProperty("range_end").GetInt64()
+                            Expect.equal firstEnd 16_383L "content page stops at a UTF-8 boundary"
+                            let lastUtf8 = contentPage "utf8-last" firstEnd
+
+                            let joined =
+                                (firstUtf8.GetProperty("text").GetString()
+                                 |> Option.ofObj
+                                 |> Option.defaultValue "")
+                                + (lastUtf8.GetProperty("text").GetString()
+                                   |> Option.ofObj
+                                   |> Option.defaultValue "")
+
+                            Expect.equal joined multibyte "continued content pages reconstruct exact text"
+
+                            Expect.isTrue
+                                (lastUtf8.GetProperty("complete").GetBoolean())
+                                "last content page completes the retained value"
+
+                            sendRequest
+                                [ "kind", ClientJson.value "message"
+                                  "id", ClientJson.value "other"
+                                  "session", ClientJson.value "other"
+                                  "workdir", ClientJson.value root
+                                  "text", ClientJson.value "seed"
+                                  "context_only", ClientJson.boolean true ]
+
+                            let other =
+                                receive reader (fun items ->
+                                    items
+                                    |> List.exists (fun item ->
+                                        kind item = "accepted" && requestId item = Some "other"))
+                                |> List.find (fun item -> kind item = "accepted" && requestId item = Some "other")
+                                |> fun item ->
+                                    item.GetProperty("session").GetString()
+                                    |> Option.ofObj
+                                    |> Option.defaultValue ""
+
+                            sendRequest
+                                [ "kind", ClientJson.value "recall"
+                                  "id", ClientJson.value "denied"
+                                  "view", ClientJson.value "content_bytes"
+                                  "session_id", ClientJson.value other
+                                  "digest", ClientJson.value digest ]
+
+                            let denied =
+                                receive reader (fun items ->
+                                    items
+                                    |> List.exists (fun item ->
+                                        kind item = "problem" && requestId item = Some "denied"))
+                                |> List.find (fun item -> kind item = "problem" && requestId item = Some "denied")
+
+                            let denial =
+                                denied.GetProperty("text").GetString() |> Option.ofObj |> Option.defaultValue ""
+
+                            Expect.stringContains
+                                denial
+                                "unavailable to this Session"
+                                "another Session cannot read the digest"
+                        finally
+                            stop.Cancel()
+                            server.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ok)
                 testCase "serve refuses a regular file at the socket path without removing it"
                 <| fun () ->
                     temporary (fun root ->

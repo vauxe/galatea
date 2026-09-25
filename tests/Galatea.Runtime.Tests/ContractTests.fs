@@ -32,6 +32,7 @@ let private owner =
 let private response items =
     { items = items
       envelope = None
+      visibleReasoning = None
       stopReason = StopReason.Natural
       usage =
         { ModelUsage.unknown with

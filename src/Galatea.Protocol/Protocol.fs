@@ -9,18 +9,27 @@ open System.Threading
 
 type Message =
     { id: string
-      session: string
+      session: string option
+      session_id: string option
       text: string
       workdir: string option
-      attachments: string list }
+      attachments: string list
+      captures: string list
+      model: string option
+      reasoning_effort: string option
+      context_only: bool
+      capture: JsonElement option }
 
 [<RequireQualifiedAccess>]
 type Request =
     | Message of Message
     | Initialize of id: string * workdir: string
     | Control of id: string * body: JsonElement
-    | Sessions of id: string
+    | Sessions of id: string * body: JsonElement
     | Recall of id: string * body: JsonElement
+    | Workspace of id: string * body: JsonElement
+    | Settings of id: string * body: JsonElement
+    | Rename of id: string * body: JsonElement
 
 module Request =
     let id =
@@ -28,8 +37,11 @@ module Request =
         | Request.Message message -> message.id
         | Request.Initialize(id, _)
         | Request.Control(id, _)
-        | Request.Sessions id
-        | Request.Recall(id, _) -> id
+        | Request.Sessions(id, _)
+        | Request.Recall(id, _)
+        | Request.Workspace(id, _)
+        | Request.Settings(id, _)
+        | Request.Rename(id, _) -> id
 
 type GoalSnapshot =
     { revision: int64
@@ -57,6 +69,8 @@ type ContextSnapshot =
 type SessionSnapshot =
     { session: string
       selector: string
+      title: string option
+      preview: string
       parent: string option
       state: string
       goal: GoalSnapshot option
@@ -121,6 +135,7 @@ module Protocol =
 
     let private optionalString (root: JsonElement) name =
         match root.TryGetProperty(name: string) with
+        | true, value when value.ValueKind = JsonValueKind.Null -> None
         | true, _ -> Some(requiredString root name)
         | _ -> None
 
@@ -158,40 +173,122 @@ module Protocol =
                 if
                     names
                     |> List.exists (fun name ->
-                        not (Set.contains name (set [ "kind"; "id"; "session"; "text"; "workdir"; "attachments" ])))
+                        not (
+                            Set.contains
+                                name
+                                (set
+                                    [ "kind"
+                                      "id"
+                                      "session"
+                                      "session_id"
+                                      "text"
+                                      "workdir"
+                                      "attachments"
+                                      "captures"
+                                      "model"
+                                      "reasoning_effort"
+                                      "context_only"
+                                      "capture" ])
+                        ))
                 then
                     invalidOp "Unknown message field."
 
-                let attachments =
-                    match root.TryGetProperty "attachments" with
+                let stringList (field: string) =
+                    match root.TryGetProperty field with
                     | false, _ -> []
                     | true, value when value.ValueKind = JsonValueKind.Array ->
                         value.EnumerateArray()
                         |> Seq.map (fun value ->
                             if value.ValueKind <> JsonValueKind.String then
-                                invalidOp "Attachment paths must be text."
+                                invalidOp (field + " entries must be text.")
 
                             value.GetString()
                             |> Option.ofObj
-                            |> Option.defaultWith (fun () -> invalidOp "Invalid attachment."))
+                            |> Option.defaultWith (fun () -> invalidOp ("Invalid " + field + " entry.")))
                         |> Seq.toList
-                    | _ -> invalidOp "attachments must be an array."
+                    | _ -> invalidOp (field + " must be an array.")
+
+                let target name =
+                    optionalString root name
+                    |> Option.map (fun value ->
+                        if String.IsNullOrWhiteSpace value || strictUtf8.GetByteCount value > 256 then
+                            invalidOp (name + " must be nonempty and at most 256 UTF-8 bytes.")
+
+                        value)
+
+                let selector = target "session"
+                let sessionId = target "session_id"
+
+                if selector.IsSome = sessionId.IsSome then
+                    invalidOp "Exactly one of session and session_id is required."
+
+                let contextOnly =
+                    match root.TryGetProperty "context_only" with
+                    | false, _ -> false
+                    | true, value when value.ValueKind = JsonValueKind.True -> true
+                    | true, value when value.ValueKind = JsonValueKind.False -> false
+                    | _ -> invalidOp "context_only must be a boolean."
+
+                let capture =
+                    match root.TryGetProperty "capture" with
+                    | false, _ -> None
+                    | true, value when value.ValueKind = JsonValueKind.Object ->
+                        if strictUtf8.GetByteCount(value.GetRawText()) > 16_384 then
+                            invalidOp "capture metadata exceeds 16 KiB."
+
+                        Some(value.Clone())
+                    | _ -> invalidOp "capture must be an object."
+
+                if capture.IsSome && not contextOnly then
+                    invalidOp "capture requires context_only."
+
+                if sessionId.IsSome && (optionalString root "workdir").IsSome then
+                    invalidOp "workdir is accepted only with a root selector."
 
                 Ok(
                     Request.Message
                         { id = id
-                          session = identity root "session"
+                          session = selector
+                          session_id = sessionId
                           text = requiredString root "text"
                           workdir = optionalString root "workdir"
-                          attachments = attachments }
+                          attachments = stringList "attachments"
+                          captures = stringList "captures"
+                          model = optionalString root "model"
+                          reasoning_effort = optionalString root "reasoning_effort"
+                          context_only = contextOnly
+                          capture = capture }
                 )
             | "control" -> Ok(Request.Control(id, root.Clone()))
             | "sessions" ->
-                if names |> List.exists (fun name -> name <> "kind" && name <> "id") then
-                    invalidOp "Unknown sessions query field."
+                let allowed =
+                    set
+                        [ "kind"
+                          "id"
+                          "query"
+                          "directory"
+                          "state"
+                          "include_ended"
+                          "cursor"
+                          "page_size" ]
 
-                Ok(Request.Sessions id)
+                if names |> List.exists (fun name -> not (Set.contains name allowed)) then
+                    invalidOp "Unknown sessions field."
+
+                Ok(Request.Sessions(id, root.Clone()))
             | "recall" -> Ok(Request.Recall(id, root.Clone()))
+            | "workspace" -> Ok(Request.Workspace(id, root.Clone()))
+            | "settings" -> Ok(Request.Settings(id, root.Clone()))
+            | "rename" ->
+                if
+                    names
+                    |> List.exists (fun name -> not (Set.contains name (set [ "kind"; "id"; "session_id"; "title" ])))
+                then
+                    invalidOp "Unknown rename field."
+
+                identity root "session_id" |> ignore
+                requiredString root "title" |> ignore
+                Ok(Request.Rename(id, root.Clone()))
             | _ -> invalidOp "Unknown request kind."
         with
         | :? JsonException as failure ->

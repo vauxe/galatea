@@ -1,0 +1,611 @@
+module Galatea.App.ClientWorkspaceTests
+
+open System
+open System.Diagnostics
+open System.IO
+open System.Text.Json
+open Expecto
+open Galatea.App
+open Galatea.Core
+open Galatea.Runtime
+
+let private ok =
+    function
+    | Ok value -> value
+    | Error error -> failtestf "%A" error
+
+let private request (text: string) =
+    use json = JsonDocument.Parse text in json.RootElement.Clone()
+
+let private asText (value: JsonElement) =
+    value.GetString()
+    |> Option.ofObj
+    |> Option.defaultWith (fun () -> failtest "Expected text")
+
+let private limits =
+    { maxParts = 16
+      maxInlineUtf8Bytes = 65_536L
+      maxReferencedBytes = 262_144L
+      maxPreviewUtf8Bytes = 4096L }
+
+let private temporary action =
+    let root =
+        Path.Combine(Path.GetTempPath(), "galatea-client-workspace-" + Guid.NewGuid().ToString("N"))
+
+    Directory.CreateDirectory root |> ignore
+
+    try
+        action root
+    finally
+        Directory.Delete(root, true)
+
+let private invoke store authority root reads writes raw =
+    ClientWorkspace.handle limits store authority root reads writes (request raw)
+
+let private git root args =
+    let info = ProcessStartInfo("git", UseShellExecute = false, WorkingDirectory = root)
+
+    for argument in args do
+        info.ArgumentList.Add argument
+
+    use gitProcess = new Process(StartInfo = info)
+
+    if not (gitProcess.Start()) then
+        failtest "Could not start Git fixture"
+
+    if not (gitProcess.WaitForExit 5000) || gitProcess.ExitCode <> 0 then
+        failtest "Git fixture failed"
+
+let tests =
+    testList
+        "client workspace"
+        [ testCase "list, search and preview obey authority and expose limits"
+          <| fun () ->
+              temporary (fun root ->
+                  let data = Path.Combine(root, "data")
+                  Directory.CreateDirectory data |> ignore
+                  let path = Path.Combine(root, "one.txt")
+                  File.WriteAllText(path, "first line\nsecond line")
+
+                  let outside =
+                      Path.Combine(Path.GetTempPath(), "galatea-outside-" + Guid.NewGuid().ToString("N"))
+
+                  File.WriteAllText(outside, "secret")
+
+                  try
+                      use store = Store.openDirectory data |> ok
+                      let authority = LocalAuthority.tryCreate root [ data ] |> ok
+
+                      let listed =
+                          invoke store authority root [ root ] [ root ] """{"operation":"list"}""" |> ok
+
+                      Expect.isTrue
+                          (listed.GetProperty("items").EnumerateArray()
+                           |> Seq.exists (fun item -> item.GetProperty("name").GetString() = "one.txt"))
+                          "lists file"
+
+                      Expect.isFalse
+                          (listed.GetProperty("items").EnumerateArray()
+                           |> Seq.exists (fun item -> item.GetProperty("name").GetString() = "data"))
+                          "excludes data"
+
+                      let preview =
+                          invoke
+                              store
+                              authority
+                              root
+                              [ root ]
+                              [ root ]
+                              """{"operation":"preview","path":"one.txt","maximum_bytes":5}"""
+                          |> ok
+
+                      Expect.equal (preview.GetProperty("text").GetString()) "first" "bounded preview"
+                      Expect.isFalse (preview.GetProperty("complete").GetBoolean()) "reports incomplete preview"
+
+                      let search =
+                          invoke
+                              store
+                              authority
+                              root
+                              [ root ]
+                              [ root ]
+                              """{"operation":"search","query":"one","mode":"paths"}"""
+                          |> ok
+
+                      Expect.isTrue (search.GetProperty("hits").GetArrayLength() > 0) "path search"
+
+                      Expect.isError
+                          (invoke
+                              store
+                              authority
+                              root
+                              [ root ]
+                              [ root ]
+                              (JsonSerializer.Serialize
+                                  {| operation = "preview"
+                                     path = outside |}))
+                          "outside path refused"
+                  finally
+                      File.Delete outside)
+          testCase "directory cursor pages consistently and refuses stale pages"
+          <| fun () ->
+              temporary (fun root ->
+                  let data = Path.Combine(root, "data")
+                  Directory.CreateDirectory data |> ignore
+                  File.WriteAllText(Path.Combine(root, "a.txt"), "a")
+                  File.WriteAllText(Path.Combine(root, "b.txt"), "b")
+                  use store = Store.openDirectory data |> ok
+                  let authority = LocalAuthority.tryCreate root [ data ] |> ok
+
+                  let first =
+                      invoke store authority root [ root ] [] """{"operation":"list","page_size":1}"""
+                      |> ok
+
+                  Expect.equal (first.GetProperty("items").GetArrayLength()) 1 "one item per page"
+                  let cursor = first.GetProperty("cursor") |> asText
+
+                  let next =
+                      JsonSerializer.Serialize
+                          {| operation = "list"
+                             page_size = 1
+                             cursor = cursor |}
+
+                  let second = invoke store authority root [ root ] [] next |> ok
+                  Expect.equal (second.GetProperty("items").GetArrayLength()) 1 "next page"
+                  File.WriteAllText(Path.Combine(root, "c.txt"), "c")
+
+                  Expect.isError
+                      (invoke store authority root [ root ] [] next)
+                      "changed directory refuses stale cursor")
+          testCase "preview line uses UTF-8 byte offsets and a bounded direct scan"
+          <| fun () ->
+              temporary (fun root ->
+                  let data = Path.Combine(root, "data")
+                  Directory.CreateDirectory data |> ignore
+                  File.WriteAllText(Path.Combine(root, "unicode.txt"), "猫🙂\nsecond\nthird")
+                  use store = Store.openDirectory data |> ok
+                  let authority = LocalAuthority.tryCreate root [ data ] |> ok
+
+                  let second =
+                      invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          """{"operation":"preview","path":"unicode.txt","line":2,"maximum_bytes":6}"""
+                      |> ok
+
+                  Expect.equal (second.GetProperty("range_start").GetInt64()) 8L "line starts after exact UTF-8 bytes"
+                  Expect.equal (second.GetProperty("line_start").GetInt32()) 2 "line number reported"
+                  Expect.equal (second.GetProperty("text").GetString()) "second" "selected line previewed"
+
+                  let third =
+                      invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          """{"operation":"preview","path":"unicode.txt","line":3}"""
+                      |> ok
+
+                  Expect.equal (third.GetProperty("range_start").GetInt64()) 15L "next line byte position"
+
+                  match
+                      invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          """{"operation":"preview","path":"unicode.txt","line":4}"""
+                  with
+                  | Error problem -> Expect.stringContains problem "end of the file" "line past EOF is explicit"
+                  | Ok _ -> failtest "Line past EOF unexpectedly succeeded"
+
+                  Expect.isError
+                      (invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          """{"operation":"preview","path":"unicode.txt","line":0}""")
+                      "zero line rejected"
+
+                  Expect.isError
+                      (invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          """{"operation":"preview","path":"unicode.txt","line":2,"offset":0}""")
+                      "ambiguous position rejected"
+
+                  let byOffset =
+                      invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          """{"operation":"preview","path":"unicode.txt","offset":8}"""
+                      |> ok
+
+                  Expect.equal
+                      (byOffset.GetProperty("line_start").ValueKind)
+                      JsonValueKind.Null
+                      "byte offset does not invent a line number"
+
+                  let oversized = Path.Combine(root, "large.txt")
+
+                  do
+                      use large = new FileStream(oversized, FileMode.CreateNew, FileAccess.Write)
+                      large.SetLength(16_777_217L)
+                      large.Flush(true)
+
+                  match
+                      invoke store authority root [ root ] [] """{"operation":"preview","path":"large.txt","line":2}"""
+                  with
+                  | Error problem -> Expect.stringContains problem "16 MiB" "bounded scan failure is explicit"
+                  | Ok _ -> failtest "Line beyond scan limit unexpectedly succeeded")
+          testCase "capture is immutable and mkdir needs write scope"
+          <| fun () ->
+              temporary (fun root ->
+                  let data = Path.Combine(root, "data")
+                  Directory.CreateDirectory data |> ignore
+                  use store = Store.openDirectory data |> ok
+                  let authority = LocalAuthority.tryCreate root [ data ] |> ok
+                  let path = Path.Combine(root, "note.txt")
+                  File.WriteAllText(path, "original")
+
+                  let captured =
+                      invoke store authority root [ root ] [] """{"operation":"capture","path":"note.txt"}"""
+                      |> ok
+
+                  let digest = captured.GetProperty("digest") |> asText
+
+                  Expect.equal
+                      (captured.GetProperty("preview") |> asText)
+                      "original"
+                      "captured file preview comes from retained bytes"
+
+                  Expect.isFalse (captured.GetProperty("preview_truncated").GetBoolean()) "short preview complete"
+                  File.WriteAllText(path, "changed")
+                  let body = Content.text limits "use reference" |> ok
+                  let content = ClientWorkspace.attachCaptured limits store body [ digest ] |> ok
+                  let reference = AgentContent.references content |> List.exactlyOne
+
+                  Expect.equal
+                      (store.ReadContent(reference, 0L, 100, 100) |> ok |> Utf8.decode)
+                      "original"
+                      "retained bytes"
+
+                  Expect.isError
+                      (invoke store authority root [ root ] [] """{"operation":"mkdir","path":"new"}""")
+                      "write scope enforced"
+
+                  let created =
+                      invoke store authority root [ root ] [ root ] """{"operation":"mkdir","path":"new"}"""
+                      |> ok
+
+                  Expect.isTrue (created.GetProperty("created").GetBoolean()) "created once"
+
+                  let repeated =
+                      invoke store authority root [ root ] [ root ] """{"operation":"mkdir","path":"new"}"""
+                      |> ok
+
+                  Expect.isFalse (repeated.GetProperty("created").GetBoolean()) "idempotent directory state"
+                  File.WriteAllBytes(Path.Combine(root, "binary.dat"), [| 0xffuy; 0x00uy |])
+
+                  let binary =
+                      invoke store authority root [ root ] [] """{"operation":"capture","path":"binary.dat"}"""
+                      |> ok
+
+                  Expect.equal
+                      (binary.GetProperty("preview").ValueKind)
+                      JsonValueKind.Null
+                      "binary capture has no fabricated text"
+
+                  Expect.isTrue
+                      (binary.GetProperty("preview_unavailable").GetBoolean())
+                      "binary preview absence is explicit")
+          testCase "selected diff text retains exact bytes and source metadata"
+          <| fun () ->
+              temporary (fun root ->
+                  let data = Path.Combine(root, "data")
+                  Directory.CreateDirectory data |> ignore
+                  use store = Store.openDirectory data |> ok
+                  let authority = LocalAuthority.tryCreate root [ data ] |> ok
+                  let selected = "+one\n-two\n"
+
+                  let capture =
+                      JsonSerializer.Serialize
+                          {| operation = "capture"
+                             text = selected
+                             source =
+                              {| kind = "diff"
+                                 id = "call-1"
+                                 version = "diff-v1"
+                                 ``base`` = "HEAD"
+                                 target = "working-tree" |} |}
+                      |> invoke store authority root [ root ] []
+                      |> ok
+
+                  Expect.equal (capture.GetProperty("source_version") |> asText) "diff-v1" "source version retained"
+
+                  Expect.isFalse
+                      (capture.GetProperty("source_verified").GetBoolean())
+                      "client supplied provenance is labelled"
+
+                  Expect.equal
+                      (capture.GetProperty("preview") |> asText)
+                      selected
+                      "text snapshot previews exact retained bytes"
+
+                  let digest = capture.GetProperty("digest") |> asText
+                  let body = Content.text limits "review" |> ok
+                  let content = ClientWorkspace.attachCaptured limits store body [ digest ] |> ok
+                  let reference = AgentContent.references content |> List.exactlyOne
+
+                  Expect.equal
+                      (store.ReadContent(reference, 0L, 100, 100) |> ok |> Utf8.decode)
+                      selected
+                      "exact selected bytes"
+
+                  let log =
+                      invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          """{"operation":"capture","text":"log excerpt","source":{"kind":"log","id":"attempt-1"}}"""
+                      |> ok
+
+                  Expect.equal
+                      (log.GetProperty("source_version").ValueKind)
+                      JsonValueKind.Null
+                      "missing source version stays absent"
+
+                  Expect.isError
+                      (invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          """{"operation":"capture","text":"x","source":{"kind":"diff","id":"one","version":"v"}}""")
+                      "diff requires both comparison sides"
+
+                  let longText = String.replicate 1366 "猫"
+
+                  let longRequest =
+                      JsonSerializer.Serialize
+                          {| operation = "capture"
+                             text = longText
+                             source = {| kind = "text"; id = "long" |} |}
+
+                  let bounded = invoke store authority root [ root ] [] longRequest |> ok
+                  let preview = bounded.GetProperty("preview") |> asText
+                  Expect.isTrue (bounded.GetProperty("preview_truncated").GetBoolean()) "long preview flags truncation"
+
+                  Expect.isTrue
+                      (Text.Encoding.UTF8.GetByteCount preview <= 4096)
+                      "preview including marker stays bounded"
+
+                  Expect.stringEnds preview "…" "truncation marker is visible")
+          testCase "Git reports unstaged and staged changes with explicit comparison"
+          <| fun () ->
+              temporary (fun root ->
+                  git root [ "init"; "-q" ]
+                  git root [ "config"; "user.email"; "test@example.invalid" ]
+                  git root [ "config"; "user.name"; "Test" ]
+                  File.WriteAllText(Path.Combine(root, "tracked.txt"), "before\n")
+                  git root [ "add"; "tracked.txt" ]
+                  git root [ "commit"; "-qm"; "base" ]
+                  File.WriteAllText(Path.Combine(root, "tracked.txt"), "after\n")
+                  let data = Path.Combine(root, "data")
+                  Directory.CreateDirectory data |> ignore
+                  use store = Store.openDirectory data |> ok
+                  let authority = LocalAuthority.tryCreate root [ data ] |> ok
+
+                  let status =
+                      invoke store authority root [ root ] [] """{"operation":"git_status"}""" |> ok
+
+                  Expect.isTrue
+                      (status.GetProperty("entries").EnumerateArray()
+                       |> Seq.exists (fun entry -> (entry.GetProperty("path") |> asText).Contains("tracked.txt")))
+                      "modified file listed"
+
+                  let listed =
+                      invoke store authority root [ root ] [] """{"operation":"list"}""" |> ok
+
+                  let tracked =
+                      listed.GetProperty("items").EnumerateArray()
+                      |> Seq.find (fun entry -> entry.GetProperty("name") |> asText = "tracked.txt")
+
+                  Expect.isTrue
+                      (tracked.GetProperty("git").GetProperty("unstaged").GetBoolean())
+                      "file item has Git status"
+
+                  let unstaged =
+                      invoke store authority root [ root ] [] """{"operation":"git_diff","path":"tracked.txt"}"""
+                      |> ok
+
+                  Expect.equal
+                      (unstaged.GetProperty("comparison").GetString())
+                      "index to working tree"
+                      "comparison named"
+
+                  Expect.stringContains (unstaged.GetProperty("diff") |> asText) "+after" "unstaged diff"
+                  git root [ "add"; "tracked.txt" ]
+
+                  let staged =
+                      invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          """{"operation":"git_diff","path":"tracked.txt","staged":true}"""
+                      |> ok
+
+                  Expect.equal (staged.GetProperty("comparison").GetString()) "HEAD to index" "staged comparison named"
+                  Expect.stringContains (staged.GetProperty("diff") |> asText) "+after" "staged diff"
+                  File.WriteAllText(Path.Combine(root, "new.txt"), "untracked\n")
+
+                  let untracked =
+                      invoke store authority root [ root ] [] """{"operation":"git_diff","path":"new.txt"}"""
+                      |> ok
+
+                  Expect.equal
+                      (untracked.GetProperty("comparison").GetString())
+                      "empty to working tree"
+                      "untracked comparison named"
+
+                  Expect.stringContains (untracked.GetProperty("diff") |> asText) "+untracked" "untracked diff"
+                  File.WriteAllText(Path.Combine(root, ".gitignore"), "hidden.txt\n")
+                  File.WriteAllText(Path.Combine(root, "hidden.txt"), "ignored")
+
+                  let hidden =
+                      invoke store authority root [ root ] [] """{"operation":"list"}""" |> ok
+
+                  Expect.isFalse
+                      (hidden.GetProperty("items").EnumerateArray()
+                       |> Seq.exists (fun entry -> entry.GetProperty("name") |> asText = "hidden.txt"))
+                      "ignored file hidden by default"
+
+                  let shown =
+                      invoke store authority root [ root ] [] """{"operation":"list","show_ignored":true}"""
+                      |> ok
+
+                  Expect.isTrue
+                      (shown.GetProperty("items").EnumerateArray()
+                       |> Seq.exists (fun entry -> entry.GetProperty("name") |> asText = "hidden.txt"))
+                      "ignored file available explicitly")
+          testCase "Git status and diff pages are bounded and reject stale continuations"
+          <| fun () ->
+              temporary (fun root ->
+                  git root [ "init"; "-q" ]
+                  git root [ "config"; "user.email"; "test@example.invalid" ]
+                  git root [ "config"; "user.name"; "Test" ]
+                  let tracked = Path.Combine(root, "tracked.txt")
+                  File.WriteAllText(tracked, "before\n")
+                  git root [ "add"; "tracked.txt" ]
+                  git root [ "commit"; "-qm"; "base" ]
+                  let data = Path.Combine(root, "data")
+                  Directory.CreateDirectory data |> ignore
+                  use store = Store.openDirectory data |> ok
+                  let authority = LocalAuthority.tryCreate root [ data ] |> ok
+
+                  let clean =
+                      invoke store authority root [ root ] [] """{"operation":"git_status"}""" |> ok
+
+                  Expect.equal (clean.GetProperty("entries").GetArrayLength()) 0 "clean repository has an empty page"
+                  Expect.isTrue (clean.GetProperty("complete").GetBoolean()) "clean status page is complete"
+                  File.WriteAllText(tracked, String.replicate 6000 "猫 changed\n")
+                  File.WriteAllText(Path.Combine(root, "another.txt"), "untracked")
+
+                  let first =
+                      invoke store authority root [ root ] [] """{"operation":"git_status","page_size":1}"""
+                      |> ok
+
+                  Expect.equal (first.GetProperty("entries").GetArrayLength()) 1 "status page size respected"
+                  Expect.isFalse (first.GetProperty("complete").GetBoolean()) "more status entries reported"
+
+                  Expect.isTrue
+                      ((JsonSerializer.SerializeToUtf8Bytes first).Length < 1_048_576)
+                      "status response fits line envelope"
+
+                  let cursor = first.GetProperty("cursor") |> asText
+
+                  let nextRequest =
+                      JsonSerializer.Serialize
+                          {| operation = "git_status"
+                             page_size = 1
+                             cursor = cursor |}
+
+                  let second = invoke store authority root [ root ] [] nextRequest |> ok
+                  Expect.equal (second.GetProperty("entries").GetArrayLength()) 1 "second status page available"
+                  File.WriteAllText(Path.Combine(root, "third.txt"), "new")
+
+                  match invoke store authority root [ root ] [] nextRequest with
+                  | Error problem -> Expect.stringContains problem "changed" "stale status cursor is explicit"
+                  | Ok _ -> failtest "Changed status unexpectedly accepted old cursor"
+
+                  let firstDiff =
+                      invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          """{"operation":"git_diff","path":"tracked.txt","maximum_bytes":1024}"""
+                      |> ok
+
+                  Expect.isFalse (firstDiff.GetProperty("complete").GetBoolean()) "diff page declares continuation"
+
+                  Expect.isTrue
+                      (firstDiff.GetProperty("range_end").GetInt64() <= 1024L)
+                      "diff page has requested byte bound"
+
+                  let version = firstDiff.GetProperty("source_version") |> asText
+                  let nextOffset = firstDiff.GetProperty("range_end").GetInt64()
+
+                  let continuation =
+                      JsonSerializer.Serialize
+                          {| operation = "git_diff"
+                             path = "tracked.txt"
+                             offset = nextOffset
+                             maximum_bytes = 1024
+                             expected_version = version |}
+
+                  let nextDiff = invoke store authority root [ root ] [] continuation |> ok
+
+                  Expect.equal
+                      (nextDiff.GetProperty("range_start").GetInt64())
+                      nextOffset
+                      "diff continuation uses byte offset"
+
+                  Expect.isTrue (nextDiff.GetProperty("range_end").GetInt64() > nextOffset) "diff page advances"
+
+                  let missingVersion =
+                      JsonSerializer.Serialize
+                          {| operation = "git_diff"
+                             path = "tracked.txt"
+                             offset = nextOffset |}
+
+                  Expect.isError
+                      (invoke store authority root [ root ] [] missingVersion)
+                      "continuation requires version"
+
+                  let all =
+                      invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          """{"operation":"git_diff","path":"tracked.txt","maximum_bytes":262144}"""
+                      |> ok
+
+                  let allText = all.GetProperty("diff") |> asText
+                  let bytes = Text.Encoding.UTF8.GetBytes allText
+                  let multibyte = bytes |> Array.findIndex ((=) 0xe7uy)
+
+                  let inside =
+                      JsonSerializer.Serialize
+                          {| operation = "git_diff"
+                             path = "tracked.txt"
+                             offset = int64 multibyte + 1L
+                             expected_version = version |}
+
+                  Expect.isError (invoke store authority root [ root ] [] inside) "offset inside UTF-8 rune rejected"
+                  File.AppendAllText(tracked, "more\n")
+
+                  match invoke store authority root [ root ] [] continuation with
+                  | Error problem -> Expect.stringContains problem "changed" "stale diff version is explicit"
+                  | Ok _ -> failtest "Changed diff unexpectedly accepted old version") ]

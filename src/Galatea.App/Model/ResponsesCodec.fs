@@ -261,6 +261,7 @@ module internal ResponsesCodec =
         let response =
             { items = result |> Seq.toList
               envelope = None
+              visibleReasoning = None
               stopReason = stop
               usage = usage }
 

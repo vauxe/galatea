@@ -83,6 +83,7 @@ let private compactionFixture (store: Store) path id historyText =
     let response =
         { items = [ ModelItem.Text(body "Done.") ]
           envelope = None
+          visibleReasoning = None
           stopReason = StopReason.Natural
           usage = ModelUsage.unknown }
 
@@ -447,6 +448,7 @@ let tests =
                             attempt.id,
                             { items = []
                               envelope = None
+                              visibleReasoning = None
                               stopReason = StopReason.Natural
                               usage =
                                 { ModelUsage.unknown with

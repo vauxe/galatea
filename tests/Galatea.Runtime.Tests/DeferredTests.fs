@@ -86,6 +86,7 @@ let private timer (store: Store) selector identity =
                     name = "timer"
                     arguments = exact "{}" } ]
           envelope = None
+          visibleReasoning = None
           stopReason = StopReason.ToolUse
           usage = ModelUsage.unknown }
 
@@ -300,6 +301,7 @@ let tests =
                             CallOutcome.Returned
                                 { items = [ ModelItem.Text(body "Waiting for timer.") ]
                                   envelope = None
+                                  visibleReasoning = None
                                   stopReason = StopReason.Natural
                                   usage = ModelUsage.unknown },
                             Instant 11L

@@ -104,6 +104,7 @@ let private checkCalls (store: Store) root names =
                       providerCallId = string index
                       arguments = text """{"name":"tests"}""" })
           envelope = None
+          visibleReasoning = None
           stopReason = StopReason.ToolUse
           usage = ModelUsage.unknown }
 
@@ -214,6 +215,7 @@ let tests =
                         let response =
                             { items = [ ModelItem.Text(body "Late old reply") ]
                               envelope = None
+                              visibleReasoning = None
                               stopReason = StopReason.Natural
                               usage =
                                 { ModelUsage.unknown with
@@ -332,6 +334,7 @@ let tests =
                         let response =
                             { items = []
                               envelope = None
+                              visibleReasoning = None
                               stopReason = StopReason.Natural
                               usage = ModelUsage.unknown }
 
@@ -407,6 +410,7 @@ let tests =
                                                         CallOutcome.Returned
                                                             { items = [ ModelItem.Text(body decision) ]
                                                               envelope = None
+                                                              visibleReasoning = None
                                                               stopReason = StopReason.Natural
                                                               usage = ModelUsage.unknown }
                                                     )
@@ -597,6 +601,7 @@ let tests =
                                         providerCallId = "check"
                                         arguments = text """{"name":"tests"}""" } ]
                               envelope = None
+                              visibleReasoning = None
                               stopReason = StopReason.ToolUse
                               usage = ModelUsage.unknown }
 
