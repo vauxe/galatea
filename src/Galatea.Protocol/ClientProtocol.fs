@@ -10,13 +10,16 @@ module ClientProtocol =
     let encode request =
         match request with
         | Request.Control(_, body)
-        | Request.Recall(_, body) -> body.GetRawText()
+        | Request.Recall(_, body)
+        | Request.Sessions(_, body)
+        | Request.Workspace(_, body)
+        | Request.Settings(_, body) -> body.GetRawText()
+        | Request.Rename(_, body) -> body.GetRawText()
         | Request.Initialize(id, workdir) ->
             JsonSerializer.Serialize
                 {| kind = "initialize"
                    id = id
                    workdir = workdir |}
-        | Request.Sessions id -> JsonSerializer.Serialize {| kind = "sessions"; id = id |}
         | Request.Message message ->
             let root =
                 (JsonSerializer.SerializeToNode(message) |> Option.ofObj |> Option.get).AsObject()
@@ -25,6 +28,21 @@ module ClientProtocol =
 
             if message.workdir.IsNone then
                 root.Remove "workdir" |> ignore
+
+            if message.session.IsNone then
+                root.Remove "session" |> ignore
+
+            if message.session_id.IsNone then
+                root.Remove "session_id" |> ignore
+
+            if message.model.IsNone then
+                root.Remove "model" |> ignore
+
+            if message.reasoning_effort.IsNone then
+                root.Remove "reasoning_effort" |> ignore
+
+            if message.capture.IsNone then
+                root.Remove "capture" |> ignore
 
             root.ToJsonString()
 
@@ -95,7 +113,10 @@ module ClientProtocol =
                       text = text "text" }
             | "sessions"
             | "ready"
-            | "recall" as kind -> Notification.Query(kind, text "id", root.GetProperty("items").Clone())
+            | "recall"
+            | "workspace"
+            | "settings" as kind -> Notification.Query(kind, text "id", root.GetProperty("items").Clone())
+            | "renamed" as kind -> Notification.Query(kind, text "id", root.GetProperty("items").Clone())
             | _ -> invalidOp "Unknown notification kind."
             |> Ok
         with

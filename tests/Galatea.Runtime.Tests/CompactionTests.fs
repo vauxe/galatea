@@ -41,6 +41,7 @@ let private binding root =
 let private response text =
     { items = [ ModelItem.Text(body text) ]
       envelope = None
+      visibleReasoning = None
       stopReason = StopReason.Natural
       usage =
         { ModelUsage.unknown with
@@ -166,6 +167,7 @@ let tests =
                                             | 1 -> response (String.replicate 3000 "a")
                                             | 2 ->
                                                 { response "Partial result before context filled." with
+                                                    visibleReasoning = None
                                                     stopReason = StopReason.ContextLimit }
                                             | _ ->
                                                 Expect.isTrue

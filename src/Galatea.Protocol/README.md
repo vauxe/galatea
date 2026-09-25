@@ -19,8 +19,8 @@ Client Notification ← ClientProtocol.decode ← JSON line ← Protocol.encode 
 
 Start with `Request` and `Notification`, then follow their codecs.
 `LineReader` handles stream framing; connection setup and request execution
-belong to the callers. Control and recall bodies receive their operation-specific
-validation in App.
+belong to the callers. App validates the operation-specific control, history,
+workspace, and settings request bodies.
 
 When changing a wire message, update its types and both sides of the codec.
 The exact fields and behavior belong to the

@@ -119,7 +119,9 @@ type private Client(data, work) =
 
     member this.Sessions id =
         this.Send {| kind = "sessions"; id = id |}
-        (this.Until(hasId id)).GetProperty("items").EnumerateArray() |> Seq.toList
+
+        (this.Until(hasId id)).GetProperty("items").GetProperty("entries").EnumerateArray()
+        |> Seq.toList
 
     member _.Close() =
         if not closed then
@@ -192,7 +194,8 @@ type private Provider() =
             use reader = new StreamReader(context.Request.InputStream)
             let! body = reader.ReadToEndAsync(stop.Token)
             requests.Enqueue body
-            let input = (parse body).GetProperty("input").GetRawText()
+            let request = parse body
+            let input = request.GetProperty("input").GetRawText()
 
             if input.Contains("hold-response", StringComparison.Ordinal) then
                 entered.TrySetResult() |> ignore
@@ -247,6 +250,7 @@ type private Provider() =
         }
 
     member _.Port = port
+    member _.RequestCount = requests.Count
     member _.Entered = entered.Task
     member _.Release() = release.TrySetResult() |> ignore
     member _.TimerSent = Volatile.Read(&timerSent) = 1
@@ -342,6 +346,41 @@ let tests =
                         remember second
                         Expect.equal hosts.Count 1 "two clients share one detached host"
                         let host = Seq.exactlyOne hosts
+
+                        let named =
+                            second.Sessions "rename-target"
+                            |> List.find (fun session -> text "selector" session = "a")
+
+                        Expect.equal
+                            (text "preview" named)
+                            "hold-response"
+                            "user input names the session before the model reply"
+
+                        Expect.equal
+                            (named.GetProperty("title").ValueKind)
+                            JsonValueKind.Null
+                            "no model-generated title"
+
+                        second.Send
+                            {| kind = "rename"
+                               id = "rename-title"
+                               session_id = text "session" named
+                               title = "手动命名" |}
+
+                        let renamed = second.Until(hasId "rename-title")
+                        Expect.equal (text "kind" renamed) "renamed" "rename returns a metadata receipt"
+
+                        let broadcast =
+                            first.Until(fun item ->
+                                text "kind" item = "session"
+                                && item.GetProperty("title").ValueKind = JsonValueKind.String
+                                && text "title" item = "手动命名")
+
+                        Expect.equal
+                            (text "session" broadcast)
+                            (text "session" named)
+                            "other client sees the same renamed session"
+
                         first.Close()
                         Expect.isTrue (alive host) "origin exit does not kill host"
                         let sessions = second.Sessions "still-connected"
@@ -366,9 +405,19 @@ let tests =
                             "all Calls settled"
 
                         Expect.equal (modelCalls ()) 2L "each original input ran once"
+                        Expect.equal provider.RequestCount 2 "session naming and renaming make no provider requests"
 
                         let reopened = client secondWork
                         reopened.Message "a" "a" "hold-response" |> ignore
+
+                        let savedTitle =
+                            reopened.Sessions "saved-title"
+                            |> List.find (fun session -> text "selector" session = "a")
+
+                        Expect.equal
+                            (text "title" savedTitle)
+                            "手动命名"
+                            "title persists through backend restart and duplicate delivery"
 
                         Expect.equal
                             (reopened.Sessions "reopened" |> binding "a" |> text "workdir")

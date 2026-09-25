@@ -104,6 +104,7 @@ module internal ProviderFactory =
                         CallOutcome.Returned
                             { items = body |> Option.map ModelItem.Text |> Option.toList
                               envelope = None
+                              visibleReasoning = None
                               stopReason = StopReason.Natural
                               usage =
                                 { ModelUsage.unknown with

@@ -4,9 +4,231 @@ open System
 open Galatea.Core
 open StoreRecords
 
+[<RequireQualifiedAccess>]
+type ConversationPayload =
+    | Input of Input
+    | Call of Call * string
+    | Attempt of Attempt
+    | Unavailable
+
+type ConversationRecord =
+    { kind: string
+      id: string
+      position: int64
+      recordedAt: int64
+      call: Call option
+      payload: ConversationPayload }
+
+type ConversationPage =
+    { snapshot: int64
+      entries: ConversationRecord list
+      continuation: string option }
+
+type private ConversationCursor =
+    { filter: string
+      snapshot: int64
+      before: int64 }
+
 [<AutoOpen>]
 module HistoryStore =
     type Store with
+        member this.ConversationRecord(session: SessionId, identity: string) =
+            this.Transact(fun transaction ->
+                if String.IsNullOrWhiteSpace identity || identity.Length > 256 then
+                    invalidOp "Conversation record identity is invalid."
+
+                query transaction """
+                    SELECT kind, id, position, recorded_at, payload, state, call_payload FROM (
+                        SELECT 'input' AS kind, i.id, i.position, i.recorded_at, i.payload, '' AS state, NULL AS call_payload FROM inputs i WHERE i.session_id = @session
+                        UNION ALL
+                        SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.payload FROM calls c WHERE c.session_id = @session
+                        UNION ALL
+                        SELECT 'attempt', a.id, a.position, a.recorded_at, a.payload, '', c.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.completed = 1
+                    ) WHERE id = @id LIMIT 1;
+                    """ [ "@session", box (SessionId.toText session); "@id", box identity ] (fun reader ->
+                    let kind = reader.GetString 0
+
+                    let payload =
+                        if reader.IsDBNull 4 then
+                            ConversationPayload.Unavailable
+                        else
+                            let bytes = reader.GetFieldValue<byte[]> 4
+
+                            match kind with
+                            | "input" -> ConversationPayload.Input(Serialization.decode<Input> bytes)
+                            | "call" -> ConversationPayload.Call(Serialization.decode<Call> bytes, reader.GetString 5)
+                            | _ -> ConversationPayload.Attempt(Serialization.decode<Attempt> bytes)
+
+                    { kind = kind
+                      id = reader.GetString 1
+                      position = reader.GetInt64 2
+                      recordedAt = reader.GetInt64 3
+                      call =
+                        if reader.IsDBNull 6 then
+                            None
+                        else
+                            Some(Serialization.decode<Call> (reader.GetFieldValue<byte[]> 6))
+                      payload = payload })
+                |> List.tryHead)
+
+        member this.ConversationPage
+            (
+                session: SessionId,
+                queryText: string option,
+                anchor: string option,
+                identity: string option,
+                cursorText: string option,
+                pageSize: int
+            ) =
+            this.Transact(fun transaction ->
+                if pageSize < 1 || pageSize > 32 then
+                    invalidOp "Conversation page size must be between 1 and 32."
+
+                if queryText |> Option.exists (fun value -> value.Length > 256) then
+                    invalidOp "Conversation search is too long."
+
+                let filter =
+                    Serialization.encode (session, queryText, anchor, identity)
+                    |> ContentDigest.compute
+                    |> ContentDigest.toText
+
+                let maximum =
+                    scalar transaction "SELECT next_position - 1 FROM metadata WHERE id = 1;" []
+                    |> unbox<int64>
+
+                let parsed =
+                    cursorText
+                    |> Option.map (fun value ->
+                        if value.Length > 2048 then
+                            invalidOp "Conversation cursor is too large."
+
+                        let cursor =
+                            try
+                                Convert.FromBase64String value |> Serialization.decode<ConversationCursor>
+                            with :? FormatException ->
+                                invalidOp "Conversation cursor is malformed."
+
+                        if
+                            cursor.filter <> filter
+                            || cursor.snapshot < 0L
+                            || cursor.snapshot > maximum
+                            || cursor.before < 0L
+                            || cursor.before > cursor.snapshot + 1L
+                        then
+                            invalidOp "Conversation cursor does not match this query."
+
+                        cursor)
+
+                let snapshot = parsed |> Option.map _.snapshot |> Option.defaultValue maximum
+
+                let before =
+                    match parsed, anchor with
+                    | Some value, _ -> value.before
+                    | None, None -> snapshot + 1L
+                    | None, Some identity ->
+                        let found =
+                            query
+                                transaction
+                                "SELECT position FROM inputs WHERE id = @id AND session_id = @session UNION ALL SELECT position FROM calls WHERE id = @id AND session_id = @session UNION ALL SELECT a.position FROM attempts a JOIN calls c ON c.id = a.call_id WHERE a.id = @id AND c.session_id = @session;"
+                                [ "@id", box identity; "@session", box (SessionId.toText session) ]
+                                (fun reader -> reader.GetInt64 0)
+                            |> List.tryHead
+                            |> Option.defaultWith (fun () -> invalidOp "Conversation anchor is unavailable.")
+
+                        let newer =
+                            query
+                                transaction
+                                """
+                                WITH records AS (
+                                    SELECT position FROM inputs WHERE session_id = @session
+                                    UNION ALL SELECT position FROM calls WHERE session_id = @session
+                                    UNION ALL SELECT a.position FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.completed = 1
+                                )
+                                SELECT position FROM records WHERE position > @anchor AND position <= @snapshot ORDER BY position LIMIT @limit;
+                                """
+                                [ "@session", box (SessionId.toText session)
+                                  "@anchor", box found
+                                  "@snapshot", box snapshot
+                                  "@limit", box (pageSize / 2) ]
+                                (fun reader -> reader.GetInt64 0)
+
+                        newer
+                        |> List.tryLast
+                        |> Option.defaultValue found
+                        |> fun position -> position + 1L
+
+                let sql =
+                    """
+                    WITH records AS (
+                        SELECT 'input' AS kind, i.id, i.position, i.recorded_at, i.payload, '' AS state, NULL AS owner, NULL AS call_payload FROM inputs i WHERE i.session_id = @session
+                        UNION ALL
+                        SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.parent_id, c.payload FROM calls c WHERE c.session_id = @session AND (c.kind <> 'reply' OR @id IS NOT NULL)
+                        UNION ALL
+                        SELECT 'attempt', a.id, a.position, a.recorded_at, a.payload, '', a.call_id, c.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.completed = 1
+                    )
+                    SELECT kind, id, position, recorded_at, payload, state, call_payload FROM records
+                    WHERE position < @before AND position <= @snapshot
+                      AND (@id IS NULL OR id = @id OR owner = @id)
+                      AND (@search IS NULL OR instr(CAST(payload AS TEXT), @search) > 0)
+                    ORDER BY position DESC LIMIT @limit;
+                    """
+
+                let entries =
+                    query
+                        transaction
+                        sql
+                        [ "@session", box (SessionId.toText session)
+                          "@before", box before
+                          "@snapshot", box snapshot
+                          "@id", Database.optionalText identity
+                          "@search", Database.optionalText queryText
+                          "@limit", box (pageSize + 1) ]
+                        (fun reader ->
+                            let kind = reader.GetString 0
+
+                            let payload =
+                                if reader.IsDBNull 4 then
+                                    ConversationPayload.Unavailable
+                                else
+                                    let bytes = reader.GetFieldValue<byte[]> 4
+
+                                    match kind with
+                                    | "input" -> ConversationPayload.Input(Serialization.decode<Input> bytes)
+                                    | "call" ->
+                                        ConversationPayload.Call(Serialization.decode<Call> bytes, reader.GetString 5)
+                                    | _ -> ConversationPayload.Attempt(Serialization.decode<Attempt> bytes)
+
+                            { kind = kind
+                              id = reader.GetString 1
+                              position = reader.GetInt64 2
+                              recordedAt = reader.GetInt64 3
+                              call =
+                                if reader.IsDBNull 6 then
+                                    None
+                                else
+                                    Some(Serialization.decode<Call> (reader.GetFieldValue<byte[]> 6))
+                              payload = payload })
+
+                let page = entries |> List.truncate pageSize
+
+                let continuation =
+                    if entries.Length > pageSize then
+                        page
+                        |> List.last
+                        |> fun last ->
+                            { filter = filter
+                              snapshot = snapshot
+                              before = last.position }
+                            |> Serialization.encode
+                            |> Convert.ToBase64String
+                            |> Some
+                    else
+                        None
+
+                { snapshot = snapshot
+                  entries = page
+                  continuation = continuation })
+
         member this.ToolSelection(session: SessionId) =
             this.Transact(fun transaction ->
                 query

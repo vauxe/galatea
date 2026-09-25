@@ -63,6 +63,7 @@ let private admit (store: Store) work notes =
 let private response text =
     { items = [ ModelItem.Text(body text) ]
       envelope = None
+      visibleReasoning = None
       stopReason = StopReason.Natural
       usage = ModelUsage.unknown }
 

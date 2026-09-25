@@ -388,6 +388,7 @@ module internal StoreRecords =
                   | InputKind.Presentation -> "presentation"
                   | InputKind.Control -> "control"
                   | InputKind.Message -> "message"
+                  | InputKind.ContextOnly _ -> "context_only"
                   | InputKind.ToolResult _ -> "result"
                   | InputKind.PendingResult _ -> "pending"
                   | InputKind.Completion -> "completion"
@@ -399,6 +400,7 @@ module internal StoreRecords =
                   match input.kind with
                   | InputKind.PendingResult _
                   | InputKind.Presentation
+                  | InputKind.ContextOnly _
                   | InputKind.Control -> 0
                   | _ -> 1
               )

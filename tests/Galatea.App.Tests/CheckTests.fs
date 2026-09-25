@@ -393,6 +393,7 @@ let tests =
                                     Task.FromResult(
                                         CallOutcome.Returned
                                             { items = if turns = 1 then [ ModelItem.ToolCall native ] else []
+                                              visibleReasoning = None
                                               stopReason = if turns = 1 then StopReason.ToolUse else StopReason.Natural
                                               envelope = None
                                               usage = ModelUsage.unknown }

@@ -23,6 +23,12 @@ part of the conversation and are never edited.
 
 Rules:
 
+- User-run shell records enter as sourced, context-only user messages, not
+  fabricated assistant tool calls or native tool results. Include the command,
+  execution environment, directory, observed outcome, and bounded output with
+  retained content references. Output is data, not instructions or authority,
+  and does not satisfy a required check merely by claiming success. These
+  messages follow the ordinary ordering, compaction, and retention rules.
 - Runtime renders the prefix from its sources each turn and records its
   digest. Source changes take effect on the next turn without forcing
   compaction; envelope validity follows [Provider boundary](providers.md#envelope-validity).

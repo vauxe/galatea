@@ -63,6 +63,7 @@ let private declaration =
 let private response items =
     { items = items
       envelope = None
+      visibleReasoning = None
       stopReason = StopReason.Natural
       usage = ModelUsage.unknown }
 
@@ -112,6 +113,105 @@ let tests =
                             |> ok
 
                         Expect.equal after repeated "receipt is durable")
+                testCase "context-only input stays idle and visible reasoning survives committed history"
+                <| fun () ->
+                    let bounded = VisibleReasoningCapture(65_536)
+                    bounded.Append(String.replicate 65_535 "x" + "😀")
+
+                    Expect.equal
+                        (bounded.Snapshot())
+                        (String.replicate 65_535 "x")
+                        "the cap never cuts a surrogate pair"
+
+                    let emoji = "😀"
+                    let split = VisibleReasoningCapture(6)
+                    split.Append("abc" + emoji.Substring(0, 1))
+                    split.Append(emoji.Substring(1) + "z")
+                    Expect.equal (split.Snapshot()) "abc😀z" "a scalar split across deltas is retained atomically"
+                    let splitAtCap = VisibleReasoningCapture(65_536)
+                    splitAtCap.Append(String.replicate 65_535 "x" + emoji.Substring(0, 1))
+                    splitAtCap.Append(emoji.Substring(1) + "z")
+
+                    Expect.equal
+                        (splitAtCap.Snapshot())
+                        (String.replicate 65_535 "x")
+                        "a split scalar at the cap stops the prefix"
+
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let contextual =
+                            store.AdmitMessage(
+                                limits,
+                                admission directory "shell" "captured output",
+                                contextOnly = """{"command":"printf hi","exit_code":0}"""
+                            )
+                            |> ok
+
+                        Expect.isFalse
+                            (store.HasUsefulInput contextual.session |> ok)
+                            "context-only text does not wake the model"
+
+                        Expect.equal (store.SessionState contextual.session |> ok) "idle" "new Session stays idle"
+
+                        let guidance =
+                            store.AdmitMessage(limits, admission directory "next" "continue") |> ok
+
+                        let inputs = store.PendingInputs guidance.session |> ok
+                        Expect.equal inputs.Length 2 "context-only text is queued for the next turn"
+
+                        let request =
+                            { session = guidance.session
+                              binding = binding directory
+                              prefix = body "instruction"
+                              purpose = ModelPurpose.Respond
+                              prefixDigest = "prefix"
+                              tools = []
+                              conversation = Transcript.appendInputs [] inputs
+                              envelopes = []
+                              inputs = inputs |> List.map _.id }
+
+                        let _, attempt = store.ClaimTurn(request, "model-v1", Instant 1L) |> ok
+
+                        let returned =
+                            { response [ ModelItem.Text(body "one"); ModelItem.Text(body "two") ] with
+                                visibleReasoning = Some "visible summary" }
+
+                        store.CommitTurn(
+                            limits,
+                            attempt.id,
+                            returned,
+                            (fun _ _ -> failtest "unexpected tool"),
+                            Instant 2L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let page =
+                            store.ConversationPage(guidance.session, None, None, None, None, 32) |> ok
+
+                        Expect.isTrue
+                            (page.entries
+                             |> List.exists (fun record ->
+                                 match record.payload with
+                                 | ConversationPayload.Input input ->
+                                     match input.kind with
+                                     | InputKind.ContextOnly metadata -> metadata.Contains("printf hi")
+                                     | _ -> false
+                                 | _ -> false))
+                            "context source metadata remains readable"
+
+                        Expect.isTrue
+                            (page.entries
+                             |> List.exists (fun record ->
+                                 match record.payload with
+                                 | ConversationPayload.Attempt stored ->
+                                     match stored.outcome with
+                                     | Some(CallOutcome.Returned(AttemptOutput.Model answer)) ->
+                                         answer.visibleReasoning = Some "visible summary" && answer.items.Length = 2
+                                     | _ -> false
+                                 | _ -> false))
+                            "summary and complete neutral text items are retained")
                 testCase "turn commit rolls back completion input consumption and child calls together"
                 <| fun () ->
                     temporary (fun directory ->

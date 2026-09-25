@@ -32,6 +32,7 @@ let private body text = Content.text limits text |> ok
 let private response items =
     { items = items
       envelope = None
+      visibleReasoning = None
       stopReason = StopReason.Natural
       usage = ModelUsage.unknown }
 

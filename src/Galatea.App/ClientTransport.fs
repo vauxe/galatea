@@ -80,6 +80,23 @@ type internal ClientOutput
 
     member _.Send(notification) =
         let text = Protocol.encode notification
+
+        let text =
+            if Encoding.UTF8.GetByteCount text > 1_048_576 then
+                let id =
+                    match notification with
+                    | Notification.Query(_, id, _) -> Some id
+                    | Notification.Accepted(id, _, _, _) -> Some id
+                    | _ -> None
+
+                Protocol.encode (
+                    Notification.Problem
+                        { id = id
+                          text = "Notification exceeds the client line limit; narrow or page the query." }
+                )
+            else
+                text
+
         let bytes = int64 (Encoding.UTF8.GetByteCount text) + 1L
 
         lock gate (fun () ->

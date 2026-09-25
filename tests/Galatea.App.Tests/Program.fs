@@ -13,8 +13,21 @@ let main argv =
             argv
             (testList
                 "Galatea.App"
-                [ StatusTests.tests
+                [ SessionListPanelTests.tests
+                  StatusTests.tests
+                  ClientWorkspaceTests.tests
+                  ClientSettingsTests.tests
+                  ClientPreferencesTests.tests
+                  TerminalInputTests.tests
+                  TerminalKeysTests.tests
+                  ClientUserShellTests.tests
+                  TranscriptTests.tests
+                  TerminalInteractionTests.tests
+                  TerminalLayoutInteractionTests.tests
+                  ConversationInteractionTests.tests
+                  MultiClientInteractionTests.tests
                   AttachmentTests.tests
+                  ClientLayoutStateTests.tests
                   TuiTests.tests
                   HostProcessTests.tests
                   TerminalPtyTests.tests

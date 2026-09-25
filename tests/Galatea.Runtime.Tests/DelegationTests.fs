@@ -28,6 +28,7 @@ let private owner =
 let private response items =
     { items = items
       envelope = None
+      visibleReasoning = None
       stopReason = StopReason.Natural
       usage = ModelUsage.unknown }
 
@@ -119,6 +120,7 @@ let private prepareWithGoal (store: Store) root count goal =
             limits,
             attempt.id,
             { response items with
+                visibleReasoning = None
                 stopReason = StopReason.ToolUse },
             (fun _ _ -> Ok("delegate", ReplayPolicy.Repeatable, None)),
             Instant 2L
@@ -164,7 +166,34 @@ let tests =
         "delegation"
         [ testList
               "integration"
-              [ testCase "large child reports become exact references and survive restart without redelivery"
+              [ testCase "child preview falls back to its saved brief objective"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let _, calls = prepare store root 1
+                        let child, brief = start store calls.Head
+
+                        Expect.equal
+                            (store.SessionPreview child |> ok)
+                            (ExactText.value brief.objective)
+                            "brief objective provides a readable child preview"
+
+                        let matching =
+                            store.ListSessions(
+                                "owner",
+                                "test",
+                                false,
+                                true,
+                                Some "useful result",
+                                None,
+                                None,
+                                None,
+                                10
+                            )
+                            |> ok
+
+                        Expect.equal matching.sessions.Head.session.id child "brief objective is searchable")
+                testCase "large child reports become exact references and survive restart without redelivery"
                 <| fun () ->
                     temporary (fun root ->
                         let parent, child, reportId, reference =

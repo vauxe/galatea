@@ -19,8 +19,11 @@ dotnet run --project src/Galatea.App --no-build
 
 First launch initializes the [application data directory](docs/layout-and-config.md#application-data)
 with a local echo model that needs no credentials. Type in the terminal client
-and press Enter to send; Alt+Enter inserts a newline and Ctrl+C leaves the
-client. Use `/sessions` and `/session <selector>` to resume a conversation.
+and press Enter to send; Alt+Enter inserts a newline. Ctrl+C closes an open picker
+or Settings. In the conversation it interrupts execution, clears idle input, or
+exits from an empty composer. Unsent references
+prevent keyboard exit; `/quit` explicitly leaves the client. Use
+`/sessions` to open an existing conversation, or `/` to find other actions.
 The client connects to the shared backend or starts it automatically. Closing
 the client does not cancel admitted work. For scripts, use `open` for a JSONL
 connection or `--request '<json>'` for one admission receipt or query response; see the
@@ -39,7 +42,7 @@ See the operations guide for [a real model](docs/operations.md#use-a-real-model-
 - Start here: [operations](docs/operations.md),
   [configuration](docs/layout-and-config.md), [security](SECURITY.md).
 - Design: [architecture](ARCHITECTURE.md), [implementation status](docs/status.md),
-  [refactoring plan](docs/refactoring-plan.md), [evaluation](docs/evaluation.md).
+  [evaluation](docs/evaluation.md).
 - Model loop: [context and memory](docs/memory.md),
   [providers](docs/providers.md), [tools](docs/tool-interface.md).
 - Execution: [delegation](docs/subagents.md), [shell](docs/shell.md),

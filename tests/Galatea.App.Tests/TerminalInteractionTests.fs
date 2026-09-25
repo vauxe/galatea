@@ -1,0 +1,2614 @@
+module Galatea.App.TerminalInteractionTests
+
+open System
+open System.Collections.Concurrent
+open System.Collections.Generic
+open System.IO
+open System.Net.Sockets
+open System.Reflection
+open System.Text
+open System.Text.Json
+open System.Text.RegularExpressions
+open System.Threading
+open System.Threading.Channels
+open System.Threading.Tasks
+open Expecto
+open Galatea.Protocol
+open Galatea.Tui
+open Hex1b
+open Hex1b.Automation
+open Hex1b.Theming
+open Hex1b.Tokens
+
+let isComposerBorder (line: string) =
+    line.StartsWith('╭')
+    && line.EndsWith('╮')
+    && (line.Substring(1, line.Length - 2) |> Seq.forall ((=) '─'))
+
+let hasComposerBorder rows =
+    rows
+    |> Array.indexed
+    |> Array.exists (fun (index, row) -> index > 0 && isComposerBorder row)
+
+/// A real Hex1b presentation boundary with controlled terminal input.
+type TestPresentation
+    (?width: int, ?height: int, ?capabilities: TerminalCapabilities, ?detectedCapabilities: TerminalCapabilities) =
+    let input = Channel.CreateUnbounded<ReadOnlyMemory<byte>>()
+    let output = ConcurrentQueue<string>()
+    let resized = DelegateEvent<Action<int, int>>()
+    let disconnected = DelegateEvent<Action>()
+    let mutable terminal: Hex1bTerminal option = None
+    let mutable width = defaultArg width 80
+    let mutable height = defaultArg height 24
+    let mutable capabilities = defaultArg capabilities TerminalCapabilities.Minimal
+
+    member _.Resize(columns: int, lines: int) =
+        width <- columns
+        height <- lines
+        resized.Trigger [| box columns; box lines |]
+
+    member _.Push(value: string) =
+        input.Writer.TryWrite(Encoding.UTF8.GetBytes(value).AsMemory()) |> ignore
+
+    member _.Output = String.Concat output
+
+    member this.Rendered = Regex.Replace(this.Output, "\u001b\\[[0-?]*[ -/]*[@-~]", "")
+
+    member _.Screen =
+        terminal
+        |> Option.map (fun value ->
+            use snapshot = value.CreateSnapshot()
+            snapshot.GetScreenText())
+        |> Option.defaultValue ""
+
+    member _.ScreenContains(expected: string) =
+        terminal
+        |> Option.exists (fun current ->
+            use snapshot = current.CreateSnapshot()
+            Hex1bTerminalRegionExtensions.ContainsText(snapshot, expected))
+
+    member _.Cell(x, y) =
+        terminal
+        |> Option.map (fun value ->
+            use snapshot = value.CreateSnapshot()
+            snapshot.GetCell(x, y))
+
+    member _.FocusedNode =
+        terminal
+        |> Option.bind (fun current ->
+            let flags = BindingFlags.Instance ||| BindingFlags.NonPublic ||| BindingFlags.Public
+
+            typeof<Hex1bTerminal>.GetProperty("Workload", flags)
+            |> Option.ofObj
+            |> Option.bind (fun property ->
+                match property.GetValue(current) with
+                | :? Hex1bAppWorkloadAdapter as workload ->
+                    typeof<Hex1bAppWorkloadAdapter>.GetProperty("DiagnosticTreeProvider", flags)
+                    |> Option.ofObj
+                    |> Option.bind (fun provider ->
+                        match provider.GetValue(workload) with
+                        | :? Hex1bApp as app ->
+                            // This diagnostic read runs outside Hex1b's event loop.
+                            // Rebuilding its focus list briefly clears its entries;
+                            // poll again instead of dereferencing an in-progress frame.
+                            try
+                                app.FocusedNode |> Option.ofObj
+                            with :? NullReferenceException ->
+                                None
+                        | _ -> None)
+                | _ -> None))
+
+    member this.FocusedRegion =
+        let rec region (node: Hex1bNode) =
+            match node.MetricName |> Option.ofObj with
+            | Some("conversation" | "reader" | "settings" | "panel" | "composer" as name) -> Some name
+            | _ -> node.Parent |> Option.ofObj |> Option.bind region
+
+        this.FocusedNode |> Option.bind region
+
+    member this.FocusedEditor =
+        this.FocusedNode
+        |> Option.bind (fun node ->
+            match node with
+            | :? EditorNode as editor -> Some(editor.State.Document.GetText(), editor.State.Cursor.Position.Value)
+            | _ -> None)
+
+    member this.FocusBounds =
+        let rec walk (node: Hex1bNode) =
+            (sprintf "%s %s %A" (node.GetType().Name) node.MetricName node.Bounds)
+            :: (node.Parent |> Option.ofObj |> Option.map walk |> Option.defaultValue [])
+
+        this.FocusedNode |> Option.map walk |> Option.defaultValue []
+
+    member this.WaitForFocusedRegion(expected: string, cancellation: CancellationToken) =
+        task {
+            let deadline = DateTime.UtcNow.AddSeconds 5.
+
+            while this.FocusedRegion <> Some expected do
+                if DateTime.UtcNow >= deadline then
+                    failtestf
+                        "Expected focus %s, got %A bounds=%A. Screen:\n%s"
+                        expected
+                        this.FocusedRegion
+                        this.FocusBounds
+                        this.Screen
+
+                cancellation.ThrowIfCancellationRequested()
+                do! Task.Delay(20, cancellation)
+        }
+
+    member this.TabToRegion(expected: string, cancellation: CancellationToken) =
+        let deadline = DateTime.UtcNow.AddSeconds 5.
+        let mutable steps = 0
+        let mutable focused = this.FocusedRegion
+
+        while focused <> Some expected && steps < 64 && DateTime.UtcNow < deadline do
+            cancellation.ThrowIfCancellationRequested()
+            this.Push("\t")
+            Task.Delay(30, cancellation).GetAwaiter().GetResult()
+            steps <- steps + 1
+            focused <- this.FocusedRegion
+
+        Expect.equal focused (Some expected) (sprintf "Tab reaches %s after %d steps" expected steps)
+
+    member this.TabToMetric(expected: string, cancellation: CancellationToken) =
+        let deadline = DateTime.UtcNow.AddSeconds 5.
+        let mutable steps = 0
+        let mutable focused = this.FocusedNode |> Option.map _.MetricName
+
+        while focused <> Some expected && steps < 64 && DateTime.UtcNow < deadline do
+            cancellation.ThrowIfCancellationRequested()
+            this.Push("\t")
+            Task.Delay(30, cancellation).GetAwaiter().GetResult()
+            steps <- steps + 1
+            focused <- this.FocusedNode |> Option.map _.MetricName
+
+        Expect.equal focused (Some expected) (sprintf "Tab reaches %s after %d steps" expected steps)
+
+    member this.WaitForEditorCursor(expected: int, cancellation: CancellationToken) =
+        let deadline = DateTime.UtcNow.AddSeconds 3.
+
+        while (this.FocusedEditor |> Option.map snd) <> Some expected do
+            if DateTime.UtcNow >= deadline then
+                failtestf "Expected editor cursor %d, got %A. Screen:\n%s" expected this.FocusedEditor this.Screen
+
+            cancellation.ThrowIfCancellationRequested()
+            Task.Delay(20, cancellation).GetAwaiter().GetResult()
+
+    member this.WaitFor(value: string, cancellation: CancellationToken) =
+        task {
+            let deadline = DateTime.UtcNow.AddSeconds 5.
+
+            try
+                while not (this.ScreenContains value) do
+                    if DateTime.UtcNow >= deadline then
+                        failtestf
+                            "Expected %A; focus=%A editor=%A bounds=%A. Screen:\n%s"
+                            value
+                            this.FocusedRegion
+                            this.FocusedEditor
+                            this.FocusBounds
+                            this.Screen
+
+                    cancellation.ThrowIfCancellationRequested()
+                    do! Task.Delay(20, cancellation)
+            with :? OperationCanceledException ->
+                failtestf
+                    "Expected %A; focus=%A editor=%A. Screen:\n%s"
+                    value
+                    this.FocusedRegion
+                    this.FocusedEditor
+                    this.Screen
+        }
+
+    member this.WaitForAbsent(value: string, cancellation: CancellationToken) =
+        task {
+            let deadline = DateTime.UtcNow.AddSeconds 5.
+
+            while this.ScreenContains value do
+                if DateTime.UtcNow >= deadline then
+                    failtestf
+                        "Expected %A to disappear; focus=%A editor=%A. Screen:\n%s"
+                        value
+                        this.FocusedRegion
+                        this.FocusedEditor
+                        this.Screen
+
+                cancellation.ThrowIfCancellationRequested()
+                do! Task.Delay(20, cancellation)
+        }
+
+    interface IHex1bTerminalPresentationAdapter with
+        member _.Width = width
+        member _.Height = height
+        member _.Capabilities = capabilities
+
+        [<CLIEvent>]
+        member _.Resized = resized.Publish
+
+        [<CLIEvent>]
+        member _.Disconnected = disconnected.Publish
+
+        member _.WriteOutputAsync(data, _ct) =
+            output.Enqueue(Encoding.UTF8.GetString(data.Span))
+            ValueTask()
+
+        member _.ReadInputAsync(ct) = input.Reader.ReadAsync ct
+        member _.FlushAsync(_ct) = ValueTask()
+
+        member _.EnterRawModeAsync(_ct) =
+            detectedCapabilities |> Option.iter (fun detected -> capabilities <- detected)
+            ValueTask()
+
+        member _.ExitRawModeAsync(_ct) = ValueTask()
+        member _.GetCursorPosition() = struct (0, 0)
+
+        member _.DisposeAsync() =
+            input.Writer.TryComplete() |> ignore
+            ValueTask()
+
+    interface ITerminalAwarePresentationFilter with
+        member _.SetTerminal(value) = terminal <- Some value
+        member _.OnSessionStartAsync(_, _, _, _) = ValueTask()
+
+        member _.OnOutputAsync(applied, _, _) =
+            applied
+            |> Seq.map _.Token
+            |> Seq.toArray
+            |> fun tokens -> ValueTask<IReadOnlyList<AnsiToken>>(tokens)
+
+        member _.OnInputAsync(_, _, _) = ValueTask()
+        member _.OnResizeAsync(_, _, _, _) = ValueTask()
+        member _.OnSessionEndAsync(_, _) = ValueTask()
+
+let private readRequest (reader: StreamReader) cancellation =
+    task {
+        let! received = reader.ReadLineAsync(cancellation)
+
+        let line =
+            received
+            |> Option.ofObj
+            |> Option.defaultWith (fun () -> failtest "Client connection closed before request.")
+
+        match Protocol.decode 1_048_576 line with
+        | Ok request -> return request
+        | Error problem -> return failtestf "Invalid client request: %A" problem
+    }
+
+let private send (writer: StreamWriter) notification cancellation =
+    task {
+        do! writer.WriteLineAsync((Protocol.encode notification).AsMemory(), cancellation)
+        do! writer.FlushAsync cancellation
+    }
+
+let private sendQuery (writer: StreamWriter) kind id (json: string) cancellation =
+    use value = JsonDocument.Parse json
+
+    send writer (Notification.Query(kind, id, value.RootElement)) cancellation
+    |> fun work -> work.GetAwaiter().GetResult()
+
+let private testSettings =
+    """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"},"model_choices":["echo","review-model"],"reasoning_choices":[],"local":{"saved_enabled":true}}"""
+
+let private expectRequest
+    (reader: StreamReader)
+    (writer: StreamWriter)
+    (presentation: TestPresentation)
+    cancellation
+    expected
+    accept
+    =
+    let rec loop () =
+        let request =
+            try
+                readRequest reader cancellation |> fun work -> work.GetAwaiter().GetResult()
+            with :? OperationCanceledException ->
+                failtestf "Expected %s. Screen: %s" expected presentation.Screen
+
+        if accept request then
+            request
+        else
+            match request with
+            | Request.Settings(id, body) when ClientJson.text "operation" body = "get" ->
+                sendQuery writer "settings" id testSettings cancellation
+
+                loop ()
+            | Request.Recall(id, _) ->
+                sendQuery writer "recall" id """{"entries":[],"cursor":null}""" cancellation
+                loop ()
+            | other -> failtestf "Expected %s, got %A. Screen: %s" expected other presentation.Screen
+
+    loop ()
+
+let tests =
+    testList
+        "terminal interaction"
+        [ testCase "dismissed completion stays hidden through cursor moves and reopens after text edits"
+          <| fun _ ->
+              let completion = CommandCompletion()
+
+              let choices =
+                  [ { command = "sessions"
+                      name = "Sessions"
+                      description = "Sessions"
+                      run = fun () -> () } ]
+
+              completion.Update("/sessions", 9, choices)
+              Expect.isTrue completion.Visible "slash text offers candidates"
+              completion.Dismiss()
+              completion.Update("/sessions", 3, choices)
+              Expect.isFalse completion.Visible "moving inside unchanged text does not reopen candidates"
+              completion.Update("/sessions", 9, choices)
+              Expect.isFalse completion.Visible "returning to the original cursor still leaves candidates hidden"
+              completion.TextChanged()
+              completion.Update("/sessions draft", 9, choices)
+              Expect.isTrue completion.Visible "editing text after the cursor reopens candidates"
+          testCase "completion reopens when rapid edits restore the previous text before rendering"
+          <| fun _ ->
+              let completion = CommandCompletion()
+
+              let choices =
+                  [ { command = "sessions"
+                      name = "Sessions"
+                      description = "Sessions"
+                      run = fun () -> () } ]
+
+              completion.Update("/sessions", 9, choices)
+              completion.Dismiss()
+              completion.TextChanged()
+              completion.TextChanged()
+              completion.Update("/sessions", 9, choices)
+              Expect.isTrue completion.Visible "editing and restoring slash text reopens candidates"
+          testCase "completion keeps the selected command when choices reorder"
+          <| fun _ ->
+              let completion = CommandCompletion()
+
+              let choice command =
+                  { command = command
+                    name = command
+                    description = command
+                    run = fun () -> () }
+
+              completion.Update("/", 1, [ choice "new"; choice "sessions"; choice "settings" ])
+              completion.Move 1
+              Expect.equal (completion.Selected |> Option.map _.command) (Some "sessions") "Down selects Sessions"
+              completion.Update("/", 1, [ choice "settings"; choice "new"; choice "sessions" ])
+              Expect.equal (completion.Selected |> Option.map _.command) (Some "sessions") "reorder retains selection"
+              completion.Update("/", 1, [ choice "settings"; choice "new" ])
+
+              Expect.equal
+                  (completion.Selected |> Option.map _.command)
+                  (Some "settings")
+                  "removed choice resets selection"
+          testCase "completion finds actions by name, command, and description"
+          <| fun _ ->
+              let completion = CommandCompletion()
+
+              let choices =
+                  [ { command = "new"
+                      name = "New session"
+                      description = "Open a conversation"
+                      run = ignore } ]
+
+              for query in [ "/SESSION"; "/new"; "/conversation" ] do
+                  completion.Update(query, query.Length, choices)
+                  Expect.equal (completion.Selected |> Option.map _.command) (Some "new") query
+
+          testCase "help shows effective bindings and contextual actions"
+          <| fun _ ->
+              let preferences =
+                  { ClientPreferences.defaults with
+                      bindings =
+                          ClientPreferences.defaults.bindings
+                          |> Map.add "composer.send" [ "Ctrl+S" ]
+                          |> Map.add "composer.interrupt" [ "Ctrl+X" ]
+                          |> Map.add "panel.next-control" [ "Ctrl+N" ] }
+
+              let help = TerminalHelp.content preferences
+              Expect.stringContains help "Send or execute: Ctrl+S" "send uses the configured chord"
+              Expect.stringContains help "Interrupt, clear input, or quit: Ctrl+X" "interrupt uses the configured chord"
+              Expect.stringContains help "Next control: Ctrl+N" "the action list uses effective bindings"
+              Expect.stringContains help "pending interruption keep the draft" "pending cancel is explained"
+              Expect.stringContains help "unsent reference remains" "reference draft prevents contextual exit"
+              Expect.stringContains help "Up/Down browse inputs" "composer history is explained"
+              Expect.isFalse (help.Contains "Send or execute: Enter") "default send chord is not shown as active"
+          testList
+              "integration"
+              [ testCase "panel dismissal restores the exact control through resize and late replies"
+                <| fun _ ->
+                    if not (OperatingSystem.IsWindows()) then
+                        let path =
+                            Path.Combine(
+                                Path.GetTempPath(),
+                                "galatea-focus-" + Guid.NewGuid().ToString("N") + ".socket"
+                            )
+
+                        use listener =
+                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                        listener.Bind(UnixDomainSocketEndPoint path)
+                        listener.Listen 1
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+
+                        try
+                            let connecting =
+                                Connection.Connect(
+                                    path,
+                                    Path.GetTempPath(),
+                                    (fun () -> failtest "Unexpected launch."),
+                                    cancellation.Token
+                                )
+
+                            use peer = listener.Accept()
+                            use stream = new NetworkStream(peer, false)
+                            use reader = new StreamReader(stream, Encoding.UTF8, false, 4096, true)
+                            use writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, true)
+                            writer.AutoFlush <- true
+
+                            let initialize =
+                                readRequest reader cancellation.Token
+                                |> fun work -> work.GetAwaiter().GetResult()
+
+                            sendQuery writer "ready" (Request.id initialize) "{}" cancellation.Token
+                            let connection = connecting.GetAwaiter().GetResult()
+
+                            let presentation =
+                                TestPresentation(
+                                    detectedCapabilities = TerminalCapabilities(DefaultBackground = 0xfaf8f5)
+                                )
+
+                            let builder =
+                                Hex1bTerminal
+                                    .CreateBuilder()
+                                    .WithPresentation(TerminalInput.wrapPresentation presentation)
+                                    .AddPresentationFilter(presentation)
+
+                            let running =
+                                TerminalClient.runWith
+                                    builder
+                                    (fun _ -> Ok())
+                                    (Path.GetTempPath())
+                                    "main"
+                                    connection
+                                    cancellation.Token
+
+                            let settings =
+                                readRequest reader cancellation.Token
+                                |> fun work -> work.GetAwaiter().GetResult()
+
+                            sendQuery writer "settings" (Request.id settings) testSettings cancellation.Token
+                            presentation.WaitFor("Demo echo", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.WaitFor("Idle", cancellation.Token).GetAwaiter().GetResult()
+
+                            let initialRows = presentation.Screen.Split('\n')
+                            let statusY = initialRows |> Array.findIndexBack (String.IsNullOrWhiteSpace >> not)
+                            let status = initialRows[statusY]
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "New session")
+                                "the draft needs no placeholder title"
+
+                            Expect.stringContains status (Path.GetTempPath()) "status identifies the directory"
+                            Expect.stringContains status "Idle" "the bottom row shows draft execution state"
+                            Expect.stringContains status "echo" "the bottom row shows the configured model"
+
+                            let titleCell =
+                                presentation.Cell(status.IndexOf(Path.GetTempPath()), statusY) |> Option.get
+
+                            Expect.equal
+                                titleCell.Background
+                                (Nullable())
+                                "the main surface preserves the terminal default background"
+
+                            Expect.isTrue
+                                (titleCell.Foreground.HasValue && titleCell.Foreground.Value.R < 80uy)
+                                "light terminals use dark text"
+
+                            let inputY = initialRows |> Array.findIndex (fun row -> row.Contains("│> "))
+
+                            for y = 0 to initialRows.Length - 1 do
+                                if abs (y - inputY) > 1 then
+                                    for x = 0 to initialRows[y].Length - 1 do
+                                        Expect.equal
+                                            (presentation.Cell(x, y) |> Option.get).Background
+                                            (Nullable())
+                                            "welcome, chrome, and empty space retain the terminal background"
+
+                            let cursorCell =
+                                presentation.Cell(initialRows[inputY].IndexOf("│> ") + 3, inputY) |> Option.get
+
+                            Expect.isTrue
+                                (cursorCell.Background.HasValue && cursorCell.Background.Value.R < 80uy)
+                                "the insertion cursor remains visible against a light input surface"
+
+                            Expect.isFalse (status.Contains "New session") "status has no draft placeholder"
+                            Expect.isFalse (status.Contains "Workspace") "status contains no navigation controls"
+                            Expect.isFalse (status.Contains "Menu") "status has no controls"
+                            presentation.Push("draft")
+                            presentation.WaitFor("draft", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b[D")
+
+                            // The retired function-key defaults no longer move focus or open actions.
+                            presentation.Push("\u001b[17~")
+                            Task.Delay(80, cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                presentation.FocusedRegion
+                                (Some "composer")
+                                "legacy F6 does not move to the next region"
+
+                            presentation.Push("\u001b[21~")
+                            Task.Delay(80, cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "Find action")
+                                "legacy F10 does not open actions"
+
+                            Expect.equal
+                                presentation.FocusedRegion
+                                (Some "composer")
+                                "legacy F10 leaves focus in the composer"
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("draft", 4))
+                                "legacy function keys leave the draft and cursor unchanged"
+
+                            presentation.TabToRegion("conversation", cancellation.Token)
+                            presentation.TabToRegion("composer", cancellation.Token)
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("draft", 4))
+                                "Tab navigation preserves the draft and cursor"
+
+                            presentation.Push("\u001b[H")
+                            presentation.WaitForEditorCursor(0, cancellation.Token)
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("draft", 0))
+                                "Home moves to the start of the draft"
+
+                            presentation.Push("/Workspace")
+                            presentation.WaitForEditorCursor(10, cancellation.Token)
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("/Workspacedraft", 10))
+                                "completion text stays in the composer ahead of the existing draft"
+
+                            presentation.WaitFor("/workspace —", cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "Find action")
+                                "there is no separate action field"
+
+                            presentation.Push("\u001b")
+
+                            presentation
+                                .WaitForAbsent("Tab complete · Enter run", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("/Workspacedraft", 10))
+                                "Escape keeps the exact command and trailing draft"
+
+                            presentation.Push("\r")
+
+                            let waitName expected =
+                                let deadline = DateTime.UtcNow.AddSeconds 3.
+
+                                try
+                                    while presentation.FocusedNode |> Option.map _.MetricName <> Some expected do
+                                        if DateTime.UtcNow >= deadline then
+                                            raise (OperationCanceledException())
+
+                                        cancellation.Token.ThrowIfCancellationRequested()
+                                        Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+                                with :? OperationCanceledException ->
+                                    failtestf
+                                        "Expected focus %s, got %A in %A; client=%A %A. Screen: %s"
+                                        expected
+                                        (presentation.FocusedNode |> Option.map _.MetricName)
+                                        presentation.FocusedRegion
+                                        running.Status
+                                        running.Exception
+                                        presentation.Screen
+
+                            let workspace =
+                                expectRequest reader writer presentation cancellation.Token "workspace" (function
+                                    | Request.Workspace _ -> true
+                                    | _ -> false)
+
+                            presentation.WaitForFocusedRegion("panel", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Resize(120, 30)
+                            Task.Delay(80, cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b")
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+
+                            sendQuery
+                                writer
+                                "workspace"
+                                (Request.id workspace)
+                                "{\"path\":\"/tmp\",\"entries\":[]}"
+                                cancellation.Token
+
+                            Task.Delay(80, cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("draft", 0))
+                                "late reply does not redirect focus"
+
+                            presentation.Push("\u001b[200~/Workspace\u001b[201~")
+                            presentation.WaitForEditorCursor(10, cancellation.Token)
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("/Workspacedraft", 10))
+                                "pasted command remains in the composer before the draft"
+
+                            Task.Delay(100, cancellation.Token).GetAwaiter().GetResult()
+                            Expect.equal peer.Available 0 "pasting a command does not send a workspace request"
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "Tab complete · Enter run")
+                                "paste leaves suggestions dismissed"
+
+                            presentation.Push("\r")
+
+                            let narrowWorkspace =
+                                expectRequest
+                                    reader
+                                    writer
+                                    presentation
+                                    cancellation.Token
+                                    "workspace at narrow width"
+                                    (function
+                                     | Request.Workspace _ -> true
+                                     | _ -> false)
+
+                            presentation.WaitForFocusedRegion("panel", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Resize(40, 16)
+                            Task.Delay(80, cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b")
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("draft", 0))
+                                "narrow dismissal restores the draft"
+
+                            sendQuery
+                                writer
+                                "workspace"
+                                (Request.id narrowWorkspace)
+                                "{\"path\":\"/tmp\",\"entries\":[]}"
+                                cancellation.Token
+
+                            presentation.Resize(120, 30)
+                            Task.Delay(80, cancellation.Token).GetAwaiter().GetResult()
+
+                            let backgroundBeforeRename =
+                                Array.init 30 (fun y ->
+                                    Array.init 120 (fun x -> (presentation.Cell(x, y) |> Option.get).Background))
+
+                            presentation.Push("/Rename")
+                            presentation.WaitFor("/rename —", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\r")
+                            presentation.WaitFor("Title:", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.TabToMetric("rename:entry:Title", cancellation.Token)
+
+                            let pickerBounds () =
+                                let rec find (node: Hex1bNode) =
+                                    if node.MetricName = "picker" then
+                                        node.Bounds
+                                    else
+                                        find (node.Parent |> Option.ofObj |> Option.get)
+
+                                find (presentation.FocusedNode |> Option.get)
+
+                            let compactBounds = pickerBounds ()
+
+                            Expect.isLessThan
+                                compactBounds.Height
+                                10
+                                "a short form does not reserve a list-sized dialog"
+
+                            Expect.isGreaterThan
+                                (presentation.FocusedNode |> Option.get).Bounds.Width
+                                50
+                                "short labels leave space for the value"
+
+                            presentation.Resize(28, 12)
+                            Task.Delay(100, cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.isGreaterThan
+                                (presentation.FocusedNode |> Option.get).Bounds.Width
+                                12
+                                "narrow form inputs retain most of the available width"
+
+                            presentation.Push("kept title")
+                            presentation.WaitFor("kept title", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Resize(120, 30)
+                            Task.Delay(100, cancellation.Token).GetAwaiter().GetResult()
+                            let resizedBounds = pickerBounds ()
+                            // This is inside the old fixed-height frame, but outside the actual dialog.
+                            presentation.Push(
+                                $"\u001b[<0;{resizedBounds.X + 2};{resizedBounds.Y}M\u001b[<0;{resizedBounds.X + 2};{resizedBounds.Y}m"
+                            )
+
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("draft", 0))
+                                "outside click restores the draft"
+
+                            presentation.WaitForAbsent("Current Session:", cancellation.Token).GetAwaiter().GetResult()
+
+                            for y = resizedBounds.Y to resizedBounds.Y + resizedBounds.Height - 1 do
+                                for x = resizedBounds.X to resizedBounds.X + resizedBounds.Width - 1 do
+                                    Expect.equal
+                                        (presentation.Cell(x, y) |> Option.get).Background
+                                        (backgroundBeforeRename[y][x])
+                                        "closing an opaque dialog restores the underlying background without residue"
+
+                            presentation.Push("/Search")
+                            presentation.WaitFor("/search —", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\r")
+                            presentation.WaitFor("Find in conversation", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b")
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+
+                            presentation.TabToRegion("conversation", cancellation.Token)
+                            presentation.TabToRegion("composer", cancellation.Token)
+                            presentation.Push("/Help")
+                            presentation.WaitFor("/help —", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\r")
+                            presentation.WaitFor("Keyboard and commands", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b")
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("draft", 0))
+                                "panel navigation preserves the editor and cursor"
+
+                            presentation.TabToRegion("conversation", cancellation.Token)
+                            presentation.TabToRegion("composer", cancellation.Token)
+
+                            presentation.Push("\u001b[F\u001b[D")
+                            waitName "composer"
+                            presentation.Push("X")
+                            presentation.WaitFor("drafXt", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b[H")
+                            presentation.WaitForEditorCursor(0, cancellation.Token)
+                            presentation.Push("/Sessions")
+                            presentation.WaitFor("/sessions —", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\r")
+
+                            let sessions =
+                                expectRequest reader writer presentation cancellation.Token "sessions" (function
+                                    | Request.Sessions _ -> true
+                                    | _ -> false)
+
+                            sendQuery
+                                writer
+                                "sessions"
+                                (Request.id sessions)
+                                "{\"entries\":[],\"cursor\":null}"
+                                cancellation.Token
+
+                            presentation.WaitFor("State: all", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.WaitForFocusedRegion("panel", cancellation.Token).GetAwaiter().GetResult()
+
+                            while presentation.FocusedNode |> Option.map _.MetricName
+                                  <> Some "sessions:button:State: all" do
+                                presentation.Push("\t")
+                                Task.Delay(30, cancellation.Token).GetAwaiter().GetResult()
+
+                            waitName "sessions:button:State: all"
+                            presentation.Push("\r")
+                            waitName "sessions:button:State: blocked"
+                            presentation.Push("\u001b")
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("drafXt", 0))
+                                "changing a control label preserves focus and draft"
+
+                            presentation.Push("\u0003")
+
+                            while presentation.FocusedEditor <> Some("", 0) do
+                                Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            presentation.Push("\u0003")
+                            running.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+                        finally
+                            cancellation.Cancel()
+
+                            if File.Exists path then
+                                File.Delete path
+                testCase
+                    "pasted text stays in composer; continuation newline sends one multiline message; stream updates in place"
+                <| fun _ ->
+                    if not (OperatingSystem.IsWindows()) then
+                        let path =
+                            Path.Combine(Path.GetTempPath(), "galatea-ui-" + Guid.NewGuid().ToString("N") + ".socket")
+
+                        use listener =
+                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                        listener.Bind(UnixDomainSocketEndPoint path)
+                        listener.Listen 1
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+
+                        try
+                            let connecting =
+                                Connection.Connect(
+                                    path,
+                                    Path.GetTempPath(),
+                                    (fun () -> failtest "No host launch expected."),
+                                    cancellation.Token
+                                )
+
+                            use peer = listener.Accept()
+                            use stream = new NetworkStream(peer, false)
+                            use reader = new StreamReader(stream, Encoding.UTF8, false, 4096, true)
+                            use writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, true)
+                            writer.AutoFlush <- true
+
+                            let initialize =
+                                readRequest reader cancellation.Token
+                                |> fun task -> task.GetAwaiter().GetResult()
+
+                            let readyId = Request.id initialize
+
+                            send writer (Notification.Query("ready", readyId, ClientJson.empty)) cancellation.Token
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                            let connection = connecting.GetAwaiter().GetResult()
+                            let presentation = TestPresentation(capabilities = TerminalCapabilities.Modern)
+
+                            let builder =
+                                Hex1bTerminal
+                                    .CreateBuilder()
+                                    .WithPresentation(TerminalInput.wrapPresentation presentation)
+                                    .AddPresentationFilter(presentation)
+
+                            let copies = ConcurrentQueue<string>()
+
+                            let running =
+                                TerminalClient.runWith
+                                    builder
+                                    (fun text ->
+                                        copies.Enqueue text
+                                        Ok())
+                                    (Path.GetTempPath())
+                                    "main"
+                                    connection
+                                    cancellation.Token
+
+                            let settingsRequest =
+                                readRequest reader cancellation.Token
+                                |> fun work -> work.GetAwaiter().GetResult()
+
+                            match settingsRequest with
+                            | Request.Settings(id, _) -> sendQuery writer "settings" id testSettings cancellation.Token
+                            | other -> failtestf "Expected startup settings, got %A" other
+
+                            presentation
+                                .WaitFor("Describe what you want to do.", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            presentation.WaitFor("Demo echo", cancellation.Token).GetAwaiter().GetResult()
+
+                            presentation
+                                .WaitFor("Describe what you want to do.", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            Expect.isTrue
+                                (presentation.ScreenContains "Enter to send")
+                                "first launch explains how to send"
+
+                            Expect.isTrue (presentation.ScreenContains "/ for commands") "first launch exposes actions"
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "/sessions to resume")
+                                "the action picker replaces the old history hint"
+
+                            let initialRows = presentation.Screen.Split('\n')
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "New session")
+                                "empty conversation has no placeholder title"
+
+                            let initialStatus = initialRows |> Array.findBack (String.IsNullOrWhiteSpace >> not)
+                            Expect.stringContains initialStatus "Idle" "draft status is at the bottom"
+
+                            Expect.isFalse
+                                (initialStatus.Contains "New session")
+                                "bottom status does not repeat session identity"
+
+                            Expect.isTrue
+                                (presentation.Screen.Split('\n') |> hasComposerBorder)
+                                "the composer has an untitled border"
+
+                            Expect.equal presentation.FocusedEditor (Some("", 0)) "the placeholder is not draft text"
+
+                            Expect.isFalse (presentation.ScreenContains "~") "unused composer rows stay blank"
+
+                            let checkEmptyConversation width height =
+                                let rows = presentation.Screen.TrimEnd('\n').Split('\n')
+                                let headingY = rows |> Array.findIndex (fun row -> row.Trim() = "Galatea")
+
+                                let introY =
+                                    rows
+                                    |> Array.findIndex (fun row -> row.Contains("Describe what you want to do."))
+
+                                let frameY = rows |> Array.findIndex (fun row -> isComposerBorder row)
+
+                                let bottomY = rows |> Array.findIndex (fun row -> row.Contains("╰"))
+                                let left = rows[frameY].IndexOf('╭')
+                                let right = rows[frameY].LastIndexOf('╮')
+                                let introX = rows[introY].IndexOf("Describe", StringComparison.Ordinal)
+
+                                Expect.equal left 0 "empty-conversation composer starts at the left edge"
+                                Expect.equal right (width - 1) "empty-conversation composer uses the available width"
+                                Expect.equal bottomY (height - 2) "composer stays immediately above the status row"
+                                Expect.equal frameY (height - 4) "single-line composer stays at the bottom"
+                                Expect.equal headingY 1 "welcome starts near the top of the work area"
+                                Expect.equal introX 1 "welcome has only a small text margin"
+                                Expect.isLessThan introY frameY "guidance remains above the input"
+
+                                frameY
+
+                            let wideFrameY = checkEmptyConversation 80 24
+
+
+                            let resize width height =
+                                presentation.Resize(width, height)
+
+                                while not (
+                                    let rows = presentation.Screen.TrimEnd('\n').Split('\n')
+
+                                    let fullWidthFrame =
+                                        rows
+                                        |> Array.tryFind (fun row -> isComposerBorder row)
+                                        |> Option.exists (fun row ->
+                                            let left = row.IndexOf('╭')
+                                            let right = row.LastIndexOf('╮')
+                                            left = 0 && right = width - 1)
+
+                                    rows.Length = height
+                                    && (rows |> Array.forall (fun row -> row.Length = width))
+                                    && fullWidthFrame
+                                ) do
+                                    Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            resize 40 16
+
+                            Expect.isTrue
+                                (presentation.ScreenContains "/settings")
+                                "narrow demo notice retains the configuration action"
+
+                            Expect.isTrue
+                                (presentation.ScreenContains "Enter to send")
+                                "narrow startup retains send guidance"
+
+                            let narrowRows = presentation.Screen.Split('\n')
+                            let narrowStatus = narrowRows |> Array.findBack (String.IsNullOrWhiteSpace >> not)
+                            Expect.stringContains narrowStatus "Idle" "narrow status retains execution state"
+
+                            Expect.stringContains
+                                narrowStatus
+                                (Path.GetTempPath())
+                                "narrow status retains the directory"
+
+                            let narrowFrameY = checkEmptyConversation 40 16
+                            Expect.isLessThan narrowFrameY wideFrameY "composer stays at the bottom as height changes"
+
+                            let checkShortInput width height =
+                                presentation.Resize(width, height)
+                                let deadline = DateTime.UtcNow.AddSeconds 3.
+
+                                let ready () =
+                                    let rows = presentation.Screen.TrimEnd('\n').Split('\n')
+
+                                    rows.Length = height
+                                    && (rows |> Array.forall (fun row -> row.Length = width))
+                                    && presentation.FocusedRegion = Some "composer"
+                                    && presentation.ScreenContains "> "
+
+                                while not (ready ()) do
+                                    if DateTime.UtcNow >= deadline then
+                                        failtestf
+                                            "No compact input at %dx%d. Screen:\n%s"
+                                            width
+                                            height
+                                            presentation.Screen
+
+                                    Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                                presentation.Push("q")
+
+                                while presentation.FocusedEditor <> Some("q", 1) do
+                                    if DateTime.UtcNow >= deadline then
+                                        failtestf "Cannot type at %dx%d. Screen:\n%s" width height presentation.Screen
+
+                                    Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                                presentation.Push("\u007f")
+
+                                while presentation.FocusedEditor <> Some("", 0) do
+                                    if DateTime.UtcNow >= deadline then
+                                        failtestf "Cannot edit at %dx%d. Screen:\n%s" width height presentation.Screen
+
+                                    Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            checkShortInput 40 10
+                            checkShortInput 20 6
+
+                            resize 80 24
+                            let landingFrameY = checkEmptyConversation 80 24
+
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b[200~landing draft\u001b[201~")
+                            presentation.WaitFor("landing draft", cancellation.Token).GetAwaiter().GetResult()
+                            Expect.isFalse (presentation.ScreenContains "/ for commands") "typing hides the placeholder"
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("landing draft", 13))
+                                "landing uses the composer editor"
+
+                            Expect.equal (checkEmptyConversation 80 24) landingFrameY "typing keeps landing placement"
+                            presentation.Push("\u001f")
+                            let undoDeadline = DateTime.UtcNow.AddSeconds 3.
+
+                            while presentation.FocusedEditor <> Some("", 0) do
+                                if DateTime.UtcNow >= undoDeadline then
+                                    failtestf "Landing undo did not restore empty editor: %A" presentation.FocusedEditor
+
+                                Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.equal (checkEmptyConversation 80 24) landingFrameY "undo keeps landing placement"
+
+                            presentation
+                                .WaitFor("Message Galatea · / for commands", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            let click x y =
+                                presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+
+                            let waitUntil check =
+                                while not (check ()) do
+                                    cancellation.Token.ThrowIfCancellationRequested()
+                                    Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            let waitCopy count expected =
+                                waitUntil (fun () -> copies.Count >= count)
+                                Expect.equal (copies.ToArray()[count - 1]) expected "mouse copies exact source text"
+
+                            let selectedCell x y color =
+                                presentation.Cell(x, y)
+                                |> Option.exists (fun cell -> cell.Background.HasValue && cell.Background.Value = color)
+
+                            let introY =
+                                presentation.Screen.Split('\n')
+                                |> Array.findIndex (fun row -> row.Contains("Describe what you want to do."))
+
+                            let introX = (presentation.Screen.Split('\n')[introY]).IndexOf("Describe")
+                            presentation.Push(sprintf "\u001b[<0;%d;%dM" (introX + 1) (introY + 1))
+                            presentation.Push(sprintf "\u001b[<32;%d;%dM" (introX + 8) (introY + 1))
+
+                            waitUntil (fun () ->
+                                selectedCell (introX + 2) introY (Hex1bColor.FromRgb(62uy, 89uy, 137uy)))
+
+                            Expect.equal copies.Count 0 "dragging does not copy before release"
+                            presentation.Push(sprintf "\u001b[<0;%d;%dm" (introX + 8) (introY + 1))
+                            waitCopy 1 "Describe"
+                            presentation.WaitFor("Copied.", cancellation.Token).GetAwaiter().GetResult()
+
+                            presentation.Push("\u001b")
+
+                            waitUntil (fun () ->
+                                presentation.Cell(introX + 2, introY)
+                                |> Option.exists (fun cell -> not cell.Background.HasValue))
+
+                            let editorRow =
+                                presentation.Screen.Split('\n')
+                                |> Array.findIndex (fun row -> row.Contains("│> "))
+
+                            presentation.Push(sprintf "\u001b[<64;5;%dM" (editorRow + 1))
+                            Task.Delay(80, cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                presentation.FocusedRegion
+                                (Some "conversation")
+                                "scrolling the editor preserves reading focus"
+
+                            // Copy feedback must not replace the introduction or feed it to the host.
+                            Expect.isTrue
+                                (presentation.ScreenContains "Describe what you want to do.")
+                                "introduction remains visible"
+
+                            let frameBeforeMenu = checkEmptyConversation 80 24
+                            presentation.TabToRegion("composer", cancellation.Token)
+                            presentation.Push("/Sessions")
+                            presentation.WaitFor("/sessions —", cancellation.Token).GetAwaiter().GetResult()
+                            Expect.equal presentation.FocusedRegion (Some "composer") "completion keeps editor focus"
+                            let menuRows = presentation.Screen.Split('\n')
+
+                            let sessionsY = menuRows |> Array.findIndex (fun row -> row.Contains("/sessions —"))
+
+                            let sessionsX =
+                                menuRows[sessionsY].IndexOf("/sessions —", StringComparison.Ordinal) + 1
+
+                            let composerY = menuRows |> Array.findIndex (fun row -> isComposerBorder row)
+
+                            Expect.isLessThan sessionsY composerY "completion appears above the composer"
+                            Expect.equal composerY frameBeforeMenu "slash suggestions retain the landing layout"
+
+                            Expect.equal
+                                (presentation.Cell(76, sessionsY) |> Option.map _.Background)
+                                (presentation.Cell(3, sessionsY) |> Option.map _.Background)
+                                "completion spans the same width as the composer"
+
+                            click sessionsX (sessionsY + 1)
+
+                            let sessionsByMouse =
+                                expectRequest
+                                    reader
+                                    writer
+                                    presentation
+                                    cancellation.Token
+                                    "Sessions menu item"
+                                    (function
+                                     | Request.Sessions _ -> true
+                                     | _ -> false)
+
+                            sendQuery
+                                writer
+                                "sessions"
+                                (Request.id sessionsByMouse)
+                                "{\"entries\":[],\"cursor\":null}"
+                                cancellation.Token
+
+                            presentation.WaitForFocusedRegion("panel", cancellation.Token).GetAwaiter().GetResult()
+                            Expect.equal copies.Count 1 "clicking a menu action does not copy text"
+                            presentation.Push("\u001b")
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+
+                            let composerY =
+                                presentation.Screen.Split('\n')
+                                |> Array.findIndex (fun row -> row.Contains("│> "))
+
+                            let composerX = (presentation.Screen.Split('\n')[composerY]).IndexOf("│> ")
+
+                            click (composerX + 4) (composerY + 1)
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+
+                            let waitDraft text =
+                                let deadline = DateTime.UtcNow.AddSeconds 3.
+
+                                while presentation.FocusedEditor |> Option.map fst <> Some text do
+                                    if DateTime.UtcNow >= deadline then
+                                        failtestf
+                                            "Expected draft %A, got %A in %A. Screen: %s"
+                                            text
+                                            presentation.FocusedEditor
+                                            presentation.FocusedRegion
+                                            presentation.Screen
+
+                                    Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            let waitHeight height =
+                                let deadline = DateTime.UtcNow.AddSeconds 3.
+
+                                while presentation.FocusedNode |> Option.map (fun node -> node.Bounds.Height)
+                                      <> Some height do
+                                    if DateTime.UtcNow >= deadline then
+                                        failtestf "Expected composer height %d. Screen: %s" height presentation.Screen
+
+                                    Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            waitHeight 1
+                            Expect.isTrue (presentation.ScreenContains "│> ") "message prompt is visible"
+
+                            // Wheel and text may arrive before any new frame is rendered.
+                            presentation.Push("\u001b[<64;5;10Mup")
+                            waitDraft "up"
+                            presentation.Push("\u001b[<65;5;10Mdown")
+                            waitDraft "updown"
+                            presentation.Push("\u001b[D\u001b[<64;5;10M")
+                            Task.Delay(80, cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("updown", 5))
+                                "wheel alone preserves the exact input cursor"
+
+                            presentation.Push("\u001b[F\u0015")
+                            waitDraft ""
+
+                            // A click on unused transcript space must not swallow the next
+                            // character, even when both arrive in the same terminal input batch.
+                            presentation.Push("\u001b[<0;5;10M\u001b[<0;5;10m~")
+                            waitDraft "~"
+                            presentation.WaitFor("~", cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                (presentation.Screen |> Seq.filter ((=) '~') |> Seq.length)
+                                1
+                                "literal tilde is preserved"
+
+                            presentation.Push("\u001b[200~" + String.replicate 90 "x" + "~\u001b[201~")
+                            waitDraft ("~" + String.replicate 90 "x" + "~")
+                            presentation.WaitFor("xxxxxxxxxxxxx~", cancellation.Token).GetAwaiter().GetResult()
+                            waitHeight 2
+                            resize 40 16
+                            waitHeight 3
+                            resize 80 24
+                            waitHeight 2
+
+                            let bounds = presentation.FocusedNode.Value.Bounds
+                            click (bounds.X + 3) (bounds.Y + 2)
+                            let wrappedDraft = "~" + String.replicate 90 "x" + "~"
+                            let insertion = bounds.Width - 2
+                            let cursorDeadline = DateTime.UtcNow.AddSeconds 3.
+
+                            while presentation.FocusedEditor <> Some(wrappedDraft, insertion) do
+                                if DateTime.UtcNow >= cursorDeadline then
+                                    failtestf
+                                        "Click did not reach first cell of wrapped line: expected %d, got %A"
+                                        insertion
+                                        presentation.FocusedEditor
+
+                                Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            presentation.Push("Z")
+                            waitDraft (wrappedDraft.Insert(insertion, "Z"))
+                            presentation.Push("\u007f")
+                            waitDraft wrappedDraft
+                            presentation.Push("\u001b[1;5F")
+
+                            while presentation.FocusedEditor <> Some(wrappedDraft, wrappedDraft.Length) do
+                                Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                (presentation.Screen |> Seq.filter ((=) '~') |> Seq.length)
+                                2
+                                "wrapped text keeps both literal tildes"
+
+                            presentation.Push("\u001b[200~\n中文🙂\nlast\u001b[201~")
+                            waitDraft ("~" + String.replicate 90 "x" + "~\n中文🙂\nlast")
+                            presentation.WaitFor("中文🙂", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u0003")
+                            waitDraft ""
+                            presentation.WaitForAbsent("~", cancellation.Token).GetAwaiter().GetResult()
+                            waitHeight 1
+
+                            let multiline = "alpha 中文🙂\nsecond"
+                            presentation.Push("\u001b[200~" + multiline + "\u001b[201~")
+                            waitDraft multiline
+                            waitHeight 2
+                            let multilineBounds = presentation.FocusedNode.Value.Bounds
+                            let copyCount = copies.Count
+
+                            presentation.Push(
+                                sprintf "\u001b[<0;%d;%dM" (multilineBounds.X + 3) (multilineBounds.Y + 1)
+                            )
+
+                            presentation.Push(
+                                sprintf "\u001b[<32;%d;%dM" (multilineBounds.X + 6) (multilineBounds.Y + 2)
+                            )
+
+                            waitUntil (fun () ->
+                                selectedCell
+                                    (multilineBounds.X + 4)
+                                    multilineBounds.Y
+                                    (Hex1bColor.FromRgb(62uy, 89uy, 137uy)))
+
+                            presentation.Push(
+                                sprintf "\u001b[<0;%d;%dm" (multilineBounds.X + 6) (multilineBounds.Y + 2)
+                            )
+
+                            waitCopy (copyCount + 1) "alpha 中文🙂\nsec"
+                            waitDraft multiline
+
+                            // A single click clears the range; a second click selects a word.
+                            click (multilineBounds.X + 4) (multilineBounds.Y + 1)
+                            waitUntil (fun () -> presentation.FocusedEditor = Some(multiline, 1))
+                            Expect.equal copies.Count (copyCount + 1) "empty clicks do not overwrite the clipboard"
+                            click (multilineBounds.X + 4) (multilineBounds.Y + 1)
+                            waitCopy (copyCount + 2) "alpha"
+                            presentation.Push("\u0003")
+                            waitDraft ""
+                            waitHeight 1
+
+                            let longDraft = "FIRST " + String.replicate 240 "界🙂" + " LAST"
+                            presentation.Push("\u001b[200~" + longDraft + "\u001b[201~")
+                            waitDraft longDraft
+                            waitHeight 6
+                            presentation.WaitFor("LAST", cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "FIRST")
+                                "long draft scrolls to the insertion cursor"
+
+                            let inputBounds = presentation.FocusedNode.Value.Bounds
+
+                            for _ = 1 to 30 do
+                                if not (presentation.ScreenContains "FIRST") then
+                                    presentation.Push(
+                                        sprintf "\u001b[<64;%d;%dM" (inputBounds.X + 3) (inputBounds.Y + 1)
+                                    )
+
+                            presentation.WaitFor("FIRST", cancellation.Token).GetAwaiter().GetResult()
+
+                            let dragBounds = presentation.FocusedNode.Value.Bounds
+                            presentation.Push(sprintf "\u001b[<0;%d;%dM" (dragBounds.X + 3) (dragBounds.Y + 1))
+
+                            presentation.Push(
+                                sprintf "\u001b[<32;%d;%dM" (dragBounds.X + 3) (dragBounds.Y + dragBounds.Height + 2)
+                            )
+
+                            let selectedEnd () =
+                                match presentation.FocusedNode.Value with
+                                | :? EditorNode as node when node.State.Cursor.HasSelection ->
+                                    node.State.Cursor.SelectionEnd.Value
+                                | _ -> 0
+
+                            while selectedEnd () < 300 do
+                                Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            let selectedText =
+                                match presentation.FocusedNode.Value with
+                                | :? EditorNode as node -> node.State.Document.GetText(node.State.Cursor.SelectionRange)
+                                | _ -> failtest "Expected composer selection."
+
+                            waitUntil (fun () ->
+                                selectedCell
+                                    (dragBounds.X + 3)
+                                    (dragBounds.Y + 1)
+                                    (Hex1bColor.FromRgb(62uy, 89uy, 137uy)))
+
+                            let beforeCopy = copies.Count
+
+                            presentation.Push(
+                                sprintf "\u001b[<0;%d;%dm" (dragBounds.X + 3) (dragBounds.Y + dragBounds.Height + 2)
+                            )
+
+                            waitCopy (beforeCopy + 1) selectedText
+                            Expect.isTrue (selectedText.Contains "界🙂") "copied selection preserves Unicode"
+                            Expect.isFalse (selectedText.Contains '\n') "soft wrapping adds no newline"
+                            waitDraft longDraft
+
+                            presentation.Push("\u001b[1;5F")
+                            presentation.WaitFor("LAST", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u0003")
+                            waitDraft ""
+                            waitHeight 1
+
+                            presentation.Push("alpha\\\r")
+                            presentation.Push("\u001b[200~beta\nline\u001b[201~")
+                            waitDraft "alpha\nbeta\nline"
+
+                            try
+                                presentation
+                                    .WaitFor("line", cancellation.Token)
+                                    .WaitAsync(TimeSpan.FromSeconds 3.)
+                                    .GetAwaiter()
+                                    .GetResult()
+                            with :? TimeoutException ->
+                                failtestf
+                                    "Draft is correct but not visible: bounds=%A screen=%s"
+                                    (presentation.FocusedNode |> Option.map _.Bounds)
+                                    presentation.Screen
+
+                            presentation.Push("\r")
+                            let mutable message = None
+
+                            while message.IsNone do
+                                let request =
+                                    try
+                                        readRequest reader cancellation.Token
+                                        |> fun task -> task.GetAwaiter().GetResult()
+                                    with :? OperationCanceledException ->
+                                        let output = presentation.Output
+
+                                        failtestf
+                                            "No sent message. Terminal output: %s"
+                                            (output.Substring(max 0 (output.Length - 1500)))
+
+                                match request with
+                                | Request.Message value -> message <- Some value
+                                | Request.Settings(id, _) ->
+                                    use settings =
+                                        System.Text.Json.JsonDocument.Parse(
+                                            "{\"effective\":{\"kind\":\"stub\",\"model\":\"echo\"},\"saved\":{\"model\":\"echo\"}}"
+                                        )
+
+                                    send
+                                        writer
+                                        (Notification.Query("settings", id, settings.RootElement))
+                                        cancellation.Token
+                                    |> fun task -> task.GetAwaiter().GetResult()
+                                | Request.Sessions(id, _) ->
+                                    use sessions = System.Text.Json.JsonDocument.Parse("{\"sessions\":[]}")
+
+                                    send
+                                        writer
+                                        (Notification.Query("sessions", id, sessions.RootElement))
+                                        cancellation.Token
+                                    |> fun task -> task.GetAwaiter().GetResult()
+                                | _ -> ()
+
+                            Expect.equal
+                                message.Value.text
+                                "alpha\nbeta\nline"
+                                "continuation and paste do not submit early"
+
+                            send
+                                writer
+                                (Notification.Accepted(message.Value.id, "session-id", "input-id", 1L))
+                                cancellation.Token
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                            send
+                                writer
+                                (Notification.Delta("session-id", "turn", "a", false, "partial reply"))
+                                cancellation.Token
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                            presentation.WaitFor("partial reply", cancellation.Token).GetAwaiter().GetResult()
+
+                            let acceptedRows = presentation.Screen.Split('\n')
+
+                            let acceptedComposerY =
+                                acceptedRows |> Array.findIndex (fun row -> isComposerBorder row)
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "Describe what you want to do.")
+                                "accepted first message removes the welcome"
+
+                            Expect.equal
+                                acceptedComposerY
+                                landingFrameY
+                                "accepting a message leaves the editor at the same bottom position"
+
+                            Expect.equal
+                                (acceptedRows |> Array.findBack (String.IsNullOrWhiteSpace >> not) |> _.Trim())
+                                ("Idle · " + Path.GetTempPath() + " · echo")
+                                "status remains one row without old text or styling bytes"
+
+                            Expect.equal
+                                (acceptedRows[acceptedComposerY].IndexOf('╭'))
+                                0
+                                "regular editor spans the screen"
+
+                            Expect.equal
+                                (acceptedRows[acceptedComposerY].LastIndexOf('╮'))
+                                79
+                                "regular editor is full width"
+
+                            let waitComposerFrame width left right =
+                                let deadline = DateTime.UtcNow.AddSeconds 3.
+
+                                let settled () =
+                                    presentation.Screen.Split('\n')
+                                    |> Array.tryFind (fun row -> isComposerBorder row)
+                                    |> Option.exists (fun row ->
+                                        row.Length = width && row.IndexOf('╭') = left && row.LastIndexOf('╮') = right)
+
+                                while not (settled ()) do
+                                    if DateTime.UtcNow >= deadline then
+                                        failtestf
+                                            "Composer did not reach expected %d-column bounds. Screen:\n%s"
+                                            width
+                                            presentation.Screen
+
+                                    Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            presentation.Resize(160, 24)
+                            waitComposerFrame 160 0 159
+                            presentation.Resize(80, 24)
+                            waitComposerFrame 80 0 79
+
+                            let replyLine =
+                                presentation.Screen.Split('\n')
+                                |> Array.findIndex (fun line -> line.Contains("partial reply"))
+
+                            click 5 (replyLine + 1)
+
+                            presentation
+                                .WaitForFocusedRegion("conversation", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            let composerLine =
+                                presentation.Screen.Split('\n')
+                                |> Array.findIndex (fun line -> isComposerBorder line)
+
+                            // Clicking the prompt focuses the same editor without moving its cursor.
+                            click 2 (composerLine + 2)
+                            presentation.Push("back")
+                            waitDraft "back"
+                            presentation.Push("\u0015")
+                            waitDraft ""
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "Describe what you want to do.")
+                                "the introduction disappears after sending without entering conversation history"
+
+                            let initialHistory =
+                                expectRequest
+                                    reader
+                                    writer
+                                    presentation
+                                    cancellation.Token
+                                    "accepted message history"
+                                    (function
+                                     | Request.Recall _ -> true
+                                     | _ -> false)
+
+                            sendQuery
+                                writer
+                                "recall"
+                                (Request.id initialHistory)
+                                """{"entries":[],"cursor":null}"""
+                                cancellation.Token
+
+                            presentation.Push("\u001b[A\r")
+
+                            let repeated =
+                                expectRequest
+                                    reader
+                                    writer
+                                    presentation
+                                    cancellation.Token
+                                    "message recalled with Up"
+                                    (function
+                                     | Request.Message value when not value.context_only -> true
+                                     | _ -> false)
+
+                            match repeated with
+                            | Request.Message value ->
+                                Expect.equal value.text message.Value.text "Up recalls the previous message"
+
+                                send
+                                    writer
+                                    (Notification.Accepted(value.id, "session-id", "repeated-input", 2L))
+                                    cancellation.Token
+                                |> fun work -> work.GetAwaiter().GetResult()
+                            | _ -> failtest "Expected recalled message."
+
+                            presentation.Push("\u001b[A\u001b[Bfresh draft\r")
+
+                            let fresh =
+                                expectRequest
+                                    reader
+                                    writer
+                                    presentation
+                                    cancellation.Token
+                                    "draft restored after Down"
+                                    (function
+                                     | Request.Message value when not value.context_only -> true
+                                     | _ -> false)
+
+                            match fresh with
+                            | Request.Message value ->
+                                Expect.equal value.text "fresh draft" "Down past history restores the empty draft"
+
+                                send
+                                    writer
+                                    (Notification.Accepted(value.id, "session-id", "fresh-input", 3L))
+                                    cancellation.Token
+                                |> fun work -> work.GetAwaiter().GetResult()
+                            | _ -> failtest "Expected restored draft."
+
+                            presentation.Push("/help\r")
+
+                            try
+                                presentation
+                                    .WaitFor("Keyboard and commands", cancellation.Token)
+                                    .GetAwaiter()
+                                    .GetResult()
+                            with :? OperationCanceledException ->
+                                let output = presentation.Output
+
+                                failtestf
+                                    "Single-chunk /help Enter did not open help: %s"
+                                    (output.Substring(max 0 (output.Length - 1500)))
+
+                            presentation.Push("\u001b")
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("/")
+
+                            let waitComposerEditor expected description =
+                                let deadline = DateTime.UtcNow.AddSeconds 3.
+                                let mutable editor = presentation.FocusedEditor
+                                let mutable region = presentation.FocusedRegion
+
+                                while editor <> Some expected || region <> Some "composer" do
+                                    if DateTime.UtcNow >= deadline then
+                                        failtestf
+                                            "%s; editor=%A region=%A. Screen: %s"
+                                            description
+                                            editor
+                                            region
+                                            presentation.Screen
+
+                                    cancellation.Token.ThrowIfCancellationRequested()
+                                    Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+                                    editor <- presentation.FocusedEditor
+                                    region <- presentation.FocusedRegion
+
+                                Expect.equal editor (Some expected) description
+                                Expect.equal region (Some "composer") "completion keeps editor focus"
+
+                            let waitCompletedCommand () =
+                                let deadline = DateTime.UtcNow.AddSeconds 3.
+                                let mutable completed = None
+
+                                while completed.IsNone do
+                                    match presentation.FocusedEditor, presentation.FocusedRegion with
+                                    | Some(value, cursor), Some "composer" when
+                                        value.Length > 1 && cursor = value.Length
+                                        ->
+                                        completed <- Some value
+                                    | _ ->
+                                        if DateTime.UtcNow >= deadline then
+                                            failtestf
+                                                "Tab did not complete a command; editor=%A region=%A. Screen: %s"
+                                                presentation.FocusedEditor
+                                                presentation.FocusedRegion
+                                                presentation.Screen
+
+                                        cancellation.Token.ThrowIfCancellationRequested()
+                                        Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                                completed.Value
+
+                            presentation
+                                .WaitFor("Tab complete · Enter run", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            waitComposerEditor ("/", 1) "slash is editor text"
+                            presentation.Push("\t")
+
+                            let firstCompletion = waitCompletedCommand ()
+                            Expect.isTrue (firstCompletion.StartsWith('/')) "Tab fills a slash command"
+                            presentation.Push("\u0015")
+                            waitDraft ""
+                            presentation.Push("/")
+
+                            presentation
+                                .WaitFor("Tab complete · Enter run", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            presentation.Push("\u001b[B")
+                            presentation.Push("\t")
+
+                            let secondCompletion = waitCompletedCommand ()
+                            Expect.notEqual secondCompletion firstCompletion "Down selects a different completion"
+                            presentation.Push("\u001b")
+
+                            presentation
+                                .WaitForAbsent("Tab complete · Enter run", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            waitComposerEditor
+                                (secondCompletion, secondCompletion.Length)
+                                "Esc hides candidates but preserves typed command"
+
+                            Task.Delay(80, cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "Tab complete · Enter run")
+                                "unchanged command does not reopen completion"
+
+                            presentation.Push("z")
+                            presentation.WaitFor("No matching commands", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u0015")
+                            waitDraft ""
+
+                            // Earlier reader clicks left follow mode. Resume it before
+                            // asserting that new local command output is visible.
+                            presentation.Screen.Split('\n')
+                            |> Array.tryFindIndex (fun row -> row.Contains("Jump to latest"))
+                            |> Option.iter (fun y ->
+                                click 5 (y + 1)
+
+                                presentation
+                                    .WaitForAbsent("Jump to latest", cancellation.Token)
+                                    .GetAwaiter()
+                                    .GetResult()
+
+                                presentation
+                                    .WaitForFocusedRegion("conversation", cancellation.Token)
+                                    .GetAwaiter()
+                                    .GetResult())
+
+                            presentation.TabToRegion("composer", cancellation.Token)
+                            presentation.Push("!printf shell-marker\r")
+
+                            try
+                                presentation
+                                    .WaitFor("Command: printf shell-marker", cancellation.Token)
+                                    .GetAwaiter()
+                                    .GetResult()
+                            with :? OperationCanceledException ->
+                                let output = presentation.Rendered
+
+                                failtestf
+                                    "Single-chunk ! command did not run in Shell mode: %s"
+                                    (output.Substring(max 0 (output.Length - 1500)))
+
+                            presentation.Push("keep")
+                            presentation.Push("\u001b[200~" + String.replicate 262145 "x" + "\u001b[201~")
+
+                            try
+                                presentation
+                                    .WaitFor("Nothing was inserted", cancellation.Token)
+                                    .GetAwaiter()
+                                    .GetResult()
+                            with :? OperationCanceledException ->
+                                let output = presentation.Screen
+
+                                failtestf
+                                    "Oversized paste did not show rejection; rendered tail: %s"
+                                    (output.Substring(max 0 (output.Length - 1800)))
+
+                            presentation.Push("\r")
+                            let mutable preservedCommand = None
+
+                            while preservedCommand.IsNone do
+                                let request =
+                                    readRequest reader cancellation.Token
+                                    |> fun work -> work.GetAwaiter().GetResult()
+
+                                match request with
+                                | Request.Message value when value.context_only ->
+                                    let command =
+                                        value.capture
+                                        |> Option.map (ClientJson.text "command")
+                                        |> Option.defaultValue ""
+
+                                    if command = "keep" then
+                                        preservedCommand <- Some value
+                                    elif command <> "printf shell-marker" then
+                                        failtestf "Unexpected shared shell command after paste: %s" command
+                                | Request.Message value ->
+                                    failtestf "Shell text was sent as an agent message: %s" value.text
+                                | Request.Recall(id, _) ->
+                                    use empty = System.Text.Json.JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
+
+                                    send writer (Notification.Query("recall", id, empty.RootElement)) cancellation.Token
+                                    |> fun work -> work.GetAwaiter().GetResult()
+                                | _ -> ()
+
+                            Expect.isTrue
+                                (preservedCommand.Value.text.StartsWith("User shell: keep\n", StringComparison.Ordinal))
+                                "oversized paste was discarded and the prior draft executed unchanged"
+
+                            presentation.WaitFor("Shell · local", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b[A")
+                            waitDraft "keep"
+
+                            Expect.equal
+                                presentation.FocusedEditor
+                                (Some("keep", 4))
+                                "recalled shell command leaves the caret at the end"
+
+                            presentation.Push("x")
+
+                            try
+                                presentation
+                                    .WaitFor("│! keepx", cancellation.Token)
+                                    .WaitAsync(TimeSpan.FromSeconds 2.)
+                                    .GetAwaiter()
+                                    .GetResult()
+                            with :? TimeoutException ->
+                                failtestf
+                                    "Recalled Shell edit did not appear. Focus=%A editor=%A screen=%s"
+                                    presentation.FocusedRegion
+                                    presentation.FocusedEditor
+                                    presentation.Screen
+
+                            presentation.Push("\u001b[A")
+                            Task.Delay(50, cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.isTrue
+                                (presentation.ScreenContains "│! keepx")
+                                "editing a recalled shell command restores ordinary arrow movement"
+
+                            presentation.Push("\u001b")
+                            presentation.WaitForAbsent("Shell · local", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("@attachment\r")
+                            let mutable referenceSearch = None
+
+                            while referenceSearch.IsNone do
+                                let request =
+                                    try
+                                        readRequest reader cancellation.Token
+                                        |> fun work -> work.GetAwaiter().GetResult()
+                                    with :? OperationCanceledException ->
+                                        let rendered = presentation.Rendered
+
+                                        failtestf
+                                            "@ completion did not search. Screen: %s; rendered tail: %s"
+                                            presentation.Screen
+                                            (rendered.Substring(max 0 (rendered.Length - 1000)))
+
+                                match request with
+                                | Request.Workspace(id, body) when ClientJson.text "operation" body = "search" ->
+                                    referenceSearch <- Some(id, body)
+                                | Request.Recall(id, _) ->
+                                    use empty = System.Text.Json.JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
+
+                                    send writer (Notification.Query("recall", id, empty.RootElement)) cancellation.Token
+                                    |> fun work -> work.GetAwaiter().GetResult()
+                                | Request.Message value when not value.context_only ->
+                                    failtestf "Single-chunk @ query was sent as an agent message: %s" value.text
+                                | _ -> ()
+
+                            Expect.equal
+                                (ClientJson.text "query" (snd referenceSearch.Value))
+                                "attachment"
+                                "single-chunk @ query routes to file search"
+
+                            use found = System.Text.Json.JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
+
+                            send
+                                writer
+                                (Notification.Query("workspace", fst referenceSearch.Value, found.RootElement))
+                                cancellation.Token
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                            presentation.WaitFor("Path or name", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b")
+                            presentation.WaitForAbsent("Path or name", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push(" plus\r")
+
+                            let restored =
+                                readRequest reader cancellation.Token
+                                |> fun work -> work.GetAwaiter().GetResult()
+
+                            match restored with
+                            | Request.Message value ->
+                                Expect.equal value.text "@attachment plus" "Esc retains literal @query in composer"
+
+                                send
+                                    writer
+                                    (Notification.Accepted(value.id, "session-id", "restored-input", 4L))
+                                    cancellation.Token
+                                |> fun work -> work.GetAwaiter().GetResult()
+                            | other -> failtestf "Expected explicit send after Esc, got %A" other
+
+                            use probe = new CancellationTokenSource(TimeSpan.FromMilliseconds 300.)
+                            let mutable agentMessage = false
+
+                            while not probe.IsCancellationRequested do
+                                try
+                                    let request =
+                                        readRequest reader probe.Token |> fun task -> task.GetAwaiter().GetResult()
+
+                                    match request with
+                                    | Request.Message value when not value.context_only -> agentMessage <- true
+                                    | _ -> ()
+                                with :? OperationCanceledException ->
+                                    ()
+
+                            Expect.isFalse agentMessage "single-chunk shortcuts did not send text to the agent"
+
+                            presentation.Push("clear this draft")
+                            presentation.WaitFor("clear this draft", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u0003")
+                            presentation.WaitForAbsent("clear this draft", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001f")
+                            presentation.WaitFor("clear this draft", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u0003")
+                            presentation.WaitForAbsent("clear this draft", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u0003")
+
+                            try
+                                running.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+                            with :? TimeoutException ->
+                                cancellation.Cancel()
+                                failtestf "Ctrl+C did not exit an idle empty composer. Screen: %s" presentation.Screen
+                        finally
+                            if File.Exists path then
+                                File.Delete path
+                testCase "keyboard workflow configures and inspects a conversation"
+                <| fun _ ->
+                    if OperatingSystem.IsLinux() then
+                        let path =
+                            Path.Combine(
+                                Path.GetTempPath(),
+                                "galatea-keyboard-" + Guid.NewGuid().ToString("N") + ".socket"
+                            )
+
+                        let directory =
+                            Path.Combine(Path.GetTempPath(), "galatea-work-" + Guid.NewGuid().ToString("N"))
+
+                        Directory.CreateDirectory directory |> ignore
+
+                        use listener =
+                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                        listener.Bind(UnixDomainSocketEndPoint path)
+                        listener.Listen 1
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
+
+                        try
+                            let connecting =
+                                Connection.Connect(
+                                    path,
+                                    Path.GetTempPath(),
+                                    (fun () -> failtest "No host launch expected."),
+                                    cancellation.Token
+                                )
+
+                            use peer = listener.Accept()
+                            use stream = new NetworkStream(peer, false)
+                            use reader = new StreamReader(stream, Encoding.UTF8, false, 4096, true)
+                            use writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, true)
+                            writer.AutoFlush <- true
+
+                            let initialize =
+                                readRequest reader cancellation.Token
+                                |> fun work -> work.GetAwaiter().GetResult()
+
+                            send
+                                writer
+                                (Notification.Query("ready", Request.id initialize, ClientJson.empty))
+                                cancellation.Token
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                            let presentation = TestPresentation()
+
+                            let builder =
+                                Hex1bTerminal
+                                    .CreateBuilder()
+                                    .WithPresentation(presentation)
+                                    .AddPresentationFilter(presentation)
+
+                            let running =
+                                TerminalClient.runWith
+                                    builder
+                                    (fun _ -> Error "No graphical clipboard session is available.")
+                                    (Path.GetTempPath())
+                                    "main"
+                                    (connecting.GetAwaiter().GetResult())
+                                    cancellation.Token
+
+                            let initial =
+                                expectRequest reader writer presentation cancellation.Token "initial settings" (function
+                                    | Request.Settings _ -> true
+                                    | _ -> false)
+
+                            sendQuery writer "settings" (Request.id initial) testSettings cancellation.Token
+
+                            presentation
+                                .WaitFor("Describe what you want to do.", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            presentation.Push("/new\r")
+                            Task.Delay(100, cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("/model\r")
+
+                            let modelRequest =
+                                expectRequest reader writer presentation cancellation.Token "model settings" (function
+                                    | Request.Settings _ -> true
+                                    | _ -> false)
+
+                            sendQuery writer "settings" (Request.id modelRequest) testSettings cancellation.Token
+                            presentation.WaitFor("model · echo", cancellation.Token).GetAwaiter().GetResult()
+
+                            let focusByKeyboard target key =
+                                let mutable steps = 0
+
+                                while (presentation.FocusedNode |> Option.map _.MetricName) <> Some target
+                                      && steps < 30 do
+                                    presentation.Push(key)
+                                    Task.Delay(30, cancellation.Token).GetAwaiter().GetResult()
+                                    steps <- steps + 1
+
+                                Expect.equal
+                                    (presentation.FocusedNode |> Option.map _.MetricName)
+                                    (Some target)
+                                    (sprintf "keyboard can focus %s; bounds=%A" target presentation.FocusBounds)
+
+                            focusByKeyboard "model:list:settings-fields" "\t"
+                            presentation.Push("\r")
+
+                            try
+                                presentation.WaitFor("Model choices", cancellation.Token).GetAwaiter().GetResult()
+                            with :? OperationCanceledException ->
+                                failtestf
+                                    "Keyboard did not select model row. Output tail: %s"
+                                    (presentation.Rendered
+                                     |> fun value -> value.Substring(max 0 (value.Length - 1500)))
+
+                            focusByKeyboard "model:list:model-choices" "\u001b[Z"
+                            presentation.Push("\u001b[B")
+                            Task.Delay(50, cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\r")
+
+                            let modelChanged () =
+                                presentation.Screen.Split('\n')
+                                |> Array.exists (fun row -> row.Contains("model:") && row.Contains("review-model"))
+
+                            while not (modelChanged ()) do
+                                cancellation.Token.ThrowIfCancellationRequested()
+                                Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            focusByKeyboard "model:button:Apply" "\u001b[Z"
+                            presentation.Push("\r")
+                            presentation.WaitFor("model · review-model", cancellation.Token).GetAwaiter().GetResult()
+
+                            presentation.Push("\u001b")
+                            presentation.WaitForAbsent("Model choices", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("/files\r")
+
+                            let files =
+                                expectRequest reader writer presentation cancellation.Token "draft files" (function
+                                    | Request.Workspace(_, body) when ClientJson.text "operation" body = "list" -> true
+                                    | _ -> false)
+
+                            sendQuery
+                                writer
+                                "workspace"
+                                (Request.id files)
+                                """{"path":".","items":[],"cursor":null}"""
+                                cancellation.Token
+
+                            presentation.WaitFor("Options", cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "Use directory")
+                                "directory binding starts hidden"
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "Show ignored")
+                                "ignored files option starts hidden"
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "Create directory")
+                                "directory creation starts hidden"
+
+                            Expect.isFalse (presentation.ScreenContains "Diff:") "Files has no Git comparison control"
+                            presentation.Push("\u001b[F")
+                            Task.Delay(30, cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u007f")
+                            Task.Delay(30, cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push(directory)
+
+                            focusByKeyboard "files:button:Options" "\t"
+                            presentation.Push("\r")
+                            presentation.WaitFor("Use directory", cancellation.Token).GetAwaiter().GetResult()
+                            focusByKeyboard "files:button:Use directory" "\t"
+                            presentation.Push("\r")
+                            presentation.WaitFor(directory, cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b")
+                            presentation.WaitForAbsent("Use directory", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("@note\r")
+
+                            let search =
+                                expectRequest reader writer presentation cancellation.Token "file search" (function
+                                    | Request.Workspace(_, body) when ClientJson.text "operation" body = "search" ->
+                                        true
+                                    | _ -> false)
+
+                            let file = Path.Combine(Path.GetTempPath(), "review-note.txt")
+
+                            let searchBody =
+                                JsonSerializer.Serialize
+                                    {| hits =
+                                        [| {| path = file
+                                              preview = "reference text" |} |]
+                                       continuation = "" |}
+
+                            sendQuery writer "workspace" (Request.id search) searchBody cancellation.Token
+                            presentation.WaitFor("reference text", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b[B")
+                            Task.Delay(50, cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\r")
+
+                            let captured =
+                                expectRequest reader writer presentation cancellation.Token "file capture" (function
+                                    | Request.Workspace(_, body) when ClientJson.text "operation" body = "capture" ->
+                                        true
+                                    | _ -> false)
+
+                            match captured with
+                            | Request.Workspace(_, body) ->
+                                Expect.equal (ClientJson.text "path" body) file "chosen file is captured"
+                            | _ -> failtest "Expected capture."
+
+                            let captureBody =
+                                JsonSerializer.Serialize
+                                    {| token = "capture-1"
+                                       path = file
+                                       media_type = "text/plain"
+                                       byte_length = 14
+                                       preview = "reference text" |}
+
+                            sendQuery writer "workspace" (Request.id captured) captureBody cancellation.Token
+                            presentation.WaitFor("References (1)", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("summarize the note\r")
+
+                            let submitted =
+                                expectRequest reader writer presentation cancellation.Token "new message" (function
+                                    | Request.Message value when not value.context_only -> true
+                                    | _ -> false)
+
+                            let message =
+                                match submitted with
+                                | Request.Message value -> value
+                                | _ -> failtest "Expected message."
+
+                            Expect.equal message.text "summarize the note" "composer sends the draft"
+                            Expect.equal message.model (Some "review-model") "selected draft model is sent"
+                            Expect.equal message.captures [ "capture-1" ] "captured file is sent by token"
+
+                            Expect.equal
+                                message.workdir
+                                (Some directory)
+                                "draft directory is sent with the first message"
+
+                            Expect.notEqual message.session (Some "main") "New conversation uses a fresh selector"
+
+                            send
+                                writer
+                                (Notification.Accepted(message.id, "session-id", "input-id", 1L))
+                                cancellation.Token
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                            let session =
+                                { session = "session-id"
+                                  selector = message.session.Value
+                                  title = None
+                                  preview = ""
+                                  parent = None
+                                  state = "idle"
+                                  goal = None
+                                  binding =
+                                    { model = "review-model"
+                                      reasoning_effort = None
+                                      workdir = directory
+                                      tools = []
+                                      read_scope = []
+                                      write_scope = [] }
+                                  balance = None
+                                  tokens_charged = 0L
+                                  blocked_calls = []
+                                  running_calls = 0
+                                  context =
+                                    { estimated_tokens = None
+                                      window_tokens = 10000L } }
+
+                            send writer (Notification.Session session) cancellation.Token
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                            send
+                                writer
+                                (Notification.Reply("session-id", "reply-call", 2L, "review answer", None, None))
+                                cancellation.Token
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                            presentation.WaitFor("review answer", cancellation.Token).GetAwaiter().GetResult()
+
+                            presentation.Push("/search\r")
+                            presentation.WaitFor("Find in conversation", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("review\r")
+
+                            let searchHistory =
+                                expectRequest
+                                    reader
+                                    writer
+                                    presentation
+                                    cancellation.Token
+                                    "conversation search"
+                                    (function
+                                     | Request.Recall(_, body) when ClientJson.text "query" body = "review" -> true
+                                     | _ -> false)
+
+                            match searchHistory with
+                            | Request.Recall(_, body) ->
+                                Expect.equal
+                                    (ClientJson.text "session_id" body)
+                                    "session-id"
+                                    "search targets selected conversation"
+                            | _ -> failtest "Expected conversation search."
+
+                            sendQuery
+                                writer
+                                "recall"
+                                (Request.id searchHistory)
+                                """{"entries":[{"id":"call:reply-call","label":"Agent","text":"review answer"}],"cursor":null}"""
+                                cancellation.Token
+
+                            presentation.WaitFor("Agent · review answer", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b")
+
+                            presentation
+                                .WaitForAbsent("Find in conversation", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            presentation.Push("/copy\r")
+
+                            let copyRead =
+                                expectRequest reader writer presentation cancellation.Token "copy exact reply" (function
+                                    | Request.Recall(_, body) when ClientJson.text "view" body = "record_text" -> true
+                                    | _ -> false)
+
+                            match copyRead with
+                            | Request.Recall(_, body) ->
+                                Expect.equal
+                                    (ClientJson.text "session_id" body)
+                                    "session-id"
+                                    "copy reads retained reply"
+
+                                Expect.equal (ClientJson.text "field" body) "text" "copy requests exact text"
+                            | _ -> failtest "Expected retained reply read."
+
+                            sendQuery
+                                writer
+                                "recall"
+                                (Request.id copyRead)
+                                """{"entry":"call:reply-call","field":"text","range_start":0,"range_end":13,"total_bytes":13,"complete":true,"text":"review answer"}"""
+                                cancellation.Token
+
+                            presentation
+                                .WaitFor("No graphical clipboard session is available.", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            presentation.Push("/changes\r")
+
+                            let changes =
+                                expectRequest reader writer presentation cancellation.Token "git status" (function
+                                    | Request.Workspace(_, body) when ClientJson.text "operation" body = "git_status" ->
+                                        true
+                                    | _ -> false)
+
+                            let changesBody =
+                                JsonSerializer.Serialize
+                                    {| repository = Path.GetTempPath()
+                                       entries =
+                                        [| {| path = file
+                                              index = ""
+                                              worktree = "M" |} |]
+                                       cursor = "" |}
+
+                            sendQuery writer "workspace" (Request.id changes) changesBody cancellation.Token
+                            presentation.WaitFor("review-note.txt", cancellation.Token).GetAwaiter().GetResult()
+
+                            let waitFullChanges columns lines =
+                                let deadline = DateTime.UtcNow.AddSeconds 3.
+
+                                let settled () =
+                                    let rows = presentation.Screen.TrimEnd('\n').Split('\n')
+
+                                    rows.Length = lines
+                                    && rows[0].Length = columns
+                                    && rows[0].StartsWith('╭')
+                                    && rows[0].EndsWith('╮')
+                                    && rows[lines - 1].StartsWith('╰')
+                                    && rows[lines - 1].EndsWith('╯')
+
+                                while not (settled ()) do
+                                    if DateTime.UtcNow >= deadline then
+                                        failtestf
+                                            "Changes did not fill %dx%d terminal. Screen:\n%s"
+                                            columns
+                                            lines
+                                            presentation.Screen
+
+                                    cancellation.Token.ThrowIfCancellationRequested()
+                                    Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                                Expect.isFalse
+                                    (presentation.Screen.Split('\n') |> hasComposerBorder)
+                                    "Changes hides the underlying composer"
+
+                            waitFullChanges 80 24
+                            presentation.Resize(60, 20)
+                            waitFullChanges 60 20
+                            presentation.Resize(80, 24)
+                            waitFullChanges 80 24
+
+                            focusByKeyboard "changes:list" "\t"
+                            presentation.Push("\r")
+
+                            let diff =
+                                expectRequest reader writer presentation cancellation.Token "git diff" (function
+                                    | Request.Workspace(_, body) when ClientJson.text "operation" body = "git_diff" ->
+                                        true
+                                    | _ -> false)
+
+                            match diff with
+                            | Request.Workspace(_, body) ->
+                                Expect.equal (ClientJson.text "path" body) file "selected changed file opens diff"
+                            | _ -> failtest "Expected Git diff."
+
+                            let diffText = "diff --git a/review-note.txt b/review-note.txt\n+diff marker\n"
+                            let diffLength = Encoding.UTF8.GetByteCount diffText
+
+                            let diffBody =
+                                JsonSerializer.Serialize
+                                    {| path = file
+                                       comparison = "index to working tree"
+                                       diff = diffText
+                                       range_start = 0
+                                       range_end = diffLength
+                                       total_bytes = diffLength
+                                       source_version = "git-version-1"
+                                       complete = true |}
+
+                            sendQuery writer "workspace" (Request.id diff) diffBody cancellation.Token
+                            presentation.WaitFor("diff marker", cancellation.Token).GetAwaiter().GetResult()
+
+                            presentation.Push("\u001b")
+                            presentation.WaitForAbsent("diff marker", cancellation.Token).GetAwaiter().GetResult()
+
+                            presentation.TabToRegion("composer", cancellation.Token)
+                            presentation.Push("@note\r")
+
+                            let secondSearch =
+                                expectRequest
+                                    reader
+                                    writer
+                                    presentation
+                                    cancellation.Token
+                                    "second file search"
+                                    (function
+                                     | Request.Workspace(_, body) when ClientJson.text "operation" body = "search" ->
+                                         true
+                                     | _ -> false)
+
+                            sendQuery writer "workspace" (Request.id secondSearch) searchBody cancellation.Token
+                            presentation.WaitFor("reference text", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b[B")
+                            Task.Delay(50, cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\r")
+
+                            let secondCapture =
+                                expectRequest
+                                    reader
+                                    writer
+                                    presentation
+                                    cancellation.Token
+                                    "second file capture"
+                                    (function
+                                     | Request.Workspace(_, body) when ClientJson.text "operation" body = "capture" ->
+                                         true
+                                     | _ -> false)
+
+                            let secondCaptureBody =
+                                JsonSerializer.Serialize
+                                    {| token = "capture-2"
+                                       path = file
+                                       media_type = "text/plain"
+                                       byte_length = 14
+                                       preview = "reference text" |}
+
+                            sendQuery writer "workspace" (Request.id secondCapture) secondCaptureBody cancellation.Token
+                            presentation.WaitFor("References (1)", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u0004")
+
+                            presentation
+                                .WaitFor("Unsent references remain", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            presentation.WaitFor("References (1)", cancellation.Token).GetAwaiter().GetResult()
+                            Expect.isFalse (running.IsCompleted) "Ctrl+D keeps an unsent reference draft open"
+                            presentation.Push("\u0003")
+                            Task.Delay(30, cancellation.Token).GetAwaiter().GetResult()
+                            Expect.isFalse (running.IsCompleted) "Ctrl+C keeps an unsent reference draft open"
+                            Expect.isTrue (presentation.ScreenContains "References (1)") "Ctrl+C retains the reference"
+                            presentation.Push("\u001b[Z")
+                            Task.Delay(50, cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\r")
+                            presentation.WaitFor("1 retained reference", cancellation.Token).GetAwaiter().GetResult()
+                            focusByKeyboard "references:list" "\t"
+                            presentation.Push("\r")
+                            presentation.WaitFor("captured snapshot", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.TabToMetric("reader:button:Actions", cancellation.Token)
+                            presentation.Push("\r")
+
+                            presentation.WaitFor("Remove reference", cancellation.Token).GetAwaiter().GetResult()
+
+                            focusByKeyboard "reader-actions:button:Remove reference" "\t"
+                            presentation.Push("\r")
+                            presentation.WaitForAbsent("References (1)", cancellation.Token).GetAwaiter().GetResult()
+
+                            presentation.TabToRegion("composer", cancellation.Token)
+
+                            presentation.Push("/model\r")
+
+                            let reopenedModel =
+                                expectRequest
+                                    reader
+                                    writer
+                                    presentation
+                                    cancellation.Token
+                                    "reopened model settings"
+                                    (function
+                                     | Request.Settings _ -> true
+                                     | _ -> false)
+
+                            sendQuery writer "settings" (Request.id reopenedModel) testSettings cancellation.Token
+                            presentation.WaitFor("Model choices", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b")
+                            presentation.WaitForAbsent("Model choices", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("/run in terminal\r")
+                            presentation.WaitFor("Local command:", cancellation.Token).GetAwaiter().GetResult()
+
+                            let waitLocalText expected =
+                                let deadline = DateTime.UtcNow.AddSeconds 3.
+
+                                while presentation.FocusedEditor |> Option.map fst <> Some expected do
+                                    if DateTime.UtcNow >= deadline then
+                                        failtestf
+                                            "Expected local command %A, got %A. Screen: %s"
+                                            expected
+                                            presentation.FocusedEditor
+                                            presentation.Screen
+
+                                    cancellation.Token.ThrowIfCancellationRequested()
+                                    Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            // The model field stays separate from a new local command.
+                            waitLocalText ""
+
+                            presentation.Push("pending-local-command")
+                            waitLocalText "pending-local-command"
+                            presentation.Push("\u0003")
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.WaitForAbsent("Local command:", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("/run in terminal\r")
+                            presentation.WaitFor("Local command:", cancellation.Token).GetAwaiter().GetResult()
+                            waitLocalText "pending-local-command"
+                            presentation.Push("\u001b")
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+
+                            let child =
+                                { session with
+                                    session = "child-id"
+                                    selector = "child"
+                                    title = Some "Child analysis"
+                                    parent = Some "session-id" }
+
+                            send writer (Notification.Session child) cancellation.Token
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                            presentation.Push("/sessions\r")
+
+                            let sessionList =
+                                expectRequest reader writer presentation cancellation.Token "session list" (function
+                                    | Request.Sessions _ -> true
+                                    | _ -> false)
+
+                            let sessionsBody =
+                                JsonSerializer.Serialize
+                                    {| entries =
+                                        [| {| session = "session-id"
+                                              selector = message.session.Value
+                                              title = "Root analysis"
+                                              preview = ""
+                                              parent = ""
+                                              state = "idle"
+                                              activity = "Idle"
+                                              priority = 2
+                                              last_activity = 2
+                                              binding = {| workdir = directory |} |}
+                                           {| session = "child-id"
+                                              selector = "child"
+                                              title = "Child analysis"
+                                              preview = ""
+                                              parent = "session-id"
+                                              state = "idle"
+                                              activity = "Idle"
+                                              priority = 2
+                                              last_activity = 3
+                                              binding = {| workdir = directory |} |} |]
+                                       cursor = "" |}
+
+                            sendQuery writer "sessions" (Request.id sessionList) sessionsBody cancellation.Token
+                            presentation.WaitFor("Child analysis · Idle", cancellation.Token).GetAwaiter().GetResult()
+
+                            focusByKeyboard "sessions:list" "\t"
+                            presentation.Push("\u001b[B")
+                            Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\r")
+
+                            let childHistory =
+                                expectRequest reader writer presentation cancellation.Token "child history" (function
+                                    | Request.Recall(_, body) when ClientJson.text "session_id" body = "child-id" ->
+                                        true
+                                    | _ -> false)
+
+                            sendQuery
+                                writer
+                                "recall"
+                                (Request.id childHistory)
+                                """{"entries":[],"cursor":null}"""
+                                cancellation.Token
+
+                            presentation.WaitFor("Child analysis", cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "Describe what you want to do.")
+                                "an existing empty Session does not display new-conversation guidance"
+
+                            let call =
+                                { session = "child-id"
+                                  call = "tool-call"
+                                  target = "demo.inspect"
+                                  state = "running"
+                                  sequence = 4L
+                                  attempt = Some "tool-attempt"
+                                  arguments = Some "inspection argument marker"
+                                  result = None
+                                  problem = None
+                                  retry_at = None }
+
+                            send writer (Notification.Call call) cancellation.Token
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                            presentation.WaitFor("demo.inspect", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.TabToRegion("conversation", cancellation.Token)
+                            presentation.Push("\r")
+
+                            let toolDetail =
+                                expectRequest reader writer presentation cancellation.Token "tool detail" (function
+                                    | Request.Recall(_, body) when ClientJson.text "record" body = "tool-call" -> true
+                                    | _ -> false)
+
+                            sendQuery
+                                writer
+                                "recall"
+                                (Request.id toolDetail)
+                                """{"entries":[{"id":"call:tool-call","kind":"tool","label":"demo.inspect","text":"inspection argument marker","state":"running","call":"tool-call","sequence":4,"record":"call:tool-call","arguments":"inspection argument marker"}],"cursor":null}"""
+                                cancellation.Token
+
+                            presentation
+                                .WaitFor("inspection argument marker", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            presentation.TabToRegion("composer", cancellation.Token)
+                            presentation.Push("\u0004")
+
+                            try
+                                running.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+                            with :? TimeoutException ->
+                                cancellation.Cancel()
+                                failtestf "Ctrl+D did not exit the empty child composer. Screen: %s" presentation.Screen
+                        finally
+
+                            if File.Exists path then
+                                File.Delete path
+
+                            if Directory.Exists directory then
+                                Directory.Delete directory ] ]

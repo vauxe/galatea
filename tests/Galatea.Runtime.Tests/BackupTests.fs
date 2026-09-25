@@ -84,6 +84,7 @@ let private settings notifications =
                         CallOutcome.Returned
                             { items = []
                               envelope = None
+                              visibleReasoning = None
                               stopReason = StopReason.Natural
                               usage = ModelUsage.unknown }
                     ) }
@@ -239,6 +240,7 @@ let tests =
                         let response =
                             { items = [ ModelItem.ToolCall tool ]
                               envelope = None
+                              visibleReasoning = None
                               stopReason = StopReason.ToolUse
                               usage = ModelUsage.unknown }
 

@@ -33,6 +33,7 @@ let private declaration =
 let private response items =
     { items = items
       envelope = None
+      visibleReasoning = None
       stopReason = StopReason.ToolUse
       usage = ModelUsage.unknown }
 

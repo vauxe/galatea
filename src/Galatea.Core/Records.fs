@@ -78,12 +78,15 @@ type Session =
       principal: string
       channel: string
       selector: string
+      title: string option
+      preview: string option
       binding: SessionBinding
       assignment: ChildAssignment option }
 
 [<RequireQualifiedAccess>]
 type InputKind =
     | Message
+    | ContextOnly of metadata: string
     | ToolResult of providerCallId: string
     | PendingResult of providerCallId: string
     | Completion
@@ -198,6 +201,7 @@ module ModelUsage =
 type TurnResponse =
     { items: ModelItem list
       envelope: NativeEnvelope option
+      visibleReasoning: string option
       stopReason: StopReason
       usage: ModelUsage }
 
