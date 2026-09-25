@@ -56,6 +56,7 @@ let private message directory id text =
 let private response items =
     { items = items
       envelope = None
+      visibleReasoning = None
       stopReason = StopReason.Natural
       usage =
         { ModelUsage.unknown with
@@ -732,6 +733,7 @@ let tests =
                                 contentLimits,
                                 attempt.id,
                                 { response [ toolCall "forbidden"; ModelItem.Text(body "late reply") ] with
+                                    visibleReasoning = None
                                     stopReason = StopReason.ContextLimit },
                                 (fun _ _ -> failtest "cancelled response must not bind a tool"),
                                 now ()

@@ -2,9 +2,12 @@ namespace Galatea.App
 
 open System
 open System.IO
+open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
 open System.Text.Json
+open System.Text.Json.Nodes
+open System.Text
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.Protocol
@@ -314,8 +317,46 @@ module internal AgentHost =
                           limits = config.limits }
                     )
 
-                let presented =
-                    Collections.Concurrent.ConcurrentDictionary<SessionId, SessionSnapshot * InputId list>()
+                let presented = Dictionary<SessionId, SessionSnapshot * InputId list>()
+
+                let captureGate = obj ()
+
+                let captureGrants =
+                    Dictionary<string, InputSource * SessionId option * string * string * int64>()
+
+                let captureOrder = Queue<string>()
+                let mutable capturedBytes = 0L
+
+                let issueCapture source target workdir digest byteLength =
+                    lock captureGate (fun () ->
+                        while captureOrder.Count >= 128 || capturedBytes + byteLength > 64L * 1024L * 1024L do
+                            if captureOrder.Count = 0 then
+                                invalidOp "Capture is too large for the pending capture limit."
+
+                            let old = captureOrder.Dequeue()
+
+                            match captureGrants.TryGetValue old with
+                            | true, (_, _, _, _, length) ->
+                                capturedBytes <- capturedBytes - length
+                                captureGrants.Remove old |> ignore
+                            | _ -> ()
+
+                        let token = Guid.NewGuid().ToString("N")
+                        captureGrants[token] <- source, target, workdir, digest, byteLength
+                        captureOrder.Enqueue token
+                        capturedBytes <- capturedBytes + byteLength
+                        token)
+
+                let redeemCaptures source target workdir tokens =
+                    lock captureGate (fun () ->
+                        tokens
+                        |> List.map (fun token ->
+                            match captureGrants.TryGetValue token with
+                            | true, (owner, selected, directory, digest, _) when
+                                owner = source && selected = target && directory = workdir
+                                ->
+                                digest
+                            | _ -> invalidOp "Captured reference is unavailable for this message target."))
 
                 let snapshot session =
                     let basic = ClientPresentation.session store config.context.windowTokens session
@@ -327,25 +368,37 @@ module internal AgentHost =
 
                 publishSession <-
                     fun id ->
-                        match store.Session id |> require with
-                        | None -> ()
-                        | Some session ->
-                            let basic = ClientPresentation.session store config.context.windowTokens session
+                        // Runtime can notify while holding its transition lock. Estimate
+                        // before taking the presentation lock to keep that lock order.
+                        let estimate = execution.EstimateContext id
+                        // Read and enqueue snapshots in the same order so concurrent
+                        // renames cannot publish an older name last.
+                        lock presented (fun () ->
+                            match store.Session id |> require with
+                            | None -> ()
+                            | Some session ->
+                                let basic = ClientPresentation.session store config.context.windowTokens session
 
-                            let inputs =
-                                store.PendingInputs id |> require |> List.map (fun (input: Input) -> input.id)
+                                let inputs =
+                                    store.PendingInputs id |> require |> List.map (fun (input: Input) -> input.id)
 
-                            let key = basic, inputs
+                                let key = basic, inputs
 
-                            match presented.TryGetValue id with
-                            | true, prior when prior = key -> ()
-                            | _ ->
-                                if basic.state = "ended" then
-                                    presented.TryRemove id |> ignore
-                                else
-                                    presented[id] <- key
+                                match presented.TryGetValue id with
+                                | true, prior when prior = key -> ()
+                                | _ ->
+                                    if basic.state = "ended" then
+                                        presented.Remove id |> ignore
+                                    else
+                                        presented[id] <- key
 
-                                publish (Notification.Session(snapshot session))
+                                    publish (
+                                        Notification.Session
+                                            { basic with
+                                                context =
+                                                    { basic.context with
+                                                        estimated_tokens = estimate } }
+                                    ))
 
                 let cleanHistory () =
                     config.historyBytes
@@ -369,12 +422,40 @@ module internal AgentHost =
                         let source = connection.source
                         let mutable defaultWorkdir: string option = None
 
+                        let optionalText (request: JsonElement) name =
+                            match request.TryGetProperty(name: string) with
+                            | true, value when value.ValueKind <> JsonValueKind.Null ->
+                                if value.ValueKind <> JsonValueKind.String then
+                                    invalidOp (name + " must be text.")
+
+                                Some(value.GetString() |> Option.ofObj |> Option.defaultValue "")
+                            | _ -> None
+
+                        let number (request: JsonElement) name fallback =
+                            match request.TryGetProperty(name: string) with
+                            | true, value -> value.GetInt32()
+                            | _ -> fallback
+
                         let visible (session: Session) =
                             connection.isOperator
                             || (session.principal = source.principal && session.channel = source.channel)
 
                         for session in store.Sessions() |> require |> List.filter visible do
-                            connection.send (Notification.Session(snapshot session))
+                            let estimate = execution.EstimateContext session.id
+
+                            lock presented (fun () ->
+                                match store.Session session.id |> require with
+                                | Some current ->
+                                    let basic = ClientPresentation.session store config.context.windowTokens current
+
+                                    connection.send (
+                                        Notification.Session
+                                            { basic with
+                                                context =
+                                                    { basic.context with
+                                                        estimated_tokens = estimate } }
+                                    )
+                                | None -> ())
 
                         let reader = LineReader(connection.input, 1_048_576)
                         let mutable reading = true
@@ -422,11 +503,30 @@ module internal AgentHost =
                                                 invalidOp "HTTP input cannot upload local file paths."
 
                                             let target =
-                                                SessionId.derive [ source.principal; source.channel; message.session ]
-                                                |> Result.mapError (sprintf "%A")
-                                                |> require
+                                                match message.session_id, message.session with
+                                                | Some text, None ->
+                                                    SessionId.tryParse text |> Result.mapError (sprintf "%A") |> require
+                                                | None, Some selector ->
+                                                    SessionId.derive [ source.principal; source.channel; selector ]
+                                                    |> Result.mapError (sprintf "%A")
+                                                    |> require
+                                                | _ -> invalidOp "Exactly one message target is required."
 
                                             let existing = store.Session target |> require
+
+                                            if message.session_id.IsSome then
+                                                match existing with
+                                                | Some session when
+                                                    visible session && (store.SessionState target |> require) <> "ended"
+                                                    ->
+                                                    ()
+                                                | _ -> invalidOp "Session is unavailable."
+
+                                            if
+                                                existing.IsSome
+                                                && (message.model.IsSome || message.reasoning_effort.IsSome)
+                                            then
+                                                invalidOp "Model selection is accepted only with a new root selector."
 
                                             let workingDirectory =
                                                 match existing with
@@ -453,9 +553,11 @@ module internal AgentHost =
                                             let body = Content.text limits message.text |> require
 
                                             let binding =
-                                                { model = config.model.model
+                                                { model = message.model |> Option.defaultValue config.model.model
                                                   dialect = ProviderJson.dialect config.model
-                                                  reasoningEffort = config.model.reasoningEffort
+                                                  reasoningEffort =
+                                                    message.reasoning_effort
+                                                    |> Option.orElse config.model.reasoningEffort
                                                   workingDirectory = Path.GetFullPath workingDirectory
                                                   tools =
                                                     tools |> List.map (fun tool -> tool.declaration.name) |> Set.ofList
@@ -463,15 +565,34 @@ module internal AgentHost =
                                                   writeScope = scope }
 
 
+                                            let selectedBinding =
+                                                existing |> Option.map _.binding |> Option.defaultValue binding
+
+                                            let selector =
+                                                message.session
+                                                |> Option.orElse (existing |> Option.map _.selector)
+                                                |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
+
                                             store.AdmitMessage(
                                                 limits,
                                                 { requestId = message.id
-                                                  selector = message.session
+                                                  selector = selector
                                                   requestedWorkdir = message.workdir
                                                   source = source
-                                                  binding = binding
+                                                  binding = selectedBinding
                                                   content = body },
                                                 attachments = message.attachments,
+                                                captures = message.captures,
+                                                ?target = (if message.session_id.IsSome then Some target else None),
+                                                ?contextOnly =
+                                                    (if message.context_only then
+                                                         Some(
+                                                             message.capture
+                                                             |> Option.map _.GetRawText()
+                                                             |> Option.defaultValue "{}"
+                                                         )
+                                                     else
+                                                         None),
                                                 capture =
                                                     (fun () ->
                                                         if (store.Session target |> require).IsNone then
@@ -482,7 +603,7 @@ module internal AgentHost =
                                                                 invalidOp
                                                                     "workdir must be an existing absolute directory."
 
-                                                            validateBinding connection.isOperator binding
+                                                            validateBinding connection.isOperator selectedBinding
                                                             |> require
                                                             |> ignore
 
@@ -492,12 +613,28 @@ module internal AgentHost =
                                                             |> Option.map _.binding.workingDirectory
                                                             |> Option.defaultValue workingDirectory
 
+                                                        let digests =
+                                                            redeemCaptures
+                                                                source
+                                                                (if message.session_id.IsSome then
+                                                                     Some target
+                                                                 else
+                                                                     None)
+                                                                attachmentDirectory
+                                                                message.captures
+
                                                         Attachments.capture
                                                             limits
                                                             store
                                                             attachmentDirectory
                                                             body
-                                                            message.attachments)
+                                                            message.attachments
+                                                        |> Result.bind (fun assembled ->
+                                                            ClientWorkspace.attachCaptured
+                                                                limits
+                                                                store
+                                                                assembled
+                                                                digests))
                                             )
                                         with failure ->
                                             Error failure.Message
@@ -518,6 +655,39 @@ module internal AgentHost =
                                         publishSession receipt.session
 
                                         execution.Wake()
+
+                                | Ok(Request.Rename(id, request)) ->
+                                    try
+                                        let target =
+                                            ProviderJson.stringField request "session_id"
+                                            |> SessionId.tryParse
+                                            |> Result.mapError (sprintf "%A")
+                                            |> require
+
+                                        let session =
+                                            store.Session target
+                                            |> require
+                                            |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
+
+                                        if not (visible session) then
+                                            invalidOp "Session is unavailable."
+
+                                        store.SetSessionTitle(target, ProviderJson.stringField request "title")
+                                        |> require
+                                        |> ignore
+
+                                        publishSession target
+
+                                        connection.send (
+                                            Notification.Query(
+                                                "renamed",
+                                                id,
+                                                JsonSerializer.SerializeToElement
+                                                    {| session = SessionId.toText target |}
+                                            )
+                                        )
+                                    with failure ->
+                                        connection.send (Notification.Problem { id = Some id; text = failure.Message })
                                 | Ok(Request.Control(id, request)) ->
                                     match
                                         ClientControl.admit
@@ -555,27 +725,343 @@ module internal AgentHost =
                                         | _ -> ()
 
                                         execution.Wake()
-                                | Ok(Request.Sessions id) ->
-                                    let sessions =
-                                        store.Sessions()
-                                        |> require
-                                        |> List.filter (fun session -> session.assignment.IsNone && visible session)
-                                        |> List.map snapshot
+                                | Ok(Request.Sessions(id, request)) ->
+                                    try
+                                        let includeEnded =
+                                            match request.TryGetProperty "include_ended" with
+                                            | true, value -> value.GetBoolean()
+                                            | _ -> false
 
-                                    connection.send (
-                                        Notification.Query("sessions", id, JsonSerializer.SerializeToElement sessions)
-                                    )
+                                        let page =
+                                            store.ListSessions(
+                                                source.principal,
+                                                source.channel,
+                                                connection.isOperator,
+                                                includeEnded,
+                                                optionalText request "query",
+                                                optionalText request "directory",
+                                                optionalText request "state",
+                                                optionalText request "cursor",
+                                                number request "page_size" 30
+                                            )
+                                            |> require
+
+                                        let result =
+                                            JsonSerializer.SerializeToElement
+                                                {| entries =
+                                                    page.sessions
+                                                    |> List.map (fun entry ->
+                                                        let node =
+                                                            JsonSerializer.SerializeToNode(snapshot entry.session)
+                                                            |> Option.ofObj
+                                                            |> Option.defaultWith (fun () ->
+                                                                invalidOp "Session snapshot is unavailable.")
+
+                                                        let item = node :?> JsonObject
+
+                                                        item["state"] <- JsonValue.Create(entry.state)
+                                                        item["activity"] <- JsonValue.Create(entry.activity)
+                                                        item["priority"] <- JsonValue.Create(entry.priority)
+                                                        item["last_activity"] <- JsonValue.Create(entry.lastActivity)
+                                                        item)
+                                                   cursor = page.continuation |}
+
+                                        connection.send (Notification.Query("sessions", id, result))
+                                    with failure ->
+                                        connection.send (Notification.Problem { id = Some id; text = failure.Message })
                                 | Ok(Request.Recall(id, request)) ->
                                     let result =
                                         try
-                                            let selected = ProviderJson.stringField request "session"
+                                            if optionalText request "view" = Some "content_bytes" then
+                                                let target =
+                                                    optionalText request "session_id"
+                                                    |> Option.defaultWith (fun () ->
+                                                        invalidOp "Content read requires session_id.")
+                                                    |> SessionId.tryParse
+                                                    |> Result.mapError (sprintf "%A")
+                                                    |> require
 
-                                            let session = ClientControl.resolveSession store source selected
+                                                let session =
+                                                    store.Session target
+                                                    |> require
+                                                    |> Option.defaultWith (fun () ->
+                                                        invalidOp "Session is unavailable.")
 
-                                            if not (visible session) then
-                                                invalidOp "Session is unavailable."
+                                                if not (visible session) then
+                                                    invalidOp "Session is unavailable."
 
-                                            RecallTool.query store session.id request
+                                                let digest =
+                                                    optionalText request "digest"
+                                                    |> Option.defaultWith (fun () ->
+                                                        invalidOp "Content read requires digest.")
+                                                    |> ContentDigest.tryParse
+                                                    |> Result.mapError (sprintf "%A")
+                                                    |> require
+
+                                                if not (store.CanReadContent(session.id, digest) |> require) then
+                                                    invalidOp "Content is unavailable to this Session."
+
+                                                let reference =
+                                                    store.ContentReference digest
+                                                    |> require
+                                                    |> Option.defaultWith (fun () ->
+                                                        invalidOp "Content is unavailable to this Session.")
+
+                                                let offset = number request "offset" 0
+                                                let maximum = number request "maximum_bytes" 16_384
+
+                                                if offset < 0 || maximum < 1 || maximum > 16_384 then
+                                                    invalidOp "Content read bounds are invalid."
+
+                                                let bytes =
+                                                    store.ReadContent(reference, int64 offset, maximum, 16_384)
+                                                    |> require
+
+                                                let decode bytes =
+                                                    try
+                                                        Some(Utf8.decode bytes)
+                                                    with :? Text.DecoderFallbackException ->
+                                                        None
+
+                                                let mutable page = bytes
+                                                let mutable text = decode page
+
+                                                if
+                                                    text.IsNone
+                                                    && int64 offset + int64 bytes.Length < ExactContentRef.byteLength
+                                                        reference
+                                                then
+                                                    for trim in 1 .. min 3 (bytes.Length - 1) do
+                                                        if text.IsNone then
+                                                            let candidate = bytes[0 .. bytes.Length - trim - 1]
+
+                                                            match decode candidate with
+                                                            | Some value ->
+                                                                page <- candidate
+                                                                text <- Some value
+                                                            | None -> ()
+
+                                                let ending = int64 offset + int64 page.Length
+
+                                                JsonSerializer.SerializeToElement
+                                                    {| digest = ContentDigest.toText digest
+                                                       media_type = ExactContentRef.mediaType reference
+                                                       byte_length = ExactContentRef.byteLength reference
+                                                       range_start = int64 offset
+                                                       range_end = ending
+                                                       complete = ending = ExactContentRef.byteLength reference
+                                                       text = text
+                                                       base64 = Convert.ToBase64String page |}
+                                                |> Ok
+                                            elif optionalText request "view" = Some "record_text" then
+                                                let target =
+                                                    optionalText request "session_id"
+                                                    |> Option.defaultWith (fun () ->
+                                                        invalidOp "Record text requires session_id.")
+                                                    |> SessionId.tryParse
+                                                    |> Result.mapError (sprintf "%A")
+                                                    |> require
+
+                                                let session =
+                                                    store.Session target
+                                                    |> require
+                                                    |> Option.defaultWith (fun () ->
+                                                        invalidOp "Session is unavailable.")
+
+                                                if not (visible session) then
+                                                    invalidOp "Session is unavailable."
+
+                                                let identity =
+                                                    optionalText request "record"
+                                                    |> Option.defaultWith (fun () ->
+                                                        invalidOp "Record text requires record.")
+
+                                                let raw =
+                                                    if identity.StartsWith("stream:", StringComparison.Ordinal) then
+                                                        let parts = identity.Split(':')
+
+                                                        if parts.Length < 3 then
+                                                            invalidOp "Record identity is malformed."
+
+                                                        parts[2]
+                                                    elif
+                                                        identity.StartsWith("input:", StringComparison.Ordinal)
+                                                        || identity.StartsWith("call:", StringComparison.Ordinal)
+                                                        || identity.StartsWith("attempt:", StringComparison.Ordinal)
+                                                    then
+                                                        identity.Substring(identity.IndexOf(':') + 1)
+                                                    else
+                                                        identity
+
+                                                let record =
+                                                    store.ConversationRecord(session.id, raw)
+                                                    |> require
+                                                    |> Option.defaultWith (fun () ->
+                                                        invalidOp "Conversation record is unavailable.")
+
+                                                let projections =
+                                                    ClientPresentation.conversationEntries session.id true record
+                                                    @ ClientPresentation.conversationEntries session.id false record
+
+                                                let selected =
+                                                    match optionalText request "entry" with
+                                                    | Some entry ->
+                                                        projections
+                                                        |> List.tryFind (fun item -> item.id = entry)
+                                                        |> Option.defaultWith (fun () ->
+                                                            invalidOp "Conversation entry is unavailable.")
+                                                    | None -> projections.Head
+
+                                                let field = optionalText request "field" |> Option.defaultValue "text"
+
+                                                let readReference (part: ClientPresentation.HistoryPart) offset count =
+                                                    let digest =
+                                                        part.digest
+                                                        |> Option.defaultWith (fun () ->
+                                                            invalidOp "Content digest is missing.")
+                                                        |> ContentDigest.tryParse
+                                                        |> Result.mapError (sprintf "%A")
+                                                        |> require
+
+                                                    if not (store.CanReadContent(session.id, digest) |> require) then
+                                                        invalidOp "Content is unavailable to this Session."
+
+                                                    let reference =
+                                                        store.ContentReference digest
+                                                        |> require
+                                                        |> Option.defaultWith (fun () ->
+                                                            invalidOp "Content is unavailable.")
+
+                                                    if
+                                                        part.byte_length <> Some(ExactContentRef.byteLength reference)
+                                                    then
+                                                        invalidOp "Retained content length does not match the record."
+
+                                                    store.ReadContent(reference, offset, count, 16_384) |> require
+
+                                                ClientPresentation.recordText
+                                                    readReference
+                                                    selected
+                                                    field
+                                                    (int64 (number request "offset" 0))
+                                                    (number request "maximum_bytes" 16_384)
+                                                |> JsonSerializer.SerializeToElement
+                                                |> Ok
+                                            elif optionalText request "view" = Some "conversation" then
+                                                let target =
+                                                    optionalText request "session_id"
+                                                    |> Option.orElse (optionalText request "session")
+                                                    |> Option.defaultWith (fun () ->
+                                                        invalidOp "Conversation requires session_id.")
+                                                    |> SessionId.tryParse
+                                                    |> Result.mapError (sprintf "%A")
+                                                    |> require
+
+                                                let session =
+                                                    store.Session target
+                                                    |> require
+                                                    |> Option.defaultWith (fun () ->
+                                                        invalidOp "Session is unavailable.")
+
+                                                if not (visible session) then
+                                                    invalidOp "Session is unavailable."
+
+                                                let page =
+                                                    let anchor =
+                                                        optionalText request "around"
+                                                        |> Option.map (fun value ->
+                                                            if
+                                                                value.StartsWith("stream:", StringComparison.Ordinal)
+                                                            then
+                                                                let parts = value.Split(':')
+
+                                                                if parts.Length < 3 then
+                                                                    invalidOp "Conversation anchor is malformed."
+
+                                                                parts[2]
+                                                            elif
+                                                                value.StartsWith("input:", StringComparison.Ordinal)
+                                                                || value.StartsWith("call:", StringComparison.Ordinal)
+                                                                || value.StartsWith(
+                                                                    "attempt:",
+                                                                    StringComparison.Ordinal
+                                                                )
+                                                                || value.StartsWith("reply:", StringComparison.Ordinal)
+                                                            then
+                                                                value.Substring(value.IndexOf(':') + 1)
+                                                            else
+                                                                value)
+
+                                                    let requested = number request "page_size" 20
+
+                                                    if requested < 1 || requested > 32 then
+                                                        invalidOp "Conversation page size must be between 1 and 32."
+
+                                                    let mutable size = requested
+                                                    let mutable selected = None
+
+                                                    while selected.IsNone do
+                                                        let page =
+                                                            store.ConversationPage(
+                                                                session.id,
+                                                                optionalText request "query",
+                                                                anchor,
+                                                                optionalText request "record",
+                                                                optionalText request "cursor",
+                                                                size
+                                                            )
+                                                            |> require
+
+                                                        let detail = optionalText request "record" |> Option.isSome
+
+                                                        let entries =
+                                                            page.entries
+                                                            |> List.collect (
+                                                                ClientPresentation.conversationEntries session.id detail
+                                                            )
+
+                                                        let payload =
+                                                            JsonSerializer.SerializeToElement
+                                                                {| snapshot = page.snapshot
+                                                                   entries = entries
+                                                                   cursor = page.continuation |}
+
+                                                        if
+                                                            Encoding.UTF8.GetByteCount(payload.GetRawText()) <= 900_000
+                                                        then
+                                                            selected <- Some payload
+                                                        elif size > 1 then
+                                                            size <- max 1 (size / 2)
+                                                        else
+                                                            let compact =
+                                                                entries
+                                                                |> List.map ClientPresentation.compactConversation
+
+                                                            let payload =
+                                                                JsonSerializer.SerializeToElement
+                                                                    {| snapshot = page.snapshot
+                                                                       entries = compact
+                                                                       cursor = page.continuation |}
+
+                                                            if
+                                                                Encoding.UTF8.GetByteCount(payload.GetRawText()) > 900_000
+                                                            then
+                                                                invalidOp
+                                                                    "Conversation record cannot fit within the notification limit."
+
+                                                            selected <- Some payload
+
+                                                    selected.Value
+
+                                                Ok page
+                                            else
+                                                let selected = ProviderJson.stringField request "session"
+                                                let session = ClientControl.resolveSession store source selected
+
+                                                if not (visible session) then
+                                                    invalidOp "Session is unavailable."
+
+                                                RecallTool.query store session.id request
                                         with failure ->
                                             Error failure.Message
 
@@ -583,6 +1069,112 @@ module internal AgentHost =
                                     | Ok result -> connection.send (Notification.Query("recall", id, result))
                                     | Error reason ->
                                         connection.send (Notification.Problem { id = Some id; text = reason })
+                                | Ok(Request.Workspace(id, request)) ->
+                                    let result =
+                                        try
+                                            if not connection.isOperator then
+                                                invalidOp "Workspace requires a local operator."
+
+                                            let textCapture =
+                                                optionalText request "operation" = Some "capture"
+                                                && fst (request.TryGetProperty "text")
+
+                                            if not config.localEnabled && not textCapture then
+                                                invalidOp "Workspace access is disabled."
+
+                                            let session =
+                                                optionalText request "session_id"
+                                                |> Option.map (fun value ->
+                                                    let target =
+                                                        SessionId.tryParse value
+                                                        |> Result.mapError (sprintf "%A")
+                                                        |> require
+
+                                                    let found =
+                                                        store.Session target
+                                                        |> require
+                                                        |> Option.defaultWith (fun () ->
+                                                            invalidOp "Session is unavailable.")
+
+                                                    if not (visible found) then
+                                                        invalidOp "Session is unavailable."
+
+                                                    found)
+
+                                            let workdir =
+                                                session
+                                                |> Option.map _.binding.workingDirectory
+                                                |> Option.orElse (optionalText request "workdir")
+                                                |> Option.orElse defaultWorkdir
+                                                |> Option.defaultWith (fun () ->
+                                                    invalidOp "Workspace requires a Session or draft workdir.")
+                                                |> Path.GetFullPath
+
+                                            if not (Directory.Exists workdir) then
+                                                invalidOp "Workspace directory is unavailable."
+
+                                            let authority =
+                                                localAuthority
+                                                |> Option.defaultWith (fun () ->
+                                                    LocalAuthority.tryCreate
+                                                        workdir
+                                                        (directory :: config.localExcluded)
+                                                    |> Result.mapError (sprintf "%A")
+                                                    |> require)
+
+                                            let reads =
+                                                session
+                                                |> Option.map _.binding.readScope
+                                                |> Option.defaultValue [ workdir ]
+
+                                            let writes =
+                                                session
+                                                |> Option.map _.binding.writeScope
+                                                |> Option.defaultValue [ workdir ]
+
+                                            ClientWorkspace.handle limits store authority workdir reads writes request
+                                            |> Result.map (fun output ->
+                                                if optionalText request "operation" = Some "capture" then
+                                                    let digest = ProviderJson.stringField output "digest"
+                                                    let length = output.GetProperty("byte_length").GetInt64()
+
+                                                    let token =
+                                                        issueCapture
+                                                            source
+                                                            (session |> Option.map _.id)
+                                                            workdir
+                                                            digest
+                                                            length
+
+                                                    let data =
+                                                        System.Text.Json.Nodes.JsonNode.Parse(output.GetRawText())
+                                                        |> Option.ofObj
+                                                        |> Option.defaultWith (fun () ->
+                                                            invalidOp "Capture response is empty.")
+                                                        |> _.AsObject()
+
+                                                    data["token"] <- System.Text.Json.Nodes.JsonValue.Create token
+                                                    JsonSerializer.SerializeToElement data
+                                                else
+                                                    output)
+                                        with failure ->
+                                            Error failure.Message
+
+                                    match result with
+                                    | Ok output -> connection.send (Notification.Query("workspace", id, output))
+                                    | Error detail ->
+                                        connection.send (Notification.Problem { id = Some id; text = detail })
+                                | Ok(Request.Settings(id, request)) ->
+                                    let result =
+                                        if connection.isOperator then
+                                            ClientSettings.handle directory config request
+                                        else
+                                            Error "Settings require a local operator."
+
+                                    match result with
+                                    | Ok output -> connection.send (Notification.Query("settings", id, output))
+                                    | Error detail ->
+                                        connection.send (Notification.Problem { id = Some id; text = detail })
 
 
                     }

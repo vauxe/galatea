@@ -36,6 +36,7 @@ let private client request relay =
             | None, false ->
                 do!
                     TerminalClient.run
+                        (Path.Combine(directory, "tui.json"))
                         workdir
                         ("session-" + Guid.NewGuid().ToString("N"))
                         connection

@@ -36,10 +36,16 @@ let private run (directory: string) text =
             else
                 Request.Message
                     { id = Guid.NewGuid().ToString("N")
-                      session = selector
+                      session = Some selector
+                      session_id = None
                       text = line
                       workdir = None
-                      attachments = [] }
+                      attachments = []
+                      captures = []
+                      model = None
+                      reasoning_effort = None
+                      context_only = false
+                      capture = None }
                 |> ClientProtocol.encode)
         |> String.concat "\n"
 
@@ -285,7 +291,7 @@ let tests =
                             |> Array.find (fun item -> kind item = "sessions")
 
                         Expect.equal
-                            ((query.GetProperty("items").EnumerateArray() |> Seq.head)
+                            ((query.GetProperty("items").GetProperty("entries").EnumerateArray() |> Seq.head)
                                 .GetProperty("goal")
                                 .GetProperty("state")
                                 .GetString())

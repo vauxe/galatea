@@ -877,10 +877,16 @@ module Scripted =
                 ClientProtocol.encode (
                     Request.Message
                         { id = "scripted-objective"
-                          session = "scripted-session"
+                          session = Some "scripted-session"
+                          session_id = None
                           text = objective
                           workdir = None
-                          attachments = [] }
+                          attachments = []
+                          captures = []
+                          model = None
+                          reasoning_effort = None
+                          context_only = false
+                          capture = None }
                 )
 
             openClient app workspace environment objectiveRequest (Path.Combine(data, "open-initial.log"))
@@ -903,7 +909,14 @@ module Scripted =
                     app
                     workspace
                     environment
-                    (ClientProtocol.encode (Request.Sessions "restart-ready"))
+                    (ClientProtocol.encode (
+                        Request.Sessions(
+                            "restart-ready",
+                            JsonSerializer.SerializeToElement
+                                {| kind = "sessions"
+                                   id = "restart-ready" |}
+                        )
+                    ))
                     (Path.Combine(data, "open-restart-check.log"))
 
                 readiness.Value.Dispose()

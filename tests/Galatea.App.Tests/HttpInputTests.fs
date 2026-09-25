@@ -169,7 +169,7 @@ let tests =
                         let _, sessions = post bob """{"kind":"sessions","id":"list"}"""
 
                         Expect.equal
-                            (sessions.GetProperty("items").GetArrayLength())
+                            (sessions.GetProperty("items").GetProperty("entries").GetArrayLength())
                             1
                             "session list filtered by principal"
 

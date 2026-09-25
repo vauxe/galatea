@@ -14,6 +14,14 @@ type Connection private (stream: Stream, output: StreamWriter) =
     let writeGate = new SemaphoreSlim(1, 1)
     let reader = LineReader(stream, 8 * 1024 * 1024)
     let initial = Queue<Notification>()
+    let mutable reconnect: (CancellationToken -> Task<Connection>) option = None
+
+    member _.Reconnect cancellation =
+        match reconnect with
+        | Some connect -> connect cancellation
+        | None -> Task.FromException<Connection>(InvalidOperationException "This connection cannot reconnect.")
+
+    member private _.SetReconnect connect = reconnect <- Some connect
 
     member _.Read cancellation =
         task {
@@ -110,6 +118,7 @@ type Connection private (stream: Stream, output: StreamWriter) =
 
                             connection <- Some candidate
                             do! candidate.Ready workdir timeout.Token
+                            candidate.SetReconnect(fun token -> Connection.Connect(socketPath, workdir, start, token))
                             connected <- Some candidate
                         with
                         | :? SocketException as error when

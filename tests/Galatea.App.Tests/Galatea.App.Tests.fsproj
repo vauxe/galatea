@@ -32,11 +32,24 @@
     <Compile Include="BindingTests.fs" />
     <Compile Include="ClientTransportTests.fs" />
     <Compile Include="HttpInputTests.fs" />
+    <Compile Include="ClientLayoutStateTests.fs" />
     <Compile Include="TuiTests.fs" />
     <Compile Include="HostProcessTests.fs" />
-    <Compile Include="TerminalPtyTests.fs" />
     <Compile Include="AttachmentTests.fs" />
+    <Compile Include="ClientWorkspaceTests.fs" />
+    <Compile Include="ClientSettingsTests.fs" />
+    <Compile Include="ClientPreferencesTests.fs" />
+    <Compile Include="TerminalInputTests.fs" />
+    <Compile Include="TerminalKeysTests.fs" />
+    <Compile Include="ClientUserShellTests.fs" />
+    <Compile Include="TranscriptTests.fs" />
+    <Compile Include="TerminalInteractionTests.fs" />
+    <Compile Include="TerminalPtyTests.fs" />
+    <Compile Include="TerminalLayoutInteractionTests.fs" />
+    <Compile Include="ConversationInteractionTests.fs" />
+    <Compile Include="MultiClientInteractionTests.fs" />
     <Compile Include="StatusTests.fs" />
+    <Compile Include="SessionListPanelTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

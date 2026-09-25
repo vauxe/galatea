@@ -64,6 +64,8 @@
     <Compile Include="ClientTransport.fs" />
     <Compile Include="HttpInput.fs" />
     <Compile Include="Attachments.fs" />
+    <Compile Include="ClientWorkspace.fs" />
+    <Compile Include="ClientSettings.fs" />
     <Compile Include="AgentHost.fs" />
     <Compile Include="Maintenance.fs" />
     <Compile Include="HostProcess.fs" />

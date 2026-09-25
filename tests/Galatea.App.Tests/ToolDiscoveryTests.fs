@@ -116,6 +116,7 @@ let tests =
                                             CallOutcome.Returned
                                                 { items = items
                                                   envelope = None
+                                                  visibleReasoning = None
                                                   stopReason = StopReason.Natural
                                                   usage = ModelUsage.unknown }
                                         ) }

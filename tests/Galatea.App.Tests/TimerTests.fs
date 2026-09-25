@@ -93,6 +93,7 @@ let tests =
                                         CallOutcome.Returned
                                             { items = items
                                               envelope = None
+                                              visibleReasoning = None
                                               stopReason = if turns = 1 then StopReason.ToolUse else StopReason.Natural
                                               usage = ModelUsage.unknown }
                                     ) }

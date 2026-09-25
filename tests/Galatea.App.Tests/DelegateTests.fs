@@ -147,6 +147,7 @@ let tests =
                                             CallOutcome.Returned
                                                 { items = items
                                                   envelope = None
+                                                  visibleReasoning = None
                                                   stopReason =
                                                     if
                                                         items

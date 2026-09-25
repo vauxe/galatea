@@ -23,7 +23,8 @@ type ModelAdapter =
 and a sink for streamed text. `TurnRequest` carries the request parts defined
 under [Request](memory.md#request), with the native envelopes the adapter
 accepts under [Envelope validity](#envelope-validity). `TurnResponse` carries
-the neutral items, the native envelope, the stop reason, and usage.
+the neutral items, visible reasoning when supplied, the native envelope, the
+stop reason, and usage.
 
 The adapter assembles complete response items and streams deltas when the
 provider supports them. Streaming improves responsiveness for long turns; a
@@ -52,6 +53,21 @@ started request is not `Refused` merely because it was cancelled.
 An explicit HTTP or WebSocket-handshake 401 may recover the rejected credential
 and resend the same request once within its Attempt. HTTP fallback shares that
 allowance. Failed recovery or a second 401 ends the request as `Refused`.
+
+## Visible reasoning
+
+The adapter exposes provider-supplied, displayable reasoning separately from
+opaque replay data. Return the completed summary with the response; when the
+provider supplies it only as deltas, assemble those deltas for the same Attempt.
+Encrypted content, signatures, and redacted blocks are never display text.
+
+Runtime retains this response metadata with the committed model Attempt, using
+the existing content bounds and retention rules. It is not an extra reply,
+Input, or evidence of success. A failed or cancelled stream alone does not
+establish a confirmed summary. Compaction or model changes may exclude native
+data from the next request without deleting retained history. Clients retrieve
+the visible summary through authorized `recall` queries, not by decoding native
+envelopes. Distinguish an absent provider summary from detail removed by retention.
 
 ## Images
 
@@ -292,5 +308,7 @@ Every adapter passes one shared conformance suite against a local fake server:
 prefix stability across turns, envelope round trip, batched results, results
 first in the trailing message, malformed and truncated items, duplicate call
 identities, usage mapping, compaction cut, and prefix change. Each capability
-value has at least one fake that exercises it. Recorded exchanges with real
+value has at least one fake that exercises it. Cover both completed and streamed
+visible reasoning, interrupted streams, and exclusion of opaque replay data
+from display text. Recorded exchanges with real
 endpoints are separately authorized `live` fixtures and never run in CI.

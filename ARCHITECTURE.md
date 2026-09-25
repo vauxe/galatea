@@ -238,9 +238,10 @@ use the first matching row:
 | runnable | a useful Input is ready |
 | idle | nothing useful is ready; pending completions may still arrive |
 
-A ready Input is useful when it is a message, a non-pending tool result, or a
-continuation. Pending acknowledgements and control notices are consumed
-with the next useful Input. Successful reply delivery does not wake the model; see
+A ready Input is useful when it is a message requesting a response, a non-pending
+tool result, or a continuation. Context-only messages, pending acknowledgements,
+and control notices are consumed with the next useful Input. Successful reply
+delivery does not wake the model; see
 [Result window](docs/tool-interface.md#result-window). Controls apply their
 own state changes immediately. Results of cancelled work follow the boundary
 below even when they would otherwise be useful.
@@ -284,6 +285,12 @@ messages wait for the next model request; they do not alter or cancel an
 in-flight request.
 Controls apply immediately under [Session state](#session-state). One turn
 can handle several Inputs; marking them handled keeps their history intact.
+
+A message may supply context without requesting a response, such as a
+[user-run shell result](docs/client.md#user-shell-commands). It is recorded on
+admission and included in the next otherwise-scheduled model request, without
+waking an idle Session or changing an in-flight request. This delivery mode is
+part of the Input's identity, not an instruction inferred from its text.
 
 | kind | source | consumer |
 |---|---|---|

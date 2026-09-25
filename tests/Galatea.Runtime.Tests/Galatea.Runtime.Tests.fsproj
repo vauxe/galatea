@@ -20,6 +20,7 @@
     <Compile Include="GoalLoopTests.fs" />
     <Compile Include="IntegratedTests.fs" />
     <Compile Include="ContractTests.fs" />
+    <Compile Include="SessionListTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

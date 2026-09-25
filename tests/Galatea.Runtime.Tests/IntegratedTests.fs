@@ -39,6 +39,7 @@ let private declaration name =
 let private response items =
     { items = items
       envelope = None
+      visibleReasoning = None
       stopReason =
         if
             items

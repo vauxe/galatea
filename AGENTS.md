@@ -31,7 +31,9 @@ specification.
 |---|---|
 | `src/Galatea.Core` | semantic types, native item validation, pure rules, and model-context construction |
 | `src/Galatea.Runtime` | persistence, admission, capacity, scheduling, Attempts, recovery, history, retention, and backup |
-| `src/Galatea.App` | configuration, providers, tools, packages, processes, networks, and user interfaces |
+| `src/Galatea.App` | configuration, providers, tools, packages, processes, networks, and backend client operations |
+| `src/Galatea.Protocol` | client wire types, codecs, and bounded framing |
+| `src/Galatea.Tui` | terminal rendering, interaction, and client-side state |
 | `seed/` | agent seed material; not developer documentation |
 | `docs/` | detailed subsystem contracts |
 
@@ -40,6 +42,7 @@ Dependencies point inward:
 ```text
 Galatea.App -> Galatea.Runtime -> Galatea.Core
 Galatea.App ------------------> Galatea.Core
+Galatea.App -> Galatea.Protocol <- Galatea.Tui
 ```
 
 ## Documentation rules

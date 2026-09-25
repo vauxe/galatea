@@ -1,15 +1,179 @@
 namespace Galatea.Runtime
 
 open System
+open System.Globalization
+open System.Text
+open System.Text.RegularExpressions
 open Galatea.Core
 open StoreRecords
 
+type SessionListEntry =
+    { session: Session
+      state: string
+      activity: string
+      lastActivity: int64
+      priority: int }
+
+type SessionPage =
+    { sessions: SessionListEntry list
+      continuation: string option }
+
+type private SessionCursor =
+    { filter: string
+      sessionSnapshot: int64
+      historySnapshot: int64
+      revision: string
+      beforePriority: int
+      beforeActivity: int64
+      beforeRow: int64 }
+
 [<AutoOpen>]
 module SessionStore =
-    let private messageIdentity (admission: MessageAdmission) attachments =
+    let private normalizedPreviewText (value: string) =
+        let text = Regex.Replace(value, @"\s+", " ").Trim()
+
+        if String.IsNullOrWhiteSpace text then
+            None
+        else
+            let elements = StringInfo.ParseCombiningCharacters text
+            let mutable length = 0
+            let mutable count = 0
+            let mutable bytes = 0
+            let utf8 = UTF8Encoding(false, true)
+
+            while count < elements.Length && count < 160 do
+                let start = elements[count]
+
+                let finish =
+                    if count + 1 < elements.Length then
+                        elements[count + 1]
+                    else
+                        text.Length
+
+                let elementBytes = utf8.GetByteCount(text.AsSpan(start, finish - start))
+
+                if bytes + elementBytes > 512 then
+                    count <- elements.Length
+                else
+                    bytes <- bytes + elementBytes
+                    length <- finish
+                    count <- count + 1
+
+            if length = 0 then
+                None
+            else
+                Some(text.Substring(0, length).TrimEnd())
+
+    let private normalizedPreview (content: AgentContent) =
+        content
+        |> AgentContent.parts
+        |> List.choose (function
+            | ContentPart.Text value -> Some(ExactText.value value)
+            | _ -> None)
+        |> String.concat " "
+        |> normalizedPreviewText
+
+    let private sessionPreviewIn (session: Session) =
+        match session.preview, session.assignment with
+        | Some preview, _ -> Some preview
+        | None, Some assignment -> normalizedPreviewText (ExactText.value assignment.brief.objective)
+        | None, None -> None
+
+    let private validatedTitle (title: string) =
+        if
+            title
+            |> Seq.exists (fun character ->
+                Char.IsControl character
+                || Char.GetUnicodeCategory character = UnicodeCategory.LineSeparator
+                || Char.GetUnicodeCategory character = UnicodeCategory.ParagraphSeparator)
+        then
+            invalidOp "Session title must be a single line."
+
+        let title = title.Trim()
+
+        if String.IsNullOrWhiteSpace title then
+            invalidOp "Session title cannot be blank."
+
+        if StringInfo(title).LengthInTextElements > 80 then
+            invalidOp "Session title cannot exceed 80 text elements."
+
+        try
+            UTF8Encoding(false, true).GetByteCount title |> ignore
+        with :? EncoderFallbackException ->
+            invalidOp "Session title must contain valid Unicode text."
+
+        title
+
+    let private sessionStateIn transaction session =
+        let controls = dispatchControlsIn transaction session
+
+        let states =
+            query
+                transaction
+                "SELECT kind, state FROM calls WHERE session_id = @session AND state <> 'settled';"
+                [ "@session", box (SessionId.toText session) ]
+                (fun reader -> reader.GetString 0, reader.GetString 1)
+
+        if controls.ended then
+            "ended"
+        elif List.contains ("model", "blocked") states then
+            "blocked"
+        elif controls.paused || controls.budgetPaused then
+            "paused"
+        elif List.contains ("model", "running") states then
+            "running"
+        else
+            let pending =
+                scalar
+                    transaction
+                    "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1;"
+                    [ "@session", box (SessionId.toText session) ]
+                |> unbox<int64>
+
+            if pending > 0L || controls.compactRequested then
+                "runnable"
+            else
+                "idle"
+
+    let private sessionActivityIn transaction session state =
+        let active =
+            query
+                transaction
+                "SELECT payload, state FROM calls WHERE session_id = @session AND state IN ('running', 'blocked') ORDER BY CASE state WHEN 'blocked' THEN 0 ELSE 1 END, position DESC LIMIT 1;"
+                [ "@session", box (SessionId.toText session) ]
+                (fun reader ->
+                    let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)
+
+                    let target =
+                        match call.target with
+                        | CallTarget.Model -> "model request"
+                        | CallTarget.Tool(tool, _) -> tool.name
+                        | CallTarget.Reply _ -> "reply"
+
+                    target, reader.GetString 1)
+            |> List.tryHead
+
+        match active with
+        | _ when state = "ended" -> 2, "Ended"
+        | Some(target, "blocked") -> 0, "Needs resolution: " + target
+        | _ when state = "blocked" || state = "paused" -> 0, (if state = "paused" then "Paused" else "Needs resolution")
+        | Some(target, "running") -> 1, "Running " + target
+        | _ when state = "running" -> 1, "Running model request"
+        | _ when state = "runnable" -> 1, "Ready to respond"
+        | _ -> 2, "Idle"
+
+    let private messageIdentity
+        (admission: MessageAdmission)
+        attachments
+        captures
+        (target: SessionId option)
+        contextOnly
+        =
         let session =
-            SessionId.derive [ admission.source.principal; admission.source.channel; admission.selector ]
-            |> Database.require
+            target
+            |> Option.defaultWith (fun () ->
+                SessionId.derive [ admission.source.principal; admission.source.channel; admission.selector ]
+                |> Database.require)
 
         let input =
             InputId.derive [ admission.source.principal; admission.source.channel; admission.requestId ]
@@ -21,7 +185,10 @@ module SessionStore =
                   admission.selector
                   Canonical.encodeOptionalString admission.requestedWorkdir
                   Serialization.encode admission.content |> Convert.ToBase64String
-                  Canonical.encodeFields attachments ]
+                  Canonical.encodeFields attachments
+                  Canonical.encodeFields captures
+                  target |> Option.map SessionId.toText |> Canonical.encodeOptionalString
+                  Canonical.encodeOptionalString contextOnly ]
             |> Utf8.encode
             |> ContentDigest.compute
             |> ContentDigest.toText
@@ -29,7 +196,16 @@ module SessionStore =
         session, input, meaning
 
     type Store with
-        member private this.AdmitPreparedMessage(limits, admission: MessageAdmission, sessionId, inputId, meaning) =
+        member private this.AdmitPreparedMessage
+            (
+                limits,
+                admission: MessageAdmission,
+                sessionId,
+                inputId,
+                meaning,
+                (target: SessionId option),
+                (contextOnly: string option)
+            ) =
             this.Transact(fun transaction ->
                 if
                     String.IsNullOrWhiteSpace admission.requestId
@@ -54,7 +230,7 @@ module SessionStore =
                     let pending =
                         scalar
                             transaction
-                            "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND kind = 'message' AND consumed_by IS NULL AND retired = 0;"
+                            "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND kind IN ('message', 'context_only') AND consumed_by IS NULL AND retired = 0;"
                             [ "@session", box (SessionId.toText sessionId) ]
                         |> unbox<int64>
 
@@ -62,11 +238,29 @@ module SessionStore =
                         invalidOp "Pending Input capacity is full."
 
                     match sessionIn transaction sessionId with
+                    | Some session when
+                        session.principal <> admission.source.principal
+                        || session.channel <> admission.source.channel
+                        ->
+                        invalidOp "Session is unavailable."
                     | Some _ when (controlsIn transaction sessionId).ended -> invalidOp "Session has ended."
                     | Some _ when admission.requestedWorkdir.IsSome ->
                         invalidOp "workdir is accepted only when creating a Session."
-                    | Some _ -> ()
+                    | Some session ->
+                        if contextOnly.IsNone && session.preview.IsNone then
+                            match normalizedPreview admission.content with
+                            | Some preview ->
+                                execute
+                                    transaction
+                                    "UPDATE sessions SET payload = @payload WHERE id = @id;"
+                                    [ "@id", box (SessionId.toText sessionId)
+                                      "@payload", Database.blob { session with preview = Some preview } ]
+                                |> ignore
+                            | None -> ()
                     | None ->
+                        if target.IsSome then
+                            invalidOp "Session is unavailable."
+
                         let active =
                             query transaction "SELECT controls FROM sessions WHERE id = root_id;" [] (fun reader ->
                                 Serialization.decode<ControlState> (reader.GetFieldValue<byte[]> 0))
@@ -80,6 +274,12 @@ module SessionStore =
                               principal = admission.source.principal
                               channel = admission.source.channel
                               selector = admission.selector
+                              title = None
+                              preview =
+                                if contextOnly.IsNone then
+                                    normalizedPreview admission.content
+                                else
+                                    None
                               binding = admission.binding
                               assignment = None }
 
@@ -99,7 +299,10 @@ module SessionStore =
                           session = sessionId
                           position = nextPosition transaction
                           source = admission.source
-                          kind = InputKind.Message
+                          kind =
+                            contextOnly
+                            |> Option.map InputKind.ContextOnly
+                            |> Option.defaultValue InputKind.Message
                           content = admission.content }
 
                     appendInput transaction input meaning
@@ -114,7 +317,10 @@ module SessionStore =
                 limits,
                 admission: MessageAdmission,
                 ?attachments: string list,
-                ?capture: unit -> Result<AgentContent, string>
+                ?captures: string list,
+                ?capture: unit -> Result<AgentContent, string>,
+                ?target: SessionId,
+                ?contextOnly: string
             ) =
             // Keep the usual content-lock -> database-lock order. Capture can retain
             // bytes through this Store, but runs outside any SQL transaction.
@@ -122,11 +328,13 @@ module SessionStore =
                 this.WithConnection(fun _ ->
                     try
                         let attachments = defaultArg attachments []
+                        let captures = defaultArg captures []
 
-                        if not attachments.IsEmpty && capture.IsNone then
+                        if (not attachments.IsEmpty || not captures.IsEmpty) && capture.IsNone then
                             invalidOp "Attachments need a content capture."
 
-                        let sessionId, inputId, meaning = messageIdentity admission attachments
+                        let sessionId, inputId, meaning =
+                            messageIdentity admission attachments captures target contextOnly
 
                         match
                             this.Transact(fun transaction ->
@@ -150,13 +358,42 @@ module SessionStore =
                                 { admission with content = content },
                                 sessionId,
                                 inputId,
-                                meaning
+                                meaning,
+                                target,
+                                contextOnly
                             )
                     with :? InvalidOperationException as error ->
                         Error error.Message))
 
         member this.Session(id) =
             this.Transact(fun transaction -> effectiveSessionIn transaction id)
+
+        member this.SessionPreview(id) =
+            this.Transact(fun transaction ->
+                sessionIn transaction id
+                |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+                |> sessionPreviewIn
+                |> Option.defaultValue "")
+
+        member this.SetSessionTitle(id, title: string) =
+            this.Transact(fun transaction ->
+                let title = validatedTitle title
+
+                let session =
+                    sessionIn transaction id
+                    |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+
+                if session.title = Some title then
+                    false
+                else
+                    execute
+                        transaction
+                        "UPDATE sessions SET payload = @payload WHERE id = @id;"
+                        [ "@id", box (SessionId.toText id)
+                          "@payload", Database.blob { session with title = Some title } ]
+                    |> ignore
+
+                    true)
 
         member this.Goal(id) =
             this.Transact(fun transaction -> GoalRecords.read transaction id)
@@ -166,6 +403,201 @@ module SessionStore =
                 query transaction "SELECT id FROM sessions WHERE ended = 0 ORDER BY id;" [] (fun reader ->
                     SessionId.tryParse (reader.GetString 0) |> Database.require)
                 |> List.choose (effectiveSessionIn transaction))
+
+        member this.ListSessions
+            (
+                principal: string,
+                channel: string,
+                isOperator: bool,
+                includeEnded: bool,
+                search: string option,
+                directoryFilter: string option,
+                stateFilter: string option,
+                cursorText: string option,
+                pageSize: int
+            ) =
+            this.Transact(fun transaction ->
+                if pageSize < 1 || pageSize > 100 then
+                    invalidOp "Session page size must be between 1 and 100."
+
+                if search |> Option.exists (fun value -> value.Length > 256) then
+                    invalidOp "Session search is too long."
+
+                if
+                    stateFilter
+                    |> Option.exists (fun value ->
+                        not (List.contains value [ "ended"; "blocked"; "paused"; "running"; "runnable"; "idle" ]))
+                then
+                    invalidOp "Unknown Session state filter."
+
+                if
+                    directoryFilter
+                    |> Option.exists (fun value ->
+                        value.Length > 4096 || not (System.IO.Path.IsPathFullyQualified value))
+                then
+                    invalidOp "Session directory filter must be an absolute path."
+
+                let filter =
+                    Serialization.encode (
+                        principal,
+                        channel,
+                        isOperator,
+                        includeEnded,
+                        search,
+                        directoryFilter,
+                        stateFilter
+                    )
+                    |> ContentDigest.compute
+                    |> ContentDigest.toText
+
+                let sessionMaximum =
+                    scalar transaction "SELECT COALESCE(MAX(rowid), 0) FROM sessions;" []
+                    |> unbox<int64>
+
+                let historyMaximum =
+                    scalar transaction "SELECT next_position - 1 FROM metadata WHERE id = 1;" []
+                    |> unbox<int64>
+
+                let cursor =
+                    match cursorText with
+                    | None ->
+                        { filter = filter
+                          sessionSnapshot = sessionMaximum
+                          historySnapshot = historyMaximum
+                          revision = ""
+                          beforePriority = -1
+                          beforeActivity = 0L
+                          beforeRow = 0L }
+                    | Some value ->
+                        if value.Length > 2048 then
+                            invalidOp "Session cursor is too large."
+
+                        let parsed =
+                            try
+                                Convert.FromBase64String value |> Serialization.decode<SessionCursor>
+                            with :? FormatException ->
+                                invalidOp "Session cursor is malformed."
+
+                        if
+                            parsed.filter <> filter
+                            || parsed.sessionSnapshot < 0L
+                            || parsed.sessionSnapshot > sessionMaximum
+                            || parsed.historySnapshot < 0L
+                            || parsed.historySnapshot > historyMaximum
+                            || parsed.beforePriority < -1
+                            || parsed.beforePriority > 2
+                            || parsed.beforeActivity < 0L
+                            || parsed.beforeActivity > parsed.historySnapshot
+                            || parsed.beforeRow < 0L
+                            || parsed.beforeRow > parsed.sessionSnapshot
+                        then
+                            invalidOp "Session cursor does not match this query."
+
+                        parsed
+
+                let rows =
+                    query
+                        transaction
+                        """
+                        SELECT s.rowid, s.id,
+                          max(
+                            COALESCE((SELECT MAX(position) FROM inputs WHERE session_id = s.id AND position <= @history), 0),
+                            COALESCE((SELECT MAX(position) FROM calls WHERE session_id = s.id AND position <= @history), 0),
+                            COALESCE((SELECT MAX(a.position) FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = s.id AND a.position <= @history), 0)
+                          )
+                        FROM sessions s WHERE s.rowid <= @sessions
+                          AND (@operator = 1 OR (s.principal = @principal AND s.channel = @channel))
+                          AND (@ended = 1 OR s.ended = 0);
+                        """
+                        [ "@history", box cursor.historySnapshot
+                          "@sessions", box cursor.sessionSnapshot
+                          "@operator", box (if isOperator then 1 else 0)
+                          "@principal", box principal
+                          "@channel", box channel
+                          "@ended", box (if includeEnded then 1 else 0) ]
+                        (fun reader ->
+                            reader.GetInt64 0,
+                            SessionId.tryParse (reader.GetString 1) |> Database.require,
+                            reader.GetInt64 2)
+
+                let ordered =
+                    rows
+                    |> List.choose (fun (row, id, lastActivity) ->
+                        effectiveSessionIn transaction id
+                        |> Option.bind (fun session ->
+                            let state = sessionStateIn transaction id
+
+                            if
+                                (not includeEnded && state = "ended")
+                                || (directoryFilter
+                                    |> Option.exists (fun value -> session.binding.workingDirectory <> value))
+                                || (stateFilter |> Option.exists ((<>) state))
+                                || (search
+                                    |> Option.exists (fun value ->
+                                        not (
+                                            (SessionId.toText session.id).Contains value
+                                            || session.selector.Contains value
+                                            || (session.title |> Option.exists _.Contains(value))
+                                            || (sessionPreviewIn session |> Option.exists _.Contains(value))
+                                        )))
+                            then
+                                None
+                            else
+                                let priority, activity = sessionActivityIn transaction id state
+
+                                Some(
+                                    row,
+                                    { session = session
+                                      state = state
+                                      activity = activity
+                                      lastActivity = lastActivity
+                                      priority = priority }
+                                )))
+                    |> List.sortBy (fun (row, entry) -> entry.priority, -entry.lastActivity, -row)
+
+                let revision =
+                    ordered
+                    |> List.map (fun (row, entry) ->
+                        row,
+                        SessionId.toText entry.session.id,
+                        entry.state,
+                        entry.activity,
+                        entry.priority,
+                        entry.lastActivity,
+                        entry.session.title,
+                        entry.session.preview)
+                    |> Serialization.encode
+                    |> ContentDigest.compute
+                    |> ContentDigest.toText
+
+                if cursor.revision <> "" && cursor.revision <> revision then
+                    invalidOp "Session list changed; refresh the list before loading more."
+
+                let remaining =
+                    ordered
+                    |> List.filter (fun (row, entry) ->
+                        cursor.beforePriority = -1
+                        || (entry.priority, -entry.lastActivity, -row) > (cursor.beforePriority,
+                                                                          -cursor.beforeActivity,
+                                                                          -cursor.beforeRow))
+
+                let page = remaining |> List.truncate pageSize
+
+                { sessions = page |> List.map snd
+                  continuation =
+                    if remaining.Length > pageSize then
+                        let row, last = List.last page
+
+                        { cursor with
+                            revision = revision
+                            beforePriority = last.priority
+                            beforeActivity = last.lastActivity
+                            beforeRow = row }
+                        |> Serialization.encode
+                        |> Convert.ToBase64String
+                        |> Some
+                    else
+                        None })
 
         member this.PauseBudget(session) =
             this.Transact(fun transaction ->
@@ -265,36 +697,7 @@ module SessionStore =
             this.Transact(fun transaction -> dispatchControlsIn transaction session)
 
         member this.SessionState(session) =
-            this.Transact(fun transaction ->
-                let controls = dispatchControlsIn transaction session
-
-                let states =
-                    query
-                        transaction
-                        "SELECT kind, state FROM calls WHERE session_id = @session AND state <> 'settled';"
-                        [ "@session", box (SessionId.toText session) ]
-                        (fun reader -> reader.GetString 0, reader.GetString 1)
-
-                if controls.ended then
-                    "ended"
-                elif List.contains ("model", "blocked") states then
-                    "blocked"
-                elif controls.paused || controls.budgetPaused then
-                    "paused"
-                elif List.contains ("model", "running") states then
-                    "running"
-                else
-                    let pending =
-                        scalar
-                            transaction
-                            "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1;"
-                            [ "@session", box (SessionId.toText session) ]
-                        |> unbox<int64>
-
-                    if pending > 0L || controls.compactRequested then
-                        "runnable"
-                    else
-                        "idle")
+            this.Transact(fun transaction -> sessionStateIn transaction session)
 
         member this.PendingInputs(session) =
             this.Transact(fun transaction ->

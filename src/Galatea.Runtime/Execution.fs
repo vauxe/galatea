@@ -1,6 +1,7 @@
 namespace Galatea.Runtime
 
 open System
+open System.Text
 open System.Threading
 open System.Threading.Tasks
 open System.Collections.Concurrent
@@ -112,6 +113,24 @@ module Content =
 
                 $"[content sha256:%s{ContentDigest.toText (ExactContentRef.digest reference)}; %d{ExactContentRef.byteLength reference} bytes; %s{ExactContentRef.mediaType reference}]\n%s{preview}")
         |> String.concat "\n"
+
+/// Keeps the exact UTF-16 prefix while excluding a surrogate cut by the cap.
+type internal VisibleReasoningCapture(maximumChars: int) =
+    let value = StringBuilder()
+
+    member _.Append(text: string) =
+        let count = min text.Length (maximumChars - value.Length)
+
+        if count > 0 then
+            value.Append(text, 0, count) |> ignore
+
+    member _.Snapshot() =
+        let count = value.Length
+
+        if count > 0 && Char.IsHighSurrogate value[count - 1] then
+            value.ToString(0, count - 1)
+        else
+            value.ToString()
 
 type Execution(store: Store, settings: ExecutionSettings) =
     let require =
@@ -289,11 +308,15 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
             let streamGate = obj ()
             let mutable streaming = true
+            let visibleReasoning = VisibleReasoningCapture(65_536)
 
             let context =
                 context call attempt (fun delta ->
                     lock streamGate (fun () ->
                         if streaming && request.purpose = ModelPurpose.Respond then
+                            if delta.reasoning then
+                                visibleReasoning.Append delta.text
+
                             notify (RuntimeEvent.Delta delta)))
 
             let (Instant due) = context.deadline
@@ -304,7 +327,20 @@ type Execution(store: Store, settings: ExecutionSettings) =
                 try
                     let pending = (modelFor request).turn context request timeout.Token
                     physical[call.id] <- call, pending
-                    return! pending.WaitAsync timeout.Token
+                    let! outcome = pending.WaitAsync timeout.Token
+
+                    let summary =
+                        lock streamGate (fun () ->
+                            streaming <- false
+                            visibleReasoning.Snapshot())
+
+                    return
+                        match outcome with
+                        | CallOutcome.Returned response when summary.Length > 0 ->
+                            CallOutcome.Returned
+                                { response with
+                                    visibleReasoning = Some summary }
+                        | _ -> outcome
                 with failure ->
                     return CallOutcome.Indeterminate(problem failure.Message)
             finally

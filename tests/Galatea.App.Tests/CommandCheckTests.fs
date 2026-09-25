@@ -108,6 +108,7 @@ let private admit (store: Store) work (tool: ToolAdapter) =
                     name = "check"
                     arguments = text """{"name":"tests"}""" } ]
           envelope = None
+          visibleReasoning = None
           stopReason = StopReason.ToolUse
           usage = ModelUsage.unknown }
 

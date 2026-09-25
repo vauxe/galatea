@@ -175,6 +175,7 @@ module internal MessagesCodec =
         let response =
             { items = Seq.toList result
               envelope = None
+              visibleReasoning = None
               stopReason = stop
               usage = usage root }
 

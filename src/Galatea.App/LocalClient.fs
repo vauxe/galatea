@@ -98,10 +98,16 @@ module internal LocalClient =
                                     Ok(
                                         Request.Message
                                             { id = Guid.NewGuid().ToString("N")
-                                              session = selector
+                                              session = Some selector
+                                              session_id = None
                                               text = line
                                               workdir = None
-                                              attachments = [] }
+                                              attachments = []
+                                              captures = []
+                                              model = None
+                                              reasoning_effort = None
+                                              context_only = false
+                                              capture = None }
                                     ))
 
                         match request with

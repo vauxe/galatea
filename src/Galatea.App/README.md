@@ -23,6 +23,7 @@ coordinates recovery, scheduling, client requests, and Runtime notifications.
 |---|---|
 | [Program.fs](Program.fs), [HostProcess.fs](HostProcess.fs), [LocalClient.fs](LocalClient.fs) | Command routing, backend launch and process detachment, and the stdio client bridge. |
 | [AgentHost.fs](AgentHost.fs) | Assemble the store, adapters, execution engine, and client services; manage host lifetime. |
+| [ClientWorkspace.fs](ClientWorkspace.fs), [ClientSettings.fs](ClientSettings.fs) | Authorized file and Git inspection, retained reference capture, and atomic configuration updates. |
 | [Config.fs](Config.fs), [AgentDirectory.fs](AgentDirectory.fs), [Maintenance.fs](Maintenance.fs) | Parse configuration, initialize application data, and expose backup/restore commands. |
 | [Model/ProviderFactory.fs](Model/ProviderFactory.fs) and the other `Model/` files | Create model adapters; encode provider protocols, process streams, resolve media, and handle authentication and transports. |
 | [FileTools.fs](FileTools.fs), `LocalFile*.fs`, [WorkspaceCopy.fs](WorkspaceCopy.fs) | Scoped file tools, version-checked patches, and isolated workspace copies. |
