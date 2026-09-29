@@ -98,7 +98,7 @@ module McpTools =
 
                 convert [] items
 
-    let private mountIdentity (options: McpMountOptions) =
+    let internal mountIdentity (options: McpMountOptions) =
         [ yield "prefix=" + options.prefix
           yield "writes=" + string (options.writes: bool)
           match options.auth with

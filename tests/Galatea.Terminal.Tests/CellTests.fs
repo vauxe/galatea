@@ -1,0 +1,108 @@
+module Galatea.Terminal.CellTests
+
+open Expecto
+open Galatea.Terminal
+
+let private row (buffer: CellBuffer) y =
+    [ for x in 0 .. buffer.Width - 1 -> buffer[x, y].Text, buffer[x, y].Width ]
+
+let tests =
+    testList
+        "cells"
+        [ testList
+              "unit"
+              [ testCase "width follows grapheme clusters as grapheme-aware terminals draw them"
+                <| fun () ->
+                    for text, expected in
+                        [ "a", 1
+                          "中", 2
+                          "한", 2
+                          "👍", 2
+                          "👍🏽", 2
+                          "👨‍👩‍👧", 2
+                          "🇯🇵", 2
+                          "🇯", 1
+                          "☀", 1
+                          "\u2600\uFE0F", 2
+                          "1\uFE0F\u20E3", 2
+                          "e\u0301", 1
+                          "\u200B", 0
+                          "\u202E", 0
+                          "\u001b", 1
+                          "\t", 1 ] do
+                        Expect.equal (TextWidth.measure text) expected $"width of %A{text}"
+
+                    Expect.equal (TextWidth.measure "a中👍e\u0301🇯🇵") 8 "a string sums its clusters"
+
+                    Expect.equal
+                        (TextWidth.clusters "e\u0301👨‍👩‍👧x"
+                         |> Seq.map (fun struct (_, length) -> length)
+                         |> List.ofSeq)
+                        [ 2; 8; 1 ]
+                        "clusters keep combining marks and joined emoji together"
+
+                testCase "control characters are drawn as visible pictures"
+                <| fun () ->
+                    let buffer = CellBuffer(8, 1)
+                    let ending = buffer.Write(0, 0, "a\u001b[2Jb\u007f\u0085", Style.Default)
+                    Expect.equal (buffer.RowText 0) "a␛[2Jb␡�" "no control character reaches a cell"
+                    Expect.equal ending 8 "each picture takes one column"
+
+                testCase "wide characters never split at the right edge or when overwritten"
+                <| fun () ->
+                    let buffer = CellBuffer(5, 1)
+                    let ending = buffer.Write(0, 0, "ab中文", Style.Default)
+
+                    Expect.equal
+                        (row buffer 0)
+                        [ "a", 1; "b", 1; "中", 2; "", 0; " ", 1 ]
+                        "the second wide character does not fit"
+
+                    Expect.equal ending 5 "a clipped write stops at the edge"
+
+                    buffer.Write(3, 0, "x", Style.Default) |> ignore
+
+                    Expect.equal
+                        (row buffer 0)
+                        [ "a", 1; "b", 1; " ", 1; "x", 1; " ", 1 ]
+                        "overwriting the right half clears the left"
+
+                    buffer.Write(1, 0, "文", Style.Default) |> ignore
+                    buffer.Write(1, 0, "y", Style.Default) |> ignore
+
+                    Expect.equal
+                        (row buffer 0)
+                        [ "a", 1; "y", 1; " ", 1; "x", 1; " ", 1 ]
+                        "overwriting the left half clears the right"
+
+                    buffer.Write(0, 0, "中", Style.Default) |> ignore
+
+                    Expect.equal
+                        (row buffer 0)
+                        [ "中", 2; "", 0; " ", 1; "x", 1; " ", 1 ]
+                        "a wide write releases the cell it covers"
+
+                testCase "writes clip on the left for horizontal scrolling and ignore zero-width clusters"
+                <| fun () ->
+                    let buffer = CellBuffer(4, 1)
+                    let ending = buffer.Write(-1, 0, "中ab\u200Bc", Style.Default)
+
+                    Expect.equal
+                        (row buffer 0)
+                        [ " ", 1; "a", 1; "b", 1; "c", 1 ]
+                        "the visible half of a wide character is a space"
+
+                    Expect.equal ending 4 "clipped columns still count"
+                    Expect.equal (buffer.Write(0, 5, "outside", Style.Default)) 4 "rows outside the buffer draw nothing"
+                    Expect.equal (buffer.RowText 0) " abc" "an outside write leaves the buffer unchanged"
+
+                testCase "fill paints a surface without leaving half of a wide character"
+                <| fun () ->
+                    let surface = Style.Default |> Style.withBackground (Rgb(30uy, 37uy, 46uy))
+                    let buffer = CellBuffer(4, 2)
+                    buffer.Write(0, 0, "中中", Style.Default) |> ignore
+                    buffer.Fill(1, 0, 2, 5, surface)
+                    Expect.equal (buffer.RowText 0) "    " "both wide characters are released"
+                    Expect.equal buffer[0, 0].Style Style.Default "the left half outside the fill keeps its style"
+                    Expect.equal buffer[1, 1].Style surface "the fill covers the next row"
+                    Expect.equal buffer[3, 1].Style Style.Default "the fill stops at its right edge" ] ]

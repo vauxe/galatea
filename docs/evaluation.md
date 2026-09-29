@@ -34,6 +34,19 @@ rubric versions so changes in the task are distinguishable from changes in
 the agent. Live-provider runs stay outside the ordinary test suite.
 
 Commands and result files for the runner are in [Run task evaluations](../eval/README.md).
+That guide also has a manual local Responses stream simulator for inspecting
+reasoning summaries, tool calls, result replay, and final text in the terminal.
+The simulator retains its workspace and conversations across launches, while
+keeping each launch's wire artifacts separate. This permits testing Session
+recovery as well as one uninterrupted conversation.
+The application produces the requests and executes the local tool; the simulator
+supplies authored Responses SSE output under the `gpt-6-luna` identifier. The
+fixture checks `reasoning.effort = medium` and `reasoning.summary = auto`, then
+streams correlated item, part, text, and function-argument events with sequence
+numbers and a consistent completed response. Its event shapes follow the
+[official Responses streaming reference](https://developers.openai.com/api/reference/resources/responses/streaming-events).
+The text and usage counts are synthetic. This checks the wire and UI path;
+it does not measure model capability, provider latency, or real token usage.
 
 ## Runs
 

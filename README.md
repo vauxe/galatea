@@ -24,6 +24,10 @@ or Settings. In the conversation it interrupts execution, clears idle input, or
 exits from an empty composer. Unsent references
 prevent keyboard exit; `/quit` explicitly leaves the client. Use
 `/sessions` to open an existing conversation, or `/` to find other actions.
+Use `!ls` for a [local, noninteractive command](docs/client.md#user-shell-commands).
+The client stays usable while it runs; Ctrl+C cancels the command in Shell mode.
+Use Esc or Backspace on an empty command to return to message mode. The displayed
+sharing choice controls whether the captured result enters the model context.
 The client connects to the shared backend or starts it automatically. Closing
 the client does not cancel admitted work. For scripts, use `open` for a JSONL
 connection or `--request '<json>'` for one admission receipt or query response; see the
@@ -36,6 +40,10 @@ are gone.
 New local Sessions use the client's current directory for file tools by default.
 See the operations guide for [a real model](docs/operations.md#use-a-real-model-provider) and
 [tool configuration](docs/operations.md#give-the-agent-local-file-access).
+
+To test streaming reasoning summaries and a complete tool round without a model
+account, use the [local Responses simulator](eval/README.md#manual-responses-stream-simulator).
+It opens the real terminal client and saves request and response artifacts.
 
 ## Documentation
 

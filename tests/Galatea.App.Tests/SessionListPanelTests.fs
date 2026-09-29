@@ -9,8 +9,7 @@ open Expecto
 open Galatea.Protocol
 open Galatea.App.TerminalInteractionTests
 open Galatea.Tui
-open Hex1b
-open Hex1b.Widgets
+open Galatea.Terminal
 
 let private item id parent selector activity priority lastActivity =
     JsonSerializer.SerializeToElement
@@ -40,6 +39,8 @@ let private snapshot id state =
           tools = []
           read_scope = []
           write_scope = [] }
+      budget_owner = id
+      budget_limit = None
       balance = None
       tokens_charged = 0L
       blocked_calls = []
@@ -56,51 +57,57 @@ let private panelResponse entries =
 let private withSessionPanel entries check =
     let selected = ConcurrentQueue<string>()
 
+    let mutable state =
+        let initial = ClientState.create "/project" "draft"
+
+        let panel =
+            { name = "sessions"
+              request = None
+              data = Some(panelResponse entries)
+              notice = None }
+
+        { initial with
+            panel = Some panel
+            panelModels =
+                Map.ofList
+                    [ "draft", TerminalPanelModel.reconcile "draft\u0000/project" (Some panel) TerminalPanelModel.empty ] }
+
+    let mutable invalidate = ignore
+
     let actions =
-        { dispatch =
-            (function
-            | ClientAction.SelectSession id -> selected.Enqueue id
-            | _ -> ())
+        { target = "draft"
+          current = (fun () -> state)
+          dispatch =
+            (fun action ->
+                match action with
+                | ClientAction.SelectSession id -> selected.Enqueue id
+                | _ -> ()
+
+                let next, _ = ClientState.update (ClientEvent.Act action) state
+                state <- next
+                invalidate ())
           append = (fun _ _ -> ())
-          edit = ignore
-          configureEditor =
-            (fun editor bindings ->
-                TerminalKeys.configureEditing ClientPreferences.defaults editor ignore ignore ignore bindings)
-          preferences = (fun () -> ClientPreferences.defaults)
+          palette = (fun () -> TerminalTheme.create None)
           openLink = ignore
+          reconnect = ignore
           revealResult = ignore }
 
     let panels = TerminalPanels actions
 
-    let mutable state =
-        let initial = ClientState.create "/project" "draft"
-
-        { initial with
-            panel =
-                Some
-                    { name = "sessions"
-                      request = None
-                      data = Some(panelResponse entries)
-                      notice = None } }
-
-    let presentation = TestPresentation(100, 20, TerminalCapabilities.Modern)
-    let mutable app: Hex1bApp option = None
+    let presentation = TestPresentation(100, 20)
     use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
-    use terminal =
-        Hex1bTerminal
-            .CreateBuilder()
-            .WithPresentation(presentation)
-            .AddPresentationFilter(presentation)
-            .WithHex1bApp(
-                Action<Hex1bAppOptions>(fun options -> options.EnableDefaultCtrlCExit <- false),
-                Func<Hex1bApp, Func<RootContext, Hex1bWidget>>(fun current ->
-                    app <- Some current
-                    Func<RootContext, Hex1bWidget>(fun ctx -> panels.Render(ctx, state)))
-            )
-            .Build()
+    let app, running =
+        startView
+            presentation
+            (fun () ->
+                if state.panel.IsSome then
+                    panels.Render(state)
+                else
+                    Ui.empty)
+            cancellation.Token
 
-    let running = terminal.RunAsync cancellation.Token
+    invalidate <- app.Invalidate
 
     let updateRows nextEntries =
         state <-
@@ -112,29 +119,44 @@ let private withSessionPanel entries check =
                             request = None
                             data = Some(panelResponse nextEntries) }) }
 
-        app |> Option.iter _.Invalidate()
+        let model = ClientState.panelModel state
+        let next = TerminalPanelModel.reconcile "draft\u0000/project" state.panel model
+
+        state <-
+            { state with
+                panelModels = state.panelModels.Add("draft", next) }
+
+        app.Invalidate()
 
         Task.Delay(50, cancellation.Token).GetAwaiter().GetResult()
 
-    try
-        presentation.WaitFor(entries.Head |> ClientJson.text "selector", cancellation.Token).GetAwaiter().GetResult()
-        check presentation selected updateRows cancellation.Token
-    finally
-        cancellation.Cancel()
+    let updateStatus request notice =
+        state <-
+            { state with
+                panel =
+                    state.panel
+                    |> Option.map (fun panel ->
+                        { panel with
+                            request = request
+                            notice = notice }) }
 
-        try
-            running.GetAwaiter().GetResult() |> ignore
-        with :? OperationCanceledException ->
-            ()
+        app.Invalidate()
+        Task.Delay(50, cancellation.Token).GetAwaiter().GetResult()
+
+    try
+        match entries with
+        | first :: _ ->
+            presentation.WaitFor(ClientJson.text "selector" first, cancellation.Token).GetAwaiter().GetResult()
+        | [] -> presentation.WaitFor("No matching Sessions.", cancellation.Token).GetAwaiter().GetResult()
+
+        check presentation selected updateRows updateStatus cancellation.Token
+    finally
+        stopView app running
 
 let private focusSessionList (presentation: TestPresentation) (cancellation: CancellationToken) =
     let hasFocus () =
-        let rec hasMetric (node: Hex1bNode) =
-            match node.MetricName |> Option.ofObj with
-            | Some "sessions:list" -> true
-            | _ -> node.Parent |> Option.ofObj |> Option.exists hasMetric
-
-        presentation.FocusedNode |> Option.exists hasMetric
+        presentation.FocusedNode
+        |> Option.exists (fun node -> node.MetricName = "sessions:list")
 
     let mutable attempts = 0
 
@@ -146,28 +168,154 @@ let private focusSessionList (presentation: TestPresentation) (cancellation: Can
 
     Expect.isTrue (hasFocus ()) "keyboard navigation reaches the Session list"
 
-let private focusedSessionListItem (presentation: TestPresentation) =
-    presentation.FocusedNode
-    |> Option.bind (function
-        | :? ListNode<SessionListRow> as list -> Option.ofObj list.FocusedItem |> Option.map _.id
-        | _ -> None)
+/// Wait until the focused Session row shows a title or notice.
+let private waitForFocusedSession (presentation: TestPresentation) (shown: string) (cancellation: CancellationToken) =
+    let focusedRow () =
+        presentation.FocusedListItem
+        |> Option.exists (fun row -> row.Contains(shown, StringComparison.Ordinal))
 
-let private waitForFocusedSession (presentation: TestPresentation) id (cancellation: CancellationToken) =
     let mutable attempts = 0
 
-    while focusedSessionListItem presentation <> Some id && attempts < 30 do
+    while not (focusedRow ()) && attempts < 30 do
         cancellation.ThrowIfCancellationRequested()
         Task.Delay(20, cancellation).GetAwaiter().GetResult()
         attempts <- attempts + 1
 
-    Expect.equal (focusedSessionListItem presentation) (Some id) "the requested Session row has focus"
+    Expect.isTrue
+        (focusedRow ())
+        (sprintf "the Session row showing %s has focus: %A" shown presentation.FocusedListItem)
 
 let tests =
     testList
         "session list panel"
         [ testList
               "unit"
-              [ testCase "session list uses title then preview and never labels a row with selector"
+              [ testCase "prepared reading canvases reuse completed rows at their actual widths"
+                <| fun () ->
+                    let initial =
+                        ClientState.create "/project" "draft"
+                        |> ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 24
+
+                    let source =
+                        TranscriptState().SetEntries
+                            [ { id = "file"
+                                kind = TranscriptKind.Source
+                                label = ""
+                                text = "A completed file preview."
+                                state = "complete"
+                                target = None
+                                complete = true
+                                expanded = true } ]
+
+                    let initial =
+                        { initial with
+                            interaction =
+                                { initial.interaction with
+                                    readers = initial.interaction.readers.Add("draft:reader", source) } }
+
+                    let bounds key =
+                        match key with
+                        | "conversation" ->
+                            Some
+                                { X = 1
+                                  Y = 1
+                                  Width = 98
+                                  Height = 18 }
+                        | "reader:display" ->
+                            Some
+                                { X = 51
+                                  Y = 3
+                                  Width = 47
+                                  Height = 15 }
+                        | _ -> None
+
+                    let prepared = ClientPresentation.prepareReaderLayouts bounds initial
+                    let welcome = prepared.interaction.readers["welcome"]
+                    let file = prepared.interaction.readers["draft:reader"]
+                    let repeated = ClientPresentation.prepareReaderLayouts bounds prepared
+
+                    Expect.isTrue
+                        (obj.ReferenceEquals(prepared, repeated))
+                        "unchanged canvas bounds emit no model replacement"
+
+                    Expect.isTrue
+                        (obj.ReferenceEquals(welcome.Rows[0], (welcome.Layout(98, 18)).Rows[0]))
+                        "conversation drawing reuses completed rows at the arranged width"
+
+                    Expect.isTrue
+                        (obj.ReferenceEquals(file.Rows[0], (file.Layout(47, 15)).Rows[0]))
+                        "file drawing reuses completed rows at the arranged width"
+
+                    let updated =
+                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 24 prepared
+
+                    Expect.isTrue
+                        (obj.ReferenceEquals(file.Rows[0], updated.interaction.readers["draft:reader"].Rows[0]))
+                        "source reconciliation retains the prepared cache"
+                testCase "rendering panels keeps the client snapshot and emits no interaction actions"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "draft"
+                    let mutable dispatched = []
+
+                    let actions =
+                        { target = "draft"
+                          current = (fun () -> initial)
+                          dispatch = (fun action -> dispatched <- action :: dispatched)
+                          append = (fun _ _ -> ())
+                          palette = (fun () -> TerminalTheme.create None)
+                          openLink = ignore
+                          reconnect = ignore
+                          revealResult = ignore }
+
+                    let panels = TerminalPanels actions
+
+                    for name in [ "sessions"; "search"; "reference"; "files"; "settings"; "help" ] do
+                        let snapshot =
+                            { initial with
+                                panel =
+                                    Some
+                                        { name = name
+                                          request = None
+                                          data = None
+                                          notice = None } }
+
+                        panels.Render(snapshot, width = 80, height = 20) |> ignore
+                        panels.Render(snapshot, width = 30, height = 8) |> ignore
+
+                        Expect.equal
+                            snapshot.interaction
+                            initial.interaction
+                            "layout does not create or mutate editor and reader state"
+
+                    Expect.isEmpty dispatched "rendering never performs an interaction transition"
+                testCase "editor and reader snapshots remain owned by their original session"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "draft"
+                    let editor = (TextEditor "draft").Insert " text"
+
+                    let interaction =
+                        { initial.interaction with
+                            editors = Map.ofList [ "draft:message", editor ] }
+
+                    let saved, effects =
+                        ClientState.update (ClientEvent.Act(ClientAction.UpdateInteraction interaction)) initial
+
+                    let switched, _ =
+                        ClientState.update (ClientEvent.Act(ClientAction.NewSession "other")) saved
+
+                    Expect.isEmpty effects "interaction replacement has no I/O"
+                    Expect.isTrue initial.interaction.editors.IsEmpty "the old snapshot is unchanged"
+
+                    Expect.equal
+                        switched.interaction.editors["draft:message"].Text
+                        "draft text"
+                        "session changes retain the original editor"
+
+                    Expect.equal
+                        (switched.interaction.editors["draft:message"].Undo()).Text
+                        "draft"
+                        "retained editor includes undo history"
+                testCase "session list uses title then preview and never labels a row with selector"
                 <| fun () ->
                     let entries =
                         [ JsonSerializer.SerializeToElement
@@ -237,10 +385,23 @@ let tests =
 
                     Expect.equal
                         (initial |> List.map _.id)
-                        [ "root-b"; "root-c"; "root-a"; "child-a" ]
-                        "backend priority and recency order roots, with child under its parent"
+                        [ "root-b"; "root-c"; "root-a" ]
+                        "backend priority and recency order roots with children hidden by default"
 
-                    Expect.stringStarts initial[3].label "  ↳ Inspect" "child label shows nesting"
+                    Expect.stringStarts initial[2].label "▸ Project A" "a parent offers a disclosure"
+
+                    let expanded =
+                        SessionListPresentation.rows
+                            (ClientState.create "/project" "draft")
+                            loaded
+                            (Set.singleton "root-a")
+
+                    Expect.equal
+                        (expanded |> List.map _.id)
+                        [ "root-b"; "root-c"; "root-a"; "child-a" ]
+                        "explicit disclosure reveals the child under its parent"
+
+                    Expect.stringStarts expanded[3].label "  ↳ Inspect" "child label shows nesting"
 
                     let blockedCall =
                         { session = "child-a"
@@ -259,42 +420,143 @@ let tests =
                             sessions = Map.ofList [ "child-a", snapshot "child-a" "idle" ]
                             calls = Map.ofList [ blockedCall.call, blockedCall ] }
 
-                    let updated = SessionListPresentation.rows live loaded Set.empty
+                    let updated = SessionListPresentation.rows live loaded (Set.singleton "root-a")
 
                     Expect.equal
                         (updated |> List.map _.id)
-                        [ "root-a"; "child-a"; "root-b"; "root-c" ]
-                        "blocked child promotes its parent while remaining nested"
+                        [ "root-b"; "root-c"; "root-a"; "child-a" ]
+                        "live activity revises labels without moving rows during browsing"
 
-                    Expect.stringContains updated[1].label "Needs resolution: shell" "live Call names the activity"
+                    Expect.stringContains updated[3].label "Needs resolution: shell" "live Call names the activity"
 
-                    let collapsed = SessionListPresentation.rows live loaded (Set.singleton "root-a")
-                    Expect.equal (collapsed |> List.map _.id) [ "root-a"; "root-b"; "root-c" ] "collapse hides child"
-                    Expect.stringStarts collapsed[0].label "▸ Project A" "parent shows collapsed state" ]
+                    let collapsed = SessionListPresentation.rows live loaded Set.empty
+                    Expect.equal (collapsed |> List.map _.id) [ "root-b"; "root-c"; "root-a" ] "collapse hides child"
+                    Expect.stringStarts collapsed[2].label "▸ Project A" "parent shows collapsed state"
+
+                    let simple =
+                        SessionListPresentation.rowsWithSymbols true live loaded (Set.singleton "root-a")
+
+                    Expect.stringStarts simple[2].label "[-] Project A" "simple mode replaces disclosure glyphs"
+
+                    Expect.stringStarts
+                        simple[3].label
+                        "    New session"
+                        "live snapshot overrides the loaded title and simple mode omits the child glyph"
+
+                testCase "pagination intent is preserved until a correlated response arrives"
+                <| fun () ->
+                    let opened, _ =
+                        ClientState.update
+                            (ClientEvent.Act(ClientAction.OpenPanel "sessions"))
+                            (ClientState.create "/project" "draft")
+
+                    let firstId = opened.panel.Value.request.Value
+                    let first = panelResponse [ item "one" None "One" "Idle" 2 1L ]
+
+                    let loaded, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Query("sessions", firstId, first))) opened
+
+                    Expect.equal (ClientState.panelModel loaded).sessionRows.Count 1 "first page is reconciled"
+
+                    let prepared, _ =
+                        ClientState.update
+                            (ClientEvent.Act(
+                                ClientAction.UpdatePanel("draft", TerminalPanelAction.PrepareSessions true)
+                            ))
+                            loaded
+
+                    Expect.isTrue
+                        (ClientState.panelModel prepared).sessionAppendPage
+                        "old panel data does not consume paging intent"
+
+                    let request =
+                        ClientState.query "sessions" "sessions" [ "cursor", ClientJson.value "next" ] prepared
+
+                    let pending, _ = ClientState.update (ClientEvent.Act request) prepared
+                    let secondId = pending.panel.Value.request.Value
+                    let second = panelResponse [ item "two" None "Two" "Idle" 2 2L ]
+
+                    let appended, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("sessions", secondId, second)))
+                            pending
+
+                    Expect.equal
+                        ((ClientState.panelModel appended).sessionRows |> Map.toList |> List.map fst)
+                        [ "one"; "two" ]
+                        "second page joins first"
+
+                    let duplicate, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("sessions", secondId, second)))
+                            appended
+
+                    Expect.equal
+                        (ClientState.panelModel duplicate)
+                        (ClientState.panelModel appended)
+                        "duplicate reply is inert"
+
+                testCase "late Session page stays with its original selector"
+                <| fun () ->
+                    let opened, _ =
+                        ClientState.update
+                            (ClientEvent.Act(ClientAction.OpenPanel "sessions"))
+                            (ClientState.create "/project" "a")
+
+                    let requestId = opened.panel.Value.request.Value
+
+                    let switched, _ =
+                        ClientState.update (ClientEvent.Act(ClientAction.NewSession "b")) opened
+
+                    let response = panelResponse [ item "old" None "Old" "Idle" 2 1L ]
+
+                    let received, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("sessions", requestId, response)))
+                            switched
+
+                    Expect.equal received.selected "b" "late query does not change selection"
+
+                    Expect.isEmpty
+                        (ClientState.panelModel received).sessionRows
+                        "late query does not enter B's panel cache"
+
+                testCase "reader response updates its cache under an open picker"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "draft"
+
+                    let preview =
+                        ClientState.query "workspace" "preview" [ "path", ClientJson.value "note.txt" ] initial
+
+                    let reading, _ = ClientState.update (ClientEvent.Act preview) initial
+                    let requestId = (ClientState.conversation reading).reader.Value.request.Value
+
+                    let covered, _ =
+                        ClientState.update (ClientEvent.Act(ClientAction.OpenPanel "files")) reading
+
+                    let data =
+                        JsonSerializer.SerializeToElement
+                            {| path = "note.txt"
+                               text = "preview"
+                               range_start = 0
+                               range_end = 7 |}
+
+                    let received, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("workspace", requestId, data)))
+                            covered
+
+                    Expect.equal received.panel.Value.name "files" "picker remains open"
+
+                    Expect.equal
+                        (ClientJson.text "path" (ClientState.panelModel received).previewSource)
+                        "note.txt"
+                        "reader cache follows its own response" ]
           testList
               "integration"
               [ testCase "rename panel accepts a Unicode title through its editor"
                 <| fun () ->
                     let actionsSeen = ConcurrentQueue<ClientAction>()
-
-                    let actions =
-                        { dispatch = actionsSeen.Enqueue
-                          append = (fun _ _ -> ())
-                          edit = ignore
-                          configureEditor =
-                            (fun editor bindings ->
-                                TerminalKeys.configureEditing
-                                    ClientPreferences.defaults
-                                    editor
-                                    ignore
-                                    ignore
-                                    ignore
-                                    bindings)
-                          preferences = (fun () -> ClientPreferences.defaults)
-                          openLink = ignore
-                          revealResult = ignore }
-
-                    let panels = TerminalPanels actions
 
                     let bound, _ =
                         ClientState.update
@@ -305,36 +567,43 @@ let tests =
                             ))
                             (ClientState.create "/project" "draft")
 
-                    let state, _ =
+                    let opened, _ =
                         ClientState.update (ClientEvent.Act(ClientAction.OpenPanel "rename")) bound
 
-                    let presentation = TestPresentation(100, 20, TerminalCapabilities.Modern)
+                    let mutable state = opened
+                    let mutable invalidate = ignore
+
+                    let actions =
+                        { target = "draft"
+                          current = (fun () -> state)
+                          dispatch =
+                            (fun action ->
+                                actionsSeen.Enqueue action
+                                let next, _ = ClientState.update (ClientEvent.Act action) state
+                                state <- next
+                                invalidate ())
+                          append = (fun _ _ -> ())
+                          palette = (fun () -> TerminalTheme.create None)
+                          openLink = ignore
+                          reconnect = ignore
+                          revealResult = ignore }
+
+                    let panels = TerminalPanels actions
+
+                    let presentation = TestPresentation(100, 20)
                     use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
-                    use terminal =
-                        Hex1bTerminal
-                            .CreateBuilder()
-                            .WithPresentation(presentation)
-                            .AddPresentationFilter(presentation)
-                            .WithHex1bApp(
-                                Action<Hex1bAppOptions>(fun options -> options.EnableDefaultCtrlCExit <- false),
-                                Func<Hex1bApp, Func<RootContext, Hex1bWidget>>(fun _ ->
-                                    Func<RootContext, Hex1bWidget>(fun ctx -> panels.Render(ctx, state)))
-                            )
-                            .Build()
+                    let app, running =
+                        startView presentation (fun () -> panels.Render(state)) cancellation.Token
 
-                    let running = terminal.RunAsync cancellation.Token
+                    invalidate <- app.Invalidate
 
                     try
                         presentation.WaitFor("Title:", cancellation.Token).GetAwaiter().GetResult()
 
                         let isEditor () =
-                            let rec hasMetric (node: Hex1bNode) =
-                                match node.MetricName |> Option.ofObj with
-                                | Some "rename:entry:Title" -> true
-                                | _ -> node.Parent |> Option.ofObj |> Option.exists hasMetric
-
-                            presentation.FocusedNode |> Option.exists hasMetric
+                            presentation.FocusedNode
+                            |> Option.exists (fun node -> node.MetricName = "rename:entry:Title")
 
                         let mutable attempts = 0
 
@@ -348,12 +617,179 @@ let tests =
                         Task.Delay(100, cancellation.Token).GetAwaiter().GetResult()
                         Expect.contains (actionsSeen.ToArray()) (ClientAction.RenameSession "新标题") "Enter submits title"
                     finally
-                        cancellation.Cancel()
+                        stopView app running
 
-                        try
-                            running.GetAwaiter().GetResult() |> ignore
-                        with :? OperationCanceledException ->
-                            ()
+                testCase "model menu keeps candidate separate until explicit Apply"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "draft"
+
+                    let data =
+                        JsonSerializer.SerializeToElement
+                            {| model_choices = [| "current"; "candidate" |]
+                               reasoning_choices = [| "low" |]
+                               saved = {| model = "saved" |}
+                               effective = {| model = "current" |} |}
+
+                    let mutable state =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    "draft",
+                                    { initial.conversations["draft"] with
+                                        model = Some "current" }
+                                )
+                            panel =
+                                Some
+                                    { name = "model"
+                                      request = None
+                                      data = Some data
+                                      notice = None } }
+
+                    let mutable invalidate = ignore
+                    let actionsSeen = ConcurrentQueue<ClientAction>()
+
+                    let actions =
+                        { target = "draft"
+                          current = (fun () -> state)
+                          dispatch =
+                            (fun action ->
+                                actionsSeen.Enqueue action
+                                let next, _ = ClientState.update (ClientEvent.Act action) state
+                                state <- next
+                                invalidate ())
+                          append = (fun _ _ -> ())
+                          palette = (fun () -> TerminalTheme.create None)
+                          openLink = ignore
+                          reconnect = ignore
+                          revealResult = ignore }
+
+                    let panels = TerminalPanels actions
+                    let presentation = TestPresentation(100, 25)
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                    let app, running =
+                        startView presentation (fun () -> panels.Render(state)) cancellation.Token
+
+                    invalidate <- app.Invalidate
+
+                    try
+                        presentation.WaitFor("Current model: current", cancellation.Token).GetAwaiter().GetResult()
+                        Expect.stringContains presentation.Screen "Saved default: saved" "scope is visible"
+
+                        let focus metric =
+                            let mutable attempts = 0
+
+                            while (presentation.FocusedNode |> Option.map _.MetricName) <> Some metric
+                                  && attempts < 16 do
+                                presentation.Push "\t"
+                                Task.Delay(40, cancellation.Token).GetAwaiter().GetResult()
+                                attempts <- attempts + 1
+
+                            Expect.equal (presentation.FocusedNode |> Option.map _.MetricName) (Some metric) metric
+
+                        focus "model:list:model-choices"
+                        presentation.Push "\u001b[B"
+                        presentation.Push "\r"
+                        presentation.WaitFor("Candidate: candidate", cancellation.Token).GetAwaiter().GetResult()
+
+                        Expect.equal
+                            (ClientState.conversation state).model
+                            (Some "current")
+                            "highlighting and accepting a candidate do not change the effective model"
+
+                        focus "model:button:Use for this conversation"
+                        presentation.Push "\r"
+                        Task.Delay(100, cancellation.Token).GetAwaiter().GetResult()
+
+                        Expect.equal
+                            (ClientState.conversation state).model
+                            (Some "candidate")
+                            "Apply changes the local draft"
+
+                        Expect.isTrue
+                            (actionsSeen.ToArray()
+                             |> Array.exists (function
+                                 | ClientAction.SetBinding(_, Some "candidate", _) -> true
+                                 | _ -> false))
+                            "Apply sends the scoped model action"
+                    finally
+                        stopView app running
+
+                testCase "selected Session details show a concise preview without shrinking a narrow list"
+                <| fun () ->
+                    let entry id preview activity =
+                        JsonSerializer.SerializeToElement
+                            {| session = id
+                               parent = (None: string option)
+                               selector = "Shared work"
+                               title = "Shared work"
+                               preview = preview
+                               state = "idle"
+                               activity = activity
+                               priority = 2
+                               last_activity = if id = "first" then 20L else 10L
+                               binding = {| workdir = "/project" |} |}
+
+                    let entries =
+                        [ entry "first" "  investigate\nstartup   timing " "Idle"
+                          entry "second" "compare retry behavior" "Idle" ]
+
+                    withSessionPanel entries (fun presentation _ _ _ cancellation ->
+                        presentation.WaitFor("Excerpt: investigate startup timing", cancellation)
+                        |> fun work -> work.GetAwaiter().GetResult()
+
+                        focusSessionList presentation cancellation
+                        presentation.Push "\u001b[B"
+
+                        presentation.WaitFor("Excerpt: compare retry behavior", cancellation)
+                        |> fun work -> work.GetAwaiter().GetResult()
+
+                        Expect.isFalse
+                            (presentation.ScreenContains "Excerpt: investigate startup timing")
+                            "the detail follows the focused Session"
+
+                        presentation.Resize(40, 12)
+
+                        presentation.WaitForAbsent("Excerpt:", cancellation)
+                        |> fun work -> work.GetAwaiter().GetResult()
+
+                        waitForFocusedSession presentation "Shared work" cancellation
+
+                        let listBounds = presentation.Bounds "sessions:list" |> Option.get
+                        Expect.isGreaterThanOrEqual listBounds.Height 4 "the narrow list keeps room for navigation"
+                        Expect.isFalse (presentation.ScreenContains "Excerpt:") "short screens hide secondary details")
+
+                testCase "empty Session list distinguishes loading failure and no matches"
+                <| fun () ->
+                    withSessionPanel [] (fun presentation _ _ updateStatus cancellation ->
+                        updateStatus (Some "pending") None
+
+                        presentation.WaitFor("Loading Sessions", cancellation)
+                        |> fun work -> work.GetAwaiter().GetResult()
+
+                        Expect.isFalse
+                            (presentation.ScreenContains "No matching Sessions.")
+                            "loading is not an empty result"
+
+                        updateStatus None (Some "Backend unavailable")
+
+                        presentation.WaitFor("Session search failed", cancellation)
+                        |> fun work -> work.GetAwaiter().GetResult()
+
+                        Expect.stringContains presentation.Screen "Backend unavailable" "the query error stays visible"
+
+                        Expect.isFalse
+                            (presentation.ScreenContains "No matching Sessions.")
+                            "failure is not an empty result"
+
+                        updateStatus None None
+
+                        presentation.WaitFor("No matching Sessions.", cancellation)
+                        |> fun work -> work.GetAwaiter().GetResult()
+
+                        Expect.isFalse
+                            (presentation.ScreenContains "Session search failed")
+                            "a true empty result is distinct")
 
                 testCase "Enter keeps the focused Session after refreshed rows reorder"
                 <| fun () ->
@@ -365,15 +801,58 @@ let tests =
                         [ item "session-a" None "Project A" "Idle" 2 10L
                           item "session-b" None "Project B" "Idle" 2 30L ]
 
-                    withSessionPanel initial (fun presentation selected updateRows cancellation ->
+                    withSessionPanel initial (fun presentation selected updateRows _ cancellation ->
                         focusSessionList presentation cancellation
                         presentation.Push "\u001b[B"
-                        waitForFocusedSession presentation "session-b" cancellation
+                        waitForFocusedSession presentation "Project B" cancellation
                         updateRows reordered
-                        waitForFocusedSession presentation "session-b" cancellation
+                        waitForFocusedSession presentation "Project B" cancellation
                         presentation.Push "\r"
                         Task.Delay(100, cancellation).GetAwaiter().GetResult()
                         Expect.equal (selected.ToArray()) [| "session-b" |] "activation follows the same Session ID")
+                testCase "Session disclosure is separate from Enter and Right opening"
+                <| fun () ->
+                    let entries =
+                        [ item "root" None "Project" "Idle" 2 20L
+                          item "child" (Some "root") "Inspect" "Idle" 2 10L ]
+
+                    withSessionPanel entries (fun presentation selected _ _ cancellation ->
+                        Expect.isFalse
+                            (presentation.Screen.Contains("Inspect", StringComparison.Ordinal))
+                            "children start hidden"
+
+                        focusSessionList presentation cancellation
+                        presentation.Push "\u001b[C"
+                        Task.Delay(100, cancellation).GetAwaiter().GetResult()
+                        Expect.equal (selected.ToArray()) [| "root" |] "Right opens the root Session")
+
+                    withSessionPanel entries (fun presentation selected _ _ cancellation ->
+                        focusSessionList presentation cancellation
+                        presentation.Push "\r"
+                        Task.Delay(100, cancellation).GetAwaiter().GetResult()
+                        Expect.equal (selected.ToArray()) [| "root" |] "Enter opens the root Session")
+
+                    withSessionPanel entries (fun presentation selected _ _ cancellation ->
+                        focusSessionList presentation cancellation
+
+                        let mutable attempts = 0
+
+                        while presentation.FocusedNode
+                              |> Option.exists (fun node -> node.MetricName = "sessions:button:Show children")
+                              |> not
+                              && attempts < 10 do
+                            presentation.Push "\t"
+                            Task.Delay(40, cancellation).GetAwaiter().GetResult()
+                            attempts <- attempts + 1
+
+                        Expect.equal
+                            (presentation.FocusedNode |> Option.map _.MetricName)
+                            (Some "sessions:button:Show children")
+                            "disclosure is a separate focusable action"
+
+                        presentation.Push "\r"
+                        presentation.WaitFor("Inspect", cancellation).GetAwaiter().GetResult()
+                        Expect.isEmpty (selected.ToArray()) "showing children does not open a Session")
                 testCase "a removed focused Session gets a disabled placeholder until navigation"
                 <| fun () ->
                     let initial =
@@ -382,18 +861,18 @@ let tests =
 
                     let refreshed = [ item "session-a" None "Project A" "Idle" 2 30L ]
 
-                    withSessionPanel initial (fun presentation selected updateRows cancellation ->
+                    withSessionPanel initial (fun presentation selected updateRows _ cancellation ->
                         focusSessionList presentation cancellation
                         presentation.Push "\u001b[B"
-                        waitForFocusedSession presentation "session-b" cancellation
+                        waitForFocusedSession presentation "Project B" cancellation
                         updateRows refreshed
                         presentation.WaitFor("Selected Session is unavailable", cancellation).GetAwaiter().GetResult()
-                        waitForFocusedSession presentation "" cancellation
+                        waitForFocusedSession presentation "Selected Session is unavailable" cancellation
                         presentation.Push "\r"
                         Task.Delay(100, cancellation).GetAwaiter().GetResult()
                         Expect.isEmpty (selected.ToArray()) "Enter on the disabled row cannot select another Session"
                         presentation.Push "\u001b[B"
-                        waitForFocusedSession presentation "session-a" cancellation
+                        waitForFocusedSession presentation "Project A" cancellation
                         presentation.Push "\r"
                         Task.Delay(100, cancellation).GetAwaiter().GetResult()
 

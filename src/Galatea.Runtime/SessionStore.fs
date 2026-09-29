@@ -153,10 +153,18 @@ module SessionStore =
                     target, reader.GetString 1)
             |> List.tryHead
 
+        let waiting =
+            GoalRecords.read transaction session
+            |> Option.filter (fun goal -> goal.state = GoalState.Waiting)
+
         match active with
-        | _ when state = "ended" -> 2, "Ended"
         | Some(target, "blocked") -> 0, "Needs resolution: " + target
+        | _ when state = "ended" -> 2, "Ended"
         | _ when state = "blocked" || state = "paused" -> 0, (if state = "paused" then "Paused" else "Needs resolution")
+        | _ when waiting.IsSome ->
+            0,
+            "Waiting: "
+            + (waiting.Value.reason |> ExactText.value |> ContentPreview.text 512L)
         | Some(target, "running") -> 1, "Running " + target
         | _ when state = "running" -> 1, "Running model request"
         | _ when state = "runnable" -> 1, "Ready to respond"
@@ -414,7 +422,9 @@ module SessionStore =
                 directoryFilter: string option,
                 stateFilter: string option,
                 cursorText: string option,
-                pageSize: int
+                pageSize: int,
+                ?attentionOnly: bool,
+                ?sessionId: SessionId
             ) =
             this.Transact(fun transaction ->
                 if pageSize < 1 || pageSize > 100 then
@@ -437,15 +447,19 @@ module SessionStore =
                 then
                     invalidOp "Session directory filter must be an absolute path."
 
+                let attentionOnly = defaultArg attentionOnly false
+
                 let filter =
                     Serialization.encode (
                         principal,
                         channel,
                         isOperator,
                         includeEnded,
+                        attentionOnly,
                         search,
                         directoryFilter,
-                        stateFilter
+                        stateFilter,
+                        sessionId
                     )
                     |> ContentDigest.compute
                     |> ContentDigest.toText
@@ -506,11 +520,16 @@ module SessionStore =
                             COALESCE((SELECT MAX(a.position) FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = s.id AND a.position <= @history), 0)
                           )
                         FROM sessions s WHERE s.rowid <= @sessions
+                          AND (@session IS NULL OR s.id = @session)
                           AND (@operator = 1 OR (s.principal = @principal AND s.channel = @channel))
                           AND (@ended = 1 OR s.ended = 0);
                         """
                         [ "@history", box cursor.historySnapshot
                           "@sessions", box cursor.sessionSnapshot
+                          "@session",
+                          (sessionId
+                           |> Option.map (SessionId.toText >> box)
+                           |> Option.defaultValue (box DBNull.Value))
                           "@operator", box (if isOperator then 1 else 0)
                           "@principal", box principal
                           "@channel", box channel
@@ -526,9 +545,11 @@ module SessionStore =
                         effectiveSessionIn transaction id
                         |> Option.bind (fun session ->
                             let state = sessionStateIn transaction id
+                            let priority, activity = sessionActivityIn transaction id state
 
                             if
-                                (not includeEnded && state = "ended")
+                                (attentionOnly && priority <> 0)
+                                || (not includeEnded && state = "ended")
                                 || (directoryFilter
                                     |> Option.exists (fun value -> session.binding.workingDirectory <> value))
                                 || (stateFilter |> Option.exists ((<>) state))
@@ -543,8 +564,6 @@ module SessionStore =
                             then
                                 None
                             else
-                                let priority, activity = sessionActivityIn transaction id state
-
                                 Some(
                                     row,
                                     { session = session
@@ -598,6 +617,9 @@ module SessionStore =
                         |> Some
                     else
                         None })
+
+        member this.BudgetOwner(session) =
+            this.Transact(fun transaction -> rootSessionIn transaction session)
 
         member this.PauseBudget(session) =
             this.Transact(fun transaction ->

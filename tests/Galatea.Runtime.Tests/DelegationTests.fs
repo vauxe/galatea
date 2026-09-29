@@ -170,8 +170,10 @@ let tests =
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
-                        let _, calls = prepare store root 1
+                        let parent, calls = prepare store root 1
                         let child, brief = start store calls.Head
+                        Expect.equal (store.BudgetOwner child |> ok) parent "child budget belongs to root"
+                        Expect.equal (store.BudgetOwner parent |> ok) parent "root owns its budget"
 
                         Expect.equal
                             (store.SessionPreview child |> ok)

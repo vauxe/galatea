@@ -15,6 +15,7 @@ type Connection private (stream: Stream, output: StreamWriter) =
     let reader = LineReader(stream, 8 * 1024 * 1024)
     let initial = Queue<Notification>()
     let mutable reconnect: (CancellationToken -> Task<Connection>) option = None
+    let mutable closed = 0
 
     member _.Reconnect cancellation =
         match reconnect with
@@ -53,8 +54,17 @@ type Connection private (stream: Stream, output: StreamWriter) =
         }
 
     member _.Close() =
-        output.Dispose()
-        stream.Dispose()
+        if Interlocked.Exchange(&closed, 1) = 0 then
+            // Abort the transport before disposing its writer: disposal must not flush
+            // buffered requests after a failed send or wait for the peer to read them.
+            stream.Dispose()
+
+            try
+                output.Dispose()
+            with
+            | :? IOException
+            | :? ObjectDisposedException -> ()
+
         Task.CompletedTask
 
     // A connected socket can still belong to a host finishing idle shutdown.

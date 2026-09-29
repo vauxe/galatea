@@ -1,0 +1,446 @@
+namespace Galatea.Terminal
+
+open System
+open System.Collections.Generic
+
+/// A rectangle of cells.
+[<Struct>]
+type Rect =
+    { X: int
+      Y: int
+      Width: int
+      Height: int }
+
+    member this.Right = this.X + this.Width
+    member this.Bottom = this.Y + this.Height
+
+    member this.Contains(column, row) =
+        column >= this.X && column < this.Right && row >= this.Y && row < this.Bottom
+
+    member this.Intersect(other: Rect) =
+        let x = max this.X other.X
+        let y = max this.Y other.Y
+
+        { X = x
+          Y = y
+          Width = max 0 (min this.Right other.Right - x)
+          Height = max 0 (min this.Bottom other.Bottom - y) }
+
+    static member Empty = { X = 0; Y = 0; Width = 0; Height = 0 }
+
+/// How much of a stack's axis an element takes.
+[<RequireQualifiedAccess>]
+type Size =
+    /// Exactly this many cells.
+    | Fixed of int
+    /// A share of the space left after fixed and content sizes, by weight.
+    | Fill of int
+    /// What the element needs for its content.
+    | Content
+
+/// The styles controls draw with. `Selected` also marks focus.
+type Theme =
+    { Text: Style
+      Muted: Style
+      Accent: Style
+      Attention: Style
+      Error: Style
+      SimpleSymbols: bool
+      Selected: Style
+      Hover: Style
+      Border: Style
+      FocusedBorder: Style
+      Surface: Color
+      Placeholder: Style }
+
+    static member Plain =
+        { Text = Style.Default
+          Muted = Style.Default |> Style.withAttributes TextAttributes.Dim
+          Accent = Style.Default |> Style.withAttributes TextAttributes.Bold
+          Attention = Style.Default |> Style.withAttributes TextAttributes.Bold
+          Error = Style.Default |> Style.withAttributes TextAttributes.Bold
+          SimpleSymbols = false
+          Selected = Style.Default |> Style.withAttributes TextAttributes.Reverse
+          Hover = Style.Default |> Style.withAttributes TextAttributes.Underline
+          Border = Style.Default
+          FocusedBorder = Style.Default |> Style.withAttributes TextAttributes.Bold
+          Surface = Default
+          Placeholder = Style.Default |> Style.withAttributes TextAttributes.Dim }
+
+/// A pointer event as an element receives it: absolute and element-relative positions.
+type MouseArgs =
+    { Column: int
+      Row: int
+      LocalColumn: int
+      LocalRow: int
+      Bounds: Rect
+      Button: MouseButton
+      Modifiers: Modifiers
+      ClickCount: int }
+
+/// A drag in progress. The element that began it receives every later
+/// movement and the release, even outside its bounds.
+type DragSession =
+    { Move: MouseArgs -> unit
+      Finish: MouseArgs -> unit }
+
+/// Focus operations available to input handlers.
+type IFocusControl =
+    abstract FocusNext: unit -> unit
+    abstract FocusPrevious: unit -> unit
+    abstract Focus: key: string -> unit
+
+/// Input handling for one element. Controls install their defaults first; the
+/// element's configurators then add, replace, or remove bindings.
+type Bindings(focus: IFocusControl, ?bounds: Rect) =
+    let keys = List<struct (KeyPress * string * (unit -> unit))>()
+    let mutable text: (string -> bool) option = None
+    let mutable textBatch: (string -> unit) option = None
+
+    member _.Focus = focus
+    member _.Bounds = defaultArg bounds Rect.Empty
+
+    /// Bind a key, replacing any earlier binding of the same key.
+    member this.Bind(press: KeyPress, action: unit -> unit, ?id: string) =
+        this.Remove press
+        keys.Add(struct (press, defaultArg id "", action))
+
+    /// Bind a chord in preference form, such as "Ctrl+C". Unknown chords are ignored.
+    member this.Bind(chord: string, action: unit -> unit, ?id: string) =
+        KeyChord.tryParse chord
+        |> Option.iter (fun press -> this.Bind(press, action, defaultArg id ""))
+
+    member _.Remove(press: KeyPress) =
+        keys.RemoveAll(fun struct (candidate, _, _) -> candidate = press) |> ignore
+
+    member this.Remove(chord: string) =
+        KeyChord.tryParse chord |> Option.iter this.Remove
+
+    /// Remove every key bound to an identified action, such as a control's "activate".
+    member _.RemoveAction(id: string) =
+        keys.RemoveAll(fun struct (_, candidate, _) -> candidate = id) |> ignore
+
+    /// The action with an identifier, if any key is bound to it.
+    member _.Action(id: string) =
+        keys
+        |> Seq.tryFind (fun struct (_, candidate, _) -> candidate = id)
+        |> Option.map (fun struct (_, _, action) -> action)
+
+    member _.TryFind(press: KeyPress) =
+        keys
+        |> Seq.tryFind (fun struct (candidate, _, _) -> candidate = press)
+        |> Option.map (fun struct (_, _, action) -> action)
+
+    member _.Keys = keys |> Seq.map (fun struct (press, _, _) -> press) |> List.ofSeq
+
+    /// Typed text; return true when handled. Only focused elements receive text.
+    member _.Text
+        with get () = text
+        and set value =
+            text <- value
+            // Replacing single-character handling requires an explicit new
+            // decision about whether adjacent characters can share a commit.
+            textBatch <- None
+
+    /// Opt in when inserting a run has the same observable effect as inserting
+    /// its grapheme clusters in order. Key bindings still split the run.
+    member _.TextBatch
+        with get () = textBatch
+        and set value = textBatch <- value
+
+    /// Characters that can change the target or meaning of following input.
+    member val TextBatchBoundary: (string -> bool) option = None with get, set
+
+    member val Paste: (string -> bool) option = None with get, set
+    member val Click: (MouseArgs -> unit) option = None with get, set
+    member val DoubleClick: (MouseArgs -> unit) option = None with get, set
+    member val RightClick: (MouseArgs -> unit) option = None with get, set
+
+    /// Wheel movement: negative up, positive down, in rows.
+    member val Wheel: (int -> MouseArgs -> unit) option = None with get, set
+
+    /// Start a left-button drag; None declines it.
+    member val Drag: (MouseArgs -> DragSession option) option = None with get, set
+
+/// A run of text in one style.
+type Span = { Text: string; Style: Style }
+
+type TextMode =
+    /// Lines longer than the width are cut.
+    | Clip
+    /// Lines longer than the width end with an ellipsis.
+    | Ellipsis
+    /// Lines wrap at spaces, or at character boundaries within long words.
+    | Wrap
+
+type Axis =
+    | Horizontal
+    | Vertical
+
+/// Draws into a buffer relative to an element's bounds, clipped to what is visible.
+type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect) =
+    let visible = bounds.Intersect clip
+
+    member _.Width = bounds.Width
+    member _.Height = bounds.Height
+    member _.Bounds = bounds
+    member _.Visible = visible
+    member _.Buffer = buffer
+
+    /// Write text at an element-relative position. Returns the relative column
+    /// after the text, counting clipped columns.
+    member _.Write(column: int, row: int, text: string, style: Style) =
+        let y = bounds.Y + row
+        let x = bounds.X + column
+
+        if y >= visible.Y && y < visible.Bottom && x < visible.Right then
+            buffer.Write(x, y, text, style, visible.Right, visible.X) - bounds.X
+        else
+            column + TextWidth.measure text
+
+    member _.Fill(column: int, row: int, columns: int, rows: int, style: Style) =
+        let area =
+            { X = bounds.X + column
+              Y = bounds.Y + row
+              Width = columns
+              Height = rows }
+                .Intersect
+                visible
+
+        if area.Width > 0 && area.Height > 0 then
+            buffer.Fill(area.X, area.Y, area.Width, area.Height, style)
+
+    member this.FillAll(style: Style) =
+        this.Fill(0, 0, bounds.Width, bounds.Height, style)
+
+    /// Put one prepared cell at a relative position, if visible.
+    member _.Set(column: int, row: int, cell: Cell) =
+        let x, y = bounds.X + column, bounds.Y + row
+
+        if visible.Contains(x, y) && (cell.Width < 2 || x + 1 < visible.Right) then
+            buffer.Write(x, y, cell.Text, cell.Style, visible.Right, visible.X) |> ignore
+
+    /// A painter for a region inside this one, in this painter's coordinates.
+    member _.Region(column: int, row: int, columns: int, rows: int) =
+        Painter(
+            buffer,
+            { X = bounds.X + column
+              Y = bounds.Y + row
+              Width = max 0 columns
+              Height = max 0 rows },
+            visible
+        )
+
+type ButtonSpec =
+    { Label: string
+      Style: Style option
+      Activate: unit -> unit }
+
+/// A list with one highlighted item. `Selected` is the owner's current choice;
+/// the list follows it whenever it changes, and reports keyboard or pointer
+/// movement through `OnFocus`.
+type ListSpec =
+    { Items: string list
+      Selected: int
+      OnFocus: int -> unit
+      OnActivate: int -> unit }
+
+type EditSpec =
+    {
+        Editor: TextEditor
+        /// Publish the replacement editor through the owner's update.
+        OnChange: TextEditor -> unit
+        /// Drawn before the first row, such as "> ".
+        Prompt: string
+        PromptStyle: Style
+        /// Shown in the placeholder style while the text is empty; never text.
+        Placeholder: string
+        /// Soft-wrap long lines; otherwise scroll horizontally on one row.
+        Wrap: bool
+        /// Accept line breaks from Enter and paste.
+        Multiline: bool
+        /// The most rows the editor grows to before it scrolls.
+        MaximumRows: int
+    }
+
+type CanvasSpec =
+    {
+        Draw: Painter -> unit
+        /// Height needed for a width, for content sizing.
+        Measure: int -> int
+        Focusable: bool
+    }
+
+type BorderSpec =
+    {
+        Style: Style
+        /// Used instead of `Style` while focus is inside the border.
+        FocusedStyle: Style option
+        Title: string
+    }
+
+type Element =
+    {
+        Node: Node
+        /// Stable identity for focus and view state, such as a list's scroll
+        /// position. Focusable elements need a key unique within the frame.
+        Key: string
+        /// A named area for focus navigation, such as "composer".
+        Region: string
+        Width: Size
+        Height: Size
+        Configure: (Bindings -> unit) list
+    }
+
+and Layer =
+    {
+        Content: Element
+        /// A modal layer receives all keys, and pointer input outside its
+        /// content goes to `OnOutsideClick` instead of the layers below.
+        Modal: bool
+        OnOutsideClick: (unit -> unit) option
+    }
+
+and Node =
+    | Empty
+    | Label of Span list list * TextMode
+    | Stack of Axis * Element list
+    /// Children placed left to right, wrapping to further rows.
+    | Flow of Element list
+    | Layers of Layer list
+    | Padded of left: int * right: int * top: int * bottom: int * Element
+    | Bordered of BorderSpec * Element
+    /// Fill the area with a style, which text inside inherits.
+    | Painted of Style * Element
+    | Canvas of CanvasSpec
+    | Button of ButtonSpec
+    | ListBox of ListSpec
+    | Edit of EditSpec
+    /// Vertical scrolling for content taller than the area.
+    | Scroll of Element
+    /// Place the child at an offset within a layer, at its own size.
+    | Placed of column: int * row: int * Element
+
+/// Builders for elements. Sizes default to the full width and content height.
+module Ui =
+    let element node =
+        { Node = node
+          Key = ""
+          Region = ""
+          Width = Size.Fill 1
+          Height = Size.Content
+          Configure = [] }
+
+    let empty = element Empty
+
+    let span text style = { Text = text; Style = style }
+
+    /// Text in lines of styled spans. Unstyled spans inherit the theme text.
+    let spans mode (lines: Span list list) = element (Label(lines, mode))
+
+    let text (value: string) =
+        spans
+            Clip
+            (value.Split('\n')
+             |> Array.map (fun line -> [ span line Style.Default ])
+             |> List.ofArray)
+
+    let styled style (value: string) =
+        spans Clip (value.Split('\n') |> Array.map (fun line -> [ span line style ]) |> List.ofArray)
+
+    let wrapped (value: string) =
+        spans
+            Wrap
+            (value.Split('\n')
+             |> Array.map (fun line -> [ span line Style.Default ])
+             |> List.ofArray)
+
+    let vertical children = element (Stack(Vertical, children))
+
+    let horizontal children =
+        { element (Stack(Horizontal, children)) with
+            Height = Size.Content }
+
+    let flow children = element (Flow children)
+
+    let layers (children: Layer list) =
+        { element (Layers children) with
+            Height = Size.Fill 1 }
+
+    let layer content =
+        { Content = content
+          Modal = false
+          OnOutsideClick = None }
+
+    let modal onOutside content =
+        { Content = content
+          Modal = true
+          OnOutsideClick = onOutside }
+
+    let pad left right top bottom child =
+        { element (Padded(left, right, top, bottom, child)) with
+            Width = child.Width
+            Height = child.Height }
+
+    let border spec child =
+        { element (Bordered(spec, child)) with
+            Width = child.Width
+            Height = child.Height }
+
+    let paint style child =
+        { element (Painted(style, child)) with
+            Width = child.Width
+            Height = child.Height }
+
+    let canvas spec = element (Canvas spec)
+
+    let private buttonElement style label activate =
+        { element (
+              Button
+                  { Label = label
+                    Style = style
+                    Activate = activate }
+          ) with
+            Width = Size.Content }
+
+    let button label activate = buttonElement None label activate
+
+    let styledButton style label activate =
+        buttonElement (Some style) label activate
+
+    let listBox spec = element (ListBox spec)
+    let editor spec = element (Edit spec)
+
+    let scroll child =
+        { element (Scroll child) with
+            Height = Size.Fill 1 }
+
+    let placed column row child =
+        { element (Placed(column, row, child)) with
+            Height = Size.Fill 1 }
+
+    let key value (element: Element) = { element with Key = value }
+    let region value (element: Element) = { element with Region = value }
+    let width size (element: Element) = { element with Width = size }
+    let height size (element: Element) = { element with Height = size }
+
+    let fixedWidth cells (element: Element) =
+        { element with
+            Width = Size.Fixed cells }
+
+    let fixedHeight cells (element: Element) =
+        { element with
+            Height = Size.Fixed cells }
+
+    let fillWidth (element: Element) = { element with Width = Size.Fill 1 }
+    let fillHeight (element: Element) = { element with Height = Size.Fill 1 }
+
+    let fill (element: Element) =
+        { element with
+            Width = Size.Fill 1
+            Height = Size.Fill 1 }
+
+    /// Add input handling, applied after the control's own defaults.
+    let bind configure (element: Element) =
+        { element with
+            Configure = element.Configure @ [ configure ] }

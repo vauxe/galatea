@@ -6,18 +6,32 @@
     <Compile Include="ClientPreferences.fs" />
     <Compile Include="TerminalKeys.fs" />
     <Compile Include="TerminalTheme.fs" />
-    <Compile Include="ComposerRenderer.fs" />
+    <Compile Include="ElementExtensions.fs" />
     <Compile Include="TerminalLayout.fs" />
-    <Compile Include="ClientState.fs" />
     <Compile Include="CommandCompletion.fs" />
+    <Compile Include="CodeHighlight.fs" />
+    <Compile Include="ConversationLinks.fs" />
     <Compile Include="Transcript.fs" />
+    <Compile Include="ClientFeedback.fs" />
+    <Compile Include="ClientGit.fs" />
+    <Compile Include="ClientState.fs" />
+    <Compile Include="ClientNavigation.fs" />
+    <Compile Include="CommandAvailability.fs" />
     <Compile Include="ConversationView.fs" />
     <Compile Include="Connection.fs" />
+    <Compile Include="ClientEffects.fs" />
+    <Compile Include="ClientChrome.fs" />
+    <Compile Include="ToolPresentation.fs" />
     <Compile Include="TerminalPanels.fs" />
+    <Compile Include="ClientPresentation.fs" />
     <Compile Include="TerminalClient.fs" />
   </ItemGroup>
-  <ItemGroup><ProjectReference Include="../Galatea.Protocol/Galatea.Protocol.fsproj" /></ItemGroup>
-  <ItemGroup><PackageReference Include="Hex1b" /></ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Galatea.Protocol/Galatea.Protocol.fsproj" />
+    <ProjectReference Include="../Galatea.Terminal/Galatea.Terminal.fsproj" />
+  </ItemGroup>
+  <ItemGroup><PackageReference Include="Markdig" /></ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="Galatea.App.Tests" /></ItemGroup>
   <ItemGroup>
     <PackageReference Include="G-Research.FSharp.Analyzers">
       <PrivateAssets>all</PrivateAssets>

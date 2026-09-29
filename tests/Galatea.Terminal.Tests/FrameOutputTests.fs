@@ -1,0 +1,298 @@
+module Galatea.Terminal.FrameOutputTests
+
+open System
+open Expecto
+open Galatea.Terminal
+open Galatea.Terminal.TerminalScreen
+
+let private full =
+    { ColorDepth = TrueColor
+      SynchronizedOutput = true
+      Hyperlinks = true
+      StyledUnderlines = true }
+
+let private frame (cells: CellBuffer) cursor = { Cells = cells; Cursor = cursor }
+
+let private written width height (lines: (int * int * string * Style) list) =
+    let buffer = CellBuffer(width, height)
+
+    for x, y, text, style in lines do
+        buffer.Write(x, y, text, style) |> ignore
+
+    buffer
+
+/// A frame is a list of text segments, so the next frame can keep most of them.
+type private Segment =
+    { x: int
+      y: int
+      text: string
+      style: Style }
+
+let randomFrames seed count =
+    let random = Random(seed)
+    let pick (values: 'a array) = values[random.Next values.Length]
+
+    let pieces =
+        [| "a"
+           "b"
+           " "
+           "中"
+           "文"
+           "👍"
+           "🏽"
+           "e\u0301"
+           "🇯🇵"
+           "🇯"
+           "\u001b"
+           "\u2600\uFE0F"
+           "\u200B"
+           "👨‍👩‍👧"
+           "ab" |]
+
+    let colors =
+        [| Default
+           Indexed 1uy
+           Indexed 12uy
+           Indexed 200uy
+           Rgb(10uy, 200uy, 30uy)
+           Rgb(30uy, 37uy, 46uy) |]
+
+    let links =
+        [| ""
+           "https://example.com/a"
+           "https://example.com/b"
+           "https://bad.example/\u001b]" |]
+
+    let segment width height =
+        let attributes =
+            [ TextAttributes.Bold
+              TextAttributes.Italic
+              TextAttributes.Underline
+              TextAttributes.Reverse ]
+            |> List.filter (fun _ -> random.Next 4 = 0)
+            |> List.fold (|||) TextAttributes.None
+
+        { x = random.Next(-2, width + 1)
+          y = random.Next height
+          text = String.Join("", Array.init (random.Next(1, 7)) (fun _ -> pick pieces))
+          style =
+            { Style.Default with
+                Foreground = pick colors
+                Background = pick colors
+                Attributes = attributes
+                Underline = pick [| UnderlineStyle.Single; UnderlineStyle.Curly |]
+                UnderlineColor = pick colors
+                Link = pick links } }
+
+    let mutable size = 17, 5
+    let mutable segments = []
+
+    [ for _ in 1..count do
+          if random.Next 25 = 0 then
+              size <- pick [| 17, 5; 9, 3; 24, 6 |]
+
+          let width, height = size
+          let kept = segments |> List.filter (fun _ -> random.Next 5 > 0)
+          segments <- kept @ List.init (random.Next 4) (fun _ -> segment width height)
+          let cells = CellBuffer(width, height)
+
+          for part in segments do
+              cells.Write(part.x, part.y, part.text, part.style) |> ignore
+
+          let cursor =
+              if random.Next 3 = 0 then
+                  ValueNone
+              else
+                  ValueSome(struct (random.Next width, random.Next height))
+
+          frame cells cursor ]
+
+let private withoutLinks (source: CellBuffer) =
+    let copy = CellBuffer(source.Width, source.Height)
+
+    for y = 0 to source.Height - 1 do
+        let mutable x = 0
+
+        while x < source.Width do
+            let cell = source[x, y]
+
+            copy.Write(x, y, (if cell.Width = 0 then " " else cell.Text), { cell.Style with Link = "" })
+            |> ignore
+
+            x <- x + max 1 cell.Width
+
+    copy
+
+let tests =
+    testList
+        "frame output"
+        [ testList
+              "unit"
+              [ testCase "a full frame reproduces every cell, style, link, and the cursor"
+                <| fun () ->
+                    let link = Style.Default |> Style.withLink "https://example.com/doc"
+
+                    let cells =
+                        written
+                            20
+                            3
+                            [ 0,
+                              0,
+                              "Galatea",
+                              Style.foreground (Indexed 12uy) |> Style.withAttributes TextAttributes.Bold
+                              0, 1, "中文 👍 e\u0301", Style.Default |> Style.withBackground (Rgb(30uy, 37uy, 46uy))
+                              2, 2, "doc", link ]
+
+                    let screen = Screen(20, 3)
+                    let next = frame cells (ValueSome(struct (4, 1)))
+                    let output = FrameOutput.render full ValueNone next
+                    screen.Apply output
+                    screen.ShouldShow(next, "full frame")
+                    Expect.stringStarts output "\u001b[?2026h" "the frame is one synchronized update"
+                    Expect.stringEnds output "\u001b[?2026l" "the synchronized update is closed"
+
+                testCase "an unchanged frame writes nothing"
+                <| fun () ->
+                    let cells = written 10 2 [ 0, 0, "same", Style.Default ]
+                    let first = frame cells ValueNone
+                    let again = frame (written 10 2 [ 0, 0, "same", Style.Default ]) ValueNone
+                    Expect.equal (FrameOutput.render full (ValueSome first) again) "" "idle output is empty"
+
+                testCase "a one-cell change writes only that cell"
+                <| fun () ->
+                    let before =
+                        frame (written 200 60 [ 0, 10, String('x', 200), Style.foreground (Indexed 2uy) ]) ValueNone
+
+                    let changed =
+                        written 200 60 [ 0, 10, String('x', 200), Style.foreground (Indexed 2uy) ]
+
+                    changed.Write(12, 10, "y", Style.foreground (Indexed 2uy)) |> ignore
+                    let next = frame changed ValueNone
+                    let output = FrameOutput.render full (ValueSome before) next
+                    let screen = Screen(200, 60)
+                    screen.Apply(FrameOutput.render full ValueNone before)
+                    screen.Apply output
+                    screen.ShouldShow(next, "after one change")
+
+                    Expect.equal
+                        output
+                        "\u001b[?2026h\u001b[?25l\u001b[11;13H\u001b[0;32my\u001b[0m\u001b[?2026l"
+                        "minimal output"
+
+                testCase "moving only the cursor writes only a cursor position"
+                <| fun () ->
+                    let cells = written 10 2 [ 0, 0, "text", Style.Default ]
+                    let before = frame cells (ValueSome(struct (0, 0)))
+                    let next = frame cells (ValueSome(struct (4, 0)))
+                    let options = { full with SynchronizedOutput = false }
+
+                    Expect.equal
+                        (FrameOutput.render options (ValueSome before) next)
+                        "\u001b[1;5H\u001b[?25h"
+                        "cursor move"
+
+                    Expect.equal
+                        (FrameOutput.render options (ValueSome next) (frame cells ValueNone))
+                        "\u001b[?25l"
+                        "hiding the cursor"
+
+                testCase "adjacent cells that would join are separated by a cursor move"
+                <| fun () ->
+                    let cells = CellBuffer(6, 1)
+                    cells.Write(0, 0, "🇯", Style.Default) |> ignore
+                    cells.Write(1, 0, "🇵", Style.Default) |> ignore
+                    cells.Write(2, 0, "👍", Style.Default) |> ignore
+                    cells.Write(4, 0, "🏽", Style.Default) |> ignore
+                    let next = frame cells ValueNone
+                    let screen = Screen(6, 1)
+                    screen.Apply(FrameOutput.render full ValueNone next)
+                    screen.ShouldShow(next, "separate cells stay separate")
+
+                testCase "palette terminals receive the nearest indexed colors"
+                <| fun () ->
+                    Expect.equal (ColorPalette.to256 (255uy, 0uy, 0uy)) 196uy "pure red is in the color cube"
+                    Expect.equal (ColorPalette.to256 (128uy, 128uy, 128uy)) 244uy "gray uses the gray ramp"
+                    Expect.equal (ColorPalette.to16 (250uy, 10uy, 10uy)) 9uy "bright red"
+                    Expect.equal (ColorPalette.to16 (0uy, 0uy, 0uy)) 0uy "black"
+
+                    let cells = written 4 1 [ 0, 0, "r", Style.foreground (Rgb(255uy, 0uy, 0uy)) ]
+                    let next = frame cells ValueNone
+
+                    Expect.stringContains
+                        (FrameOutput.render { full with ColorDepth = Palette256 } ValueNone next)
+                        "\u001b[0;38;5;196mr"
+                        "256-color output"
+
+                    Expect.stringContains
+                        (FrameOutput.render { full with ColorDepth = Palette16 } ValueNone next)
+                        "\u001b[0;91mr"
+                        "16-color output"
+
+                testCase "unsafe or disabled links are not emitted"
+                <| fun () ->
+                    let unsafe =
+                        Style.Default |> Style.withLink "https://bad.example/\u001b]0;title\u0007"
+
+                    let cells = written 4 1 [ 0, 0, "x", unsafe ]
+                    let output = FrameOutput.render full ValueNone (frame cells ValueNone)
+                    Expect.isFalse (output.Contains "]8;;") "a link with control characters is dropped"
+
+                    let safe =
+                        written 4 1 [ 0, 0, "x", Style.Default |> Style.withLink "https://example.com" ]
+
+                    let disabled =
+                        FrameOutput.render { full with Hyperlinks = false } ValueNone (frame safe ValueNone)
+
+                    Expect.isFalse (disabled.Contains "]8;;") "links are off without terminal support"
+
+                testCase "every frame in a random sequence reaches exactly its cells"
+                <| fun () ->
+                    let mutable previous = ValueNone
+                    let mutable screen = Screen(1, 1)
+
+                    for index, next in randomFrames 20260926 600 |> List.indexed do
+                        let resized =
+                            match previous with
+                            | ValueSome(frame: Frame) ->
+                                frame.Cells.Width <> next.Cells.Width || frame.Cells.Height <> next.Cells.Height
+                            | ValueNone -> true
+
+                        if resized then
+                            screen <- Screen(next.Cells.Width, next.Cells.Height)
+
+                        screen.Apply(FrameOutput.render full previous next)
+
+                        let expected =
+                            { next with
+                                Cells = withoutLinks next.Cells }
+
+                        // Links are compared separately: unsafe ones are dropped by design.
+                        let visible = Screen(next.Cells.Width, next.Cells.Height)
+                        visible.Apply(FrameOutput.render { full with Hyperlinks = false } ValueNone next)
+                        visible.ShouldShow(expected, $"frame {index} drawn from scratch")
+
+                        for y = 0 to next.Cells.Height - 1 do
+                            for x = 0 to next.Cells.Width - 1 do
+                                let cell = next.Cells[x, y]
+                                let shown = screen[x, y]
+
+                                let link =
+                                    if cell.Style.Link.Contains '\u001b' then
+                                        ""
+                                    else
+                                        cell.Style.Link
+
+                                let wanted =
+                                    { cell with
+                                        Style = { cell.Style with Link = link } }
+
+                                if canonical shown <> canonical wanted then
+                                    failtestf "frame %d: cell (%d, %d) shows %A, expected %A" index x y shown wanted
+
+                        match next.Cursor with
+                        | ValueSome position ->
+                            Expect.isTrue screen.CursorVisible $"frame {index}: cursor is visible"
+                            Expect.equal screen.Cursor position $"frame {index}: cursor position"
+                        | ValueNone -> Expect.isFalse screen.CursorVisible $"frame {index}: cursor is hidden"
+
+                        previous <- ValueSome next ] ]

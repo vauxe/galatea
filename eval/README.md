@@ -52,6 +52,133 @@ answers from tool results; only Galatea's tools write task files. Passing these
 tasks verifies the exercised runtime paths and graders, not model reasoning
 quality. No real provider or credential is used.
 
+## Manual Responses stream simulator
+
+Build the solution, then launch the real terminal client against a local
+Responses server with an isolated store and workspace:
+
+```sh
+dotnet run --project eval/Galatea.Eval --no-build -- simulator
+```
+
+The simulator reuses `galatea-simulator-<user>` in the system temporary directory.
+To choose another persistent root, add `--output /tmp/galatea-sim`. It stores the
+workspace in `workspace/` and conversations and interface preferences in `data/`.
+After quitting and restarting with the same root, use `/sessions` to reopen a
+saved conversation. In its empty composer, Up and Down recall its loaded inputs.
+Use another output root when you want a fresh environment; `/clear` starts a new
+conversation while retaining the others.
+
+Each launch writes requests, responses, and logs to a new
+`run-<UTC timestamp>-<random ID>` subdirectory. Startup prints both the data and
+artifact directories; completion and failures report the artifact directory.
+Failures retain their artifacts and write `error.log`. Existing run directories
+and other files remain intact. Earlier simulator versions stored data inside
+each run: pass that old run directory as `--output` to reuse it.
+
+Only one simulator may use a root at a time. A second invocation reports that
+the directory is in use; different roots can run concurrently. The operating
+system releases the lock after exit, including a crash. Restart restores the
+fixture backend configuration with its new local endpoint; it preserves the
+store, interface preferences, and workspace files. `sample.txt` is created only
+when missing. Keep its original fixture content to run the scripted scenario.
+The launcher removes its temporary socket-path link after stopping the backend.
+Data remains until you remove it or the system cleans temporary storage; choose
+an output root outside the temporary directory for longer-lived test data.
+
+At the prompt, send any message, for example:
+
+```text
+Inspect sample.txt and report the blue stars in Markdown.
+```
+
+Every message triggers the same two-request scenario. After it finishes, send
+another message in the current conversation, or use `/clear` and send a message
+in the new one, to run it again without restarting the simulator. The fixture streams a displayable
+reasoning summary and an assistant preamble, emits a native `open` function call,
+checks the real tool result in Galatea's next Responses request, and streams a
+Markdown answer. The launcher starts the backend and TUI with `gpt-6-luna` and `medium` reasoning in
+an isolated XDG data directory. Its only provider endpoint is a loopback HTTP
+listener; the credential is a dummy environment value. The fixture cannot
+answer other objectives or produce arbitrary tool calls.
+Close the client with `/quit` when finished.
+
+`request-001.json`, `request-002.json`, and the matching `response-*.sse` files
+show the actual request bodies and scripted wire responses. Numbering continues
+across scenarios in one launch; a new launch starts numbering in its own artifact
+directory without overwriting earlier requests. `backend.log`
+records backend diagnostics. HTTP headers and credentials are not saved. For a
+headless check of the same real adapter and runtime path, run:
+
+```sh
+dotnet run --project eval/Galatea.Eval --no-build -- simulator --verify
+```
+
+This also saves `client-events.jsonl` and fails unless the client receives the
+reasoning and preamble deltas, Galatea replays the opened file, and a final
+Markdown reply arrives in each of three scenarios: arbitrary input, another
+message in the same Session, and another Session. Repeated verification runs reuse their
+saved Sessions while assigning new request IDs. The reasoning text and answer
+are synthetic, authored by this fixture; they are neither an actual Luna run nor
+private model reasoning. The check does not establish human visual acceptance
+of terminal rendering.
+
+After building the solution, run `dotnet fsi --warnaserror+ eval/simulator-tests.fsx`
+to check retained sessions and context after restart, same-root lock exclusion,
+concurrent independent roots, default output allocation, long paths, failure
+logs, and existing file preservation. These tests use local
+listeners and may need to run outside a sandbox that blocks local sockets.
+
+## Terminal host acceptance probe
+
+After building the solution, run on a Unix host:
+
+```sh
+dotnet fsi --warnaserror+ eval/tui-acceptance.fsx
+```
+
+The probe starts the real client against an isolated local protocol fixture and
+replays its output through `TestTerminalDevice`. It checks a Unicode draft at
+120×40, 80×24, 60×40, 160×16, and 40×12 cells, return from Settings, and Color Off.
+It checks symmetric composer spacing and the blank row below the footer, plus
+default-visible reasoning previews and explicit expansion beyond the preview limit.
+It records input, stream, resize, and Status-opening latency with 1,000 loaded
+replies and a large Markdown table, including input during concurrent deltas.
+The printed artifact directory contains text and HTML frames, sample counts,
+median/P95/maximum delays, process-wide allocation totals, and build fingerprints.
+An optional argument selects a new or empty artifact directory.
+
+Use the same probe for controlled stress workloads:
+
+```sh
+dotnet fsi --warnaserror+ eval/tui-acceptance.fsx /tmp/tui-stress-1000 --messages 1000 --message-chars 512 --tail-rows 400 --samples 20
+```
+
+`--messages` controls the loaded reply count. `--message-chars` pads each reply
+to at least that many UTF-16 code units; the result records actual UTF-8 bytes.
+`--tail-rows` controls a separately streamed Markdown table, and `--samples`
+caps the number of observations per operation. The probe also measures wheel
+scrolling and repeated reasoning disclosure. It preloads live reply notifications
+through the local socket, rather than timing database paging or a model request.
+Each case should run in its own process without concurrent benchmark workloads.
+Partial measurements are written after each stage so an interrupted case retains
+its completed observations. Results include cumulative allocations, managed
+memory observed without forcing collection, resident/peak resident memory, and
+GC collection counts; these quantities are not interchangeable.
+Resident memory includes the F# interactive worker, JIT, fixture, and terminal
+replay as well as the client; it is not standalone TUI memory usage.
+
+Measurements end at observed output replay and include probe polling; they do
+not measure terminal pixels, independent font widths, IME, or a desktop clipboard.
+Allocation totals include the fixture and preparation. There is no automatic
+performance pass threshold. [Implementation status](../docs/status.md) records
+current performance limits and outstanding acceptance criteria.
+Keep generated timing records, text/HTML frames, and diagnostic run logs in
+`artifacts/eval/` or a temporary directory. They describe a particular run and
+are not source files. Preserve reusable checks here and current implementation
+limits in [Status](../docs/status.md), rather than accumulating development
+review dumps and successive before/after reports.
+
 ## Live user scenarios
 
 After authorizing real API usage, build the solution and run the Linux
