@@ -13,34 +13,37 @@ open Expecto
 open Galatea.App
 open Galatea.App.TerminalInteractionTests
 open Galatea.Protocol
-open Hex1b
-open Hex1b.Automation
-open Hex1b.Theming
+open Galatea.Terminal
 
 /// Reconstruct PTY output; raw ANSI diffs do not contain complete visible lines.
 type private PtyScreen() =
-    let output = new Hex1bAppWorkloadAdapter()
+    let terminal = VirtualTerminal(90, 24)
 
-    let terminal =
-        new Hex1bTerminal(Hex1bTerminalOptions(WorkloadAdapter = output, Width = 90, Height = 24))
+    let color value =
+        match value with
+        | Default -> Nullable()
+        | Rgb(r, g, b) -> Nullable(TestColor.FromRgb(r, g, b))
+        | Indexed index ->
+            let r, g, b = ColorPalette.rgbOfIndex index
+            Nullable(TestColor.FromRgb(r, g, b))
 
-    member _.Write(bytes: byte[], count: int) = output.Write(bytes.AsMemory(0, count))
+    member _.Write(bytes: byte[], count: int) =
+        terminal.Write(ReadOnlySpan(bytes, 0, count))
+
     member _.Resize(width, height) = terminal.Resize(width, height)
-
-    member _.Contains(text: string) =
-        use snapshot = terminal.CreateSnapshot()
-        Hex1bTerminalRegionExtensions.ContainsText(snapshot, text)
-
-    member _.Rows =
-        use snapshot = terminal.CreateSnapshot()
-        snapshot.GetScreenText().Split('\n')
+    member _.Contains(text: string) = terminal.Contains text
+    member _.Rows = terminal.Text.Split('\n')
 
     member _.Cell(x, y) =
-        use snapshot = terminal.CreateSnapshot()
-        snapshot.GetCell(x, y)
+        let cell = terminal[x, y]
+
+        { Text = cell.Text
+          Foreground = color cell.Style.Foreground
+          Background = color cell.Style.Background
+          Attributes = cell.Style.Attributes }
 
     interface IDisposable with
-        member _.Dispose() = terminal.Dispose()
+        member _.Dispose() = ()
 
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type private WindowSize =
@@ -298,6 +301,18 @@ let private run () =
         let write (text: string) =
             writeBytes (Encoding.UTF8.GetBytes text)
 
+        let clickTextButton (label: string) =
+            let rows = screen.Rows
+
+            let row =
+                rows
+                |> Array.tryFindIndex (fun line -> line.Contains(label, StringComparison.Ordinal))
+                |> Option.defaultWith (fun () -> failtestf "Missing %s. Screen:\n%s" label (String.Join("\n", rows)))
+
+            let column = rows[row].IndexOf(label, StringComparison.Ordinal) + 1
+            let line = row + 1
+            write (sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column line column line)
+
         let mutable cursorSearch = 0
         let mutable backgroundSearch = 0
 
@@ -344,7 +359,7 @@ let private run () =
 
             while not (condition ()) do
                 if DateTime.UtcNow > deadline then
-                    failtestf "timeout: %s: %s" description (tail ())
+                    failtestf "timeout: %s. Screen:\n%s" description (String.Join("\n", screen.Rows))
 
                 pump false
 
@@ -395,17 +410,42 @@ let private run () =
             + ",\"items\":[]}"
         )
 
-        until (fun () -> screen.Contains "Describe what you want to do." && screen.Contains "Idle") "initial render"
+        until
+            (fun () ->
+                screen.Contains "Describe what you want to do."
+                && screen.Contains "Message Galatea")
+            "initial render"
+
+        until
+            (fun () ->
+                let rows = screen.Rows
+
+                let composerY =
+                    rows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("> "))
+
+                backgroundSearch > 0
+                && rows[22].Contains "/ commands"
+                && String.IsNullOrWhiteSpace rows[23]
+                && String.IsNullOrWhiteSpace rows[composerY - 1]
+                && String.IsNullOrWhiteSpace rows[composerY + 1])
+            "reported light background and stable idle footer"
+
         let initialRows = screen.Rows
-        let initialStatus = initialRows |> Array.findBack (String.IsNullOrWhiteSpace >> not)
+        let initialStatus = initialRows[21]
+
+        let directoryName =
+            Path.GetFileName(repository.TrimEnd(Path.DirectorySeparatorChar))
+            |> Option.ofObj
+            |> Option.defaultWith (fun () -> failtest "Repository path has no directory name.")
+
         Expect.isGreaterThan backgroundSearch 0 "the real console adapter queried its host background"
         Expect.isFalse (screen.Contains "New session") "the draft has no placeholder session title"
         Expect.isTrue (String.IsNullOrWhiteSpace initialRows[0]) "there is no top heading"
-        Expect.stringContains initialStatus "Idle" "PTY bottom row shows draft state"
-        Expect.stringContains initialStatus repository "PTY bottom row shows the working directory"
-        let statusY = initialRows |> Array.findIndex (fun row -> row.Contains "Idle")
-        let statusX = initialRows[statusY].IndexOf("Idle")
-        Expect.equal statusY 23 "the single status row is the last terminal row"
+        Expect.isFalse (initialStatus.Contains "Idle") "PTY idle status omits routine state"
+        Expect.stringContains initialStatus directoryName "PTY bottom row identifies the working directory"
+        let statusY = 21
+        let statusX = initialStatus.IndexOf(directoryName, StringComparison.Ordinal)
+        Expect.equal statusY 21 "status stays above the reserved hint and outer blank rows"
         Expect.equal (screen.Cell(statusX, statusY)).Background (Nullable()) "status leaves the host background visible"
         Expect.isTrue (screen.Contains "Galatea") "PTY startup welcome identifies Galatea"
         Expect.isTrue (screen.Contains "Describe what you want to do.") "PTY startup welcome invites typing"
@@ -431,17 +471,16 @@ let private run () =
         Expect.isTrue (screen.Contains "Enter to send") "PTY startup welcome names the send key"
         Expect.isFalse (screen.Contains "/sessions to resume") "PTY startup omits the old history hint"
 
-        let frameY = initialRows |> Array.findIndex (fun row -> isComposerBorder row)
+        let composerY =
+            initialRows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("> "))
 
-        let frameLeft = initialRows[frameY].IndexOf('╭')
-        let frameRight = initialRows[frameY].LastIndexOf('╮')
-        let frameBottomY = initialRows |> Array.findIndex (fun row -> row.Contains("╰"))
-        Expect.isTrue (frameLeft >= 0 && frameRight > frameLeft) "PTY landing has a complete input frame"
-        Expect.equal frameLeft 0 "PTY startup editor starts at the left edge"
-        Expect.equal frameRight 89 "PTY startup editor spans the terminal width"
-        Expect.equal frameBottomY 22 "PTY startup editor sits directly above status"
-        Expect.isTrue (frameY > welcomeY) "startup editor follows the top welcome"
-        Expect.isFalse (initialRows[22].Contains "Enter to send") "send hint is part of the welcome"
+        Expect.equal composerY (statusY - 2) "borderless editor leaves a blank row before context"
+        Expect.isTrue (String.IsNullOrWhiteSpace initialRows[statusY - 1]) "PTY composer gap is blank"
+        Expect.isTrue (String.IsNullOrWhiteSpace initialRows[composerY - 1]) "PTY composer has top padding"
+        Expect.isTrue (composerY > welcomeY) "startup editor follows the top welcome"
+        Expect.isFalse (initialRows |> Array.exists isComposerBorder) "input has no enclosing border"
+        Expect.stringContains initialRows[22] "/ commands" "idle footer advertises command discovery"
+        Expect.isTrue (String.IsNullOrWhiteSpace initialRows[23]) "PTY outer footer row stays blank"
         write "hello\r"
         let first = nextWorkRequest ()
         Expect.equal (requireText first "kind") "message" "first submission"
@@ -478,20 +517,34 @@ let private run () =
 
         let activeRows = screen.Rows
 
-        let activeFrameY = activeRows |> Array.findIndex (fun row -> isComposerBorder row)
+        let activeComposerY =
+            activeRows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("> "))
 
         Expect.isFalse (screen.Contains "Describe what you want to do.") "accepted message hides welcome"
-        let activeStatus = activeRows |> Array.findBack (String.IsNullOrWhiteSpace >> not)
+
+        let activeStatus =
+            activeRows
+            |> Array.find (fun row -> row.Contains "Fix login" && row.Contains "fake")
+
         Expect.stringContains activeStatus "Fix login" "the actual Session title appears in the bottom status"
         Expect.stringContains activeStatus "fake" "wide status keeps the configured model"
-        Expect.isGreaterThan activeFrameY 17 "accepted message keeps editor at bottom"
-        Expect.equal (activeRows[activeFrameY].IndexOf('╭')) 0 "active editor starts at screen edge"
-        Expect.equal (activeRows[activeFrameY].LastIndexOf('╮')) 89 "active editor spans screen width"
+        Expect.isFalse (activeStatus.Contains "working") "routine work state stays out of status"
+        Expect.stringContains activeRows[22] "Demo echo" "the notice takes priority over key hints"
+        clickTextButton "Details"
+        until (fun () -> screen.Contains "Hide notice") "notice details"
+        clickTextButton "Hide notice"
+        clickTextButton "Back"
+        until (fun () -> screen.Rows[22].Contains "Interrupt") "active execution controls"
+        Expect.stringContains screen.Rows[22] "Interrupt" "active execution has contextual controls"
+        Expect.isTrue (String.IsNullOrWhiteSpace screen.Rows[23]) "active footer keeps its outer blank row"
+        Expect.isGreaterThan activeComposerY 17 "accepted message keeps editor at bottom"
+        Expect.isFalse (activeRows |> Array.exists isComposerBorder) "active editor remains borderless"
 
         Expect.equal
-            (activeRows |> Array.findIndex (fun row -> row.Contains('╰')))
-            frameBottomY
-            "editor keeps its bottom position after the first message"
+            (activeRows
+             |> Array.findIndex (fun row -> row.Contains "Fix login" && row.Contains "fake"))
+            statusY
+            "active context reuses the same status row"
 
         write "\u001b[<64;5;5MX"
 
@@ -517,6 +570,45 @@ let private run () =
         emit
             "{\"kind\":\"reply\",\"session\":\"s\",\"call\":\"reply\",\"sequence\":3,\"text\":\"committed-answer\",\"turn\":\"turn\",\"attempt\":\"a\"}"
 
+        // A short completion notification is only a preview. Answer the retained
+        // source read before expecting the replacement text in the transcript.
+        let rec completionRead () =
+            let request = nextRequest ()
+
+            if
+                requireText request "kind" = "recall"
+                && Galatea.Tui.ClientJson.text "view" request = "record_text"
+            then
+                request
+            else
+                Expect.equal (requireText request "kind") "recall" "only history reads precede confirmation"
+
+                emit (
+                    "{\"kind\":\"recall\",\"id\":"
+                    + JsonSerializer.Serialize(requireText request "id")
+                    + ",\"items\":{\"entries\":[],\"cursor\":null}}"
+                )
+
+                completionRead ()
+
+        let confirmation = completionRead ()
+        let exact = "committed-answer"
+
+        let response =
+            JsonSerializer.Serialize
+                {| kind = "recall"
+                   id = requireText confirmation "id"
+                   items =
+                    {| entry = Galatea.Tui.ClientJson.text "entry" confirmation
+                       field = "text"
+                       range_start = 0
+                       range_end = Encoding.UTF8.GetByteCount exact
+                       total_bytes = Encoding.UTF8.GetByteCount exact
+                       complete = true
+                       text = exact |} |}
+
+        emit response
+
         until (fun () -> screen.Contains "committed-answer") "committed reply"
         let mutable resized = WindowSize(18us, 40us)
         screen.Resize(40, 18)
@@ -530,9 +622,8 @@ let private run () =
 
                 let ready =
                     rows.Length >= 18
-                    && rows[17].Contains "working"
-                    && rows[16].StartsWith('╰')
-                    && rows[16].LastIndexOf('╯') = 39
+                    && rows[15].Contains "#s"
+                    && not (rows |> Array.exists isComposerBorder)
 
                 if ready then
                     narrowRows <- rows
@@ -540,21 +631,31 @@ let private run () =
                 ready)
             "narrow status"
 
-        let narrowStatus = narrowRows |> Array.findBack (String.IsNullOrWhiteSpace >> not)
+        let narrowStatus = narrowRows[15]
         Expect.isFalse (narrowRows[0].Contains "New session") "PTY narrow view has no placeholder heading"
-        Expect.stringContains narrowStatus "working" "PTY narrow status keeps execution state"
-        Expect.stringContains narrowStatus "Fix login" "narrow status retains the actual Session title when it fits"
-        Expect.isFalse (narrowStatus.Contains "fake") "optional model gives room to state, directory, and title"
+        Expect.isFalse (narrowStatus.Contains "working") "PTY narrow status omits routine execution state"
+        Expect.stringContains narrowStatus "Fix" "narrow status retains the start of the Session title"
+        Expect.stringContains narrowStatus "#s" "narrow status keeps the Session identity after abbreviation"
+        Expect.stringContains narrowStatus "fake" "abbreviated directory leaves room for the optional model"
 
-        Expect.equal
-            (narrowRows |> Array.findIndex (fun row -> row.Contains('╰')))
-            16
-            "PTY narrow editor remains directly above status"
+        Expect.isTrue
+            (narrowRows[13].Contains "second line")
+            "PTY narrow multiline editor remains above the composer gap"
+
+        Expect.isTrue (String.IsNullOrWhiteSpace narrowRows[14]) "narrow composer gap is blank"
+        Expect.isTrue (String.IsNullOrWhiteSpace narrowRows[17]) "narrow outer footer row is blank"
 
         write "\r"
         let submitted = nextWorkRequest ()
         Expect.equal (requireText submitted "text") draft "multiline paste survives output and resize"
         Expect.equal (requireText submitted "session_id") "s" "follow-up uses admitted Session ID"
+
+        emit (
+            "{\"kind\":\"accepted\",\"id\":"
+            + JsonSerializer.Serialize(requireText submitted "id")
+            + ",\"session\":\"s\",\"input\":\"followup-input\",\"sequence\":4}"
+        )
+
         let expected = "abcdefghijklmnopqrstuvwxyz0123456789"
 
         for index, character in expected |> Seq.indexed do
@@ -578,6 +679,13 @@ let private run () =
         write "\r"
         let typed = nextWorkRequest ()
         Expect.equal (requireText typed "text") expected "no input lost while output enters scrollback"
+
+        emit (
+            "{\"kind\":\"accepted\",\"id\":"
+            + JsonSerializer.Serialize(requireText typed "id")
+            + ",\"session\":\"s\",\"input\":\"typed-input\",\"sequence\":5}"
+        )
+
         write "\u001b"
 
         let shortWait () =
@@ -609,7 +717,12 @@ let private run () =
         write "\u0003"
 
         until
-            (fun () -> (screen.Rows |> hasComposerBorder) && not (screen.Contains "Path or name"))
+            (fun () ->
+                let rows = screen.Rows
+
+                rows[rows.Length - 5].StartsWith("> ", StringComparison.Ordinal)
+                && not (rows |> hasComposerBorder)
+                && not (screen.Contains "Path or name"))
             "Ctrl+C leaves Files"
 
         shortWait ()
@@ -624,7 +737,7 @@ let private run () =
         Expect.equal (requireText cancelled "kind") "control" "Ctrl+C sends a control while work is active"
         Expect.equal (requireText cancelled "control") "cancel" "Ctrl+C cancels"
         Expect.equal (requireText cancelled "session") "s" "cancel targets the admitted Session ID"
-        write "/new\r"
+        write "/clear\r"
         shortWait ()
         write "first draft\r"
         let refused = nextWorkRequest ()
@@ -644,10 +757,48 @@ let private run () =
         until (fun () -> screen.Contains "creation refused") "creation refusal"
         shortWait ()
         write "\r"
-        let retry = nextWorkRequest ()
-        Expect.equal (requireText retry "text") "first draft\nsecond draft" "rejected and queued drafts restored"
-        Expect.equal (requireText retry "workdir") repository "rejected selector retains its directory"
+        let secondRetry = nextWorkRequest ()
+        Expect.equal (requireText secondRetry "text") "second draft" "newer queued message remains its own draft"
+        Expect.equal (requireText secondRetry "workdir") repository "rejected selector retains its directory"
+        write "/warnings\r"
+
+        until
+            (fun () -> screen.Contains "Restore recovered message" && screen.Contains "first draft")
+            "separate recovered first draft"
+
+        clickTextButton "Restore recovered message"
+        until (fun () -> screen.Contains "Recovered message restored") "first message restored separately"
+        write "\u0003"
+
+        until
+            (fun () ->
+                let rows = screen.Rows
+                rows[rows.Length - 5].Contains "first draft")
+            "restored first draft in composer"
+
+        write "\r"
+        shortWait ()
+        Expect.isTrue requests.IsEmpty "restored first draft waits behind the new creation attempt"
         write "\u0004"
+        shortWait ()
+        Expect.isNone exitStatus "the client waits for both message admissions before exiting"
+
+        emit (
+            "{\"kind\":\"accepted\",\"id\":"
+            + JsonSerializer.Serialize(requireText secondRetry "id")
+            + ",\"session\":\"retry-session\",\"input\":\"retry-input\",\"sequence\":3}"
+        )
+
+        let firstRetry = nextWorkRequest ()
+        Expect.equal (requireText firstRetry "text") "first draft" "recovered message sends as a distinct request"
+        Expect.equal (requireText firstRetry "session_id") "retry-session" "recovered request follows admitted Session"
+
+        emit (
+            "{\"kind\":\"accepted\",\"id\":"
+            + JsonSerializer.Serialize(requireText firstRetry "id")
+            + ",\"session\":\"retry-session\",\"input\":\"recovered-input\",\"sequence\":4}"
+        )
+
         let deadline = DateTime.UtcNow.AddSeconds 8.
 
         while exitStatus.IsNone && DateTime.UtcNow < deadline do
@@ -756,6 +907,45 @@ let private runKeyboardWorkflow () =
             let written = Linux.write (master, bytes, nativeint bytes.Length)
             Expect.equal written (nativeint bytes.Length) "PTY accepted keyboard input"
 
+        let clickTextButton button (label: string) =
+            let rows = screen.Rows
+
+            let row =
+                rows
+                |> Array.tryFindIndex (fun line -> line.Contains(label, StringComparison.Ordinal))
+                |> Option.defaultWith (fun () -> failtestf "Missing %s. Screen:\n%s" label (String.Join("\n", rows)))
+
+            let column = rows[row].IndexOf(label, StringComparison.Ordinal) + 1
+            let line = row + 1
+            write (sprintf "\u001b[<%d;%d;%dM\u001b[<%d;%d;%dm" button column line button column line)
+
+        let clickTextInRow button (rowLabel: string) (label: string) =
+            let rows = screen.Rows
+
+            let row =
+                rows
+                |> Array.tryFindIndex (fun line -> line.Contains(rowLabel, StringComparison.Ordinal))
+                |> Option.defaultWith (fun () -> failtestf "Missing %s. Screen:\n%s" rowLabel (String.Join("\n", rows)))
+
+            let column = rows[row].IndexOf(label, StringComparison.Ordinal)
+            Expect.isTrue (column >= 0) ("Missing " + label + " on " + rowLabel)
+            let column = column + 1
+            let line = row + 1
+            write (sprintf "\u001b[<%d;%d;%dM\u001b[<%d;%d;%dm" button column line button column line)
+
+        let buttonStyle (label: string) =
+            let token = "[" + label + "]"
+            let rows = screen.Rows
+
+            let row =
+                rows
+                |> Array.tryFindIndex (fun line -> line.Contains(token, StringComparison.Ordinal))
+                |> Option.defaultWith (fun () -> failtestf "Missing %s. Screen:\n%s" token (String.Join("\n", rows)))
+
+            let column = rows[row].IndexOf(token, StringComparison.Ordinal) + 1
+            let cell = screen.Cell(column, row)
+            cell.Foreground, cell.Background, cell.Attributes
+
         let mutable cursorSearch = 0
 
         let pump allowExit =
@@ -791,7 +981,7 @@ let private runKeyboardWorkflow () =
 
             while not (condition ()) do
                 if DateTime.UtcNow > deadline then
-                    failtestf "timeout: %s: %s" description (tail ())
+                    failtestf "timeout: %s. Screen:\n%s" description (String.Join("\n", screen.Rows))
 
                 pump false
 
@@ -803,7 +993,7 @@ let private runKeyboardWorkflow () =
                   |> Option.exists (fun since -> DateTime.UtcNow - since >= duration)
                   |> not do
                 if DateTime.UtcNow > deadline then
-                    failtestf "timeout: %s: %s" description (tail ())
+                    failtestf "timeout: %s. Screen:\n%s" description (String.Join("\n", screen.Rows))
 
                 if condition () then
                     if stableSince.IsNone then
@@ -873,15 +1063,29 @@ let private runKeyboardWorkflow () =
         let handshake = nextRequest ()
         Expect.equal (text "kind" handshake) "initialize" "PTY client initializes fake host"
         respond "ready" (text "id" handshake) "{}"
-        until (fun () -> screen.Contains "Describe what you want to do.") "initial render"
+
+        until
+            (fun () -> screen.Contains "Describe what you want to do." && screen.Contains "/ commands")
+            "initial render"
+
+        let startupRows = screen.Rows
+
+        let startupComposerY =
+            startupRows |> Array.findIndex (fun row -> row.StartsWith("> "))
+
+        let rule = String.replicate 90 "─"
+        Expect.equal startupRows[startupComposerY - 1] rule "unknown PTY background gets a top input rule"
+        Expect.equal startupRows[startupComposerY + 1] rule "unknown PTY background gets a bottom input rule"
+        Expect.stringContains startupRows[22] "/ commands" "PTY idle footer keeps command discovery"
+        Expect.isTrue (String.IsNullOrWhiteSpace startupRows[23]) "PTY idle footer has an outer blank row"
 
         let startupSettings =
             expectRequest "startup settings" (fun request -> text "kind" request = "settings")
 
         respond "settings" (text "id" startupSettings) settings
 
-        // The rest of this test operates only through PTY keyboard input.
-        write "/new\r"
+        // The rest of this test operates through PTY input.
+        write "/clear\r"
         settle ()
         write "/model\r"
 
@@ -889,22 +1093,23 @@ let private runKeyboardWorkflow () =
             expectRequest "model settings" (fun request -> text "kind" request = "settings")
 
         respond "settings" (text "id" modelQuery) settings
-        until (fun () -> screen.Contains "Current Session. Changes") "model panel"
+        until (fun () -> screen.Contains "Current model:" && screen.Contains "Candidate:") "model panel"
 
-        for _ in 1..5 do
+        // Back, the Model field, then the model choices.
+        for _ in 1..2 do
             write "\t"
             pump false
 
-        write "\r"
-        until (fun () -> screen.Contains "Model choices") "model field"
-        write "\u001b[Z"
-        pump false
         write "\u001b[B"
         pump false
         write "\r"
-        until (fun () -> screen.Contains "custom-model") "model choice"
-        write "\u001b[Z"
-        pump false
+        until (fun () -> screen.Contains "Candidate: custom-model") "model choice"
+
+        // Reasoning field, reasoning choices, then the explicit Apply action.
+        for _ in 1..3 do
+            write "\t"
+            pump false
+
         write "\r"
         write "\u001b"
         settle ()
@@ -959,7 +1164,7 @@ let private runKeyboardWorkflow () =
         respond "workspace" (text "id" search) searchBody
 
         until
-            (fun () -> screen.Contains("> " + referenceFile.Substring(0, min 24 referenceFile.Length)))
+            (fun () -> screen.Contains("› " + referenceFile.Substring(0, min 24 referenceFile.Length)))
             "reference result"
 
         write "\u001b[B"
@@ -1017,6 +1222,8 @@ let private runKeyboardWorkflow () =
                   tools = []
                   read_scope = []
                   write_scope = [] }
+              budget_owner = "workflow-session"
+              budget_limit = None
               balance = None
               tokens_charged = 0L
               blocked_calls = []
@@ -1151,9 +1358,9 @@ let private runKeyboardWorkflow () =
         write "\r"
         until (fun () -> screen.Contains "1 retained reference") "references panel"
 
-        for _ in 1..2 do
-            write "\t"
-            settle ()
+        // Back, then the reference list.
+        write "\t"
+        settle ()
 
         write "\r"
         until (fun () -> screen.Contains "workspace reference") "captured reference reader"
@@ -1165,7 +1372,8 @@ let private runKeyboardWorkflow () =
         write "\r"
         until (fun () -> screen.Contains "Remove reference") "reference actions"
 
-        for _ in 1..5 do
+        // Back, Files, Changes, Copy, then Remove reference.
+        for _ in 1..4 do
             write "\t"
             settle ()
 
@@ -1216,12 +1424,26 @@ let private runKeyboardWorkflow () =
 
         sessionsResponse <- sessionsBody
         respond "sessions" (text "id" sessionList) sessionsBody
-        until (fun () -> screen.Contains "↳") "visible child conversation"
+        until (fun () -> screen.Contains "Show children") "collapsed child conversation"
 
-        for _ in 1..7 do
+        // Tab until the separate disclosure action has focus. Its selected
+        // style differs from both ordinary buttons, independent of filter count.
+        let disclosureFocused () =
+            let target = buttonStyle "Show children"
+            target <> buttonStyle "Search" && target <> buttonStyle "New session"
+
+        let mutable steps = 0
+
+        while not (disclosureFocused ()) && steps < 20 do
             write "\t"
             settle ()
+            steps <- steps + 1
 
+        Expect.isTrue (disclosureFocused ()) "keyboard focus reaches the child disclosure"
+        write "\r"
+        until (fun () -> screen.Contains "↳") "explicitly revealed child conversation"
+        write "\u001b[Z"
+        settle ()
         write "\u001b[B"
         pump false
         write "\r"
@@ -1260,7 +1482,16 @@ let private runKeyboardWorkflow () =
             (text "id" toolDetail)
             """{"entries":[{"id":"call:tool-call","kind":"tool","label":"demo.inspect","text":"inspection argument marker","state":"running","call":"tool-call","sequence":4,"record":"call:tool-call","arguments":"inspection argument marker"}],"cursor":null}"""
 
-        until (fun () -> screen.Contains "inspection argument marker") "visible tool detail"
+        until (fun () -> screen.Contains "No output is available yet.") "ordinary tool outcome"
+        Expect.isFalse (screen.Contains "inspection argument marker") "ordinary expansion omits argument detail"
+        clickTextButton 2 "demo.inspect"
+        until (fun () -> screen.Contains "Copy displayed output") "tool context action"
+        clickTextButton 0 "Details"
+        until (fun () -> screen.Contains "Copy exact arguments") "diagnostics controls"
+        until (fun () -> screen.Contains "inspection argument marker") "explicit tool details"
+        write "\u001b"
+        settle ()
+        until (fun () -> screen.Contains "Copy displayed output") "tool context restored"
         write "\u001b"
         settle ()
         write "\t"
@@ -1274,18 +1505,36 @@ let private runKeyboardWorkflow () =
         respond "settings" (text "id" settingsQuery) settings
         settle ()
 
-        for _ in 1..4 do
+        // Reach Interface by keyboard even when Settings gains another action.
+        let interfaceFocused () =
+            let target = buttonStyle "Interface"
+
+            target <> buttonStyle "Current Session"
+            && target <> buttonStyle "New Session defaults"
+
+        let mutable settingsSteps = 0
+
+        while not (interfaceFocused ()) && settingsSteps < 12 do
             write "\t"
             settle ()
+            settingsSteps <- settingsSteps + 1
 
+        Expect.isTrue (interfaceFocused ()) "keyboard focus reaches Interface settings"
         write "\r"
         until (fun () -> screen.Contains "Automatic copy:") "interface preferences"
 
-        for _ in 1..11 do
-            write "\t"
-            settle ()
+        // The appearance and status preview may put later fields below the viewport.
+        let mutable fieldScrolls = 0
 
-        write "\r"
+        while not (screen.Contains "tokens · hidden") && fieldScrolls < 8 do
+            write "\u001b[<65;5;10M"
+            settle ()
+            fieldScrolls <- fieldScrolls + 1
+
+        clickTextInRow 0 "tokens · hidden" "Move first"
+        until (fun () -> screen.Contains "tokens · shown") "tokens enabled in the preference draft"
+
+        clickTextButton 0 "Apply preferences"
 
         let preferencesPath = Path.Combine(agent, "tui.json")
         until (fun () -> File.Exists preferencesPath) "saved status order"
@@ -1296,32 +1545,43 @@ let private runKeyboardWorkflow () =
             |> Seq.map _.GetString()
             |> Seq.toList
 
-        Expect.equal statusOrder [ "tokens"; "model" ] "keyboard moved tokens before model"
-        write "\u001b"
-        settle ()
-        write "\u001b"
-        settle ()
-        write "\u001b"
-        settle ()
-        write "\t"
-        settle ()
-
-        write "/run in terminal\r"
-        settle ()
-        let handoffFile = Path.Combine(data, "handoff.txt")
-        write ("printf PTY_HANDOFF > " + handoffFile)
-        settle ()
-        write "\t"
-        settle ()
-        write "\r"
-
-        until (fun () -> File.Exists handoffFile) "interactive terminal command"
-        Expect.equal (File.ReadAllText handoffFile) "PTY_HANDOFF" "external shell ran with terminal handoff"
+        Expect.equal
+            statusOrder
+            [ "tokens"; "model"; "reasoning"; "context" ]
+            "interface moves tokens ahead of the new default status fields"
 
         write "\u001b"
         settle ()
+        write "\u001b"
+        settle ()
+        until (fun () -> not (screen.Contains "Automatic copy:")) "Settings returns to the conversation"
+
+        let commandFile = Path.Combine(data, "command.txt")
+
+        write (
+            "!if (: 2>/dev/null </dev/tty); then printf UNEXPECTED_TTY; else printf LOCAL_COMMAND > "
+            + commandFile
+            + "; fi\r"
+        )
+
+        until (fun () -> File.Exists commandFile) "noninteractive local command"
+        Expect.equal (File.ReadAllText commandFile) "LOCAL_COMMAND" "local command ran in the displayed directory"
+        until (fun () -> screen.Contains "Shell · local") "Shell composer stays visible"
+
+        write "\u001b"
+        settle ()
+
+        let shellShare =
+            expectRequest "local command share" (fun request ->
+                text "kind" request = "message"
+                && request.GetProperty("context_only").GetBoolean())
+
+        Expect.equal (text "session_id" shellShare) "child-id" "shell output shares with the selected child"
 
         write "\u0004"
+        settle ()
+        Expect.isNone exitStatus "the client waits for shell-share admission before exiting"
+        send (Notification.Accepted(text "id" shellShare, "child-id", "shell-input", 5L))
 
         let deadline = DateTime.UtcNow.AddSeconds 8.
 
@@ -1353,7 +1613,7 @@ let tests =
                         skiptest "Linux PTY required"
 
                     run ()
-                testCase "one keyboard workflow runs in a real PTY"
+                testCase "one interactive workflow runs in a real PTY"
                 <| fun _ ->
                     if not (OperatingSystem.IsLinux()) then
                         skiptest "Linux PTY required"

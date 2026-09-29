@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
+    <Compile Include="TerminalScreen.fs" />
+    <Compile Include="CellTests.fs" />
+    <Compile Include="FrameOutputTests.fs" />
+    <Compile Include="InputDecoderTests.fs" />
+    <Compile Include="VirtualTerminalTests.fs" />
+    <Compile Include="TextEditorTests.fs" />
+    <Compile Include="UiLayoutTests.fs" />
+    <Compile Include="UiAppTests.fs" />
+    <Compile Include="CommandProcessTests.fs" />
+    <Compile Include="TerminalOutputCaptureTests.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Expecto" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Galatea.Terminal\Galatea.Terminal.fsproj" />
+  </ItemGroup>
+
+</Project>

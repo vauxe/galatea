@@ -6,16 +6,34 @@ type CommandSuggestion =
     { command: string
       name: string
       description: string
+      disabledReason: string option
       run: unit -> unit }
 
-/// Selection and dismissal belong to the editor; the query is read from its text.
-type CommandCompletion() =
-    let mutable query: string option = None
-    let mutable dismissed = false
-    let mutable selected = 0
-    let mutable matches: CommandSuggestion array = [||]
+/// Immutable completion interaction state; matching is derived for each view.
+type CommandCompletion
+    private
+    (
+        query: string option,
+        dismissedToken: string option,
+        currentToken: string option,
+        selected: int,
+        matches: CommandSuggestion array
+    ) =
+    new() = CommandCompletion(None, None, None, 0, [||])
+
+    static member private CommandToken(text: string) =
+        if not (text.StartsWith("/", StringComparison.Ordinal)) then
+            None
+        else
+            let boundary = text.IndexOfAny([| ' '; '\t'; '\r'; '\n' |], 1)
+            let length = if boundary < 0 then text.Length else boundary
+            Some(text.Substring(0, length))
 
     member _.Update(text: string, cursor: int, choices: CommandSuggestion list) =
+        let token = CommandCompletion.CommandToken text
+
+        let dismissedToken = if dismissedToken = token then dismissedToken else None
+
         let next =
             if
                 cursor > 0
@@ -32,30 +50,40 @@ type CommandCompletion() =
             else
                 None
 
-        query <- next
-
-        matches <-
-            match query with
+        let found =
+            match next with
             | None -> [||]
             | Some value ->
+                let rank (command: string) =
+                    if command.Equals(value, StringComparison.OrdinalIgnoreCase) then
+                        0
+                    elif command.StartsWith(value, StringComparison.OrdinalIgnoreCase) then
+                        1
+                    else
+                        2
+
                 choices
                 |> List.filter (fun item ->
                     item.command.Contains(value, StringComparison.OrdinalIgnoreCase)
                     || item.name.Contains(value, StringComparison.OrdinalIgnoreCase)
                     || item.description.Contains(value, StringComparison.OrdinalIgnoreCase))
+                |> List.sortBy (fun item -> rank item.command)
                 |> List.toArray
 
-        selected <-
+        let index =
             previous
             |> Option.bind (fun identity ->
-                matches
+                found
                 |> Array.tryFindIndex (fun item -> (item.command, item.description) = identity))
             |> Option.defaultValue 0
 
-    member _.Visible = query.IsSome && not dismissed
-    member _.Matches = matches
-    member _.Index = selected
+        CommandCompletion(next, dismissedToken, token, index, found)
 
+    member _.Visible =
+        query.IsSome && currentToken.IsSome && dismissedToken <> currentToken
+
+    member _.Matches = Array.copy matches
+    member _.Index = selected
     member _.Selected = if matches.Length = 0 then None else Some matches[selected]
 
     member _.Exact =
@@ -64,16 +92,29 @@ type CommandCompletion() =
             matches
             |> Array.tryFind (fun item -> item.command.Equals(value, StringComparison.OrdinalIgnoreCase)))
 
-    member _.Move(direction) =
+    member this.Move(direction) =
         if matches.Length > 0 then
-            selected <- (selected + direction + matches.Length) % matches.Length
+            CommandCompletion(
+                query,
+                dismissedToken,
+                currentToken,
+                (selected + direction + matches.Length) % matches.Length,
+                matches
+            )
+        else
+            this
 
-    member _.Select(index) =
+    member this.Select(index) =
         if index >= 0 && index < matches.Length then
-            selected <- index
+            CommandCompletion(query, dismissedToken, currentToken, index, matches)
+        else
+            this
 
-    member _.Dismiss() = dismissed <- true
+    member _.Dismiss() =
+        CommandCompletion(query, currentToken, currentToken, selected, matches)
 
-    // Edits can restore the same text before the next render. Observe the
-    // document's edit event rather than inferring edits from rendered text.
-    member _.TextChanged() = dismissed <- false
+    /// Observe edited text. Suggestions stay dismissed while the leading slash command token is unchanged.
+    member _.TextChanged(text: string) =
+        let token = CommandCompletion.CommandToken text
+        let dismissed = if dismissedToken = token then dismissedToken else None
+        CommandCompletion(query, dismissed, token, selected, matches)

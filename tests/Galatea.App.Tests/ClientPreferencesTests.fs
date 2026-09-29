@@ -4,6 +4,7 @@ open System
 open System.Diagnostics
 open System.IO
 open Expecto
+open Galatea.Terminal
 open Galatea.Tui
 
 let private ok =
@@ -172,11 +173,12 @@ let tests =
 
               Expect.isTrue (ClientPreferences.usesChord arrowAction "Up") "history must yield to an assigned arrow"
 
-              let reserved =
+              // Ctrl+_ is decoded directly, so no chord is reserved to carry it.
+              let formerlyReserved =
                   { defaults with
                       bindings = defaults.bindings.Add("application.help", [ "Ctrl+Alt+Shift+F12" ]) }
 
-              Expect.isError (ClientPreferences.validate reserved) "internal legacy-key chord stays reserved"
+              Expect.isOk (ClientPreferences.validate formerlyReserved) "every modified function key is available"
           testCase "save and load keep order, flags and bindings"
           <| fun () ->
               temporary (fun root ->
@@ -185,13 +187,20 @@ let tests =
                   let selected =
                       { ClientPreferences.defaults with
                           statusFields = [ "budget"; "model"; "context" ]
-                          reasoningCollapsed = false
                           mouseAutoCopy = false
+                          appearance = HighContrastLight
+                          colorEnabled = false
+                          simpleSymbols = true
                           bindings = ClientPreferences.defaults.bindings.Add("application.help", [ "Ctrl+H" ]) }
 
                   ClientPreferences.save path selected |> ok
                   let loaded = ClientPreferences.load path |> ok
                   Expect.equal loaded selected "round trip"
+
+                  Expect.isFalse
+                      (File.ReadAllText(path).Contains("reasoning_collapsed", StringComparison.Ordinal))
+                      "retired reasoning preference is not saved"
+
                   File.WriteAllText(path, "{broken")
                   Expect.isError (ClientPreferences.load path) "invalid preferences visible"
 
@@ -201,6 +210,234 @@ let tests =
                           { selected with
                               statusFields = [ "model"; "model" ] })
                       "invalid edits do not overwrite")
+          testCase "appearance defaults for old files and rejects malformed values"
+          <| fun () ->
+              temporary (fun root ->
+                  let path = Path.Combine(root, "preferences.json")
+                  File.WriteAllText(path, "{\"status_fields\":[\"model\"]}")
+                  let loaded = ClientPreferences.load path |> ok
+                  Expect.equal loaded.statusFields [ "model" ] "saved field choices stay explicit"
+                  Expect.equal loaded.appearance Auto "old preference files use Auto"
+                  Expect.isTrue loaded.colorEnabled "old preference files use color"
+                  Expect.isFalse loaded.simpleSymbols "old preference files use Unicode symbols"
+
+                  File.WriteAllText(path, "{\"reasoning_collapsed\":false}")
+
+                  Expect.equal
+                      (ClientPreferences.load path |> ok)
+                      ClientPreferences.defaults
+                      "old reasoning preference is accepted but ignored"
+
+                  File.WriteAllText(path, "{}")
+                  let withoutSelection = ClientPreferences.load path |> ok
+
+                  Expect.equal
+                      withoutSelection.statusFields
+                      [ "model"; "reasoning"; "context" ]
+                      "new defaults apply only when status fields were never saved"
+
+                  for invalid in [ "null"; "42"; "\"dark\""; "{}" ] do
+                      File.WriteAllText(path, "{\"appearance\":" + invalid + "}")
+                      Expect.isError (ClientPreferences.load path) ("appearance rejects " + invalid)
+
+                  for key in [ "color_enabled"; "simple_symbols" ] do
+                      for invalid in [ "null"; "0"; "\"false\"" ] do
+                          File.WriteAllText(path, "{\"" + key + "\":" + invalid + "}")
+                          Expect.isError (ClientPreferences.load path) (key + " rejects " + invalid))
+          testCase "Auto without a background uses terminal semantic colors on the default canvas"
+          <| fun () ->
+              let palette = TerminalTheme.createWithAppearance Auto None
+
+              Expect.equal palette.Accent (Indexed 6uy) "accent uses terminal cyan"
+              Expect.equal palette.Attention (Indexed 3uy) "attention uses terminal yellow"
+              Expect.equal palette.Error (Indexed 1uy) "errors use terminal red"
+              Expect.equal palette.Link (Indexed 6uy) "links use terminal cyan"
+
+              for color in
+                  [ palette.Background
+                    palette.Foreground
+                    palette.Surface
+                    palette.Outline
+                    palette.Muted
+                    palette.Selection
+                    palette.SelectedText
+                    palette.Hover
+                    palette.Keyword
+                    palette.Literal
+                    palette.Comment
+                    palette.Number
+                    palette.TypeName
+                    palette.Function
+                    palette.Added
+                    palette.Removed
+                    palette.AddedBackground
+                    palette.RemovedBackground
+                    palette.Hunk ] do
+                  Expect.equal
+                      color
+                      Default
+                      "unknown background keeps ordinary content and surfaces on terminal defaults"
+
+              for depth in [ TrueColor; Palette256; Palette16 ] do
+                  let selected =
+                      TerminalTheme.createForPreferences ClientPreferences.defaults depth None
+
+                  Expect.equal selected palette (sprintf "Auto semantics survive %A output" depth)
+
+              let theme = TerminalTheme.theme palette
+              Expect.isTrue (theme.Selected.Attributes.HasFlag TextAttributes.Reverse) "selection uses reverse video"
+              Expect.isTrue (theme.FocusedBorder.Attributes.HasFlag TextAttributes.Bold) "focus remains visible"
+              Expect.isTrue (theme.Attention.Attributes.HasFlag TextAttributes.Bold) "attention retains a non-color cue"
+              Expect.isTrue (theme.Error.Attributes.HasFlag TextAttributes.Bold) "error retains a non-color cue"
+          testCase "explicit appearances use paired colors independent of terminal reports"
+          <| fun () ->
+              let reduce depth =
+                  function
+                  | Rgb(r, g, b) ->
+                      match depth with
+                      | TrueColor -> Rgb(r, g, b)
+                      | Palette256 -> Indexed(ColorPalette.to256 (r, g, b))
+                      | Palette16 -> Indexed(ColorPalette.to16 (r, g, b))
+                  | color -> color
+
+              let readable depth foreground background =
+                  TerminalTheme.contrast (reduce depth foreground) (reduce depth background)
+                  >= 4.5
+
+              for appearance in [ HighContrastDark; HighContrastLight ] do
+                  let palette = TerminalTheme.createWithAppearance appearance None
+
+                  Expect.equal
+                      palette
+                      (TerminalTheme.createWithAppearance appearance (Some(117uy, 94uy, 81uy)))
+                      "explicit appearance ignores reported terminal changes"
+
+                  Expect.notEqual palette.Background Default "explicit canvas has a known background"
+                  Expect.notEqual palette.Surface Default "input and code surfaces are painted"
+
+                  for depth in [ TrueColor; Palette256; Palette16 ] do
+                      for surface in [ palette.Background; palette.Surface ] do
+                          for color in
+                              [ palette.Foreground
+                                palette.Muted
+                                palette.Accent
+                                palette.Attention
+                                palette.Error
+                                palette.Keyword
+                                palette.Literal
+                                palette.Comment
+                                palette.Number
+                                palette.TypeName
+                                palette.Function
+                                palette.Link ] do
+                              Expect.isTrue
+                                  (readable depth color surface)
+                                  (sprintf "%A text on %A at %A" color surface depth)
+
+                      for color, surface in
+                          [ palette.Added, palette.AddedBackground
+                            palette.Removed, palette.RemovedBackground
+                            palette.SelectedText, palette.Selection ] do
+                          Expect.isTrue
+                              (readable depth color surface)
+                              (sprintf "%A text on %A at %A" color surface depth)
+
+                      Expect.isTrue
+                          (TerminalTheme.contrast (reduce depth palette.Selection) (reduce depth palette.Background)
+                           >= 3.)
+                          "selection remains distinct after palette reduction"
+
+                      Expect.isTrue
+                          (TerminalTheme.contrast (reduce depth palette.Accent) (reduce depth palette.Surface)
+                           >= 3.)
+                          "focused border remains distinct after palette reduction"
+          testCase "color Off preserves non-color state cues"
+          <| fun () ->
+              let preferences =
+                  { ClientPreferences.defaults with
+                      appearance = HighContrastDark
+                      colorEnabled = false }
+
+              let palette =
+                  TerminalTheme.createForPreferences preferences Palette16 (Some(240uy, 240uy, 240uy))
+
+              let unknownAuto =
+                  TerminalTheme.createForPreferences { preferences with appearance = Auto } Palette16 None
+
+              Expect.equal unknownAuto palette "Off suppresses named semantic colors on an unknown canvas"
+
+              for color in
+                  [ palette.Background
+                    palette.Foreground
+                    palette.Surface
+                    palette.Accent
+                    palette.Outline
+                    palette.Muted
+                    palette.Attention
+                    palette.Error
+                    palette.Selection
+                    palette.SelectedText
+                    palette.Hover
+                    palette.Keyword
+                    palette.Literal
+                    palette.Comment
+                    palette.Number
+                    palette.TypeName
+                    palette.Function
+                    palette.Link
+                    palette.Added
+                    palette.Removed
+                    palette.AddedBackground
+                    palette.RemovedBackground
+                    palette.Hunk ] do
+                  Expect.equal color Default "Off never emits an application color"
+
+              let theme = TerminalTheme.theme palette
+              Expect.isTrue (theme.Selected.Attributes.HasFlag TextAttributes.Reverse) "selection stays visible"
+              Expect.isTrue (theme.Error.Attributes.HasFlag TextAttributes.Bold) "errors keep a non-color cue"
+              Expect.isTrue (theme.FocusedBorder.Attributes.HasFlag TextAttributes.Bold) "focus stays visible"
+          testCase "new palette checks contrast at the selected output depth"
+          <| fun () ->
+              let reduce depth =
+                  function
+                  | Rgb(r, g, b) ->
+                      match depth with
+                      | TrueColor -> Rgb(r, g, b)
+                      | Palette256 -> Indexed(ColorPalette.to256 (r, g, b))
+                      | Palette16 -> Indexed(ColorPalette.to16 (r, g, b))
+                  | color -> color
+
+              for appearance in [ HighContrastDark; HighContrastLight ] do
+                  for depth in [ TrueColor; Palette256; Palette16 ] do
+                      let preferences =
+                          { ClientPreferences.defaults with
+                              appearance = appearance }
+
+                      let palette = TerminalTheme.createForPreferences preferences depth None
+
+                      for surface in [ palette.Background; palette.Surface ] do
+                          for role in
+                              [ palette.Foreground
+                                palette.Muted
+                                palette.Accent
+                                palette.Attention
+                                palette.Error ] do
+                              Expect.isTrue
+                                  (TerminalTheme.contrast (reduce depth role) (reduce depth surface) >= 4.5)
+                                  (sprintf "%A on %A at %A" role surface depth)
+
+                      for role, surface in
+                          [ palette.Added, palette.AddedBackground
+                            palette.Removed, palette.RemovedBackground
+                            palette.SelectedText, palette.Selection ] do
+                          Expect.isTrue
+                              (TerminalTheme.contrast (reduce depth role) (reduce depth surface) >= 4.5)
+                              (sprintf "%A on %A at %A" role surface depth)
+
+                      Expect.isTrue
+                          (TerminalTheme.contrast (reduce depth palette.Accent) (reduce depth palette.Surface)
+                           >= 3.)
+                          "focus remains distinct at the output depth"
           testCase "clipboard refuses bytes that native text tools cannot preserve"
           <| fun () -> Expect.isError (ClientPreferences.copyText "part\000part") "NUL copy is explicit failure"
           testCase "clipboard launcher may leave output pipes with its background owner"

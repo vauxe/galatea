@@ -8,8 +8,9 @@ type ReaderLayout =
 
 type TerminalLayout =
     { composerRows: int
-      composerBorder: bool
-      noticeRows: int
+      composerGapRows: int
+      supportingRows: int
+      bottomPaddingRows: int
       workRows: int
       reader: ReaderLayout
       pickerWidth: int
@@ -18,21 +19,52 @@ type TerminalLayout =
 module TerminalLayout =
     let isFileBrowser name = name = "files" || name = "changes"
 
+    let isBrowser name =
+        isFileBrowser name || name = "sessions" || name = "search"
+
+    let isWorkArea name =
+        List.contains
+            name
+            [ "diagnostics"
+              "help"
+              "status"
+              "tools"
+              "call"
+              "notice"
+              "preferences"
+              "goal"
+              "budget"
+              "compact"
+              "pause"
+              "resume"
+              "cancel"
+              "end"
+              "close"
+              "setup" ]
+
+    let isInline name = name = "rename"
+
     /// Reserve actual chrome before choosing a readable arrangement. Layout is
     /// derived from terminal cells; it never owns document or navigation state.
-    let calculate columns rows draftRows notice reference shell jump =
+    let calculate columns rows draftRows supporting reference shell jump =
+        // Symmetric input padding separates the editor from surrounding content.
+        let composerGapRows = if rows >= 12 then 1 else 0
+        let bottomPaddingRows = if rows >= 12 then 1 else 0
+
         let fixedRows =
             1
+            + 2 * composerGapRows
+            + bottomPaddingRows
             + (if reference then 1 else 0)
             + (if shell then 1 else 0)
             + (if jump then 1 else 0)
 
-        let noticeRows = if notice then 1 else 0
-        let available = max 1 (rows - fixedRows - noticeRows)
-        let border = available >= 7
-        let borderRows = if border then 2 else 0
-        let composerRows = max 1 (min (min 6 draftRows) (available - borderRows - 4))
-        let workRows = max 0 (available - borderRows - composerRows)
+        // Keep input and status anchored when a notice or action hint changes.
+        // Tiny windows reclaim the row unless it carries contextual information.
+        let supportingRows = if rows >= 12 || supporting then 1 else 0
+        let available = max 1 (rows - fixedRows - supportingRows)
+        let composerRows = max 1 (min (min 6 draftRows) (available - 4))
+        let workRows = max 0 (available - composerRows)
         // The reader's heading and controls occupy three rows in either layout.
         let contentRows = max 0 (workRows - 3)
 
@@ -45,8 +77,9 @@ module TerminalLayout =
                 ReaderLayout.Single
 
         { composerRows = composerRows
-          composerBorder = border
-          noticeRows = noticeRows
+          composerGapRows = composerGapRows
+          supportingRows = supportingRows
+          bottomPaddingRows = bottomPaddingRows
           workRows = workRows
           reader = reader
           pickerWidth = max 1 (min 72 columns)

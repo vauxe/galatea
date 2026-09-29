@@ -33,6 +33,8 @@ let private session =
           tools = []
           read_scope = [ "/tmp" ]
           write_scope = [] }
+      budget_owner = "s"
+      budget_limit = Some 100L
       balance = Some 100L
       tokens_charged = 3L
       blocked_calls = []
@@ -124,10 +126,7 @@ let tests =
                     Expect.isFalse (confirmed.pending.ContainsKey id) "receipt clears pending request"
                     Expect.equal confirmed.notice (Some "Session renamed.") "receipt is visible"
 
-                    Expect.contains
-                        receiptEffects
-                        (ClientEffect.ClearRenameDraft("random-selector", "中文标题 🌟"))
-                        "only successful receipt clears matching command"
+                    Expect.isEmpty receiptEffects "rename receipt performs no I/O effect"
 
                     Expect.equal
                         (SessionDisplay.snapshot confirmed.sessions["s"])
@@ -278,13 +277,24 @@ let tests =
                             (ClientEvent.Received(Notification.Problem { id = Some "one"; text = "refused" }))
                             waiting
 
-                    Expect.contains effects (ClientEffect.RestoreDraft("main", "first\nsecond")) "restore both drafts"
+                    Expect.isEmpty effects "draft recovery is a state transition"
+
+                    Expect.equal
+                        refused.recoveredDrafts["one"].text
+                        "first"
+                        "first request retains its own recovered text"
+
+                    Expect.equal
+                        refused.recoveredDrafts["two"].text
+                        "second"
+                        "dependent request retains its own recovered text"
+
                     Expect.isEmpty refused.queued "dependent request cannot send later"
 
                     Expect.equal
-                        (ClientState.conversation refused).references
+                        refused.recoveredDrafts["one"].references
                         [ reference ]
-                        "rejection retains reference for editing"
+                        "rejection retains reference with its original message"
 
                     Expect.isFalse
                         ((ClientState.conversation refused).items.ContainsKey "pending:one")
@@ -302,7 +312,13 @@ let tests =
                     let disconnected, firstEffects =
                         ClientState.update (ClientEvent.Disconnected "lost") pending
 
-                    Expect.contains firstEffects (ClientEffect.RestoreDraft("main", "first")) "uncertain draft restored"
+                    Expect.isEmpty firstEffects "draft recovery is a state transition"
+
+                    Expect.equal
+                        disconnected.recoveredDrafts["one"].text
+                        "first"
+                        "uncertain message is separately recoverable"
+
                     Expect.isTrue (disconnected.pending.ContainsKey "one") "uncertain request retained"
 
                     let repeated, secondEffects =
@@ -375,11 +391,14 @@ let tests =
                     let result =
                         { command = "pwd"
                           directory = "/tmp"
-                          output = "/tmp"
+                          stdout = "/tmp"
+                          stderr = ""
                           exitCode = Some 0
                           interrupted = false
                           truncated = false
                           captured = true
+                          screenOmitted = false
+                          partial = false
                           problem = None }
 
                     let sharing, effects =
@@ -396,6 +415,60 @@ let tests =
                         (ClientState.conversation admitted).references
                         [ reference ]
                         "reference remains for composer"
+                testCase "one shell action owns a noninteractive effect and shares capture completeness once"
+                <| fun _ ->
+                    let initial = ClientState.create "/tmp" "main"
+                    let running, effects = act (ClientAction.RunShell("run", "printf done")) initial
+
+                    match effects with
+                    | [ ClientEffect.RunShell(target, id, directory, command, share) ] ->
+                        Expect.equal
+                            (target, id, directory, command, share)
+                            ("main", "run", "/tmp", "printf done", true)
+                            "one noninteractive shell effect"
+                    | other -> failtestf "Expected one shell effect, got %A" other
+
+                    Expect.equal (ClientState.conversation running).shellRunning (Some "run") "command is active"
+
+                    let result =
+                        { command = "printf done"
+                          directory = "/tmp"
+                          stdout = "done"
+                          stderr = ""
+                          exitCode = Some 0
+                          interrupted = false
+                          truncated = true
+                          captured = true
+                          screenOmitted = true
+                          partial = true
+                          problem = None }
+
+                    let finished, effects =
+                        ClientState.update (ClientEvent.ShellFinished("main", "run", true, result)) running
+
+                    let sent = sentMessage effects
+                    Expect.isTrue sent.context_only "a shell result does not wake the model"
+                    Expect.stringContains sent.text "Directory: /tmp" "shared body retains the execution directory"
+                    Expect.stringContains sent.text "done" "ordinary output remains shareable"
+
+                    for marker in
+                        [ "[Screen-control output omitted]"
+                          "[Command output capture partial]"
+                          "[Output capture limit reached]" ] do
+                        Expect.equal
+                            (sent.text.Split(marker, StringSplitOptions.None).Length)
+                            2
+                            (marker + " appears once")
+
+                    let metadata = sent.capture.Value
+                    Expect.equal (metadata.GetProperty("output_kind").GetString()) "stdio" "pipe output is identified"
+                    Expect.isTrue (metadata.GetProperty("screen_omitted").GetBoolean()) "screen omission is metadata"
+                    Expect.isTrue (metadata.GetProperty("partial").GetBoolean()) "partial capture is metadata"
+
+                    Expect.stringContains
+                        (finished.conversations["main"].items["shell:run"].text)
+                        "done"
+                        "local result remains readable"
                 testCase "history refresh retains the older page cursor"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"
@@ -560,6 +633,105 @@ let tests =
                         late.conversations["main"].items["stream:turn:a"].text
                         "confirmed"
                         "retained history wins"
+                testCase "completion previews preserve live text until exact source confirms it"
+                <| fun _ ->
+                    let bound, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create "/tmp" "main")
+
+                    let live, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Delta("s", "turn", "a", false, "A long streamed answer")))
+                            bound
+
+                    let confirming, effects =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Reply("s", "reply", 3L, "A long…", Some "turn", Some "a")
+                            ))
+                            live
+
+                    let entry = confirming.conversations["main"].items["stream:turn:a"]
+                    Expect.equal entry.text "A long streamed answer" "preview does not replace received body"
+
+                    Expect.equal
+                        entry.availability
+                        (Some "provisional")
+                        "live text is not claimed as the retained record"
+
+                    let requestId, _ =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Recall(id, body)) -> Some(id, body)
+                            | _ -> None)
+
+                    let copying, duplicate = act (ClientAction.CopyItem(entry.id, "text")) confirming
+                    Expect.isEmpty duplicate "copy shares the in-flight source read"
+                    let source = "A corrected final answer"
+                    let bytes = int64 (Encoding.UTF8.GetByteCount source)
+
+                    let response =
+                        JsonSerializer.SerializeToElement
+                            {| entry = entry.id
+                               field = "text"
+                               range_start = 0L
+                               range_end = bytes
+                               total_bytes = bytes
+                               complete = true
+                               text = source |}
+
+                    let confirmed, copied =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("recall", requestId, response)))
+                            copying
+
+                    Expect.equal confirmed.conversations["main"].items.Count 1 "same display item"
+                    Expect.equal confirmed.conversations["main"].items[entry.id].text source "retained source wins"
+
+                    Expect.equal
+                        confirmed.conversations["main"].items[entry.id].availability
+                        (Some "exact")
+                        "content confirmed"
+
+                    Expect.equal copied [ ClientEffect.Copy source ] "copy uses confirmed text, not the live candidate"
+
+                testCase "exact history replaces a same-sequence completion preview"
+                <| fun _ ->
+                    let bound, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create "/tmp" "main")
+
+                    let preview, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Reply("s", "reply", 3L, "preview", Some "turn", Some "a")
+                            ))
+                            bound
+
+                    let loading, effects = act (ClientAction.LoadHistory(None, None)) preview
+
+                    let request =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | _ -> None)
+
+                    use page =
+                        JsonDocument.Parse
+                            """{"entries":[{"id":"stream:turn:a","kind":"assistant","text":"exact retained answer","sequence":3,"state":"complete","availability":"exact"}],"cursor":null}"""
+
+                    let exact, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("recall", request, page.RootElement)))
+                            loading
+
+                    Expect.equal
+                        exact.conversations["main"].items["stream:turn:a"].text
+                        "exact retained answer"
+                        "confirmation improves completeness without a new sequence or identity"
+
                 testCase "accepted panel control clears loading while keeping later state authoritative"
                 <| fun _ ->
                     let bound, _ =
@@ -711,7 +883,7 @@ let tests =
                         settled.conversations["main"].items["stream:turn:a"].state
                         "streaming"
                         "successful completion is not an interruption"
-                testCase "tool detail combines Call arguments and ordered Attempt outcomes"
+                testCase "tool expansion shows latest outcome and diagnostic records remain loadable"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"
 
@@ -743,13 +915,224 @@ let tests =
                             (ClientEvent.Received(Notification.Query("recall", id, page.RootElement)))
                             requested
 
-                    let text = detailed.conversations["main"].items["call:turn"].text
-                    Expect.isTrue (text.Contains "Arguments\n{\"command\":\"pwd\"}") "exact arguments shown"
-                    Expect.isTrue (text.IndexOf "first" < text.IndexOf "second") "Attempts follow source order"
+                    let view = detailed.conversations["main"]
+
+                    Expect.equal
+                        view.items["call:turn"].text
+                        listed.conversations["main"].items["call:turn"].text
+                        "detail does not replace the Call preview"
+
+                    Expect.equal
+                        (view.toolDetails["turn"] |> List.map _.id)
+                        [ "call:turn"; "attempt:2"; "attempt:1" ]
+                        "raw detail records retain response order"
+
+                    Expect.equal (view.toolDetails["turn"] |> List.item 1 |> _.text) "second" "Attempt text remains raw"
+
+                    let projected =
+                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 40 detailed
+
+                    let text =
+                        projected.interaction.readers["main"].Entries
+                        |> List.find (fun entry -> entry.id = "call:turn")
+                        |> _.text
+
+                    Expect.isFalse (text.Contains "pwd") "arguments require explicit inspection"
+                    Expect.isFalse (text.Contains "first") "older attempts require explicit inspection"
+                    Expect.isTrue (text.Contains "second") "latest outcome is readable immediately"
+
+                    let diagnostics =
+                        ToolPresentation.detailProjection "shell" view.items["call:turn"] view.toolDetails["turn"]
+
+                    Expect.isTrue
+                        (diagnostics.arguments |> Option.exists (fun value -> value.Contains "pwd"))
+                        "arguments remain inspectable"
+
+                    Expect.equal
+                        (diagnostics.records |> List.map _.id)
+                        [ "call:turn"; "attempt:1"; "attempt:2" ]
+                        "diagnostics preserve ordered source identities"
+
+                    Expect.isFalse (view.items.ContainsKey "attempt:1") "Attempt remains inside tool detail"
+
+                    let loading, effects =
+                        act (ClientAction.LoadRecordText("attempt:1", "text")) detailed
+
+                    let request =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | _ -> None)
+
+                    use full =
+                        JsonDocument.Parse
+                            "{\"entry\":\"attempt:1\",\"field\":\"text\",\"range_start\":0,\"range_end\":14,\"total_bytes\":14,\"complete\":true,\"text\":\"first retained\"}"
+
+                    let loaded, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("recall", request, full.RootElement)))
+                            loading
+
+                    Expect.equal
+                        ((ClientState.tryItem "attempt:1" (ClientState.conversation loaded)).Value.fullText["text"])
+                        "first retained"
+                        "full diagnostic text is stored with its source record"
+
+                    let _, effects = act (ClientAction.CopyItem("attempt:1", "text")) loaded
+
+                    Expect.isTrue
+                        (effects
+                         |> List.exists (function
+                             | ClientEffect.Copy "first retained" -> true
+                             | _ -> false))
+                        "copy uses exact loaded diagnostic text"
+
+                testCase "tool detail renders open output text while retaining its raw JSON and reference"
+                <| fun _ ->
+                    let bound, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create "/tmp" "main")
+
+                    let tool =
+                        { call "running" "a" 1L with
+                            target = "open"
+                            arguments = Some "{\"path\":\"example.txt\"}" }
+
+                    let listed, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Call tool)) bound
+
+                    let requested, effects = act (ClientAction.ToggleDetails "call:turn") listed
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | _ -> None)
+
+                    let metadata =
+                        JsonSerializer.Serialize
+                            {| text = "first\nsecond"
+                               offset = 0
+                               end_offset = 12
+                               file_byte_length = 12
+                               byte_length = 12
+                               digest = String.replicate 64 "a"
+                               available = true
+                               text_truncated = false |}
+
+                    let raw =
+                        metadata
+                        + "\n[content sha256:"
+                        + String.replicate 64 "a"
+                        + "; 12 bytes; text/plain]\n"
+
+                    let page =
+                        JsonSerializer.SerializeToElement
+                            {| entries =
+                                [| {| id = "attempt:open"
+                                      kind = "attempt"
+                                      call = "turn"
+                                      sequence = 2L
+                                      text = raw
+                                      state = "returned"
+                                      parts =
+                                       [| {| kind = "text"
+                                             text = metadata
+                                             digest = ""
+                                             media_type = ""
+                                             byte_length = 0L |}
+                                          {| kind = "reference"
+                                             text = ""
+                                             digest = String.replicate 64 "a"
+                                             media_type = "text/plain"
+                                             byte_length = 12L |} |] |} |] |}
+
+                    let detailed, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Query("recall", id, page))) requested
+
+                    let attempt =
+                        detailed.conversations["main"].toolDetails["turn"]
+                        |> List.find (fun item -> item.id = "attempt:open")
+
+                    Expect.equal attempt.text raw "Attempt retains exact open output"
+                    Expect.equal attempt.parts.Length 2 "inline text and content reference remain distinct"
+
+                    let projected =
+                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 40 detailed
+
+                    let text =
+                        projected.interaction.readers["main"].Entries
+                        |> List.find (fun entry -> entry.id = "call:turn")
+                        |> _.text
+
+                    Expect.isTrue (text.Contains "first\nsecond") "open text is readable with its real newline"
+                    Expect.isFalse (text.Contains "first\\nsecond") "open text is not escaped JSON"
+                    Expect.isFalse (text.Contains "Read bytes") "read ranges stay in diagnostics"
+                    Expect.isFalse (text.Contains "Text:") "the content needs no generated heading"
 
                     Expect.isFalse
-                        (detailed.conversations["main"].items.ContainsKey "attempt:1")
-                        "Attempt remains inside tool detail"
+                        (text.Contains("Text attachment · View full content", StringComparison.Ordinal))
+                        "complete read content does not repeat its retained reference"
+
+                    let entry =
+                        projected.interaction.readers["main"].Entries
+                        |> List.find (fun entry -> entry.id = "call:turn")
+
+                    Expect.equal entry.label "running · Read · example.txt" "the header keeps state and path only"
+                testCase "a newer live tool Call invalidates cached detail"
+                <| fun _ ->
+                    let bound, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create "/tmp" "main")
+
+                    let tool =
+                        { call "running" "a" 1L with
+                            target = "shell" }
+
+                    let listed, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Call tool)) bound
+
+                    let requested, effects = act (ClientAction.ToggleDetails "call:turn") listed
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | _ -> None)
+
+                    use page =
+                        JsonDocument.Parse
+                            "{\"entries\":[{\"id\":\"call:turn\",\"kind\":\"tool\",\"call\":\"turn\",\"sequence\":1},{\"id\":\"attempt:a\",\"kind\":\"attempt\",\"call\":\"turn\",\"text\":\"old result\",\"sequence\":2}]}"
+
+                    let detailed, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("recall", id, page.RootElement)))
+                            requested
+
+                    Expect.isTrue (detailed.conversations["main"].toolDetails.ContainsKey "turn") "detail was cached"
+
+                    let duplicate, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Call tool)) detailed
+
+                    Expect.isTrue
+                        (duplicate.conversations["main"].toolDetails.ContainsKey "turn")
+                        "duplicate Call keeps detail"
+
+                    let newer, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Call
+                                    { tool with
+                                        sequence = 3L
+                                        state = "settled" }
+                            ))
+                            duplicate
+
+                    Expect.isFalse
+                        (newer.conversations["main"].toolDetails.ContainsKey "turn")
+                        "newer Call drops stale detail"
                 testCase "expanding visible reasoning never inserts raw model-call detail into the conversation"
                 <| fun _ ->
                     let bound, _ =
@@ -782,11 +1165,14 @@ let tests =
                     let result =
                         { command = "pwd"
                           directory = "/tmp"
-                          output = "/tmp"
+                          stdout = "/tmp"
+                          stderr = ""
                           exitCode = Some 0
                           interrupted = false
                           truncated = false
                           captured = true
+                          screenOmitted = false
+                          partial = false
                           problem = None }
 
                     let sharing, effects =
@@ -795,6 +1181,17 @@ let tests =
                     let message = sentMessage effects
                     Expect.equal message.id "shell-run" "share request tracks local command"
                     Expect.equal sharing.conversations["main"].items.Count 1 "single sharing row"
+
+                    let projected =
+                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 sharing
+
+                    let shell =
+                        projected.interaction.readers["main"].Entries
+                        |> List.find (fun entry -> entry.id = "shell:run")
+
+                    Expect.isTrue
+                        shell.complete
+                        "sharing admission does not turn finished command output into a live tail"
 
                     let admitted, effects =
                         ClientState.update
@@ -823,10 +1220,80 @@ let tests =
 
                     Expect.equal
                         retained.conversations["main"].items["shell:run"].text
-                        ("Command: pwd\nDirectory: /tmp\nHost: "
-                         + Environment.MachineName
-                         + "\nCapture: captured\nOutcome: Exit 0\n\nOutput:\n/tmp")
-                        "command, directory, capture state, and output stay visible"
+                        "/tmp"
+                        "display body is captured output, without execution metadata"
+
+                    let metadata = retained.conversations["main"].items["shell:run"].metadata.Value
+                    Expect.equal (ClientJson.text "command" metadata) "pwd" "command remains inspectable"
+                    Expect.equal (ClientJson.text "directory" metadata) "/tmp" "directory remains inspectable"
+                    Expect.isTrue (ClientJson.flag "captured" metadata) "capture state retained"
+                testCase "reopened shell copies output separately from the shared model record"
+                <| fun _ ->
+                    let bound, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create "/tmp" "main")
+
+                    let result =
+                        { command = "printf 中文"
+                          directory = "/tmp/工作"
+                          stdout = "中文🙂\nUser shell: literal output"
+                          stderr = "warning"
+                          exitCode = Some 0
+                          interrupted = false
+                          truncated = false
+                          captured = true
+                          screenOmitted = false
+                          partial = false
+                          problem = None }
+
+                    let local, effects =
+                        ClientState.update (ClientEvent.ShellFinished("main", "run", true, result)) bound
+
+                    let message = sentMessage effects
+                    let localItem = local.conversations["main"].items["shell:run"]
+                    let retainedText = message.text
+
+                    let reopenedItem =
+                        { localItem with
+                            id = "input:retained"
+                            kind = "context"
+                            textContent = ClientText.ofString retainedText
+                            availability = Some "exact" }
+
+                    let view = bound.conversations["main"]
+
+                    let reopened =
+                        { bound with
+                            conversations =
+                                bound.conversations.Add(
+                                    "main",
+                                    { view with
+                                        items = Map.ofList [ reopenedItem.id, reopenedItem ] }
+                                ) }
+
+                    let _, outputEffects =
+                        act (ClientAction.CopyItem(reopenedItem.id, "output")) reopened
+
+                    let _, sourceEffects = act (ClientAction.CopyItem(reopenedItem.id, "text")) reopened
+
+                    Expect.equal
+                        outputEffects
+                        [ ClientEffect.Copy result.output ]
+                        "copy excludes model record prefix and preserves Unicode and channel labels"
+
+                    Expect.equal
+                        sourceEffects
+                        [ ClientEffect.Copy retainedText ]
+                        "source copy preserves the exact shared record"
+
+                    Expect.isTrue
+                        (retainedText.Contains "Directory: /tmp/工作")
+                        "model context keeps execution information"
+
+                    let _, localEffects = act (ClientAction.CopyItem(localItem.id, "output")) local
+                    Expect.equal localEffects outputEffects "live and reopened output copying agree"
+
                 testCase "uncaptured local shell result retains execution details without inventing output"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"
@@ -834,26 +1301,28 @@ let tests =
                     let result =
                         { command = "top"
                           directory = "/work"
-                          output = ""
+                          stdout = ""
+                          stderr = ""
                           exitCode = Some 0
                           interrupted = false
                           truncated = false
                           captured = false
+                          screenOmitted = false
+                          partial = false
                           problem = None }
 
                     let finished, effects =
                         ClientState.update (ClientEvent.ShellFinished("main", "terminal", false, result)) initial
 
-                    Expect.isEmpty effects "local interactive shell does not create a host message"
+                    Expect.isEmpty effects "local shell does not create a host message"
 
                     let item = finished.conversations["main"].items["shell:terminal"]
-                    Expect.equal item.label "User shell · Exit 0 · local only" "local result is marked unshared"
-                    Expect.isTrue (item.text.Contains "Command: top\nDirectory: /work") "command and directory persist"
-                    Expect.isTrue (item.text.Contains "Capture: not captured") "capture state is explicit"
-
-                    Expect.isTrue
-                        (item.text.Contains "[Interactive terminal output was not captured]")
-                        "empty interactive capture is explained"
+                    Expect.equal item.label "User shell · top · Exit 0 · local only" "local result is marked unshared"
+                    Expect.equal item.text "" "no invented output or metadata preamble"
+                    let metadata = item.metadata.Value
+                    Expect.equal (ClientJson.text "command" metadata) "top" "command persists"
+                    Expect.equal (ClientJson.text "directory" metadata) "/work" "directory persists"
+                    Expect.isFalse (ClientJson.flag "captured" metadata) "capture state remains explicit"
                 testCase "copy reply loads exact UTF-8 ranges once and cancels clipboard delivery when the user leaves"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"

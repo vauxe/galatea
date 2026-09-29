@@ -309,7 +309,31 @@ let tests =
                         run execution session
                         Expect.equal assessments 1 "same stopping point is not reassessed"
                         Expect.isFalse execution.IsBusy "waiting does not spin"
-                        Expect.isFalse execution.HasPendingWork "waiting for the user does not keep the host")
+                        Expect.isFalse execution.HasPendingWork "waiting for the user does not keep the host"
+
+                        let attention =
+                            restored.ListSessions(
+                                "owner",
+                                "test",
+                                false,
+                                false,
+                                None,
+                                None,
+                                None,
+                                None,
+                                1,
+                                attentionOnly = true
+                            )
+                            |> ok
+
+                        Expect.equal attention.sessions.Head.session.id session "idle waiting goal is included"
+                        Expect.equal attention.sessions.Head.state "idle" "attention is distinct from execution state"
+                        Expect.equal attention.sessions.Head.priority 0 "waiting goal receives attention priority"
+
+                        Expect.stringStarts
+                            attention.sessions.Head.activity
+                            "Waiting:"
+                            "recorded condition labels activity")
                 testCase "a waiting goal deadline keeps the host until its automatic transition"
                 <| fun () ->
                     temporary (fun root ->

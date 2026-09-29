@@ -23,6 +23,44 @@ let private reply kind id data state =
 
 let private json value = JsonSerializer.SerializeToElement value
 
+let private withSession sessionState runningCalls blockedCalls =
+    let initial = ClientState.create "/project" "first"
+
+    let session =
+        { session = "session-1"
+          selector = "first"
+          title = None
+          preview = ""
+          parent = None
+          state = sessionState
+          goal = None
+          binding =
+            { model = "fixture"
+              reasoning_effort = None
+              workdir = "/project"
+              tools = []
+              read_scope = []
+              write_scope = [] }
+          budget_owner = "session-1"
+          budget_limit = None
+          balance = None
+          tokens_charged = 0L
+          blocked_calls = blockedCalls
+          running_calls = runningCalls
+          context =
+            { estimated_tokens = None
+              window_tokens = 1000L } }
+
+    { initial with
+        connected = true
+        sessions = Map.ofList [ session.session, session ]
+        conversations =
+            initial.conversations.Add(
+                "first",
+                { initial.conversations["first"] with
+                    session = Some session.session }
+            ) }
+
 let tests =
     testList
         "client layout state"
@@ -251,10 +289,10 @@ let tests =
                         "captured preview is retained"
                 testCase "reader changes arrangement at both cell thresholds"
                 <| fun _ ->
-                    let beside = TerminalLayout.calculate 109 17 1 false false false false
-                    let tooShort = TerminalLayout.calculate 109 16 1 false false false false
-                    let below = TerminalLayout.calculate 108 28 1 false false false false
-                    let tooShortForStack = TerminalLayout.calculate 108 27 1 false false false false
+                    let beside = TerminalLayout.calculate 109 19 1 false false false false
+                    let tooShort = TerminalLayout.calculate 109 18 1 false false false false
+                    let below = TerminalLayout.calculate 108 30 1 false false false false
+                    let tooShortForStack = TerminalLayout.calculate 108 29 1 false false false false
 
                     Expect.equal
                         beside.reader
@@ -267,17 +305,72 @@ let tests =
                 testCase "composer keeps work area readable as rows disappear"
                 <| fun _ ->
                     let ordinary = TerminalLayout.calculate 80 30 6 false false false false
+                    let contextual = TerminalLayout.calculate 80 30 6 true false false false
+                    let shortIdle = TerminalLayout.calculate 40 12 1 false false false false
                     let short = TerminalLayout.calculate 80 12 6 true true true false
                     let compact = TerminalLayout.calculate 80 7 6 false false false false
 
                     Expect.equal ordinary.composerRows 6 "ordinary editor stops at six rows"
-                    Expect.isTrue short.composerBorder "available rows still allow a border"
+                    Expect.equal ordinary.composerGapRows 1 "ordinary input has one row of padding on each side"
+                    Expect.equal short.composerGapRows 1 "12-row layout retains padding on both sides"
+                    Expect.equal compact.composerGapRows 0 "tiny windows prioritize readable work and input"
+                    Expect.equal ordinary.supportingRows 1 "ordinary height reserves the stable footer row"
+                    Expect.equal contextual.supportingRows 1 "a contextual footer reuses the reserved row"
+                    Expect.equal shortIdle.supportingRows 1 "the 12-row idle footer keeps its geometry"
+                    Expect.equal short.supportingRows 1 "12-row context keeps the footer row"
+                    Expect.equal ordinary.bottomPaddingRows 1 "ordinary footer leaves one blank outer row"
+                    Expect.equal shortIdle.bottomPaddingRows 1 "12-row footer keeps the outer blank row"
                     Expect.isTrue (short.workRows >= 4) "attachments and notice leave four work rows"
-                    Expect.isFalse compact.composerBorder "compact layout removes decoration"
+                    Expect.equal compact.supportingRows 0 "compact layout omits routine hints"
+                    Expect.equal compact.bottomPaddingRows 0 "compact layout reclaims outer padding"
                     Expect.isTrue (compact.workRows >= 4) "compact editor leaves four work rows"
                 testCase "slash commands and menu actions share the registry"
                 <| fun _ ->
                     for entry in ClientCommands.registry do
                         match entry.slash with
                         | Some slash -> Expect.equal (ClientCommands.parse slash) (Some entry.action) slash
-                        | None -> () ] ]
+                        | None -> ()
+                testCase "uncreated and ended Sessions explain unavailable controls"
+                <| fun _ ->
+                    let draft = ClientState.create "/project" "first"
+                    let ended = withSession "ended" 0 []
+
+                    for name in [ "pause"; "resume"; "cancel"; "close"; "goal"; "budget"; "compact" ] do
+                        let action = ClientAction.OpenPanel name
+
+                        Expect.equal
+                            (CommandAvailability.reason draft action)
+                            (Some "Send the first message to create this Session.")
+                            (name + " needs a Session")
+
+                        Expect.equal
+                            (CommandAvailability.reason ended action)
+                            (if name = "goal" || name = "budget" then
+                                 None
+                             else
+                                 Some "This Session has ended.")
+                            (name + " distinguishes inspection from mutation on an ended Session")
+                testCase "resume requires a paused or blocked Session"
+                <| fun _ ->
+                    let resume = ClientAction.OpenPanel "resume"
+
+                    for sessionState in [ "idle"; "runnable"; "running" ] do
+                        Expect.equal
+                            (CommandAvailability.reason (withSession sessionState 0 []) resume)
+                            (Some "This Session is not paused.")
+                            (sessionState + " has no pause to lift")
+
+                    for sessionState in [ "paused"; "blocked" ] do
+                        Expect.isNone
+                            (CommandAvailability.reason (withSession sessionState 1 [ "call-1" ]) resume)
+                            (sessionState + " may also carry a pause")
+                testCase "pause and stop stay available for future or outstanding work"
+                <| fun _ ->
+                    for sessionState, runningCalls, blockedCalls in
+                        [ "idle", 0, []; "paused", 1, []; "blocked", 0, [ "call-1" ] ] do
+                        let state = withSession sessionState runningCalls blockedCalls
+
+                        for name in [ "pause"; "cancel" ] do
+                            Expect.isNone
+                                (CommandAvailability.reason state (ClientAction.OpenPanel name))
+                                (name + " remains meaningful for " + sessionState) ] ]

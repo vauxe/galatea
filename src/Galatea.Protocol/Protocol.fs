@@ -7,6 +7,10 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
 
+module ClientLimits =
+    /// Maximum UTF-8 bytes in one message's inline text, including context-only messages.
+    let maxMessageUtf8Bytes = 65_536L
+
 type Message =
     { id: string
       session: string option
@@ -75,6 +79,8 @@ type SessionSnapshot =
       state: string
       goal: GoalSnapshot option
       binding: BindingSnapshot
+      budget_owner: string
+      budget_limit: int64 option
       balance: int64 option
       tokens_charged: int64
       blocked_calls: string list
@@ -266,9 +272,11 @@ module Protocol =
                         [ "kind"
                           "id"
                           "query"
+                          "session_id"
                           "directory"
                           "state"
                           "include_ended"
+                          "attention_only"
                           "cursor"
                           "page_size" ]
 

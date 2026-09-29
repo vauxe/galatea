@@ -17,6 +17,12 @@ type SkillsFailure =
     | InvalidDirectory of string
     | InvalidSkill of string
 
+type SkillCatalogEntry =
+    { name: string
+      description: string
+      source: string
+      version: string }
+
 type private ActivatedSkill =
     { name: string
       description: string
@@ -31,6 +37,7 @@ type SkillNotice = { source: string; reason: string }
 type SkillActivation =
     { registration: ToolAdapter option
       names: string list
+      catalog: SkillCatalogEntry list
       notices: SkillNotice list }
 
 module Skills =
@@ -558,6 +565,13 @@ module Skills =
                                         | Error reason -> return CallOutcome.Refused(diagnostic limits reason)
                                     } }
                   names = skills |> List.map _.name
+                  catalog =
+                    skills
+                    |> List.map (fun skill ->
+                        { name = skill.name
+                          description = skill.description
+                          source = skill.instructions
+                          version = skill.packageDigest |> Option.defaultValue skill.digest |> ContentDigest.toText })
                   notices =
                     discoveryNotices
                     @ List.rev duplicateNotices

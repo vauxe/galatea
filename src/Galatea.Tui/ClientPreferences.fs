@@ -14,10 +14,17 @@ type ClientKeyAction =
       label: string
       defaultKeys: string list }
 
+type ClientAppearance =
+    | Auto
+    | HighContrastDark
+    | HighContrastLight
+
 type ClientPreferences =
     { statusFields: string list
-      reasoningCollapsed: bool
       mouseAutoCopy: bool
+      appearance: ClientAppearance
+      colorEnabled: bool
+      simpleSymbols: bool
       bindings: Map<string, string list> }
 
 /// Local presentation preferences. Callers choose the exact path; this module
@@ -136,10 +143,28 @@ module ClientPreferences =
             defaultKeys = [ "Esc" ] } ]
 
     let defaults =
-        { statusFields = [ "model" ]
-          reasoningCollapsed = true
+        { statusFields = [ "model"; "reasoning"; "context" ]
           mouseAutoCopy = true
+          appearance = Auto
+          colorEnabled = true
+          simpleSymbols = false
           bindings = actions |> List.map (fun action -> action.id, action.defaultKeys) |> Map.ofList }
+
+    let private appearanceName =
+        function
+        | Auto -> "auto"
+        | HighContrastDark -> "high_contrast_dark"
+        | HighContrastLight -> "high_contrast_light"
+
+    let private parseAppearance (value: JsonElement) =
+        if value.ValueKind <> JsonValueKind.String then
+            invalidOp "Appearance must be text."
+
+        match value.GetString() with
+        | "auto" -> Auto
+        | "high_contrast_dark" -> HighContrastDark
+        | "high_contrast_light" -> HighContrastLight
+        | _ -> invalidOp "Unknown appearance."
 
     let bindingsFor preferences action =
         preferences.bindings |> Map.tryFind action |> Option.defaultValue []
@@ -148,13 +173,7 @@ module ClientPreferences =
         if String.IsNullOrWhiteSpace value || value.Length > 64 then
             invalidOp "A key binding must contain 1 to 64 characters."
 
-        // Ctrl+_ owns the reserved synthetic chord internally; users must
-        // still be able to configure the physical Ctrl+_ shortcut itself.
-        let physical =
-            if value = "Ctrl+_" then
-                value
-            else
-                TerminalInput.mapChord value
+        let physical = TerminalInput.mapChord value
 
         let sections = physical.Split('+') |> Array.toList
         let key = List.last sections
@@ -268,9 +287,6 @@ module ClientPreferences =
                 if normalized.Length <> (normalized |> List.distinct |> List.length) then
                     invalidOp "An action repeats the same shortcut."
 
-                if normalized |> List.contains (canonicalChord TerminalInput.reservedChord) then
-                    invalidOp "This shortcut is reserved for legacy Ctrl+_ input."
-
                 for chord in normalized do
                     for scope in contexts action do
                         let key = scope, chord
@@ -329,7 +345,13 @@ module ClientPreferences =
                         not (
                             List.contains
                                 field.Name
-                                [ "status_fields"; "reasoning_collapsed"; "mouse_auto_copy"; "bindings" ]
+                                [ "status_fields"
+                                  "reasoning_collapsed"
+                                  "mouse_auto_copy"
+                                  "appearance"
+                                  "color_enabled"
+                                  "simple_symbols"
+                                  "bindings" ]
                         )
                     then
                         invalidOp ("Unknown preference: " + field.Name)
@@ -375,14 +397,22 @@ module ClientPreferences =
                     field "status_fields"
                     |> Option.map strings
                     |> Option.defaultValue defaults.statusFields
-                  reasoningCollapsed =
-                    field "reasoning_collapsed"
-                    |> Option.map _.GetBoolean()
-                    |> Option.defaultValue defaults.reasoningCollapsed
                   mouseAutoCopy =
                     field "mouse_auto_copy"
                     |> Option.map _.GetBoolean()
                     |> Option.defaultValue defaults.mouseAutoCopy
+                  appearance =
+                    field "appearance"
+                    |> Option.map parseAppearance
+                    |> Option.defaultValue defaults.appearance
+                  colorEnabled =
+                    field "color_enabled"
+                    |> Option.map _.GetBoolean()
+                    |> Option.defaultValue defaults.colorEnabled
+                  simpleSymbols =
+                    field "simple_symbols"
+                    |> Option.map _.GetBoolean()
+                    |> Option.defaultValue defaults.simpleSymbols
                   bindings = bindings }
                 |> validate
         with failure ->
@@ -413,8 +443,10 @@ module ClientPreferences =
             let bytes =
                 JsonSerializer.SerializeToUtf8Bytes
                     {| status_fields = preferences.statusFields
-                       reasoning_collapsed = preferences.reasoningCollapsed
                        mouse_auto_copy = preferences.mouseAutoCopy
+                       appearance = appearanceName preferences.appearance
+                       color_enabled = preferences.colorEnabled
+                       simple_symbols = preferences.simpleSymbols
                        bindings = bindingValues |}
 
             if bytes.Length > 65_536 then

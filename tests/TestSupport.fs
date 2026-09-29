@@ -1,6 +1,6 @@
 module Galatea.TestSupport
 
-// Shared runner configuration, linked into all three test projects.
+// Shared runner configuration, linked into every test project.
 
 open Expecto
 

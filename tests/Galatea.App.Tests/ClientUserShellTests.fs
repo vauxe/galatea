@@ -2,8 +2,11 @@ module Galatea.App.ClientUserShellTests
 
 open System
 open System.IO
+open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Expecto
+open Galatea.Protocol
 open Galatea.Tui
 
 let private temporary action =
@@ -17,73 +20,172 @@ let private temporary action =
     finally
         Directory.Delete(root, true)
 
-let private run (shell: UserShell) =
-    shell.Run(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds 6.).GetAwaiter().GetResult()
+let private awaitResult (work: Task<'T>) =
+    work.WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
 
 let tests =
     testList
         "client user shell"
-        [ testCase "capture keeps the complete prefix at its byte limit"
+        [ testCase "cancellation before launch never executes the command"
           <| fun () ->
-              if not (OperatingSystem.IsWindows()) then
+              if OperatingSystem.IsLinux() then
                   temporary (fun root ->
-                      let streamed = Text.StringBuilder()
+                      use shell = new UserShell("printf unexpected > created.txt", root, ignore)
+                      shell.Stop()
+                      let result = shell.Run(CancellationToken.None) |> awaitResult
+                      Expect.isTrue result.interrupted "pre-launch cancellation recorded"
+                      Expect.isFalse result.captured "no child was started"
+                      Expect.isNone result.problem "cancellation is not a launch error"
+                      Expect.isFalse (File.Exists(Path.Combine(root, "created.txt"))) "command had no side effects")
+          testCase "commands have EOF input, no terminal, and separate bounded output"
+          <| fun () ->
+              if OperatingSystem.IsLinux() then
+                  temporary (fun root ->
+                      use shell =
+                          new UserShell(
+                              "if test -t 0 || test -t 1 || test -t 2; then exit 9; fi; if IFS= read -r value; then exit 8; fi; printf 'EOF_OK\\n'; yes a | head -c 150000; printf 'error detail\\n' >&2",
+                              root,
+                              ignore
+                          )
+
+                      let result = shell.Run(CancellationToken.None) |> awaitResult
+                      Expect.isNone result.problem "command completes"
+                      Expect.equal result.exitCode (Some 0) "stdin gives EOF and streams are pipes"
+                      Expect.stringStarts result.stdout "EOF_OK\n" "no terminal input required"
+                      Expect.equal result.stderr "error detail\n" "stderr remains independent"
+                      Expect.equal (Text.Encoding.UTF8.GetByteCount result.stdout) 131072 "stdout capture bounded"
+                      Expect.isTrue result.truncated "capture limit visible")
+          testCase "readable progress arrives before completion and CtrlC cancellation stops the owned command"
+          <| fun () ->
+              if OperatingSystem.IsLinux() then
+                  temporary (fun root ->
+                      use ready = new ManualResetEventSlim()
 
                       use shell =
-                          new UserShell("yes a | head -c 300000", root, fun chunk -> streamed.Append chunk |> ignore)
+                          new UserShell(
+                              "printf '\\033[31mREADY\\033[0m\\n'; sleep 30",
+                              root,
+                              fun text ->
+                                  if text.Contains "READY" then
+                                      ready.Set()
+                          )
 
-                      let result = run shell
-                      Expect.isNone result.problem "command completes"
-                      Expect.isTrue result.truncated "capture limit reported"
-
-                      Expect.equal
-                          (Text.Encoding.UTF8.GetByteCount result.output)
-                          262144
-                          "full bounded prefix retained"
-
-                      Expect.equal (streamed.ToString()) result.output "stream and retained output agree")
-          testCase "interrupt and stop end the owned command"
-          <| fun () ->
-              if not (OperatingSystem.IsWindows()) then
-                  temporary (fun root ->
-                      use interrupted = new UserShell("sleep 30", root, ignore)
-                      let first = interrupted.Run CancellationToken.None
-                      Thread.Sleep 150
-                      interrupted.Interrupt()
-                      let firstResult = first.WaitAsync(TimeSpan.FromSeconds 6.).GetAwaiter().GetResult()
-                      Expect.isTrue firstResult.interrupted "interrupt is recorded"
-                      Expect.isNone firstResult.problem "interrupt terminates command"
+                      let running = shell.Run CancellationToken.None
+                      Expect.isTrue (ready.Wait(TimeSpan.FromSeconds 5.)) "output arrives during execution"
+                      Expect.isFalse running.IsCompleted "command is still running when preview appears"
+                      shell.Interrupt()
+                      let result = awaitResult running
+                      Expect.isTrue result.interrupted "user cancellation recorded"
+                      Expect.isNone result.problem "cancellation cleans command"
+                      Expect.equal result.stdout "READY\n" "styling cannot escape into UI"
+                      use cancellation = new CancellationTokenSource()
                       use stopped = new UserShell("sleep 30", root, ignore)
-                      let second = stopped.Run CancellationToken.None
-                      Thread.Sleep 150
-                      stopped.Stop()
-
-                      let secondResult =
-                          second.WaitAsync(TimeSpan.FromSeconds 6.).GetAwaiter().GetResult()
-
-                      Expect.isTrue secondResult.interrupted "stop is recorded"
-                      Expect.isNone secondResult.problem "stop terminates command")
-          testCase "exit cleans children and output failures terminate the command"
+                      let second = stopped.Run cancellation.Token
+                      cancellation.Cancel()
+                      Expect.isTrue (awaitResult second).interrupted "client cancellation recorded")
+          testCase "exit cleans descendants and capture consumer failure stops the command"
           <| fun () ->
-              if not (OperatingSystem.IsWindows()) then
+              if OperatingSystem.IsLinux() then
                   temporary (fun root ->
                       use shell = new UserShell("sleep 30 & echo child:$!", root, ignore)
-                      let result = run shell
-                      Expect.isNone result.problem "background child was cleaned"
-                      Expect.stringContains result.output "child:" "shell output captured"
+                      let result = shell.Run(CancellationToken.None) |> awaitResult
+                      Expect.isNone result.problem "background child cleaned"
+                      let pid = result.stdout.Trim().Substring("child:".Length) |> Int32.Parse
+                      let path = "/proc/" + string pid + "/stat"
 
-                      if OperatingSystem.IsLinux() then
-                          let pid = result.output.Trim().Substring("child:".Length) |> Int32.Parse
-                          let statePath = "/proc/" + pid.ToString() + "/stat"
+                      if File.Exists path then
+                          let stat = File.ReadAllText path
+                          Expect.equal (stat.Substring(stat.LastIndexOf(')') + 2, 1)) "Z" "descendant not running"
 
-                          if File.Exists statePath then
-                              let stat = File.ReadAllText statePath
-                              let state = stat.Substring(stat.LastIndexOf(')') + 2, 1)
-                              Expect.equal state "Z" "owned background child cannot keep running"
+                      use failed =
+                          new UserShell("echo output; sleep 30", root, fun _ -> failwith "preview failed")
 
-                      use failing =
-                          new UserShell("echo output; sleep 30", root, fun _ -> failwith "output consumer failed")
+                      let result = failed.Run(CancellationToken.None) |> awaitResult
+                      Expect.stringContains result.problem.Value "preview failed" "consumer error retained")
+          testCase "control sequences split across stderr and stdout cannot pollute the captured result"
+          <| fun () ->
+              if OperatingSystem.IsLinux() then
+                  temporary (fun root ->
+                      use shell =
+                          new UserShell("printf '\\033]0;HIDDEN'; printf 'visible error\\n' >&2", root, ignore)
 
-                      let failed = run failing
-                      Expect.isSome failed.problem "callback failure reported"
-                      Expect.stringContains failed.problem.Value "output consumer failed" "failure retained") ]
+                      let result = shell.Run(CancellationToken.None) |> awaitResult
+                      Expect.equal result.stdout "" "incomplete control payload omitted"
+                      Expect.equal result.stderr "visible error\n" "stdout parser cannot consume stderr"
+                      Expect.isTrue result.partial "incomplete capture explicit"
+                      Expect.isFalse (result.output.Contains '\u001b') "no raw controls")
+          testCase "late shell admission removes an input row already loaded from history"
+          <| fun () ->
+              let initial = ClientState.create "/project" "main"
+              let view = initial.conversations["main"]
+
+              let initial =
+                  { initial with
+                      conversations = initial.conversations.Add("main", { view with session = Some "session" }) }
+
+              let result =
+                  { command = "printf result"
+                    directory = "/project"
+                    stdout = "result"
+                    stderr = ""
+                    exitCode = Some 0
+                    interrupted = false
+                    truncated = false
+                    captured = true
+                    screenOmitted = false
+                    partial = false
+                    problem = None }
+
+              let sharing, _ =
+                  ClientState.update (ClientEvent.ShellFinished("main", "local", true, result)) initial
+
+              let shell = sharing.conversations["main"].items["shell:local"]
+
+              let loading, effects =
+                  ClientState.update (ClientEvent.Act(ClientAction.LoadHistory(None, None))) sharing
+
+              let request =
+                  effects
+                  |> List.pick (function
+                      | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                      | _ -> None)
+
+              let entries =
+                  [| {| id = "input:record"
+                        kind = "user"
+                        label = "You"
+                        text = "retained shell context"
+                        sequence = 20L
+                        record = "record"
+                        state = "complete"
+                        availability = "exact" |} |]
+
+              let loaded, _ =
+                  ClientState.update
+                      (ClientEvent.Received(
+                          Notification.Query(
+                              "recall",
+                              request,
+                              ClientJson.objectValue [ "entries", JsonSerializer.SerializeToElement entries ]
+                          )
+                      ))
+                      loading
+
+              Expect.isTrue (loaded.conversations["main"].items.ContainsKey "input:record") "history arrived first"
+
+              let accepted, _ =
+                  ClientState.update
+                      (ClientEvent.Received(Notification.Accepted("shell-local", "session", "record", 20L)))
+                      loaded
+
+              let view = accepted.conversations["main"]
+              Expect.isFalse (view.items.ContainsKey "input:record") "raw input row is removed"
+              Expect.equal view.displayOrder [ "shell:local" ] "the existing shell row keeps its display slot"
+              Expect.equal view.items["shell:local"].text shell.text "local output stays readable"
+
+              Expect.equal
+                  (ClientJson.number "output_length" view.items["shell:local"].metadata.Value)
+                  (ClientJson.number "output_length" shell.metadata.Value)
+                  "output metadata stays attached"
+
+              Expect.stringContains view.items["shell:local"].label "shared" "admission confirms sharing" ]

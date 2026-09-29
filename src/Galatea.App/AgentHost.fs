@@ -15,7 +15,7 @@ open Galatea.Protocol
 module internal AgentHost =
     let private limits =
         { maxParts = 32
-          maxInlineUtf8Bytes = 65_536L
+          maxInlineUtf8Bytes = ClientLimits.maxMessageUtf8Bytes
           maxReferencedBytes = 64L * 1024L * 1024L
           maxPreviewUtf8Bytes = 4096L }
 
@@ -283,6 +283,9 @@ module internal AgentHost =
 
                 let tools = tools @ [ ToolDiscovery.create limits store tools ]
                 catalog <- tools
+
+                let capabilities =
+                    ClientCapabilities.catalog skills plugins (List.zip config.mcp (Seq.toList mounted))
 
                 let validateBinding isOperator =
                     ClientBinding.validate
@@ -742,7 +745,17 @@ module internal AgentHost =
                                                 optionalText request "directory",
                                                 optionalText request "state",
                                                 optionalText request "cursor",
-                                                number request "page_size" 30
+                                                number request "page_size" 30,
+                                                attentionOnly =
+                                                    (match request.TryGetProperty "attention_only" with
+                                                     | true, value -> value.GetBoolean()
+                                                     | _ -> false),
+                                                ?sessionId =
+                                                    (optionalText request "session_id"
+                                                     |> Option.map (fun value ->
+                                                         SessionId.tryParse value
+                                                         |> Result.mapError (sprintf "%A")
+                                                         |> require))
                                             )
                                             |> require
 
@@ -1166,10 +1179,22 @@ module internal AgentHost =
                                         connection.send (Notification.Problem { id = Some id; text = detail })
                                 | Ok(Request.Settings(id, request)) ->
                                     let result =
-                                        if connection.isOperator then
-                                            ClientSettings.handle directory config request
-                                        else
-                                            Error "Settings require a local operator."
+                                        try
+                                            if not connection.isOperator then
+                                                Error "Settings require a local operator."
+                                            elif optionalText request "operation" = Some "capabilities" then
+                                                ClientCapabilities.handle
+                                                    store
+                                                    tools
+                                                    capabilities
+                                                    source.principal
+                                                    source.channel
+                                                    connection.isOperator
+                                                    request
+                                            else
+                                                ClientSettings.handle directory config request
+                                        with failure ->
+                                            Error failure.Message
 
                                     match result with
                                     | Ok output -> connection.send (Notification.Query("settings", id, output))

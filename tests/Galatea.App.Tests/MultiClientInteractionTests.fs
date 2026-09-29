@@ -11,7 +11,6 @@ open Expecto
 open Galatea.App.TerminalInteractionTests
 open Galatea.Protocol
 open Galatea.Tui
-open Hex1b
 
 let private readRequest (reader: StreamReader) (cancellation: CancellationToken) =
     let line =
@@ -155,15 +154,11 @@ let tests =
                             let first = TestPresentation()
                             let second = TestPresentation()
 
-                            let builder (presentation: TestPresentation) =
-                                Hex1bTerminal
-                                    .CreateBuilder()
-                                    .WithPresentation(presentation)
-                                    .AddPresentationFilter(presentation)
 
                             let firstRunning =
                                 TerminalClient.runWith
-                                    (builder first)
+                                    first.Device
+                                    first.Attach
                                     (fun _ -> Ok())
                                     (Path.GetTempPath())
                                     "shared"
@@ -172,7 +167,8 @@ let tests =
 
                             let secondRunning =
                                 TerminalClient.runWith
-                                    (builder second)
+                                    second.Device
+                                    second.Attach
                                     (fun _ -> Ok())
                                     (Path.GetTempPath())
                                     "shared"
@@ -228,6 +224,8 @@ let tests =
                                       tools = []
                                       read_scope = []
                                       write_scope = [] }
+                                  budget_owner = "shared-session"
+                                  budget_limit = None
                                   balance = None
                                   tokens_charged = 0L
                                   blocked_calls = []
@@ -350,15 +348,11 @@ let tests =
 
                             let presentation = TestPresentation()
 
-                            let builder =
-                                Hex1bTerminal
-                                    .CreateBuilder()
-                                    .WithPresentation(presentation)
-                                    .AddPresentationFilter(presentation)
 
                             let running =
                                 TerminalClient.runWith
-                                    builder
+                                    presentation.Device
+                                    presentation.Attach
                                     (fun _ -> Ok())
                                     (Path.GetTempPath())
                                     "reconnect"
@@ -374,7 +368,21 @@ let tests =
                                 firstStream.Dispose()
                                 firstPeer.Dispose()
 
+                                waitFor presentation "Disconnected" cancellation.Token
+                                presentation.TabToMetric("footer.details", cancellation.Token)
+                                presentation.Push("\r")
                                 waitFor presentation "Pending admission is unknown" cancellation.Token
+                                presentation.Push("\u001b")
+
+                                presentation
+                                    .WaitForAbsent("Copy full notice", cancellation.Token)
+                                    .GetAwaiter()
+                                    .GetResult()
+
+                                Expect.equal
+                                    (presentation.FocusedNode |> Option.map _.MetricName)
+                                    (Some "footer.details")
+                                    "closing notice returns to its invoking control"
 
                                 while occurrenceCount "uncertain-payload" presentation.Screen < 2 do
                                     cancellation.Token.ThrowIfCancellationRequested()
@@ -385,7 +393,7 @@ let tests =
                                 presentation.Push("\u001b[H")
                                 presentation.WaitForEditorCursor(0, cancellation.Token)
                                 presentation.Push("/")
-                                waitFor presentation "Tab complete · Enter run" cancellation.Token
+                                presentation.WaitForEditorCursor(1, cancellation.Token)
 
                                 Expect.equal
                                     presentation.FocusedRegion
@@ -428,6 +436,9 @@ let tests =
                                 let retried = readMessage secondReader secondWriter cancellation.Token
                                 Expect.equal retried.id original.id "explicit retry reuses the request identity"
                                 Expect.equal retried.text original.text "explicit retry preserves the original text"
+
+                                // Ordered writes may reach the peer before the next terminal frame.
+                                presentation.WaitForEditorCursor(0, cancellation.Token)
 
                                 Expect.equal
                                     presentation.FocusedEditor

@@ -176,7 +176,116 @@ let tests =
                     writer.Complete().WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult() ]
           testList
               "integration"
-              [ testCase "serve shares local Sessions but routes receipts and queries to their own connection"
+              [ testCase "exact sessions query reads archived metadata without creating work"
+                <| fun () ->
+                    temporary (fun root ->
+                        if not Socket.OSSupportsUnixDomainSockets then
+                            skiptest "Unix domain sockets unavailable"
+
+                        let directory = Path.Combine(root, "data")
+                        let path = Path.Combine(directory, "clients.socket")
+                        use stop = new CancellationTokenSource()
+                        let server = AgentHost.serve directory stop.Token
+
+                        try
+                            waitSocket server path
+                            use stream = connect path
+                            let reader = LineReader(stream, 16_777_216)
+
+                            let sendAndReceive id payload expectedKind =
+                                send stream payload
+
+                                receive reader (fun items ->
+                                    items
+                                    |> List.exists (fun item -> kind item = expectedKind && requestId item = Some id))
+                                |> List.find (fun item -> kind item = expectedKind && requestId item = Some id)
+
+                            let admitted =
+                                sendAndReceive
+                                    "seed"
+                                    ("{\"kind\":\"message\",\"id\":\"seed\",\"session\":\"archived\",\"text\":\"saved context\",\"context_only\":true,\"workdir\":"
+                                     + JsonSerializer.Serialize(root)
+                                     + "}")
+                                    "accepted"
+
+                            let session = admitted.GetProperty("session").GetString()
+
+                            let control id name extra =
+                                sendAndReceive
+                                    id
+                                    ("{\"kind\":\"control\",\"id\":"
+                                     + JsonSerializer.Serialize(id)
+                                     + ",\"session\":"
+                                     + JsonSerializer.Serialize(session)
+                                     + ",\"control\":"
+                                     + JsonSerializer.Serialize(name)
+                                     + extra
+                                     + "}")
+                                    "accepted"
+                                |> ignore
+
+                            control "pause-archived" "pause" ""
+                            control "goal-archived" "goal" ",\"objective\":\"Finish retained work\""
+                            control "budget-archived" "budget" ",\"tokens\":1200"
+                            control "close-archived" "close" ""
+
+                            let lookup id includeEnded =
+                                sendAndReceive
+                                    id
+                                    ("{\"kind\":\"sessions\",\"id\":"
+                                     + JsonSerializer.Serialize(id)
+                                     + ",\"session_id\":"
+                                     + JsonSerializer.Serialize(session)
+                                     + ",\"include_ended\":"
+                                     + (if includeEnded then "true" else "false")
+                                     + "}")
+                                    "sessions"
+                                |> fun item -> item.GetProperty("items")
+
+                            Expect.equal
+                                ((lookup "without-ended" false).GetProperty("entries").GetArrayLength())
+                                0
+                                "default list visibility still excludes ended Sessions"
+
+                            let result = lookup "archived-metadata" true
+                            let entries = result.GetProperty("entries")
+                            Expect.equal (entries.GetArrayLength()) 1 "exact lookup returns one archived snapshot"
+                            Expect.equal (result.GetProperty("cursor").ValueKind) JsonValueKind.Null "no extra page"
+                            let snapshot = entries[0]
+                            Expect.equal (snapshot.GetProperty("session").GetString()) session "identity is exact"
+                            Expect.equal (snapshot.GetProperty("state").GetString()) "ended" "ended state survives"
+
+                            Expect.equal
+                                (snapshot.GetProperty("binding").GetProperty("workdir").GetString())
+                                root
+                                "retained binding determines the directory"
+
+                            Expect.equal
+                                (snapshot.GetProperty("budget_limit").GetInt64())
+                                1200L
+                                "retained budget is available"
+
+                            Expect.equal
+                                (snapshot.GetProperty("goal").GetProperty("objective").GetString())
+                                "Finish retained work"
+                                "retained goal is available"
+
+                            Expect.equal
+                                (snapshot.GetProperty("binding").GetProperty("tools").ValueKind)
+                                JsonValueKind.Array
+                                "retained tool binding is available"
+
+                            let malformed =
+                                sendAndReceive
+                                    "bad-id"
+                                    "{\"kind\":\"sessions\",\"id\":\"bad-id\",\"session_id\":\"invalid\",\"include_ended\":true}"
+                                    "problem"
+
+                            Expect.equal (requestId malformed) (Some "bad-id") "invalid ID failure is correlated"
+                        finally
+                            stop.Cancel()
+                            server.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ok)
+                testCase "serve shares local Sessions but routes receipts and queries to their own connection"
                 <| fun () ->
                     temporary (fun root ->
                         if not Socket.OSSupportsUnixDomainSockets then
@@ -221,8 +330,34 @@ let tests =
                                     (receivedB |> List.exists (fun item -> kind item = "accepted"))
                                     "A's receipt is private to A"
 
-                                send first """{"kind":"sessions","id":"query-a"}"""
-                                let restA = receive readerA (query "query-a")
+                                let _, effects =
+                                    ClientState.create root "draft"
+                                    |> ClientState.update (ClientEvent.Act(ClientAction.OpenPanel "sessions"))
+
+                                let listing =
+                                    effects
+                                    |> List.pick (function
+                                        | ClientEffect.Send(Request.Sessions _ as request) -> Some request
+                                        | _ -> None)
+
+                                let listingId = Request.id listing
+                                send first (ClientProtocol.encode listing)
+
+                                let restA =
+                                    receive readerA (fun items ->
+                                        items |> List.exists (fun item -> requestId item = Some listingId))
+
+                                let listed = restA |> List.find (fun item -> requestId item = Some listingId)
+
+                                Expect.equal
+                                    (kind listed)
+                                    "sessions"
+                                    "the actual TUI opening request is accepted by the backend"
+
+                                Expect.equal
+                                    (listed.GetProperty("items").GetProperty("entries").GetArrayLength())
+                                    1
+                                    "unfiltered TUI request returns the retained Session"
 
                                 Expect.isFalse
                                     (restA |> List.exists (fun item -> requestId item = Some "query-b"))

@@ -441,6 +441,7 @@ alerts. Their configuration belongs to the deployment.
 | [Galatea.Runtime](src/Galatea.Runtime/README.md) | the SQLite ledger, durable order, goal continuation, scheduling, Attempts, recovery, budgets, retention, and backup |
 | [Galatea.App](src/Galatea.App/README.md) | configuration, credentials, model adapters, call adapters, input adapters, packages, processes, networks, automatic initialization, and shared host lifecycle |
 | [Galatea.Protocol](src/Galatea.Protocol/README.md) | the client protocol: wire types, codec, and bounded line framing |
+| [Galatea.Terminal](src/Galatea.Terminal/README.md) | terminal input, text editing, layout, cell frames, and output of changed cells; no Galatea dependencies |
 | [Galatea.Tui](src/Galatea.Tui/README.md) | the terminal client |
 
 Dependencies point inward:
@@ -448,7 +449,7 @@ Dependencies point inward:
 ```text
 Galatea.App -> Galatea.Runtime -> Galatea.Core
 Galatea.App ------------------> Galatea.Core
-Galatea.App -> Galatea.Protocol <- Galatea.Tui
+Galatea.App -> Galatea.Protocol <- Galatea.Tui -> Galatea.Terminal
 ```
 
 This split keeps meaning independent of transport:
@@ -456,8 +457,9 @@ This split keeps meaning independent of transport:
 - Core has no database, provider, process, or network dependency.
 - Runtime uses one lifecycle for turns and for every other Call.
 - App converts each external protocol at one boundary.
-- The terminal client depends on the protocol alone. It reaches the store, a
-  provider, or a tool only through objects the agent process admits.
+- The terminal client uses Protocol for backend communication and Terminal for
+  its interface. It reaches the store, a provider, or a tool only through
+  objects the agent process admits.
 - Reading or transporting a value does not transfer authority to define or
   commit it.
 

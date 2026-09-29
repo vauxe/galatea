@@ -1,0 +1,271 @@
+module Galatea.App.ClientItemActionTests
+
+open System
+open System.Collections.Concurrent
+open System.Threading
+open System.Threading.Tasks
+open Expecto
+open Galatea.Protocol
+open Galatea.App.TerminalInteractionTests
+open Galatea.Tui
+open Galatea.Terminal
+
+let private item id kind text availability =
+    { id = id
+      kind = kind
+      label = "Agent"
+      textContent = ClientText.ofString text
+      source = ClientItemSource.Record 1L
+      state = "complete"
+      call = None
+      turn = None
+      attempt = None
+      record = Some("record:" + id)
+      arguments = None
+      parts = []
+      availability = availability
+      partCount = None
+      fullText = Map.empty
+      contentSlices = Map.empty
+      metadata = None }
+
+let private waitUntil (presentation: TestPresentation) (cancellation: CancellationToken) description condition =
+    while not (condition ()) do
+        if cancellation.IsCancellationRequested then
+            failtestf "Timed out waiting for %s. Screen: %s" description presentation.Screen
+
+        Task.Delay(20, cancellation).GetAwaiter().GetResult()
+
+let private focusActions (presentation: TestPresentation) cancellation =
+    let focused () =
+        presentation.FocusedNode
+        |> Option.exists (fun node -> node.MetricName = "item:list")
+
+    let mutable attempts = 0
+
+    while not (focused ()) && attempts < 12 do
+        presentation.Push "\t"
+        Task.Delay(30, cancellation).GetAwaiter().GetResult()
+        attempts <- attempts + 1
+
+    Expect.isTrue (focused ()) "the item action list is keyboard reachable"
+
+let private withItemMenu source selected contextText code check =
+    let initial = ClientState.create "/project" "draft"
+    let conversation = ClientState.conversation initial |> ConversationItems.put source
+
+    let conversation =
+        { conversation with
+            session = Some "session" }
+
+    let panel =
+        { name = "item"
+          request = None
+          data = None
+          notice = None }
+
+    let model =
+        TerminalPanelModel.empty
+        |> TerminalPanelModel.update (TerminalPanelAction.SetContext(source.id, contextText, selected))
+        |> TerminalPanelModel.update (TerminalPanelAction.SetCodeBlock code)
+
+    let mutable state =
+        { initial with
+            conversations = initial.conversations.Add("draft", conversation)
+            panel = Some panel
+            panelModels = initial.panelModels.Add("draft", model) }
+
+    let gate = obj ()
+    let current () = lock gate (fun () -> state)
+    let seen = ConcurrentQueue<ClientAction>()
+    let effects = ConcurrentQueue<ClientEffect>()
+    let mutable invalidate = ignore
+
+    let dispatch action =
+        seen.Enqueue action
+
+        lock gate (fun () ->
+            let next, emitted = ClientState.update (ClientEvent.Act action) state
+            state <- next
+
+            for effect in emitted do
+                effects.Enqueue effect)
+
+        invalidate ()
+
+    let panels =
+        TerminalPanels
+            { target = "draft"
+              current = current
+              dispatch = dispatch
+              append = (fun _ _ -> ())
+              palette = (fun () -> TerminalTheme.create None)
+              openLink = ignore
+              reconnect = ignore
+              revealResult = ignore }
+
+    let presentation = TestPresentation(80, 18)
+    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+    let app, running =
+        startView
+            presentation
+            (fun () ->
+                let snapshot = current ()
+
+                if snapshot.panel.IsSome then
+                    panels.Render(snapshot)
+                else
+                    Ui.empty)
+            cancellation.Token
+
+    invalidate <- app.Invalidate
+
+    try
+        presentation.WaitFor("Add to message", cancellation.Token).GetAwaiter().GetResult()
+        check presentation seen effects current cancellation.Token
+    finally
+        stopView app running
+
+let private activateAction (presentation: TestPresentation) cancellation index =
+    focusActions presentation cancellation
+
+    for _ in 1..index do
+        presentation.Push "\u001b[B"
+
+    presentation.Push "\r"
+
+let private copied effects =
+    effects
+    |> Seq.choose (function
+        | ClientEffect.Copy text -> Some text
+        | _ -> None)
+    |> Seq.toArray
+
+let tests =
+    testList
+        "item actions"
+        [ testList
+              "integration"
+              [ testCase "complete message has one copy action that copies its source without opening details"
+                <| fun _ ->
+                    let source = "A **bold** retained answer"
+
+                    withItemMenu
+                        (item "reply" "assistant" source None)
+                        false
+                        source
+                        None
+                        (fun presentation seen effects current cancellation ->
+                            Expect.stringContains presentation.Screen "Copy message" "message copy is visible"
+                            Expect.stringContains presentation.Screen "Add to message" "reference action is visible"
+                            Expect.stringContains presentation.Screen "Details" "diagnostics remain reachable"
+
+                            Expect.isFalse
+                                (presentation.Screen.Contains("Copy retained Markdown", StringComparison.Ordinal))
+                                "the duplicate Markdown action is absent"
+
+                            Expect.isFalse
+                                (presentation.Screen.Contains(source, StringComparison.Ordinal))
+                                "the compact action menu does not repeat the message body"
+
+                            activateAction presentation cancellation 0
+                            waitUntil presentation cancellation "message source copy" (fun () -> effects.Count = 1)
+                            Expect.equal (copied (effects.ToArray())) [| source |] "copy uses retained message source"
+                            Expect.isNone (current ()).panel "copy closes the item menu"
+
+                            Expect.isFalse
+                                (seen.ToArray()
+                                 |> Array.exists (function
+                                     | ClientAction.OpenPanel "diagnostics" -> true
+                                     | _ -> false))
+                                "copy does not open diagnostics")
+                testCase "selected text offers only selection actions and copies the selected range"
+                <| fun _ ->
+                    withItemMenu
+                        (item "reply" "assistant" "whole message" None)
+                        true
+                        "selected words"
+                        (Some "code without fences")
+                        (fun presentation _ effects _ cancellation ->
+                            Expect.stringContains presentation.Screen "Copy selection" "selection copy is visible"
+                            Expect.stringContains presentation.Screen "Add to message" "selection can be attached"
+
+                            for hidden in [ "Copy message"; "Copy code"; "Details"; "Expand or collapse" ] do
+                                Expect.isFalse
+                                    (presentation.Screen.Contains(hidden, StringComparison.Ordinal))
+                                    (hidden + " is absent for a selection")
+
+                            activateAction presentation cancellation 0
+                            waitUntil presentation cancellation "selection copy" (fun () -> effects.Count = 1)
+                            Expect.equal (copied (effects.ToArray())) [| "selected words" |] "selection stays scoped")
+                testCase "chunked message requests complete retained text instead of copying its preview"
+                <| fun _ ->
+                    withItemMenu
+                        (item "reply" "assistant" "bounded preview" (Some "chunked"))
+                        false
+                        "bounded preview"
+                        None
+                        (fun presentation _ effects current cancellation ->
+                            activateAction presentation cancellation 0
+                            waitUntil presentation cancellation "record text request" (fun () -> effects.Count = 1)
+
+                            let sent =
+                                effects.ToArray()
+                                |> Array.tryPick (function
+                                    | ClientEffect.Send(Request.Recall(_, body)) -> Some body
+                                    | _ -> None)
+
+                            Expect.isSome sent "copy requests a retained read"
+                            Expect.equal (ClientJson.text "view" sent.Value) "record_text" "read asks for exact text"
+
+                            Expect.equal
+                                (ClientJson.text "record" sent.Value)
+                                "record:reply"
+                                "read targets the message record"
+
+                            Expect.isEmpty (copied (effects.ToArray())) "preview is not copied"
+
+                            Expect.isSome
+                                (current ()).pendingCopy
+                                "copy remains pending until the complete source arrives")
+                testCase "code action copies literal content without Markdown fences"
+                <| fun _ ->
+                    let code = "let answer = 42\n"
+
+                    withItemMenu
+                        (item "reply" "assistant" ("```fsharp\n" + code + "```") None)
+                        false
+                        "rendered code"
+                        (Some code)
+                        (fun presentation _ effects _ cancellation ->
+                            Expect.stringContains presentation.Screen "Copy code" "code action is visible"
+                            activateAction presentation cancellation 1
+                            waitUntil presentation cancellation "literal code copy" (fun () -> effects.Count = 1)
+                            Expect.equal (copied (effects.ToArray())) [| code |] "fences are excluded")
+                testCase "tool actions distinguish displayed output from disclosure and diagnostics"
+                <| fun _ ->
+                    withItemMenu
+                        (item "tool" "tool" "retained raw output" None)
+                        false
+                        "displayed output"
+                        None
+                        (fun presentation seen effects _ cancellation ->
+                            Expect.stringContains presentation.Screen "Copy displayed output" "copy scope is named"
+                            Expect.stringContains presentation.Screen "Expand or collapse" "tool disclosure is visible"
+                            Expect.stringContains presentation.Screen "Details" "tool diagnostics are visible"
+                            activateAction presentation cancellation 0
+                            waitUntil presentation cancellation "displayed output copy" (fun () -> effects.Count = 1)
+
+                            Expect.equal
+                                (copied (effects.ToArray()))
+                                [| "displayed output" |]
+                                "tool copy uses the displayed projection"
+
+                            Expect.isFalse
+                                (seen.ToArray()
+                                 |> Array.exists (function
+                                     | ClientAction.ToggleDetails _
+                                     | ClientAction.OpenPanel "diagnostics" -> true
+                                     | _ -> false))
+                                "copy does not disclose or inspect the tool") ] ]

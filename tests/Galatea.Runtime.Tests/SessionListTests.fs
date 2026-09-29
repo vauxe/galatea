@@ -70,7 +70,56 @@ let tests =
         "session list"
         [ testList
               "integration"
-              [ testCase "manual title persists across reopen and keeps history unchanged"
+              [ testCase "exact retained Session read preserves ended metadata and principal visibility"
+                <| fun () ->
+                    temporary (fun store admit directory ->
+                        let receipt = admit "archived" "seed" (Some "shell")
+
+                        store.ApplyControl(
+                            limits,
+                            receipt.session,
+                            "budget",
+                            source,
+                            SessionControl.Budget 1200L,
+                            Instant 1L
+                        )
+                        |> ok
+                        |> ignore
+
+                        store.ApplyControl(limits, receipt.session, "close", source, SessionControl.Close, Instant 2L)
+                        |> ok
+                        |> ignore
+
+                        let read principal operator includeEnded =
+                            store.ListSessions(
+                                principal,
+                                "test",
+                                operator,
+                                includeEnded,
+                                None,
+                                None,
+                                None,
+                                None,
+                                30,
+                                sessionId = receipt.session
+                            )
+                            |> ok
+
+                        let retained = read "owner" false true
+                        Expect.equal retained.sessions.Length 1 "exact query returns the ended Session"
+                        Expect.isNone retained.continuation "exact query has no next page"
+                        Expect.equal retained.sessions.Head.state "ended" "state remains ended"
+
+                        Expect.equal
+                            retained.sessions.Head.session.binding.workingDirectory
+                            directory
+                            "binding is retained"
+
+                        Expect.equal (store.Controls receipt.session |> ok).budget (Some 1200L) "budget is retained"
+                        Expect.isEmpty (read "owner" false false).sessions "ordinary open list omits ended"
+                        Expect.isEmpty (read "stranger" false true).sessions "other principal cannot read metadata"
+                        Expect.equal (read "stranger" true true).sessions.Length 1 "operator can read metadata")
+                testCase "manual title persists across reopen and keeps history unchanged"
                 <| fun () ->
                     temporary (fun store admit directory ->
                         let receipt = admit "main" "first" None
@@ -313,6 +362,53 @@ let tests =
                                 1
                             ))
                             "changed search cannot reuse cursor")
+                testCase "attention filtering runs before paging and binds the cursor"
+                <| fun () ->
+                    temporary (fun store admit _ ->
+                        let older = admit "older" "one" (Some "shell")
+                        let newer = admit "newer" "two" (Some "shell")
+                        admit "idle" "three" (Some "shell") |> ignore
+
+                        for receipt in [ older; newer ] do
+                            store.ApplyControl(
+                                limits,
+                                receipt.session,
+                                "pause-" + receipt.input.ToString(),
+                                source,
+                                SessionControl.Pause,
+                                Instant 1L
+                            )
+                            |> ok
+                            |> ignore
+
+                        let query cursor only =
+                            store.ListSessions(
+                                "owner",
+                                "test",
+                                false,
+                                true,
+                                None,
+                                None,
+                                None,
+                                cursor,
+                                1,
+                                attentionOnly = only
+                            )
+
+                        let first = query None true |> ok
+                        Expect.equal first.sessions.Length 1 "one matching row per page"
+                        Expect.equal first.sessions.Head.session.id newer.session "recent attention first"
+                        Expect.isSome first.continuation "older attention remains"
+                        let next = query first.continuation true |> ok
+                        Expect.equal next.sessions.Head.session.id older.session "complete attention set is paged"
+                        Expect.isNone next.continuation "idle row never enters result"
+                        Expect.isError (query first.continuation false) "attention filter belongs to cursor identity"
+
+                        store.ApplyControl(limits, older.session, "resume", source, SessionControl.Resume, Instant 2L)
+                        |> ok
+                        |> ignore
+
+                        Expect.isError (query first.continuation true) "resolved attention invalidates remaining pages")
                 testCase "changed priority invalidates a cursor instead of skipping a Session"
                 <| fun () ->
                     temporary (fun store admit _ ->

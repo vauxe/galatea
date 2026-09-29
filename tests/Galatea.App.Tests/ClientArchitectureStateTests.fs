@@ -1,0 +1,1422 @@
+module Galatea.App.ClientArchitectureStateTests
+
+open System
+open System.Text.Json
+open Expecto
+open Galatea.Protocol
+open Galatea.Terminal
+open Galatea.Tui
+
+let private apply action state =
+    ClientState.update (ClientEvent.Act action) state
+
+let private withEditor key editor state =
+    { state with
+        interaction =
+            { state.interaction with
+                editors = state.interaction.editors.Add(key, editor) } }
+
+let private message effects =
+    effects
+    |> List.pick (function
+        | ClientEffect.Send(Request.Message value) -> Some value
+        | _ -> None)
+
+let private session =
+    { session = "s"
+      selector = "main"
+      title = None
+      preview = ""
+      parent = None
+      state = "idle"
+      goal = None
+      binding =
+        { model = "echo"
+          reasoning_effort = None
+          workdir = "/project"
+          tools = []
+          read_scope = [ "/project" ]
+          write_scope = [] }
+      budget_owner = "s"
+      budget_limit = None
+      balance = None
+      tokens_charged = 0L
+      blocked_calls = []
+      running_calls = 0
+      context =
+        { estimated_tokens = None
+          window_tokens = 1000L } }
+
+let tests =
+    testList
+        "client architecture state"
+        [ testList
+              "unit"
+              [ testCase "disconnection before submission keeps the exact draft"
+                <| fun _ ->
+                    let editor = TextEditor("message")
+
+                    let initial =
+                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+
+                    let disconnected, _ = ClientState.update (ClientEvent.Disconnected "lost") initial
+
+                    let rejected, effects =
+                        apply
+                            (ClientAction.SubmitDraft(
+                                "request",
+                                "main",
+                                "main:message",
+                                editor.Text,
+                                editor.Version,
+                                []
+                            ))
+                            disconnected
+
+                    Expect.isEmpty effects "local refusal sends nothing"
+                    Expect.equal rejected.interaction.editors["main:message"].Text "message" "draft is untouched"
+                    Expect.isFalse (rejected.pending.ContainsKey "request") "request was not admitted locally"
+
+                testCase "session switch does not retarget a captured submission"
+                <| fun _ ->
+                    use source = JsonDocument.Parse "{\"path\":\"file.txt\"}"
+
+                    let reference =
+                        { token = "captured-file"
+                          label = "file.txt"
+                          source = source.RootElement.Clone() }
+
+                    let editor = TextEditor("from main")
+
+                    let initial =
+                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+
+                    let main = initial.conversations["main"]
+
+                    let initial =
+                        { initial with
+                            conversations = initial.conversations.Add("main", { main with references = [ reference ] }) }
+
+                    let switched, _ = apply (ClientAction.NewSession "other") initial
+
+                    let submitted, effects =
+                        apply
+                            (ClientAction.SubmitDraft(
+                                "request",
+                                "main",
+                                "main:message",
+                                editor.Text,
+                                editor.Version,
+                                [ reference ]
+                            ))
+                            switched
+
+                    let sent = message effects
+                    Expect.equal sent.session (Some "main") "original conversation owns the message"
+                    Expect.equal sent.captures [ "captured-file" ] "captured references are used"
+                    Expect.equal submitted.pending["request"].target "main" "reply routing keeps original target"
+                    Expect.equal submitted.selected "other" "navigation remains on the new conversation"
+                    Expect.equal submitted.interaction.editors["main:message"].Text "" "only original draft clears"
+
+                    Expect.isFalse
+                        (submitted.interaction.editors.ContainsKey "other:message")
+                        "other draft is untouched"
+
+                testCase "new input after submission survives uncertain admission recovery"
+                <| fun _ ->
+                    let editor = TextEditor("first")
+
+                    let initial =
+                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+
+                    let reference =
+                        { token = "capture"
+                          label = "file"
+                          source = ClientJson.empty }
+
+                    let view = initial.conversations["main"]
+
+                    let initial =
+                        { initial with
+                            conversations = initial.conversations.Add("main", { view with references = [ reference ] }) }
+
+                    let submitted, _ =
+                        apply
+                            (ClientAction.SubmitDraft(
+                                "request",
+                                "main",
+                                "main:message",
+                                editor.Text,
+                                editor.Version,
+                                [ reference ]
+                            ))
+                            initial
+
+                    Expect.equal submitted.interaction.editors["main:message"].Text "" "accepted draft clears"
+                    let fresh = submitted.interaction.editors["main:message"].Insert "second"
+                    let typing = submitted |> withEditor "main:message" fresh
+
+                    let disconnected, effects =
+                        ClientState.update (ClientEvent.Disconnected "lost") typing
+
+                    Expect.isEmpty effects "recovery is a pure state transition"
+
+                    Expect.equal
+                        disconnected.interaction.editors["main:message"].Text
+                        "second"
+                        "recovery does not move newer input"
+
+                    Expect.equal
+                        disconnected.conversations["main"].references
+                        []
+                        "submitted reference stays with its recovered request"
+
+                    Expect.equal disconnected.recoveredDrafts["request"].text "first" "old text is separate"
+
+                    Expect.equal
+                        disconnected.recoveredDrafts["request"].references
+                        [ reference ]
+                        "old reference remains owned"
+
+                testCase "accepted receipt leaves references captured after submission alone"
+                <| fun _ ->
+                    let oldReference =
+                        { token = "same-token"
+                          label = "old"
+                          source = ClientJson.empty }
+
+                    let freshReference = { oldReference with label = "new" }
+                    let editor = TextEditor("message")
+
+                    let initial =
+                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+
+                    let view = initial.conversations["main"]
+
+                    let initial =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    { view with
+                                        references = [ oldReference ] }
+                                ) }
+
+                    let submitted, _ =
+                        apply
+                            (ClientAction.SubmitDraft(
+                                "request",
+                                "main",
+                                "main:message",
+                                editor.Text,
+                                editor.Version,
+                                [ oldReference ]
+                            ))
+                            initial
+
+                    Expect.isEmpty submitted.conversations["main"].references "submitted references leave the composer"
+
+                    let view = submitted.conversations["main"]
+
+                    let withNewReference =
+                        { submitted with
+                            conversations =
+                                submitted.conversations.Add(
+                                    "main",
+                                    { view with
+                                        references = [ freshReference ] }
+                                ) }
+
+                    let accepted, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Accepted("request", "session", "input", 1L)))
+                            withNewReference
+
+                    Expect.equal
+                        accepted.conversations["main"].references
+                        [ freshReference ]
+                        "late receipt keeps new reference"
+
+                testCase "rejection retains submitted text and references beside later input"
+                <| fun _ ->
+                    let oldReference =
+                        { token = "old-token"
+                          label = "old"
+                          source = ClientJson.empty }
+
+                    let newReference =
+                        { oldReference with
+                            token = "new-token"
+                            label = "new" }
+
+                    let editor = TextEditor("first")
+
+                    let initial =
+                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+
+                    let view = initial.conversations["main"]
+
+                    let initial =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    { view with
+                                        references = [ oldReference ] }
+                                ) }
+
+                    let submitted, _ =
+                        apply
+                            (ClientAction.SubmitDraft(
+                                "request",
+                                "main",
+                                "main:message",
+                                editor.Text,
+                                editor.Version,
+                                [ oldReference ]
+                            ))
+                            initial
+
+                    let fresh = submitted.interaction.editors["main:message"].Insert "second"
+                    let typing = submitted |> withEditor "main:message" fresh
+                    let view = typing.conversations["main"]
+
+                    let typing =
+                        { typing with
+                            conversations =
+                                typing.conversations.Add(
+                                    "main",
+                                    { view with
+                                        references = [ newReference ] }
+                                ) }
+
+                    let refused, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some "request"
+                                      text = "refused" }
+                            ))
+                            typing
+
+                    Expect.equal
+                        refused.interaction.editors["main:message"].Text
+                        "second"
+                        "new input survives unchanged"
+
+                    Expect.equal
+                        refused.conversations["main"].references
+                        [ newReference ]
+                        "new reference stays with the newer draft"
+
+                    Expect.equal
+                        refused.recoveredDrafts["request"].references
+                        [ oldReference ]
+                        "old reference stays recovered"
+
+                    Expect.equal
+                        refused.recoveredDrafts["request"].admission
+                        "refused"
+                        "refusal is distinct from unknown"
+
+                testCase "stale editor version keeps the already-edited draft without duplication"
+                <| fun _ ->
+                    let captured = TextEditor("first")
+                    let edited = captured.Insert " more"
+
+                    let initial =
+                        ClientState.create "/project" "main" |> withEditor "main:message" edited
+
+                    let submitted, effects =
+                        apply
+                            (ClientAction.SubmitDraft(
+                                "request",
+                                "main",
+                                "main:message",
+                                captured.Text,
+                                captured.Version,
+                                []
+                            ))
+                            initial
+
+                    Expect.equal (message effects).text "first" "captured snapshot is the submitted message"
+
+                    Expect.equal
+                        submitted.interaction.editors["main:message"].Text
+                        "first more"
+                        "newer draft is untouched"
+
+                    let refused, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some "request"
+                                      text = "refused" }
+                            ))
+                            submitted
+
+                    Expect.equal
+                        refused.interaction.editors["main:message"].Text
+                        "first more"
+                        "stale snapshot is not duplicated"
+
+                testCase "rejection restores the exact submitted editor snapshot when no newer edit exists"
+                <| fun _ ->
+                    let editor = TextEditor("alpha beta").SetCursor(2).SetCursor(7, true)
+
+                    let initial =
+                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+
+                    let submitted, _ =
+                        apply
+                            (ClientAction.SubmitDraft(
+                                "request",
+                                "main",
+                                "main:message",
+                                editor.Text,
+                                editor.Version,
+                                []
+                            ))
+                            initial
+
+                    let refused, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some "request"
+                                      text = "refused" }
+                            ))
+                            submitted
+
+                    let restored = refused.interaction.editors["main:message"]
+                    Expect.equal restored.Text editor.Text "text restored"
+                    Expect.equal restored.Cursor editor.Cursor "cursor restored"
+                    Expect.equal restored.Selection editor.Selection "selection restored"
+                    Expect.equal restored.Version editor.Version "undo history and version restored from snapshot"
+                    Expect.isFalse (refused.recoveredDrafts.ContainsKey "request") "no duplicate recovery copy"
+
+                testCase "offline retry explains the prerequisite and never sends"
+                <| fun _ ->
+                    let editor = TextEditor("request")
+
+                    let initial =
+                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+
+                    let submitted, _ =
+                        apply
+                            (ClientAction.SubmitDraft("id", "main", "main:message", editor.Text, editor.Version, []))
+                            initial
+
+                    let offline, _ = ClientState.update (ClientEvent.Disconnected "lost") submitted
+                    let retrying, effects = apply (ClientAction.RetryPending "id") offline
+                    Expect.isEmpty effects "offline retry does not transmit"
+                    Expect.stringContains retrying.notice.Value "Reconnect" "prerequisite is explicit"
+                    let reconnected, effects = ClientState.update ClientEvent.Reconnected retrying
+
+                    Expect.isFalse
+                        (effects
+                         |> List.exists (function
+                             | ClientEffect.Send(Request.Message _) -> true
+                             | _ -> false))
+                        "reconnect never resends the message"
+
+                    Expect.isTrue (reconnected.pending.ContainsKey "id") "original request identity remains available"
+
+                testCase "capabilities keep the latest query and reject an old page"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+
+                    let initial =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    { initial.conversations["main"] with
+                                        session = Some "s" }
+                                ) }
+
+                    let first, effects = apply (ClientAction.RefreshCapabilities("", None)) initial
+
+                    let firstId =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Settings(id, _)) -> Some id
+                            | _ -> None)
+
+                    let newer, effects = apply (ClientAction.RefreshCapabilities("file", None)) first
+
+                    let newerId =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Settings(id, _)) -> Some id
+                            | _ -> None)
+
+                    use oldPage =
+                        JsonDocument.Parse
+                            "{\"session_id\":\"s\",\"version\":\"v1\",\"entries\":[{\"id\":\"old\"}],\"cursor\":\"next\"}"
+
+                    let stale, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("settings", firstId, oldPage.RootElement)))
+                            newer
+
+                    Expect.equal stale.capabilities["main"].query "file" "new query remains active"
+                    Expect.isEmpty stale.capabilities["main"].entries "old response cannot replace it"
+
+                    use newPage =
+                        JsonDocument.Parse
+                            "{\"session_id\":\"s\",\"version\":\"v2\",\"entries\":[{\"id\":\"new\"}],\"cursor\":\"next\"}"
+
+                    let loaded, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("settings", newerId, newPage.RootElement)))
+                            stale
+
+                    Expect.equal loaded.capabilities["main"].entries.Length 1 "new query is loaded"
+
+                    let pageRequest, effects =
+                        apply (ClientAction.RefreshCapabilities("file", Some "next")) loaded
+
+                    let pageId =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Settings(id, _)) -> Some id
+                            | _ -> None)
+
+                    use changed =
+                        JsonDocument.Parse "{\"session_id\":\"s\",\"version\":\"v3\",\"entries\":[{\"id\":\"other\"}]}"
+
+                    let rejected, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("settings", pageId, changed.RootElement)))
+                            pageRequest
+
+                    Expect.equal rejected.capabilities["main"].status "failed" "changed snapshot cannot mix pages"
+                    Expect.equal rejected.capabilities["main"].entries.Length 1 "first page remains inspectable"
+
+                testCase "goal edit sends a complete definition and requires explicit review of a newer revision"
+                <| fun _ ->
+                    let goal =
+                        { revision = 2L
+                          state = "active"
+                          objective = "original"
+                          requirements = [ "build" ]
+                          deadline = Some "2026-10-01T10:00:00Z"
+                          reason = ""
+                          versions = Map.empty
+                          evidence = []
+                          waiting_for = [] }
+
+                    let initial, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session { session with goal = Some goal }))
+                            (ClientState.create "/project" "main")
+
+                    let editing, _ = apply ClientAction.BeginGoalEdit initial
+                    let model = ClientState.panelModel editing
+
+                    Expect.equal
+                        model.fieldDrafts[("main", "goal", "", "Requirements")]
+                        "build"
+                        "requirements prefilled"
+
+                    Expect.equal
+                        model.fieldDrafts[("main", "goal", "", "Deadline")]
+                        goal.deadline.Value
+                        "deadline prefilled"
+
+                    let revised =
+                        { goal with
+                            revision = 3L
+                            objective = "other client" }
+
+                    let changed, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Goal("s", 1L, revised))) editing
+
+                    let blocked, effects = apply ClientAction.ApplyGoalEdit changed
+                    Expect.isEmpty effects "revision change pauses application"
+
+                    Expect.equal
+                        (ClientState.panelModel blocked).goalReviewRevision
+                        (Some 3L)
+                        "new revision is identified"
+
+                    let reviewed, _ = apply ClientAction.ReviewGoalEdit blocked
+                    let applied, effects = apply ClientAction.ApplyGoalEdit reviewed
+
+                    let payload =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Control(_, body)) -> Some body
+                            | _ -> None)
+
+                    Expect.equal (ClientJson.text "objective" payload) "original" "local edit remains intact"
+
+                    Expect.equal
+                        (ClientJson.array "requirements" payload |> List.map _.GetString())
+                        [ "build" ]
+                        "complete checks sent"
+
+                    Expect.equal (ClientJson.text "deadline" payload) goal.deadline.Value "deadline retained"
+                    Expect.isTrue (applied.pending.Count > 0) "control awaits admission"
+
+                testCase "goal deadline requires an explicit time zone"
+                <| fun _ ->
+                    let bound, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create "/project" "main")
+
+                    let editing, _ = apply ClientAction.BeginGoalEdit bound
+                    let model = ClientState.panelModel editing
+
+                    let model =
+                        { model with
+                            fieldDrafts =
+                                model.fieldDrafts
+                                    .Add(("main", "goal", "", "Objective"), "task")
+                                    .Add(("main", "goal", "", "Deadline"), "2026-10-01T10:00:00") }
+
+                    let editing =
+                        { editing with
+                            panelModels = editing.panelModels.Add("main", model) }
+
+                    let rejected, effects = apply ClientAction.ApplyGoalEdit editing
+                    Expect.isEmpty effects "ambiguous local-time deadline is refused"
+                    Expect.stringContains rejected.notice.Value "time zone" "reason is actionable"
+
+                testCase "attention opens a server-filtered Sessions view and restores prior filters"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+
+                    let model =
+                        { TerminalPanelModel.empty with
+                            sessionQuery = "keep"
+                            directoryFilter = "/project"
+                            stateFilter = "running" }
+
+                    let initial =
+                        { initial with
+                            panelModels = initial.panelModels.Add("main", model) }
+
+                    let opened, effects = apply ClientAction.OpenAttention initial
+
+                    let payload =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Sessions(_, body)) -> Some body
+                            | _ -> None)
+
+                    Expect.isTrue (ClientJson.flag "attention_only" payload) "server filters before paging"
+                    Expect.equal (ClientJson.text "query" payload) "" "attention shows the full set"
+                    let closed, _ = apply ClientAction.ClosePanel opened
+                    let restored = ClientState.panelModel closed
+                    Expect.equal restored.sessionQuery "keep" "prior search is restored"
+                    Expect.equal restored.directoryFilter "/project" "prior directory is restored"
+                    Expect.equal restored.stateFilter "running" "prior state filter is restored"
+
+                testCase "archived selection hydrates exact metadata before local shell use"
+                <| fun _ ->
+                    let initial = ClientState.create "/client-cwd" "draft"
+                    let selected, effects = apply (ClientAction.SelectSession "archived") initial
+
+                    let requestId, payload =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Sessions(id, body)) -> Some(id, body)
+                            | _ -> None)
+
+                    Expect.equal (ClientJson.text "session_id" payload) "archived" "exact Session identity is queried"
+                    Expect.isTrue (ClientJson.flag "include_ended" payload) "ended Session is included"
+
+                    Expect.equal
+                        (ClientState.conversation selected).workdir
+                        ""
+                        "client cwd is not used as archived metadata"
+
+                    Expect.isNone (ClientState.selectedSession selected) "metadata is pending"
+
+                    let refused, shellEffects = apply (ClientAction.RunShell("shell", "pwd")) selected
+                    Expect.isEmpty shellEffects "local command waits for the real directory"
+                    Expect.stringContains refused.notice.Value "metadata" "refusal explains the prerequisite"
+
+                    let archived =
+                        { session with
+                            session = "archived"
+                            selector = "archived"
+                            state = "ended"
+                            binding =
+                                { session.binding with
+                                    workdir = "/archived-work" } }
+
+                    let response = JsonSerializer.SerializeToElement {| entries = [| archived |] |}
+
+                    let hydrated, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("sessions", requestId, response)))
+                            refused
+
+                    Expect.equal
+                        (ClientState.selectedSession hydrated).Value.binding.workdir
+                        "/archived-work"
+                        "snapshot is exact"
+
+                    Expect.equal
+                        (ClientState.conversation hydrated).workdir
+                        "/archived-work"
+                        "binding reaches conversation"
+
+                    let _, shellEffects = apply (ClientAction.RunShell("shell", "pwd")) hydrated
+
+                    Expect.isTrue
+                        (shellEffects
+                         |> List.exists (function
+                             | ClientEffect.RunShell(_, _, directory, _, _) -> directory = "/archived-work"
+                             | _ -> false))
+                        "local command uses the archived Session directory"
+
+                testCase "empty or late archived metadata cannot invent or replace a live binding"
+                <| fun _ ->
+                    let selected, effects =
+                        ClientState.create "/client-cwd" "draft"
+                        |> apply (ClientAction.SelectSession "archived")
+
+                    let requestId =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
+                            | _ -> None)
+
+                    let empty = JsonSerializer.SerializeToElement {| entries = Array.empty<obj> |}
+
+                    let unavailable, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("sessions", requestId, empty)))
+                            selected
+
+                    Expect.isNone (ClientState.selectedSession unavailable) "empty exact lookup stays unavailable"
+                    Expect.equal (ClientState.conversation unavailable).workdir "" "no cwd fallback"
+                    Expect.isTrue (unavailable.metadataFailures.ContainsKey "archived") "failure supports retry"
+
+                    let retrying, effects =
+                        apply ClientAction.RefreshSelectedSessionMetadata unavailable
+
+                    let retryId =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
+                            | _ -> None)
+
+                    let live =
+                        { session with
+                            session = "archived"
+                            selector = "archived"
+                            binding =
+                                { session.binding with
+                                    workdir = "/live-work" } }
+
+                    let updated, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Session live)) retrying
+
+                    let stale =
+                        { live with
+                            binding =
+                                { live.binding with
+                                    workdir = "/old-work" } }
+
+                    let response = JsonSerializer.SerializeToElement {| entries = [| stale |] |}
+
+                    let afterLate, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("sessions", retryId, response)))
+                            updated
+
+                    Expect.equal
+                        (ClientState.selectedSession afterLate).Value.binding.workdir
+                        "/live-work"
+                        "late lookup cannot replace live metadata"
+
+                testCase "visiting a child source routes by identity and Back returns to the originating Session"
+                <| fun _ ->
+                    let initial, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create "/project" "main")
+
+                    let child =
+                        { session with
+                            session = "child"
+                            selector = "child"
+                            parent = Some "s"
+                            budget_owner = "s" }
+
+                    let initial, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Session child)) initial
+
+                    let origin, _ = apply (ClientAction.OpenPanel "status") initial
+
+                    let visited, _ =
+                        apply (ClientAction.VisitSession("child", ClientAction.OpenPanel "budget")) origin
+
+                    Expect.equal visited.selected "child" "child is the explicit target"
+                    Expect.equal visited.panel.Value.name "budget" "destination opens on child"
+
+                    let returning =
+                        { visited with
+                            interaction =
+                                { visited.interaction with
+                                    panelReturn = Some("main", origin.panel.Value, { key = None; region = "panel" }) } }
+
+                    let closed, _ = apply ClientAction.ClosePanel returning
+                    Expect.equal closed.selected "main" "Back restores the original Session before panel navigation"
+
+                testCase "cross-session source returns to Sessions search, focus, and draft"
+                <| fun _ ->
+                    let step action state =
+                        let next, _ = apply action state
+                        ClientNavigation.afterUpdate state (ClientEvent.Act action) next
+
+                    let initial, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create "/project" "main")
+
+                    let child =
+                        { session with
+                            session = "child"
+                            selector = "child"
+                            parent = Some "s" }
+
+                    let initial, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Session child)) initial
+
+                    let editor = TextEditor("unsent guidance").SetCursor(5)
+                    let initial = withEditor "main:message" editor initial
+                    let sessions = step (ClientAction.OpenPanel "sessions") initial
+
+                    let model =
+                        { ClientState.panelModel sessions with
+                            sessionQuery = "child"
+                            directoryFilter = "/project"
+                            focusedSessionId = Some "child" }
+
+                    let sessions =
+                        { sessions with
+                            panelModels = sessions.panelModels.Add("main", model)
+                            interaction =
+                                { sessions.interaction with
+                                    terminal =
+                                        { sessions.interaction.terminal with
+                                            FocusedKey = "sessions:row:child"
+                                            FocusedRegion = "panel" } } }
+
+                    let visited =
+                        step (ClientAction.VisitSession("child", ClientAction.OpenPanel "goal")) sessions
+
+                    Expect.equal visited.selected "child" "source visits child"
+                    let returned = step ClientAction.ClosePanel visited
+                    Expect.equal returned.selected "main" "Back returns to original Session"
+                    Expect.equal (returned.panel |> Option.map _.name) (Some "sessions") "Sessions overview returns"
+                    Expect.equal (ClientState.panelModel returned).sessionQuery "child" "search remains"
+                    Expect.equal (ClientState.panelModel returned).directoryFilter "/project" "filter remains"
+
+                    Expect.equal
+                        (ClientState.panelModel returned).focusedSessionId
+                        (Some "child")
+                        "selected row remains"
+
+                    Expect.equal returned.interaction.terminal.FocusedKey "sessions:row:child" "focus remains"
+                    Expect.equal returned.interaction.editors["main:message"].Text editor.Text "draft remains"
+
+                    Expect.equal
+                        returned.interaction.editors["main:message"].Cursor
+                        editor.Cursor
+                        "draft cursor remains"
+
+                testCase "panel focus intent and origin are restored by pure navigation"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+
+                    let initial =
+                        { initial with
+                            interaction =
+                                { initial.interaction with
+                                    terminal =
+                                        { initial.interaction.terminal with
+                                            FocusedKey = "conversation-item"
+                                            FocusedRegion = "conversation" } } }
+
+                    let opened, _ = apply (ClientAction.OpenPanel "search") initial
+
+                    let opened =
+                        ClientNavigation.afterUpdate initial (ClientEvent.Act(ClientAction.OpenPanel "search")) opened
+
+                    Expect.equal opened.interaction.panelOrigin (Some(ClientNavigation.origin initial)) "origin saved"
+                    Expect.equal opened.interaction.terminal.FocusedRegion "panel" "panel receives focus intent"
+                    Expect.equal opened.interaction.terminal.FocusedKey "" "old control key is not reused"
+
+                    let closed, _ = apply ClientAction.ClosePanel opened
+
+                    let closed =
+                        ClientNavigation.afterUpdate opened (ClientEvent.Act ClientAction.ClosePanel) closed
+
+                    Expect.equal closed.interaction.terminal.FocusedKey "conversation-item" "origin key restored"
+                    Expect.equal closed.interaction.terminal.FocusedRegion "conversation" "origin region restored"
+                    Expect.isNone closed.interaction.panelOrigin "saved origin consumed"
+
+                testCase "invalid preferences preserve the unapplied draft for correction"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+
+                    let draft =
+                        { initial.interaction.preferences with
+                            bindings = Map.ofList [ "composer.send", [ "Ctrl+Bogus" ] ] }
+
+                    let initial =
+                        { initial with
+                            interaction =
+                                { initial.interaction with
+                                    preferencesDraft = Some draft } }
+
+                    let rejected, effects = apply (ClientAction.ChangePreferences(draft, true)) initial
+                    Expect.isEmpty effects "invalid keys are not persisted"
+
+                    Expect.equal
+                        rejected.interaction.preferences
+                        initial.interaction.preferences
+                        "effective preferences are retained"
+
+                    Expect.equal rejected.interaction.preferencesDraft (Some draft) "failed draft can be corrected"
+
+                    let accepted, _ =
+                        apply (ClientAction.ChangePreferences(ClientPreferences.defaults, false)) rejected
+
+                    Expect.isNone accepted.interaction.preferencesDraft "successful application consumes the draft"
+
+                testCase "utility and settings return to the originating browser and focus"
+                <| fun _ ->
+                    let step action state =
+                        let next, _ = apply action state
+                        ClientNavigation.afterUpdate state (ClientEvent.Act action) next
+
+                    let initial = ClientState.create "/project" "main"
+                    let browser = step (ClientAction.OpenPanel "sessions") initial
+
+                    let browser =
+                        { browser with
+                            interaction =
+                                { browser.interaction with
+                                    terminal =
+                                        { browser.interaction.terminal with
+                                            FocusedKey = "sessions:list"
+                                            FocusedRegion = "panel" } } }
+
+                    let status = step (ClientAction.OpenPanel "status") browser
+                    use page = JsonDocument.Parse "{\"entries\":[{\"session\":\"retained-session\"}]}"
+
+                    let response =
+                        ClientEvent.Received(
+                            Notification.Query("sessions", browser.panel.Value.request.Value, page.RootElement)
+                        )
+
+                    let received, _ = ClientState.update response status
+                    let received = ClientNavigation.afterUpdate status response received
+
+                    Expect.equal
+                        received.panel.Value.name
+                        "status"
+                        "background browser response cannot replace the utility"
+
+                    let restored = step ClientAction.ClosePanel received
+
+                    Expect.isTrue
+                        ((ClientState.panelModel restored).sessionRows.ContainsKey "retained-session")
+                        "return reconciles the accepted background page"
+
+                    Expect.equal (restored.panel |> Option.map _.name) (Some "sessions") "Back restores the browser"
+
+                    Expect.equal
+                        restored.interaction.terminal.FocusedKey
+                        "sessions:list"
+                        "identity focus survives inspection"
+
+                    let settings = step ClientAction.OpenSettings browser
+                    let restored = step ClientAction.CloseSettings settings
+
+                    Expect.equal
+                        (restored.panel |> Option.map _.name)
+                        (Some "sessions")
+                        "Settings Back restores actual origin"
+
+                    Expect.equal restored.interaction.terminal.FocusedKey "sessions:list" "Settings restores focus"
+                    let conversation = step ClientAction.ShowConversation settings
+                    Expect.isNone conversation.panel "explicit conversation destination does not restore a browser"
+                    Expect.isNone conversation.interaction.settingsReturn "explicit destination consumes origin"
+                    let settingsFromStatus = step ClientAction.OpenSettings status
+                    let preferences = step (ClientAction.OpenPanel "preferences") settingsFromStatus
+                    let settingsAgain = step ClientAction.ClosePanel preferences
+                    Expect.isNone settingsAgain.panel "closing preferences stays in Settings"
+                    Expect.equal settingsAgain.workView ClientWorkView.Settings "Settings remains the active work area"
+                    let statusAgain = step ClientAction.CloseSettings settingsAgain
+
+                    Expect.equal
+                        (statusAgain.panel |> Option.map _.name)
+                        (Some "status")
+                        "Settings returns to its immediate origin"
+
+                    let browserAgain = step ClientAction.ClosePanel statusAgain
+
+                    Expect.equal
+                        (browserAgain.panel |> Option.map _.name)
+                        (Some "sessions")
+                        "the prior browser return path is preserved"
+
+
+                testCase "opening settings requests its Back control before tab navigation"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+                    let opened, _ = apply ClientAction.OpenSettings initial
+
+                    let focused =
+                        ClientNavigation.afterUpdate initial (ClientEvent.Act ClientAction.OpenSettings) opened
+
+                    let target key region =
+                        { Key = key
+                          Region = region
+                          Bounds = Rect.Empty
+                          IsEditor = region = "composer" }
+
+                    let targets =
+                        [ target "settings:button:Back" "settings"
+                          target "settings:button:Current Session" "settings"
+                          target "settings:button:New Session defaults" "settings"
+                          target "settings:button:Interface" "settings"
+                          target "main:message" "composer" ]
+
+                    Expect.equal
+                        focused.interaction.terminal.FocusedRegion
+                        "settings"
+                        "settings is the requested region"
+
+                    Expect.equal focused.interaction.terminal.FocusedKey "" "old composer key is cleared"
+
+                    Expect.equal
+                        (ClientNavigation.fallback focused "settings" targets |> Option.map _.Key)
+                        (Some "settings:button:Back")
+                        "the first Settings tab stop is Back"
+
+                testCase "reference capture closes its matching panel in one state transition"
+                <| fun _ ->
+                    let id = "capture-request"
+
+                    let request =
+                        Request.Workspace(id, ClientJson.objectValue [ "kind", ClientJson.value "workspace" ])
+
+                    let initial = ClientState.create "/project" "main"
+                    let opened, _ = apply (ClientAction.OpenPanel "reference") initial
+
+                    let opened =
+                        { opened with
+                            interaction =
+                                { opened.interaction with
+                                    referenceOrigin = Some("main", 4)
+                                    editors = Map.ofList [ "main:message", TextEditor("see @file").SetCursor 6 ] } }
+
+                    let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
+                    Expect.equal waiting.panel.Value.request (Some id) "capture request belongs to panel"
+
+                    use payload = JsonDocument.Parse "{\"token\":\"token-1\",\"path\":\"/tmp/a\"}"
+
+                    let received, effects =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("workspace", id, payload.RootElement)))
+                            waiting
+
+                    Expect.isEmpty effects "capture completion needs no host follow-up"
+
+                    Expect.equal
+                        received.interaction.editors["main:message"].Text
+                        "see "
+                        "accepted token alone is replaced by the reference chip"
+
+                    Expect.isNone received.panel "matching reference panel closes"
+                    Expect.isNone received.interaction.referenceOrigin "insertion origin is consumed"
+                    Expect.equal received.conversations["main"].references[0].token "token-1" "reference is retained"
+                    let closed, _ = apply ClientAction.ClosePanel waiting
+
+                    let closed =
+                        { closed with
+                            interaction =
+                                { closed.interaction with
+                                    referenceOrigin = None } }
+
+                    let received, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("workspace", id, payload.RootElement)))
+                            closed
+
+                    Expect.equal
+                        received.conversations["main"].references[0].token
+                        "token-1"
+                        "an accepted capture survives closing its picker"
+
+                    Expect.equal
+                        received.interaction.editors["main:message"].Text
+                        "see "
+                        "accepted token is removed from the original unchanged draft"
+
+
+                testCase "reference capture cannot change a newer composer draft"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+                    let opened, _ = apply (ClientAction.OpenPanel "reference") initial
+                    let editor = TextEditor("see @file")
+
+                    let opened =
+                        { opened with
+                            interaction =
+                                { opened.interaction with
+                                    referenceOrigin = Some("main", 4)
+                                    editors = Map.ofList [ "main:message", editor ] } }
+
+                    let request = Request.Workspace("stale-capture", ClientJson.empty)
+                    let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
+
+                    let newer =
+                        { waiting with
+                            interaction =
+                                { waiting.interaction with
+                                    editors = Map.ofList [ "main:message", editor.Insert "-new" ] } }
+
+                    use payload = JsonDocument.Parse "{\"token\":\"late-token\",\"path\":\"file\"}"
+
+                    let received, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("workspace", "stale-capture", payload.RootElement)))
+                            newer
+
+                    Expect.equal
+                        received.interaction.editors["main:message"].Text
+                        "see @file-new"
+                        "newer draft survives"
+
+                    Expect.isEmpty (ClientState.conversation received).references "late capture is not attached"
+
+                testCase "pending capture keeps its draft until the reference can be sent"
+                <| fun _ ->
+                    let editor = TextEditor("Inspect these files")
+
+                    let ready =
+                        { token = "ready-token"
+                          label = "ready.txt"
+                          source = ClientJson.empty }
+
+                    let initial =
+                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+
+                    let view = initial.conversations["main"]
+
+                    let initial =
+                        { initial with
+                            conversations = initial.conversations.Add("main", { view with references = [ ready ] }) }
+
+                    let opened, _ = apply (ClientAction.OpenPanel "reference") initial
+
+                    let request =
+                        Request.Workspace("capture-1", ClientJson.objectValue [ "kind", ClientJson.value "workspace" ])
+
+                    let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
+                    let closed, _ = apply ClientAction.ClosePanel waiting
+
+                    let blocked, effects =
+                        apply
+                            (ClientAction.SubmitDraft(
+                                "message-1",
+                                "main",
+                                "main:message",
+                                editor.Text,
+                                editor.Version,
+                                [ ready ]
+                            ))
+                            closed
+
+                    Expect.isEmpty effects "capture in progress prevents local message admission"
+                    Expect.isFalse (blocked.pending.ContainsKey "message-1") "message was not queued"
+                    Expect.equal blocked.interaction.editors["main:message"].Text editor.Text "text is retained"
+
+                    Expect.equal
+                        blocked.interaction.editors["main:message"].Version
+                        editor.Version
+                        "revision is retained"
+
+                    Expect.equal blocked.conversations["main"].references [ ready ] "existing reference remains ready"
+
+                    Expect.isTrue
+                        (blocked.notice
+                         |> Option.exists (fun notice -> notice.Contains("capture", StringComparison.OrdinalIgnoreCase)))
+                        "notice explains the capture wait"
+
+                    use payload =
+                        JsonDocument.Parse "{\"token\":\"captured-token\",\"path\":\"/project/new.txt\"}"
+
+                    let captured, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("workspace", "capture-1", payload.RootElement)))
+                            blocked
+
+                    Expect.equal
+                        (captured.conversations["main"].references |> List.map _.token)
+                        [ "ready-token"; "captured-token" ]
+                        "capture completes into its original unsent draft"
+
+                    let submitted, effects =
+                        apply
+                            (ClientAction.SubmitDraft(
+                                "message-1",
+                                "main",
+                                "main:message",
+                                editor.Text,
+                                editor.Version,
+                                captured.conversations["main"].references
+                            ))
+                            captured
+
+                    Expect.equal
+                        (message effects).captures
+                        [ "ready-token"; "captured-token" ]
+                        "both references are sent"
+
+                    Expect.equal submitted.interaction.editors["main:message"].Text "" "accepted draft clears"
+                    Expect.isEmpty submitted.conversations["main"].references "sent references leave the composer"
+
+                testCase "pending capture in one conversation does not block another"
+                <| fun _ ->
+                    let request =
+                        Request.Workspace(
+                            "capture-main",
+                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                        )
+
+                    let initial = ClientState.create "/project" "main"
+                    let opened, _ = apply (ClientAction.OpenPanel "reference") initial
+                    let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
+                    let other, _ = apply (ClientAction.NewSession "other") waiting
+                    let editor = TextEditor("Other conversation")
+                    let other = other |> withEditor "other:message" editor
+
+                    let submitted, effects =
+                        apply
+                            (ClientAction.SubmitDraft(
+                                "message-other",
+                                "other",
+                                "other:message",
+                                editor.Text,
+                                editor.Version,
+                                []
+                            ))
+                            other
+
+                    Expect.equal (message effects).session (Some "other") "other conversation sends normally"
+                    Expect.equal submitted.interaction.editors["other:message"].Text "" "other draft clears"
+                    Expect.isTrue (submitted.pending.ContainsKey "capture-main") "main capture remains pending"
+
+                testCase "empty draft with only a pending capture reports the wait"
+                <| fun _ ->
+                    let editor = TextEditor()
+
+                    let initial =
+                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+
+                    let opened, _ = apply (ClientAction.OpenPanel "reference") initial
+
+                    let request =
+                        Request.Workspace(
+                            "capture-empty",
+                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                        )
+
+                    let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
+                    let closed, _ = apply ClientAction.ClosePanel waiting
+
+                    let blocked, effects =
+                        apply
+                            (ClientAction.SubmitDraft(
+                                "message-empty",
+                                "main",
+                                "main:message",
+                                editor.Text,
+                                editor.Version,
+                                []
+                            ))
+                            closed
+
+                    Expect.isEmpty effects "empty draft does not send while capture is pending"
+                    Expect.isFalse (blocked.pending.ContainsKey "message-empty") "empty message was not queued"
+
+                    Expect.equal
+                        blocked.interaction.editors["main:message"].Version
+                        editor.Version
+                        "editor is untouched"
+
+                    Expect.isTrue
+                        (blocked.notice
+                         |> Option.exists (fun notice -> notice.Contains("capture", StringComparison.OrdinalIgnoreCase)))
+                        "notice explains why empty draft is waiting"
+
+                testCase "capture failure keeps the draft and permits an explicit resend"
+                <| fun _ ->
+                    let editor = TextEditor("Inspect the file")
+
+                    let initial =
+                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+
+                    let opened, _ = apply (ClientAction.OpenPanel "reference") initial
+
+                    let request =
+                        Request.Workspace(
+                            "capture-failed",
+                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                        )
+
+                    let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
+
+                    let failed, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some "capture-failed"
+                                      text = "source changed" }
+                            ))
+                            waiting
+
+                    Expect.equal failed.interaction.editors["main:message"].Text editor.Text "failed capture keeps text"
+
+                    Expect.equal
+                        failed.interaction.editors["main:message"].Version
+                        editor.Version
+                        "failed capture keeps revision"
+
+                    Expect.isEmpty failed.conversations["main"].references "failed capture creates no reference"
+
+                    let dismissed, _ = apply ClientAction.ClosePanel failed
+
+                    let submitted, effects =
+                        apply
+                            (ClientAction.SubmitDraft(
+                                "message-after-failure",
+                                "main",
+                                "main:message",
+                                editor.Text,
+                                editor.Version,
+                                []
+                            ))
+                            dismissed
+
+                    Expect.equal
+                        (message effects).captures
+                        []
+                        "operator can explicitly send without the failed reference"
+
+                    Expect.equal submitted.interaction.editors["main:message"].Text "" "explicit send clears text"
+
+                testCase "old capture response does not close a reopened reference picker"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+                    let opened, _ = apply (ClientAction.OpenPanel "reference") initial
+
+                    let request =
+                        Request.Workspace(
+                            "old-capture",
+                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                        )
+
+                    let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
+                    let closed, _ = apply ClientAction.ClosePanel waiting
+                    let reopened, _ = apply (ClientAction.OpenPanel "reference") closed
+
+                    use payload =
+                        JsonDocument.Parse "{\"token\":\"old-token\",\"path\":\"/project/old.txt\"}"
+
+                    let received, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("workspace", "old-capture", payload.RootElement)))
+                            reopened
+
+                    Expect.equal (received.panel |> Option.map _.name) (Some "reference") "new picker stays open"
+                    Expect.equal received.panel.Value.request None "old request does not own the new picker"
+
+                    Expect.equal
+                        received.conversations["main"].references[0].token
+                        "old-token"
+                        "capture stays with draft"
+
+                testCase "Git branch refresh coalesces and rejects a stale directory result"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+                    let pending, effects = apply ClientAction.RefreshGitBranch initial
+
+                    let firstId =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.ReadGitBranch("main", id, "/project") -> Some id
+                            | _ -> None)
+
+                    let repeated, effects = apply ClientAction.RefreshGitBranch pending
+                    Expect.isEmpty effects "one read is in flight for this directory"
+                    Expect.equal repeated.requestSequence pending.requestSequence "coalescing allocates no request"
+
+                    let moved, _ = apply (ClientAction.SetBinding(Some "/other", None, None)) repeated
+                    Expect.isNone (ClientState.gitBranch moved) "old branch is hidden immediately"
+                    let refreshed, effects = apply ClientAction.RefreshGitBranch moved
+
+                    let secondId =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.ReadGitBranch("main", id, "/other") -> Some id
+                            | _ -> None)
+
+                    Expect.isFalse (firstId = secondId) "binding change starts a distinct read"
+
+                    let afterOld, _ =
+                        ClientState.update
+                            (ClientEvent.GitBranchRead("main", firstId, "/project", Some "old"))
+                            refreshed
+
+                    Expect.isNone (ClientState.gitBranch afterOld) "old directory result cannot apply"
+
+                    let afterNew, _ =
+                        ClientState.update
+                            (ClientEvent.GitBranchRead("main", secondId, "/other", Some "topic"))
+                            afterOld
+
+                    Expect.equal (ClientState.gitBranch afterNew) (Some "topic") "current result is shown"
+
+                testCase "Git branch read cannot cross a Session identity change"
+                <| fun _ ->
+                    let pending, effects =
+                        ClientState.create "/project" "main" |> apply ClientAction.RefreshGitBranch
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.ReadGitBranch(_, id, _) -> Some id
+                            | _ -> None)
+
+                    let bound, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Session session)) pending
+
+                    let late, _ =
+                        ClientState.update (ClientEvent.GitBranchRead("main", id, "/project", Some "old")) bound
+
+                    Expect.isNone (ClientState.gitBranch late) "draft lookup cannot fill a bound Session"
+
+                    let current, effects = apply ClientAction.RefreshGitBranch late
+
+                    Expect.isTrue
+                        (effects
+                         |> List.exists (function
+                             | ClientEffect.ReadGitBranch("main", _, "/project") -> true
+                             | _ -> false))
+                        "bound Session starts its own lookup"
+
+                    Expect.isNone (ClientState.gitBranch current) "no branch is guessed from Session metadata" ] ]

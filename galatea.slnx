@@ -4,12 +4,14 @@
     <Project Path="src/Galatea.Runtime/Galatea.Runtime.fsproj" />
     <Project Path="src/Galatea.App/Galatea.App.fsproj" />
     <Project Path="src/Galatea.Protocol/Galatea.Protocol.fsproj" />
+    <Project Path="src/Galatea.Terminal/Galatea.Terminal.fsproj" />
     <Project Path="src/Galatea.Tui/Galatea.Tui.fsproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Galatea.Core.Tests/Galatea.Core.Tests.fsproj" />
     <Project Path="tests/Galatea.Runtime.Tests/Galatea.Runtime.Tests.fsproj" />
     <Project Path="tests/Galatea.App.Tests/Galatea.App.Tests.fsproj" />
+    <Project Path="tests/Galatea.Terminal.Tests/Galatea.Terminal.Tests.fsproj" />
   </Folder>
   <Folder Name="/eval/">
     <Project Path="eval/Galatea.Eval/Galatea.Eval.fsproj" />
