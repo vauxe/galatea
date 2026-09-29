@@ -1,0 +1,126 @@
+namespace Galatea.Terminal
+
+open System
+
+/// One terminal cell. `Width` is 1 or 2 for a cell that starts a character;
+/// 0 marks the right half of the wide character to its left, whose `Text` is
+/// empty. `Text` never contains a control character.
+[<Struct>]
+type Cell =
+    { Text: string
+      Width: int
+      Style: Style }
+
+module Cell =
+    let blank =
+        { Text = " "
+          Width = 1
+          Style = Style.Default }
+
+    let space style =
+        { Text = " "; Width = 1; Style = style }
+
+/// A grid of cells for one frame, indexed by column and row from the top left.
+/// Writes outside the grid are ignored. A wide character is never split: a
+/// write that would leave half of one replaces the remaining half with a space.
+type CellBuffer(width: int, height: int) =
+    do
+        if width < 0 || height < 0 then
+            invalidArg "width" "Buffer dimensions cannot be negative."
+
+    let cells = Array.create (width * height) Cell.blank
+
+    let index x y = y * width + x
+
+    let inside x y =
+        x >= 0 && y >= 0 && x < width && y < height
+
+    /// Replace the other half of any wide character overlapping (x, y).
+    let release x y =
+        let current = cells[index x y]
+
+        if current.Width = 0 && x > 0 then
+            cells[index (x - 1) y] <- Cell.space cells[index (x - 1) y].Style
+        elif current.Width = 2 && x + 1 < width then
+            cells[index (x + 1) y] <- Cell.space current.Style
+
+    let place x y (cell: Cell) =
+        if inside x y then
+            release x y
+
+            if cell.Width = 2 then
+                if x + 1 < width then
+                    release (x + 1) y
+                    cells[index x y] <- cell
+
+                    cells[index (x + 1) y] <-
+                        { Text = ""
+                          Width = 0
+                          Style = cell.Style }
+                else
+                    cells[index x y] <- Cell.space cell.Style
+            else
+                cells[index x y] <- cell
+
+    member _.Width = width
+    member _.Height = height
+
+    member _.Item
+        with get (x, y) =
+            if inside x y then
+                cells[index x y]
+            else
+                raise (ArgumentOutOfRangeException(nameof x, $"Cell (%d{x}, %d{y}) is outside %d{width}x%d{height}."))
+
+    member _.Clear() = Array.Fill(cells, Cell.blank)
+
+    /// Fill a rectangle with spaces in `style`, typically to paint a surface.
+    member _.Fill(x, y, columns, rows, style: Style) =
+        for row = max 0 y to min height (y + rows) - 1 do
+            for column = max 0 x to min width (x + columns) - 1 do
+                place column row (Cell.space style)
+
+    /// Write text on one row starting at column `x`, drawing only columns from
+    /// `left` (default 0) up to `right` (default: the buffer width). Clipping on
+    /// the left supports horizontal scrolling. Returns the column after the
+    /// text, counting clipped columns, so consecutive writes can continue from it.
+    member _.Write(x, y, text: string, style: Style, ?right, ?left) =
+        let right = min width (defaultArg right width)
+        let left = max 0 (defaultArg left 0)
+        let mutable column = x
+        let mutable stopped = false
+
+        for struct (start, length) in TextWidth.clusters text do
+            if not stopped then
+                let columns = TextWidth.cluster text start length
+
+                if columns > 0 then
+                    if column >= right then
+                        stopped <- true
+                    elif column < left then
+                        // A wide character straddling the left edge shows its visible half as a space.
+                        if column + columns > left then
+                            place left y (Cell.space style)
+
+                        column <- column + columns
+                    elif column + columns > right then
+                        for rest = column to right - 1 do
+                            place rest y (Cell.space style)
+
+                        column <- right
+                        stopped <- true
+                    else
+                        place
+                            column
+                            y
+                            { Text = TextWidth.display text start length
+                              Width = columns
+                              Style = style }
+
+                        column <- column + columns
+
+        column
+
+    /// The visible text of one row, for tests and diagnostics.
+    member _.RowText(y) =
+        String.Join("", Array.init width (fun x -> cells[index x y].Text))

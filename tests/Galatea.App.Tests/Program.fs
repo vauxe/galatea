@@ -17,17 +17,34 @@ let main argv =
                   StatusTests.tests
                   ClientWorkspaceTests.tests
                   ClientSettingsTests.tests
+                  ClientCapabilitiesTests.tests
                   ClientPreferencesTests.tests
                   TerminalInputTests.tests
                   TerminalKeysTests.tests
                   ClientUserShellTests.tests
                   TranscriptTests.tests
+                  ToolPresentationTests.tests
                   TerminalInteractionTests.tests
                   TerminalLayoutInteractionTests.tests
                   ConversationInteractionTests.tests
+                  ClientItemActionTests.tests
                   MultiClientInteractionTests.tests
                   AttachmentTests.tests
                   ClientLayoutStateTests.tests
+                  ClientReaderStateTests.tests
+                  ClientHistoryStateTests.tests
+                  ClientRequestStateTests.tests
+                  ClientAdmissionTests.tests
+                  ClientEffectsTests.tests
+                  ClientHostTests.tests
+                  CommandCompletionTests.tests
+                  ClientUxCompletionTests.tests
+                  ClientFeedbackTests.tests
+                  ClientChromeTests.tests
+                  ClientControlPanelTests.tests
+                  ClientBrowserStateTests.tests
+                  ClientArchitectureStateTests.tests
+                  ClientGitTests.tests
                   TuiTests.tests
                   HostProcessTests.tests
                   TerminalPtyTests.tests

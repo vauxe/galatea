@@ -11,7 +11,6 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Tui
 open Galatea.App.TerminalInteractionTests
-open Hex1b
 
 let private await (work: Task<'a>) = work.GetAwaiter().GetResult()
 let private awaitUnit (work: Task) = work.GetAwaiter().GetResult()
@@ -115,6 +114,18 @@ let private waitUntil
         cancellation.ThrowIfCancellationRequested()
         Task.Delay(20, cancellation).GetAwaiter().GetResult()
 
+let private clickControl (presentation: TestPresentation) key (cancellation: CancellationToken) =
+    waitUntil presentation (sprintf "control %s" key) (fun () -> presentation.Bounds key |> Option.isSome) cancellation
+
+    let bounds =
+        presentation.Bounds key
+        |> Option.defaultWith (fun () ->
+            failtestf "Control %s disappeared before click. Screen:\n%s" key presentation.Screen)
+
+    let x = bounds.X + 1
+    let y = bounds.Y + 1
+    presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+
 let tests =
     testList
         "terminal layout interaction"
@@ -168,15 +179,11 @@ let tests =
 
                             let presentation = TestPresentation(width = 120, height = 40)
 
-                            let builder =
-                                Hex1bTerminal
-                                    .CreateBuilder()
-                                    .WithPresentation(TerminalInput.wrapPresentation presentation)
-                                    .AddPresentationFilter(presentation)
 
                             let running =
                                 TerminalClient.runWith
-                                    builder
+                                    presentation.Device
+                                    presentation.Attach
                                     (fun _ -> Ok())
                                     workdir
                                     "main"
@@ -186,24 +193,41 @@ let tests =
                             let expectComposerAtBottom columns rows =
                                 waitUntil
                                     presentation
-                                    (sprintf "%d-column composer directly above status" columns)
+                                    (sprintf "%d-column padded composer above status" columns)
                                     (fun () ->
                                         let lines = presentation.Screen.TrimEnd('\n').Split('\n')
+                                        let statusY = presentation.Bounds "status" |> Option.map _.Y
+                                        let composerY = lines |> Array.tryFindIndex (fun line -> line.StartsWith("> "))
 
                                         lines.Length = rows
-                                        && lines[rows - 2].Length = columns
-                                        && lines[rows - 2].StartsWith('╰')
-                                        && lines[rows - 2].EndsWith('╯')
-                                        && lines[rows - 1].Contains("Idle")
-                                        && lines[rows - 1].Contains(workdir))
+                                        && (lines |> Array.forall (fun line -> line.Length = columns))
+                                        && String.IsNullOrWhiteSpace lines[rows - 1]
+                                        && (presentation.Bounds "footer.padding"
+                                            |> Option.exists (fun bounds -> bounds.Y = rows - 1))
+                                        && (composerY
+                                            |> Option.exists (fun y ->
+                                                y > 0
+                                                && y + 1 < rows
+                                                && (rows < 12 || lines[y - 1] = String.replicate columns "─")
+                                                && (rows < 12 || lines[y + 1] = String.replicate columns "─")))
+                                        && not (lines |> hasComposerBorder)
+                                        && (statusY
+                                            |> Option.exists (fun y ->
+                                                lines[y].Contains(workdir) && not (lines[y].Contains("Idle")))))
                                     cancellation.Token
+
+                            let clickStatus () =
+                                let bounds = presentation.Bounds "status" |> Option.get
+                                let x = bounds.X + 2
+                                let y = bounds.Y + 1
+                                presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
 
                             let openCompletion () =
                                 presentation.TabToMetric("composer", cancellation.Token)
                                 presentation.Push("\u001b[H")
                                 presentation.WaitForEditorCursor(0, cancellation.Token)
                                 presentation.Push("/")
-                                waitFor presentation "Tab complete · Enter run" cancellation.Token
+                                waitFor presentation "Tab complete" cancellation.Token
 
                                 Expect.equal
                                     presentation.FocusedRegion
@@ -212,7 +236,7 @@ let tests =
 
                             let dismissCompletion () =
                                 presentation.Push("\u001b")
-                                waitAbsent presentation "Tab complete · Enter run" cancellation.Token
+                                waitAbsent presentation "Tab complete" cancellation.Token
 
                                 Expect.equal
                                     presentation.FocusedEditor
@@ -323,7 +347,8 @@ let tests =
                                     (fun () ->
                                         presentation.FocusedRegion = Some "composer"
                                         && presentation.FocusedEditor = Some("draft survives", 0)
-                                        && (presentation.Screen.Split('\n') |> hasComposerBorder))
+                                        && (presentation.Screen.Split('\n')
+                                            |> Array.exists (fun row -> row.StartsWith("> "))))
                                     cancellation.Token
 
                             let reopenFiles () =
@@ -433,16 +458,16 @@ let tests =
 
                             openCompletion ()
                             // The status row is read-only even while suggestions are open.
-                            clickText presentation "Idle"
+                            clickStatus ()
 
                             Expect.isTrue
                                 (presentation.ScreenContains "LayoutMarker")
                                 "status click leaves the reader visible"
 
-                            if presentation.ScreenContains "Tab complete · Enter run" then
+                            if presentation.ScreenContains "Tab complete" then
                                 presentation.Push("\u001b")
 
-                            waitAbsent presentation "Tab complete · Enter run" cancellation.Token
+                            waitAbsent presentation "Tab complete" cancellation.Token
                             presentation.TabToMetric("composer", cancellation.Token)
 
                             waitUntil
@@ -459,7 +484,7 @@ let tests =
                                 (fun () -> presentation.FocusedEditor = Some("draft survives", 0))
                                 cancellation.Token
 
-                            clickText presentation "Idle"
+                            clickStatus ()
 
                             Expect.isTrue
                                 (presentation.ScreenContains "LayoutMarker")
@@ -556,37 +581,42 @@ let tests =
                                 respond writer "settings" id settings cancellation.Token
                             | request -> failtestf "Expected Settings get, got %A" request
 
-                            waitFor presentation "New Session defaults" cancellation.Token
-                            clickText presentation "New Session defaults"
-                            waitFor presentation "model · echo" cancellation.Token
-                            clickText presentation "model · echo"
-                            waitFor presentation "model: " cancellation.Token
+                            waitFor presentation "Interface" cancellation.Token
+                            clickControl presentation "settings:button:Interface" cancellation.Token
+                            waitFor presentation "Preview — unapplied preferences" cancellation.Token
+                            waitFor presentation "Symbols: Unicode" cancellation.Token
+                            clickControl presentation "preferences:button:Symbols: Unicode" cancellation.Token
+                            waitFor presentation "Symbols: Simple" cancellation.Token
+                            waitFor presentation "> Running" cancellation.Token
 
-                            let modelRow = rowOf presentation "model: "
+                            clickControl presentation "preferences:button:Discard changes" cancellation.Token
+                            waitFor presentation "Symbols: Unicode" cancellation.Token
+                            waitFor presentation "› Running" cancellation.Token
+                            clickControl presentation "preferences:button:Symbols: Unicode" cancellation.Token
+                            waitFor presentation "Symbols: Simple" cancellation.Token
+                            clickControl presentation "preferences:button:Apply preferences" cancellation.Token
+                            waitFor presentation "Symbols: Simple" cancellation.Token
 
-                            let modelColumn =
-                                (presentation.Screen.Split('\n')[modelRow]).IndexOf("model: ", StringComparison.Ordinal)
-
-                            let editorX = modelColumn + 22
-                            let editorY = modelRow + 1
-
-                            presentation.Push(
-                                sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" editorX editorY editorX editorY
-                            )
-
-                            await (presentation.WaitForFocusedRegion("settings", cancellation.Token))
-                            presentation.Push("pending-layout-model")
+                            presentation.Push("\u0003")
 
                             waitUntil
                                 presentation
-                                "unsaved Settings editor value"
+                                "Ctrl+C returns from Interface to Settings"
                                 (fun () ->
-                                    presentation.FocusedEditor
-                                    |> Option.exists (fun (value, _) -> value.Contains("pending-layout-model")))
+                                    presentation.Bounds "preferences:button:Back" |> Option.isNone
+                                    && (presentation.Bounds "settings:button:Interface" |> Option.isSome))
                                 cancellation.Token
 
                             presentation.Push("\u0003")
-                            waitAbsent presentation "New Session defaults" cancellation.Token
+
+                            waitUntil
+                                presentation
+                                "Ctrl+C returns from Settings to conversation"
+                                (fun () ->
+                                    presentation.Bounds "settings:button:Back" |> Option.isNone
+                                    && presentation.FocusedRegion = Some "composer")
+                                cancellation.Token
+
                             waitFor presentation "draft survives" cancellation.Token
                             openCompletion ()
                             presentation.Push("Settings")
@@ -598,17 +628,22 @@ let tests =
                                 respond writer "settings" id settings cancellation.Token
                             | request -> failtestf "Expected Settings get after Ctrl+C, got %A" request
 
-                            waitFor presentation "pending-layout-model" cancellation.Token
-                            openCompletion ()
-                            dismissCompletion ()
-                            presentation.TabToRegion("settings", cancellation.Token)
-                            waitFor presentation "pending-layout-model" cancellation.Token
+                            waitUntil
+                                presentation
+                                "reopened Settings is ready"
+                                (fun () ->
+                                    presentation.Bounds "settings:button:Interface" |> Option.isSome
+                                    && presentation.FocusedRegion = Some "settings")
+                                cancellation.Token
+
+                            clickControl presentation "settings:button:Interface" cancellation.Token
+                            waitFor presentation "Symbols: Simple" cancellation.Token
 
                             use noSave = new CancellationTokenSource(TimeSpan.FromMilliseconds 200.)
 
                             try
                                 let unexpected = read reader noSave.Token
-                                failtestf "Unsaved Settings edit sent %A" unexpected
+                                failtestf "Interface preferences unexpectedly sent %A" unexpected
                             with :? OperationCanceledException ->
                                 ()
 

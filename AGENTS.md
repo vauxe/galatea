@@ -33,6 +33,7 @@ specification.
 | `src/Galatea.Runtime` | persistence, admission, capacity, scheduling, Attempts, recovery, history, retention, and backup |
 | `src/Galatea.App` | configuration, providers, tools, packages, processes, networks, and backend client operations |
 | `src/Galatea.Protocol` | client wire types, codecs, and bounded framing |
+| `src/Galatea.Terminal` | terminal input, text editing, layout, cell grid, and frame output; no Galatea dependencies |
 | `src/Galatea.Tui` | terminal rendering, interaction, and client-side state |
 | `seed/` | agent seed material; not developer documentation |
 | `docs/` | detailed subsystem contracts |
@@ -42,7 +43,7 @@ Dependencies point inward:
 ```text
 Galatea.App -> Galatea.Runtime -> Galatea.Core
 Galatea.App ------------------> Galatea.Core
-Galatea.App -> Galatea.Protocol <- Galatea.Tui
+Galatea.App -> Galatea.Protocol <- Galatea.Tui -> Galatea.Terminal
 ```
 
 ## Documentation rules
@@ -84,9 +85,11 @@ dotnet build galatea.slnx --no-restore -v quiet -graphBuild -m:1
 dotnet run --project tests/Galatea.Core.Tests --no-build
 dotnet run --project tests/Galatea.Runtime.Tests --no-build
 dotnet run --project tests/Galatea.App.Tests --no-build
+dotnet run --project tests/Galatea.Terminal.Tests --no-build
 dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
 dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
 dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
+dotnet run --project tests/Galatea.Terminal.Tests --no-build -- --filter-test-list unit
 dotnet fsi --warnaserror+ eval/tests.fsx
 dotnet run --project src/Galatea.App
 dotnet run --project src/Galatea.App -- serve

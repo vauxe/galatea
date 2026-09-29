@@ -1,0 +1,781 @@
+module Galatea.App.ClientReaderStateTests
+
+open System
+open System.Text.Json
+open Expecto
+open Galatea.Protocol
+open Galatea.Tui
+
+let private toolItem id kind sequence state text =
+    { id = id
+      kind = kind
+      label = "shell"
+      textContent = ClientText.ofString text
+      source = ClientItemSource.Record sequence
+      state = state
+      call = Some "call-1"
+      turn = None
+      attempt = None
+      record = Some("record:" + id)
+      arguments = None
+      parts = []
+      availability = None
+      partCount = None
+      fullText = Map.empty
+      contentSlices = Map.empty
+      metadata = None }
+
+let tests =
+    testList
+        "client reader state"
+        [ testList
+              "unit"
+              [ testCase "append ancestry distinguishes shared revisions from equal text replacements"
+                <| fun _ ->
+                    let first = ClientText.append "first" (ClientText.ofString "")
+                    let second = first |> ClientText.append "中" |> ClientText.append "last"
+                    Expect.equal (ClientText.tryAppended first second) (Some "中last") "only new segments are read"
+                    Expect.equal (ClientText.tryAppended second first) None "a shorter revision is not an append"
+
+                    Expect.equal
+                        (ClientText.tryAppended first (ClientText.ofString "firstlast"))
+                        None
+                        "replacement has no ancestry"
+
+                    for content in [ first; second ] do
+                        match content with
+                        | ClientText.Segmented(_, _, text) ->
+                            Expect.isFalse text.IsValueCreated "proving ancestry does not flatten source"
+                        | _ -> failtest "expected segmented source"
+
+                    let original = ClientText.ofString "base"
+
+                    Expect.equal
+                        (ClientText.tryAppended original (ClientText.append "tail" original))
+                        (Some "tail")
+                        "complete source can start a stream"
+                testCase "retained record text accumulates immutable chunks until completion"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+                    let item = toolItem "entry" "assistant" 1L "complete" "preview"
+
+                    let state =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    { initial.conversations["main"] with
+                                        session = Some "session"
+                                        items = Map.ofList [ item.id, item ] }
+                                ) }
+
+                    let loading, _ =
+                        ClientState.update (ClientEvent.Act(ClientAction.LoadRecordText(item.id, "text"))) state
+
+                    let firstText, secondText = "中文", String.replicate 16384 "x"
+                    let firstBytes = int64 (System.Text.Encoding.UTF8.GetByteCount firstText)
+                    let total = firstBytes + int64 secondText.Length
+
+                    let answer start finish complete text (state: ClientState) =
+                        let request =
+                            state.pending
+                            |> Map.toSeq
+                            |> Seq.find (fun (_, pending) -> pending.operation = "record_text")
+                            |> fst
+
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Query(
+                                    "recall",
+                                    request,
+                                    JsonSerializer.SerializeToElement
+                                        {| entry = item.id
+                                           field = "text"
+                                           range_start = start
+                                           range_end = finish
+                                           total_bytes = total
+                                           complete = complete
+                                           text = text |}
+                                )
+                            ))
+                            state
+                        |> fst
+
+                    let partial = answer 0L firstBytes false firstText loading
+
+                    let _, accumulated =
+                        partial.recordProgress["main", item.id, item.record.Value, "text"]
+
+                    match accumulated with
+                    | ClientText.Segmented(_, _, text) ->
+                        Expect.isFalse text.IsValueCreated "partial responses stay segmented"
+                    | _ -> failtest "expected retained segments"
+
+                    let completed = answer firstBytes total true secondText partial
+                    Expect.isEmpty completed.recordProgress "completion retires progress"
+
+                    Expect.equal
+                        completed.conversations["main"].items[item.id].fullText["text"]
+                        (firstText + secondText)
+                        "full text preserves chunk order and Unicode"
+
+                    Expect.equal (ClientText.materialize accumulated) firstText "older progress is immutable"
+                testCase "source replacement clears selection before drawing and does not resurrect it"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "draft"
+
+                    let replace text (state: ClientState) =
+                        let reader =
+                            { kind = "files"
+                              path = "sample.txt"
+                              request = None
+                              data = Some(JsonSerializer.SerializeToElement {| path = "sample.txt"; text = text |})
+                              notice = None }
+
+                        { state with
+                            conversations =
+                                state.conversations.Add(
+                                    "draft",
+                                    { state.conversations["draft"] with
+                                        reader = Some reader }
+                                ) }
+                        |> TerminalPanelState.reconcileReaders
+
+                    let loaded = replace "before" initial
+                    let reader = loaded.interaction.readers["draft:reader"]
+
+                    let selected =
+                        reader
+                            .BeginSelection({ entryId = "sample.txt"; offset = 0 })
+                            .ExtendSelection({ entryId = "sample.txt"; offset = 6 })
+
+                    let selectedState =
+                        { loaded with
+                            interaction =
+                                { loaded.interaction with
+                                    readers = loaded.interaction.readers.Add("draft:reader", selected) } }
+
+                    let changed = replace "after" selectedState
+                    let reverted = replace "before" changed
+                    Expect.equal selected.SelectedText "before" "old snapshot is retained"
+
+                    Expect.isNone
+                        changed.interaction.readers["draft:reader"].Selection
+                        "accepted source clears touching selection"
+
+                    Expect.isNone
+                        reverted.interaction.readers["draft:reader"].Selection
+                        "restoring text does not restore old selection"
+                testCase "confirmed explicit copy clears its selection without moving the reader"
+                <| fun _ ->
+                    let entry =
+                        { id = "message"
+                          kind = TranscriptKind.Message
+                          label = "Agent"
+                          text = "0123456789abcdefghijklmnop\nsecond line\nthird line\nfourth line"
+                          state = "complete"
+                          target = None
+                          complete = true
+                          expanded = true }
+
+                    let selected =
+                        TranscriptState()
+                            .SetEntries([ entry ])
+                            .Layout(12, 2)
+                            .Scroll(2)
+                            .ScrollHorizontal(3)
+                            .BeginSelection({ entryId = entry.id; offset = 10 })
+                            .ExtendSelection({ entryId = entry.id; offset = 13 })
+
+                    let initial = ClientState.create "/project" "main"
+
+                    let initial =
+                        { initial with
+                            interaction =
+                                { initial.interaction with
+                                    readers = initial.interaction.readers.Add("main", selected) } }
+
+                    let copying, effects =
+                        ClientState.update (ClientEvent.Act(ClientAction.CopySelection "main")) initial
+
+                    let snapshot =
+                        match effects with
+                        | [ ClientEffect.CopySelection("main", snapshot) ] -> snapshot
+                        | _ -> failtestf "Expected one explicit selection copy, got %A" effects
+
+                    Expect.equal snapshot.SelectedText "abc" "the copy carries the selected source text"
+                    Expect.equal copying.interaction.readers["main"].Selection selected.Selection "copy remains pending"
+
+                    let copied, followup =
+                        ClientState.update (ClientEvent.SelectionCopied("main", snapshot)) copying
+
+                    Expect.isEmpty followup "clipboard confirmation has no further effect"
+                    let reader = copied.interaction.readers["main"]
+                    Expect.isNone reader.Selection "successful clipboard confirmation clears the copied selection"
+                    Expect.equal reader.Cursor selected.Cursor "confirmation keeps the reading cursor"
+                    Expect.equal reader.Top selected.Top "confirmation keeps the vertical position"
+
+                    Expect.equal
+                        reader.HorizontalOffset
+                        selected.HorizontalOffset
+                        "confirmation keeps horizontal position"
+
+                    Expect.equal reader.Follow selected.Follow "confirmation keeps follow mode"
+                testCase "late copy confirmation cannot clear a new selection at the same source range"
+                <| fun _ ->
+                    let entry =
+                        { id = "message"
+                          kind = TranscriptKind.Message
+                          label = "Agent"
+                          text = "repeat repeat"
+                          state = "complete"
+                          target = None
+                          complete = true
+                          expanded = true }
+
+                    let position offset = { entryId = entry.id; offset = offset }
+
+                    let selected =
+                        TranscriptState()
+                            .SetEntries([ entry ])
+                            .Layout(20, 3)
+                            .BeginSelection(position 0)
+                            .ExtendSelection(position 6)
+
+                    let initial = ClientState.create "/project" "main"
+
+                    let initial =
+                        { initial with
+                            interaction =
+                                { initial.interaction with
+                                    readers = initial.interaction.readers.Add("main", selected) } }
+
+                    let copying, effects =
+                        ClientState.update (ClientEvent.Act(ClientAction.CopySelection "main")) initial
+
+                    let snapshot =
+                        match effects with
+                        | [ ClientEffect.CopySelection("main", snapshot) ] -> snapshot
+                        | _ -> failtestf "Expected one explicit selection copy, got %A" effects
+
+                    let reselected =
+                        selected.ClearSelection().BeginSelection(position 0).ExtendSelection(position 6)
+
+                    Expect.equal
+                        reselected.Selection
+                        snapshot.Selection
+                        "new selection uses the same source coordinates"
+
+                    Expect.equal reselected.SelectedText snapshot.SelectedText "new selection uses the same text"
+
+                    let current =
+                        { copying with
+                            interaction =
+                                { copying.interaction with
+                                    readers = copying.interaction.readers.Add("main", reselected) } }
+
+                    let afterLateCopy, followup =
+                        ClientState.update (ClientEvent.SelectionCopied("main", snapshot)) current
+
+                    Expect.isEmpty followup "late confirmation has no further effect"
+
+                    Expect.equal
+                        afterLateCopy.interaction.readers["main"].Selection
+                        reselected.Selection
+                        "new selection survives"
+
+                    Expect.equal
+                        afterLateCopy.interaction.readers["main"].SelectedText
+                        "repeat"
+                        "new text remains selected"
+                testCase "default tool projection shows only the latest output and keeps diagnostics separate"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+                    let conversation = initial.conversations["main"]
+                    let argumentText = "{\"command\":\"very sensitive operation\"}"
+
+                    let call =
+                        { toolItem "call:call-1" "tool" 1L "failed" argumentText with
+                            label = "shell"
+                            arguments = Some argumentText }
+
+                    let previous =
+                        { toolItem "attempt:old" "attempt" 2L "returned" "stale successful output" with
+                            attempt = Some "old"
+                            availability = Some "exact" }
+
+                    let latest =
+                        { toolItem "attempt:new" "attempt" 3L "failed" "latest failure output" with
+                            attempt = Some "new"
+                            availability = Some "chunked" }
+
+                    let conversation =
+                        { conversation with
+                            items = conversation.items.Add(call.id, call)
+                            toolDetails = conversation.toolDetails.Add("call-1", [ latest; call; previous ]) }
+
+                    let state =
+                        { initial with
+                            conversations = initial.conversations.Add("main", conversation) }
+
+                    let projected =
+                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 state
+
+                    let text =
+                        projected.interaction.readers["main"].Entries
+                        |> List.find (fun entry -> entry.id = call.id)
+                        |> _.text
+
+                    let entry = projected.interaction.readers["main"].Entry call.id |> Option.get
+                    Expect.stringContains entry.label "failed" "failure stays visible in the tool header"
+
+                    Expect.isFalse
+                        (text.Contains("**Output", StringComparison.Ordinal))
+                        "the result needs no duplicate output heading"
+
+                    Expect.stringContains text "latest failure output" "the latest output is readable"
+                    Expect.stringContains text "Partial output" "preview incompleteness remains explicit"
+
+                    let rendered =
+                        projected.interaction.readers["main"].Rows
+                        |> Array.map _.text
+                        |> String.concat "\n"
+
+                    Expect.stringContains rendered "latest failure output" "default rendering shows the result"
+
+                    Expect.isFalse
+                        (text.Contains("very sensitive operation", StringComparison.Ordinal))
+                        "arguments stay out of ordinary expansion"
+
+                    Expect.isFalse
+                        (text.Contains("stale successful output", StringComparison.Ordinal))
+                        "an earlier attempt is not presented as the current result"
+
+                    let details =
+                        ToolPresentation.detailProjection "shell" call [ latest; call; previous ]
+
+                    Expect.stringContains
+                        details.arguments.Value
+                        "very sensitive operation"
+                        "arguments remain explicitly available"
+
+                    Expect.equal
+                        (details.records |> List.map _.id)
+                        [ "call:call-1"; "attempt:old"; "attempt:new" ]
+                        "the explicit projection retains all source records in sequence order"
+                testCase "default conversation shows reasoning and consecutive reads individually"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+
+                    let entries =
+                        [ { toolItem "reason" "reasoning" 1L "complete" "reasoning text" with
+                              call = None
+                              label = "Reasoning" }
+                          { toolItem "read-one" "tool" 2L "returned" "first file contents" with
+                              call = Some "one"
+                              label = "open" }
+                          { toolItem "read-two" "tool" 3L "returned" "second file contents" with
+                              call = Some "two"
+                              label = "open" } ]
+
+                    let state =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    { initial.conversations["main"] with
+                                        items = entries |> List.map (fun item -> item.id, item) |> Map.ofList }
+                                ) }
+
+                    let projected =
+                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 state
+
+                    let reader = projected.interaction.readers["main"]
+
+                    Expect.equal
+                        (reader.Entries |> List.map _.id)
+                        [ "reason"; "read-one"; "read-two" ]
+                        "source order stays visible"
+
+                    let rendered = reader.Rows |> Array.map _.text |> String.concat "\n"
+
+                    for text in [ "reasoning text"; "first file contents"; "second file contents" ] do
+                        Expect.stringContains rendered text "short output needs no expansion"
+                testCase "stream deltas retain immutable segments and materialize once per revision"
+                <| fun _ ->
+                    let chunk = String.replicate 64 "x"
+                    let initial = ClientState.create "/project" "main"
+
+                    let addChunk (state: ClientState) =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Delta("main", "turn", "attempt", false, chunk)))
+                            state
+                        |> fst
+
+                    let first = addChunk initial
+                    let firstItem = first.conversations["main"].items["stream:turn:attempt"]
+                    let firstText = firstItem.text
+
+                    let streamed = [ 1..4095 ] |> List.fold (fun state _ -> addChunk state) first
+
+                    let current = streamed.conversations["main"].items["stream:turn:attempt"]
+
+                    match current.textContent with
+                    | ClientText.Segmented(chunks, length, materialized) ->
+                        Expect.equal chunks.Length 4096 "each delta stays as one immutable segment"
+                        Expect.equal length (4096 * chunk.Length) "the accumulated length is tracked"
+                        Expect.isFalse materialized.IsValueCreated "deltas do not flatten their prior source"
+                    | ClientText.Complete _ -> failtest "stream content remains segmented until read"
+
+                    Expect.equal current.text (String.replicate (4096 * chunk.Length) "x") "reading yields ordered text"
+
+                    Expect.isTrue
+                        (obj.ReferenceEquals(current.text, current.text))
+                        "a materialized revision reuses its cached string"
+
+                    Expect.equal firstItem.text firstText "an older client snapshot remains unchanged"
+                    Expect.equal firstText chunk "the earlier revision remains independently readable"
+                testCase "cursor validation on a streaming message checks length without flattening"
+                <| fun _ ->
+                    let chunk = String.replicate 64 "x"
+                    let id = "stream:turn:attempt"
+                    let initial = ClientState.create "/project" "main"
+
+                    let addChunk (state: ClientState) =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Delta("main", "turn", "attempt", false, chunk)))
+                            state
+                        |> fst
+
+                    let first = addChunk initial
+
+                    let entry =
+                        { id = id
+                          kind = TranscriptKind.Message
+                          label = "Agent"
+                          text = chunk
+                          state = "streaming"
+                          target = None
+                          complete = false
+                          expanded = true }
+
+                    let cursor = { entryId = id; offset = 32 }
+
+                    let reader =
+                        TranscriptState().SetEntries([ entry ]).SetCursor(TranscriptPosition.Text cursor)
+
+                    let first =
+                        { first with
+                            interaction =
+                                { first.interaction with
+                                    readers = first.interaction.readers.Add("main", reader) } }
+
+                    let changed = addChunk first
+                    let reconciled = ClientPresentation.reconcileChanged first 80 24 changed
+
+                    let textContent = reconciled.conversations["main"].items[id].textContent
+
+                    match textContent with
+                    | ClientText.Segmented(_, _, materialized) ->
+                        Expect.isFalse
+                            materialized.IsValueCreated
+                            "validating the cursor does not flatten streamed text"
+                    | ClientText.Complete _ -> failtest "stream content stays segmented"
+
+                    Expect.equal
+                        reconciled.interaction.readers["main"].Cursor
+                        (Some(TranscriptPosition.Text cursor))
+                        "a cursor within the new streamed source survives the update"
+
+                    let header =
+                        { first with
+                            interaction =
+                                { first.interaction with
+                                    readers =
+                                        first.interaction.readers.Add(
+                                            "main",
+                                            reader.SetCursor(TranscriptPosition.Summary { entryId = id; offset = 0 })
+                                        ) } }
+
+                    let headerChanged =
+                        addChunk header |> ClientPresentation.reconcileChanged header 80 24
+
+                    match headerChanged.conversations["main"].items[id].textContent with
+                    | ClientText.Segmented(_, _, materialized) ->
+                        Expect.isFalse
+                            materialized.IsValueCreated
+                            "an ordinary header cursor validates identity without projecting its body"
+                    | ClientText.Complete _ -> failtest "stream content stays segmented"
+                testCase "stream selection validation preserves append ancestry without flattening each revision"
+                <| fun _ ->
+                    let id = "stream:turn:attempt"
+
+                    let delta text state =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Delta("main", "turn", "attempt", false, text)))
+                            state
+                        |> fst
+
+                    let first =
+                        ClientState.create "/project" "main" |> delta (String.replicate 4096 "x")
+
+                    let first =
+                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 first
+
+                    let selected =
+                        first.interaction.readers["main"]
+                            .Layout(80, 24)
+                            .BeginSelection({ entryId = id; offset = 4080 })
+                            .ExtendSelection({ entryId = id; offset = 4096 })
+
+                    let mutable state =
+                        { first with
+                            interaction =
+                                { first.interaction with
+                                    readers = first.interaction.readers.Add("main", selected) } }
+
+                    for _ in 1..50 do
+                        let previous = state
+                        state <- delta "x" state |> ClientPresentation.reconcileChanged previous 80 24
+
+                        match state.conversations["main"].items[id].textContent with
+                        | ClientText.Segmented(_, _, text) ->
+                            Expect.isFalse
+                                text.IsValueCreated
+                                "every unpresented append stays segmented, including a tail selection"
+                        | _ -> failtest "expected stream segments"
+
+                    Expect.equal
+                        state.interaction.readers["main"].SelectedText
+                        (String.replicate 16 "x")
+                        "appending another grapheme does not enlarge the selected range"
+
+                    Expect.equal selected.SelectedText (String.replicate 16 "x") "older reader remains unchanged"
+                testCase "unpresented Unicode appends extend a selected grapheme and a later rewrite invalidates it"
+                <| fun _ ->
+                    let id = "stream:turn:attempt"
+
+                    let delta text state =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Delta("main", "turn", "attempt", false, text)))
+                            state
+                        |> fst
+
+                    let first = ClientState.create "/project" "main" |> delta "A👩"
+
+                    let first =
+                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 first
+
+                    let selected =
+                        first.interaction.readers["main"]
+                            .Layout(80, 24)
+                            .BeginSelection({ entryId = id; offset = 1 })
+                            .ExtendSelection({ entryId = id; offset = 3 })
+
+                    let first =
+                        { first with
+                            interaction =
+                                { first.interaction with
+                                    readers = first.interaction.readers.Add("main", selected) } }
+
+                    let append text previous =
+                        delta text previous |> ClientPresentation.reconcileChanged previous 80 24
+
+                    let extended = first |> append "\u200d" |> append "💻"
+
+                    Expect.equal
+                        extended.interaction.readers["main"].SelectedText
+                        "👩‍💻"
+                        "ZWJ completion belongs to the original selected grapheme"
+                    // Repeat without reading the intermediate reader so the rewrite
+                    // must validate the append proof, not only a presented source.
+                    let pending = first |> append "\u200d" |> append "💻"
+
+                    let replace text previous =
+                        let view = previous.conversations["main"]
+
+                        let changed =
+                            { view.items[id] with
+                                textContent = ClientText.ofString text }
+
+                        { previous with
+                            conversations =
+                                previous.conversations.Add(
+                                    "main",
+                                    { view with
+                                        items = view.items.Add(id, changed) }
+                                ) }
+                        |> ClientPresentation.reconcileChanged previous 80 24
+
+                    let reverted = pending |> replace "A👩‍🔬" |> replace "A👩‍💻"
+
+                    Expect.isNone
+                        reverted.interaction.readers["main"].Selection
+                        "rewriting a newly completed grapheme cannot revive the previous selection"
+                testCase "hidden conversation unread follows source changes without comparing projections"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+                    let conversation = initial.conversations["main"]
+                    let payload = String.replicate 256 "x"
+
+                    let ordinaryItems =
+                        [ 1..5000 ]
+                        |> List.map (fun index ->
+                            let entry =
+                                toolItem ("message:" + string index) "assistant" (int64 index) "complete" payload
+
+                            entry.id, entry)
+                        |> Map.ofList
+
+                    let retained = toolItem "message:1" "assistant" 1L "complete" payload
+
+                    let retainedText = ClientText.append payload (ClientText.ofString "")
+
+                    let items =
+                        ordinaryItems.Add(
+                            "message:1",
+                            { retained with
+                                textContent = retainedText }
+                        )
+
+                    let populated =
+                        { initial with
+                            conversations = initial.conversations.Add("main", { conversation with items = items }) }
+
+                    let visible =
+                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 populated
+
+                    let isMaterialized state =
+                        match state.conversations["main"].items["message:1"].textContent with
+                        | ClientText.Segmented(_, _, materialized) -> materialized.IsValueCreated
+                        | ClientText.Complete _ -> failtest "the test source stays segmented"
+
+                    Expect.isFalse (isMaterialized visible) "creating a hidden-capable reader stays deferred"
+
+                    let hidden =
+                        { visible with
+                            workView = ClientWorkView.Settings }
+                        |> ClientPresentation.reconcileChanged visible 80 24
+
+                    Expect.isFalse
+                        (hidden.interaction.unreadConversations.Contains "main")
+                        "reading clears prior unread"
+
+                    let changed, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Delta("main", "turn", "attempt", false, "new streamed output")
+                            ))
+                            hidden
+
+                    let reconciled = ClientPresentation.reconcileChanged hidden 80 24 changed
+
+                    Expect.isTrue
+                        (reconciled.interaction.unreadConversations.Contains "main")
+                        "a hidden source change marks its conversation unread"
+
+                    Expect.isFalse
+                        (isMaterialized reconciled)
+                        "hidden unread reconciliation does not project the 5000-item source"
+                testCase "stale record text read cannot overwrite a newer tool Attempt"
+                <| fun _ ->
+                    let oldItem =
+                        { toolItem "call:tool" "tool" 10L "returned" "old preview" with
+                            record = Some "attempt:old"
+                            availability = Some "chunked" }
+
+                    let initial = ClientState.create "/project" "main"
+                    let view = initial.conversations["main"]
+
+                    let initial =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    { view with
+                                        session = Some "session"
+                                        items = Map.ofList [ oldItem.id, oldItem ] }
+                                ) }
+
+                    let request effects =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Recall(id, body)) when
+                                ClientJson.text "view" body = "record_text"
+                                ->
+                                Some(id, body)
+                            | _ -> None)
+
+                    let reply id start finish total complete text state =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Query(
+                                    "recall",
+                                    id,
+                                    JsonSerializer.SerializeToElement
+                                        {| entry = oldItem.id
+                                           field = "text"
+                                           range_start = start
+                                           range_end = finish
+                                           total_bytes = total
+                                           complete = complete
+                                           text = text |}
+                                )
+                            ))
+                            state
+
+                    let readingOld, effects =
+                        ClientState.update (ClientEvent.Act(ClientAction.CopyItem(oldItem.id, "text"))) initial
+
+                    let oldId, oldBody = request effects
+
+                    Expect.equal
+                        (ClientJson.text "record" oldBody)
+                        "attempt:old"
+                        "the first read targets the old Attempt"
+
+                    let partial, effects = reply oldId 0L 4L 9L false "old " readingOld
+                    let oldContinuationId, _ = request effects
+
+                    let newItem =
+                        { oldItem with
+                            textContent = ClientText.ofString "new preview"
+                            source = ClientItemSource.Record 20L
+                            record = Some "attempt:new" }
+
+                    let newView = partial.conversations["main"]
+
+                    let updated =
+                        { partial with
+                            conversations =
+                                partial.conversations.Add(
+                                    "main",
+                                    { newView with
+                                        items = newView.items.Add(newItem.id, newItem) }
+                                ) }
+
+                    let readingNew, effects =
+                        ClientState.update (ClientEvent.Act(ClientAction.CopyItem(newItem.id, "text"))) updated
+
+                    let newId, newBody = request effects
+                    Expect.equal (ClientJson.text "record" newBody) "attempt:new" "old read does not block the new one"
+                    Expect.equal (ClientJson.number "offset" newBody) 0L "new Attempt starts at byte zero"
+
+                    let afterOld, oldEffects = reply oldContinuationId 4L 9L 9L true "exact" readingNew
+                    Expect.isEmpty oldEffects "stale Attempt produces no copy"
+                    Expect.equal afterOld.pendingCopy readingNew.pendingCopy "old response leaves the new copy pending"
+
+                    Expect.equal
+                        afterOld.conversations["main"].items[newItem.id].text
+                        "new preview"
+                        "old text is ignored"
+
+                    let completed, copyEffects = reply newId 0L 9L 9L true "new exact" afterOld
+                    Expect.equal copyEffects [ ClientEffect.Copy "new exact" ] "new Attempt copies its own exact text"
+
+                    Expect.equal
+                        completed.conversations["main"].items[newItem.id].text
+                        "new exact"
+                        "new result is retained"
+
+                    Expect.isNone completed.pendingCopy "completed copy intent is retired" ] ]
