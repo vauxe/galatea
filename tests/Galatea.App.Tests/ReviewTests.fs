@@ -170,7 +170,155 @@ let tests =
                         "ambiguous kind" ]
           testList
               "e2e"
-              [ testCase "native required reviews release capacity and return evidence to the main model"
+              [ testCase "snapshot review presets preserve model settings and refuse workspace options"
+                <| fun () ->
+                    let selected: DelegationPreset =
+                        { isolated = false
+                          model = Some "review-model"
+                          reasoningEffort = Some "high"
+                          tools = Some [ "open" ]
+                          workingDirectory = None
+                          readScope = Some []
+                          writeScope = Some [] }
+
+                    for name in [ "model"; "isolated"; "workdir"; "read"; "write"; "tool" ] do
+                        temporary (fun root ->
+                            File.WriteAllText(Path.Combine(root, "subject.txt"), "ORIGINAL")
+                            use store = Store.openDirectory (Path.Combine(root, "data")) |> ok
+                            let session = admit store root
+                            let authority = LocalAuthority.tryCreate root [] |> ok
+
+                            let preset =
+                                match name with
+                                | "isolated" -> { selected with isolated = true }
+                                | "workdir" ->
+                                    { selected with
+                                        workingDirectory = Some root }
+                                | "read" ->
+                                    { selected with
+                                        readScope = Some [ root ] }
+                                | "write" ->
+                                    { selected with
+                                        writeScope = Some [ root ] }
+                                | "tool" ->
+                                    { selected with
+                                        tools = Some [ "apply_patch" ] }
+                                | _ -> selected
+
+                            let reviewer =
+                                ReviewCheck.create limits store [ authority ] None (Map.ofList [ "review", preset ])
+
+                            let checks =
+                                Map.ofList
+                                    [ "quality",
+                                      CheckConfiguration.Review(
+                                          text "Check ORIGINAL.",
+                                          [ "subject.txt" ],
+                                          Some "review"
+                                      ) ]
+
+                            store.ConfigureChecks(set [ "quality" ])
+                            let checker = CheckTool.create None (Some reviewer) limits store [] checks
+                            let pending = store.PendingInputs session |> ok
+
+                            let request: TurnRequest =
+                                { session = session
+                                  purpose = ModelPurpose.Respond
+                                  binding = (store.Session session |> ok |> Option.get).binding
+                                  prefix = body "instructions"
+                                  prefixDigest = "prefix"
+                                  tools = [ checker.declaration ]
+                                  conversation = Transcript.appendInputs [] pending
+                                  envelopes = []
+                                  inputs = pending |> List.map _.id }
+
+                            let _, model = store.ClaimTurn(request, "model", now ()) |> ok
+
+                            let _, calls =
+                                store.CommitTurn(
+                                    limits,
+                                    model.id,
+                                    response
+                                        [ ModelItem.ToolCall
+                                              { name = "check"
+                                                providerCallId = "review"
+                                                arguments = text """{"name":"quality"}""" } ],
+                                    checker.bind,
+                                    now ()
+                                )
+                                |> ok
+
+                            let call = List.exactlyOne calls
+                            let _, attempt = store.ClaimCall(limits, call.id, now ()) |> ok
+
+                            let context: AttemptContext =
+                                { session = session
+                                  binding = call.binding
+                                  callId = call.id
+                                  attemptId = attempt.id
+                                  kind = attempt.kind
+                                  deadline = Instant Int64.MaxValue
+                                  stream = ignore
+                                  observeUsage = ignore }
+
+                            let requested =
+                                match call.target with
+                                | CallTarget.Tool(requested, _) -> requested
+                                | _ -> failtest "Expected a native check"
+
+                            let outcome =
+                                checker.execute context requested CancellationToken.None
+                                |> fun pending -> pending.GetAwaiter().GetResult()
+
+                            let child = store.StartedChild call.id |> ok
+                            store.CompleteCall(limits, attempt.id, outcome, now ()) |> ok |> ignore
+
+                            if name = "model" then
+                                match outcome with
+                                | CallOutcome.Returned _ -> ()
+                                | other -> failtestf "Valid review preset was refused: %A" other
+
+                                let child = Option.get child
+                                let assignment = (store.Session child |> ok |> Option.get).assignment.Value
+
+                                Expect.equal
+                                    assignment.brief.binding.model
+                                    "review-model"
+                                    "preset selects the reviewer model"
+
+                                Expect.equal
+                                    assignment.brief.binding.reasoningEffort
+                                    (Some "high")
+                                    "reasoning setting survives"
+
+                                Expect.equal
+                                    assignment.brief.binding.tools
+                                    (set [ "open" ])
+                                    "read-only tool subset survives"
+
+                                Expect.isEmpty
+                                    assignment.brief.binding.readScope
+                                    "review has no live workspace read scope"
+
+                                Expect.isEmpty assignment.brief.binding.writeScope "review has no write scope"
+
+                                let snapshot = AgentContent.references assignment.brief.inputs |> List.exactlyOne
+
+                                Expect.equal
+                                    (store.ReadContent(snapshot, 0L, 1024, 1024) |> ok |> Utf8.decode)
+                                    "ORIGINAL"
+                                    "review keeps its immutable snapshot"
+                            else
+                                match outcome with
+                                | CallOutcome.Refused problem ->
+                                    Expect.stringContains
+                                        (Content.preview problem.detail)
+                                        "Snapshot review"
+                                        "unsupported preset has an explicit refusal"
+                                | other -> failtestf "%s preset was accepted: %A" name other
+
+                                Expect.isNone child "refusal creates no child")
+                testCase "native required reviews release capacity and return evidence to the main model"
                 <| fun () ->
                     temporary (fun root ->
                         File.WriteAllText(Path.Combine(root, "subject.txt"), "ORIGINAL")

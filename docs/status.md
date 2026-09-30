@@ -187,7 +187,7 @@ earlier build, not current graphical-terminal latency or renderer-only profiling
 ### Goal decisions
 
 On 2026-10-01, the solution graph build passed with no warnings or errors.
-All **747 regression cases passed: Core 13, Runtime 128, App 510, Terminal 96**.
+All **748 regression cases passed: Core 13, Runtime 128, App 511, Terminal 96**.
 Formatting, all production analyzer error rules, evaluation-runner and usage
 checks, and five scripted artifact scenarios passed. Advisory type-annotation
 warnings remain. These checks used local fixtures and no real provider.
@@ -198,6 +198,9 @@ independent assessment. Waiting and terminal receipts retain provider pairing
 without triggering another model request. Decision effects, completion,
 continuation, and notices commit together. Each model Attempt keeps a request
 position so retries can use evidence included in their fresh request.
+
+Snapshot review presets explicitly refuse `isolated: true`; a regression covers
+model settings, read-only tools, and unsupported workspace options.
 
 Deterministic tests cover model-driven checks, exact and superseded evidence,
 native caller and revision validation, new guidance, waiting, restart, missing
