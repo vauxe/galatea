@@ -46,7 +46,7 @@ module RetentionStore =
                                             UNION
                                             SELECT call_id FROM deferred_results WHERE state = 'pending'
                                             UNION
-                                            SELECT a.call_id FROM goals g JOIN attempts a ON a.id = g.assessment_id WHERE g.state IN ('active', 'waiting')
+                                            SELECT a.call_id FROM goals g JOIN attempts a ON a.id = g.decision_id WHERE g.state IN ('active', 'waiting')
                                             UNION
                                             SELECT a.call_id FROM goals g JOIN calls c ON c.session_id = g.session_id AND c.goal_revision = g.revision
                                             JOIN attempts a ON a.call_id = c.id WHERE g.state IN ('active', 'waiting') AND a.purpose = 'respond'

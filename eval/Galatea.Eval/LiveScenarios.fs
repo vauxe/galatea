@@ -531,7 +531,9 @@ let private prepare root name model =
 
     work, data
 
-let private usage data =
+// Counts describe durable Attempts, not confirmed HTTP dispatches. Initial token
+// reservations are overwritten by reported usage and cannot be reconstructed.
+let summarizeUsage data =
     use connection = sqlite data
     connection.Open()
 
@@ -542,7 +544,19 @@ let private usage data =
               "cached_input_tokens", box 0L
               "cache_write_tokens", box 0L
               "unknown_usage_attempts", box 0
-              "unknown_cache_write_attempts", box 0 ]
+              "unknown_cached_input_attempts", box 0
+              "unknown_cache_write_attempts", box 0
+              "model_attempts", box 0
+              "model_request_attempts", box 0
+              "response_attempts", box 0
+              "assessment_attempts", box 0
+              "compaction_attempts", box 0
+              "unknown_model_purpose_attempts", box 0
+              "tokens_charged", box 0L
+              "unknown_usage_charged_tokens", box 0L
+              "initial_reserved_tokens", null
+              "actual_tokens", null
+              "cost", null ]
 
     use calls = connection.CreateCommand()
     calls.CommandText <- "select kind,state,count(*) from calls group by kind,state"
@@ -559,8 +573,24 @@ let private usage data =
 
     result["calls"] <- rows
     reader.Close()
+
+    result["tool_check_calls"] <-
+        node (
+            count connection "select count(*) from calls where kind='tool' and json_extract(metadata,'$.name')='check'"
+        )
+
+    result["tool_check_attempts"] <-
+        node (
+            count
+                connection
+                "select count(*) from attempts a join calls c on c.id=a.call_id where c.kind='tool' and json_extract(c.metadata,'$.name')='check'"
+        )
+
     use attempts = connection.CreateCommand()
-    attempts.CommandText <- "select a.metadata from attempts a join calls c on c.id=a.call_id where c.kind='model'"
+
+    attempts.CommandText <-
+        "select a.metadata,a.purpose,a.charge from attempts a join calls c on c.id=a.call_id where c.kind='model'"
+
     use attemptReader = attempts.ExecuteReader()
 
     let add (name: string) amount =
@@ -573,19 +603,47 @@ let private usage data =
         tryProperty value name |> Option.map (fun found -> found.GetValue<int64>())
 
     while attemptReader.Read() do
+        increment "model_attempts"
+
+        if attemptReader.IsDBNull(1) then
+            increment "unknown_model_purpose_attempts"
+        else
+            increment "model_request_attempts"
+
+            match attemptReader.GetString(1) with
+            | "respond" -> increment "response_attempts"
+            | "assess" -> increment "assessment_attempts"
+            | "compact" -> increment "compaction_attempts"
+            | purpose -> failwithf "Unknown model purpose: %s" purpose
+
+        let charge = attemptReader.GetInt64(2)
+        add "tokens_charged" charge
         let metadata = parsed (attemptReader.GetString(0))
         let recorded = tryProperty metadata "usage" |> Option.toObj
+
+        match number recorded "cacheReadTokens" with
+        | Some amount -> add "cached_input_tokens" amount
+        | None -> increment "unknown_cached_input_attempts"
 
         match number recorded "cacheWriteTokens" with
         | Some amount -> add "cache_write_tokens" amount
         | None -> increment "unknown_cache_write_attempts"
 
-        match number recorded "inputTokens", number recorded "outputTokens" with
-        | Some input, Some output ->
-            add "input_tokens" input
-            add "output_tokens" output
-            add "cached_input_tokens" (number recorded "cacheReadTokens" |> Option.defaultValue 0L)
-        | _ -> increment "unknown_usage_attempts"
+        let input = number recorded "inputTokens"
+        let output = number recorded "outputTokens"
+        input |> Option.iter (add "input_tokens")
+        output |> Option.iter (add "output_tokens")
+
+        if input.IsNone || output.IsNone then
+            increment "unknown_usage_attempts"
+            add "unknown_usage_charged_tokens" charge
+
+    if (property result "unknown_usage_attempts").GetValue<int>() = 0 then
+        result["actual_tokens"] <-
+            node (
+                (property result "input_tokens").GetValue<int64>()
+                + (property result "output_tokens").GetValue<int64>()
+            )
 
     result
 
@@ -749,7 +807,7 @@ let private ordersScenario root model app =
         [ "passed", box (checks |> Seq.forall (fun check -> (property check "passed").GetValue<bool>()))
           "checks", box checks
           "rounds", box rounds
-          "usage", box (usage data) ]
+          "usage", box (summarizeUsage data) ]
 
 let private runFsi work driver log =
     use child = startProcess work [] false [ "fsi"; "--exec"; driver ]
@@ -824,7 +882,7 @@ let private pricingScenario root model app =
     finally
         host.Close(false)
 
-    objectOf [ "passed", box true; "rounds", box rounds; "usage", box (usage data) ]
+    objectOf [ "passed", box true; "rounds", box rounds; "usage", box (summarizeUsage data) ]
 
 let private parseArguments (arguments: string array) =
     let mutable output: string option = None
@@ -934,7 +992,7 @@ let run (repo: string) (arguments: string array) =
 
                         if File.Exists(Path.Combine(data, "store", "agent.sqlite")) then
                             try
-                                failed["usage"] <- usage data
+                                failed["usage"] <- summarizeUsage data
                             with _ ->
                                 ()
 

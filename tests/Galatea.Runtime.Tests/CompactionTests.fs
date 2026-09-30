@@ -154,8 +154,6 @@ let tests =
                               turn =
                                 fun _ request _ ->
                                     match request.purpose with
-                                    | ModelPurpose.Assess _ ->
-                                        failtest "An ordinary conversation must not request goal assessment."
                                     | ModelPurpose.Compact _ ->
                                         compacted <- true
                                         Task.FromResult(CallOutcome.Returned(response "Earlier work."))
@@ -432,8 +430,6 @@ let tests =
                               turn =
                                 fun _ request _ ->
                                     match request.purpose with
-                                    | ModelPurpose.Assess _ ->
-                                        failtest "An ordinary conversation must not request goal assessment."
                                     | ModelPurpose.Compact _ ->
                                         compacted <- compacted + 1
                                         Task.FromResult(CallOutcome.Returned(response "Earlier task context."))
@@ -464,8 +460,6 @@ let tests =
                               turn =
                                 fun _ request _ ->
                                     match request.purpose with
-                                    | ModelPurpose.Assess _ ->
-                                        failtest "An ordinary conversation must not request goal assessment."
                                     | ModelPurpose.Compact _ ->
                                         compacted <- true
                                         Task.FromResult(CallOutcome.Returned(response "Earlier work."))
@@ -633,8 +627,6 @@ let tests =
                               turn =
                                 fun _ request _ ->
                                     match request.purpose with
-                                    | ModelPurpose.Assess _ ->
-                                        failtest "An ordinary conversation must not request goal assessment."
                                     | ModelPurpose.Compact _ ->
                                         Task.FromResult(CallOutcome.Returned(response "Earlier message was handled."))
                                     | ModelPurpose.Respond ->

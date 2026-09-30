@@ -394,7 +394,7 @@ module DelegationStore =
                             let stopped = latest.Value
                             let parent, _ = callIn transaction stopped.call
 
-                            GoalChecks.admit
+                            CheckWork.admit
                                 transaction
                                 child.id
                                 parent
@@ -413,7 +413,7 @@ module DelegationStore =
                     let checksSettled =
                         not canCheck
                         || (checks.Length = assignment.brief.requiredChecks.Count
-                            && (checks |> List.forall (GoalChecks.pending transaction >> not)))
+                            && (checks |> List.forall (CheckWork.pending transaction >> not)))
 
                     let workSettled =
                         active
@@ -578,7 +578,10 @@ module DelegationStore =
                                   channel = child.channel
                                   origin = InputOrigin.Session child.id }
                               kind = InputKind.Completion
-                              content = report }
+                              content =
+                                match assignment.review with
+                                | Some _ -> CheckResults.identifyCall limits assignment.call report
+                                | None -> report }
 
                         appendInput transaction input "child-report"
 

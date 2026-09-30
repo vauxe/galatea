@@ -331,7 +331,7 @@ than inferred from charges and balance.
   with that recorded summary instead of appending a duplicate. Do not expose
   opaque replay data as reasoning text.
 - `call` objects cover every Call target: tools, `reply`, `delegate`, `check`,
-  `timer`, turns, compaction, and assessment. A child Session starting or
+  `timer`, turns, compaction, and goal decisions. A child Session starting or
   reporting is visible through its parent's `delegate` Call and through the
   child's own `session` and `goal` objects. Progress retains its source Session.
 - On connect, the server sends one `session` object per unended Session,
@@ -1932,7 +1932,7 @@ the limit or redirecting an edit. Children share the root budget.
 Opening Budget from a child names that relationship and offers Open root budget;
 it never changes the mutation target implicitly. Null balance means no configured
 budget, not zero remaining. Charges include reservations, children, retries,
-compaction, and assessments under [Budgets and limits](../ARCHITECTURE.md#budgets-and-limits).
+and compaction under [Budgets and limits](../ARCHITECTURE.md#budgets-and-limits).
 Do not reconstruct the limit by adding charges to a balance that may be clamped
 at zero. Budget is a token constraint, not a monetary spending guarantee.
 

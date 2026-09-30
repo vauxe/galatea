@@ -104,7 +104,7 @@ and a notice that the model summary is unavailable. It invents no decisions
 or reasons. The Session continues only if the rebuilt request fits; otherwise
 the compaction Call blocks.
 
-Compaction, turns, and goal assessments share one model slot per Session.
+Compaction and turns share one model slot per Session.
 Cancellation produces neither a summary nor a fallback and follows the
 [cancellation boundary](../ARCHITECTURE.md#session-state).
 
@@ -220,7 +220,7 @@ The pass protects:
 - the turn request needed to recover a running Attempt;
 - child Sessions that have not ended, and their ancestry;
 - the current nonterminal goal, its authorized revisions and steering Inputs,
-  required evidence, and pending assessment or continuation sources.
+  required evidence, and recorded decision or continuation sources.
 
 Identities, positions, principals, lifecycle, outcomes, and digests remain
 durable. `recall` exposes removed detail as `unavailable`. After the database

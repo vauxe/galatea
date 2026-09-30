@@ -2,9 +2,10 @@
 
 Galatea runs the native model/tool loop described in [Architecture](../ARCHITECTURE.md).
 The legacy execution loop, inline terminal adapter, and old store format have
-been removed. The unreleased schema is version 1; earlier development stores
-are not migrated. This page records implemented scope, verification, and
-remaining gaps. Subsystem documents own the behavioral contracts.
+been removed. The store has no version marker or format compatibility guarantee
+between builds; incompatible development stores are not migrated.
+This page records implemented scope, verification, and remaining gaps.
+Subsystem documents own the behavioral contracts.
 
 ## Implemented scope
 
@@ -15,7 +16,7 @@ remaining gaps. Subsystem documents own the behavioral contracts.
 | resource control | shared root budgets, unknown-usage reservations, provider capacity, deadlines, retries, and no-progress pauses |
 | providers | Responses, Messages, Chat Completions, and Codex HTTP/WebSocket transports; native replay, visible reasoning, streaming, usage, images, and context-limit recovery |
 | tools | scoped files and version-checked patches, Docker Sandbox shell, Skills and supported plugin components, MCP, discovery, recall, and timers |
-| delegation and goals | concurrent child Sessions, independent file copies, briefs and steering, deferred reports, goal continuation, executable checks, and evidence-bound reviews |
+| delegation and goals | concurrent child Sessions, independent file copies, briefs and steering, deferred reports, native goal decisions, bounded continuation, executable checks, and evidence-bound reviews |
 | clients | shared backend with automatic startup and idle exit, JSONL stdio, Unix sockets, authenticated HTTP input, and a terminal client built on Protocol and Galatea.Terminal |
 
 The TUI, `open`, and `--request` connect to one backend per store. Disconnecting
@@ -182,6 +183,28 @@ measured input P95 at 16.8/14.7 ms and streaming P95 at 23.9/24.2 ms for
 allocations for 20 stream updates, 20 inputs and 20 clears were 130.8/259.9 MiB,
 including fixtures and screen snapshots. These are local measurements of an
 earlier build, not current graphical-terminal latency or renderer-only profiling.
+
+### Goal decisions
+
+On 2026-10-01, the solution graph build passed with no warnings or errors.
+All **747 regression cases passed: Core 13, Runtime 128, App 510, Terminal 96**.
+Formatting, all production analyzer error rules, evaluation-runner and usage
+checks, and five scripted artifact scenarios passed. Advisory type-annotation
+warnings remain. These checks used local fixtures and no real provider.
+
+The working model now uses Runtime's native `goal_decide` tool. Required checks
+run only through ordinary `check` calls, and natural stops no longer start an
+independent assessment. Waiting and terminal receipts retain provider pairing
+without triggering another model request. Decision effects, completion,
+continuation, and notices commit together. Each model Attempt keeps a request
+position so retries can use evidence included in their fresh request.
+
+Deterministic tests cover model-driven checks, exact and superseded evidence,
+native caller and revision validation, new guidance, waiting, restart, missing
+decision bounds, and ordinary child reports. This establishes runtime behavior;
+real-model success, cost, and latency compared with the earlier policy remain
+unqualified. The live evaluation summary now records request/compaction/check
+counts and known usage; missing original reservations and prices remain null.
 
 ## Outstanding acceptance
 

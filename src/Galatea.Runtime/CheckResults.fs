@@ -8,7 +8,8 @@ module CheckResults =
         { kind: string
           requirement: string
           version: string option
-          verdict: string }
+          verdict: string
+          call: string option }
 
     let private require =
         function
@@ -33,7 +34,8 @@ module CheckResults =
             { kind = "check-result"
               requirement = report.requirement
               version = report.version |> Option.map ContentDigest.toText
-              verdict = verdict report.verdict }
+              verdict = verdict report.verdict
+              call = None }
             |> Serialization.encode
             |> Utf8.decode
             |> ExactText.tryCreate limits.maxInlineUtf8Bytes
@@ -66,6 +68,23 @@ module CheckResults =
           version = version
           verdict = verdict
           details = AgentContent.parts body |> List.tail |> AgentContent.tryCreate limits |> require }
+
+    let identifyCall limits call body =
+        let requirement, version, result = receipt body
+
+        let header =
+            { kind = "check-result"
+              requirement = requirement
+              version = version |> Option.map ContentDigest.toText
+              verdict = verdict result
+              call = Some(CallId.toText call) }
+            |> Serialization.encode
+            |> Utf8.decode
+            |> ExactText.tryCreate limits.maxInlineUtf8Bytes
+            |> require
+
+        AgentContent.tryCreate limits (ContentPart.Text header :: (AgentContent.parts body |> List.tail))
+        |> require
 
     let reviewVerdict limits (response: TurnResponse option) =
         try

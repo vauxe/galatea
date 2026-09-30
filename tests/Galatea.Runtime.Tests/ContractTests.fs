@@ -514,7 +514,100 @@ let tests =
                                 (compactions |> Seq.map _.purpose |> Seq.distinct |> Seq.length)
                                 1
                                 "cut preserved")
-                testCase "assessment retries use the current model without changing evidence"
+                testCase "goal decisions stay published through deferred catalogs and restricted selections"
+                <| fun () ->
+                    for selected in [ []; [ "tool_40" ] ] do
+                        temporary (fun root store ->
+                            let actions =
+                                [ 1..40 ]
+                                |> List.map (fun index ->
+                                    tool ("tool_" + string index) (fun _ _ _ ->
+                                        failtest "Discovery and goal decisions must not execute ordinary tools"))
+
+                            let mutable discoveries = 0
+
+                            let discovery =
+                                tool "tools" (fun context _ _ ->
+                                    discoveries <- discoveries + 1
+                                    store.SelectTools(context.callId, selected) |> ok
+                                    Task.FromResult(CallOutcome.Returned(Some(body "Tool selection recorded."))))
+
+                            let tools = discovery :: actions
+                            let receipt = admit store root "first" (tools |> List.map _.declaration.name)
+
+                            control
+                                store
+                                receipt.session
+                                "goal"
+                                (SessionControl.Goal(
+                                    Some
+                                        { objective = exact "Wait for user input"
+                                          requiredChecks = Set.empty
+                                          deadline = None }
+                                ))
+
+                            let mutable turns = 0
+
+                            let adapter =
+                                model (fun request ->
+                                    turns <- turns + 1
+                                    let names = request.tools |> List.map _.name
+                                    let openGoal = turns < 3
+
+                                    Expect.isFalse
+                                        (Set.contains "goal_decide" request.binding.tools)
+                                        "publication does not require a configured tool grant"
+
+                                    Expect.equal
+                                        (names |> List.filter ((=) "goal_decide") |> List.length)
+                                        (if openGoal then 1 else 0)
+                                        "open goals publish exactly one decision tool; cleared goals publish none"
+
+                                    let expected =
+                                        set (
+                                            [ "tools" ]
+                                            @ (if openGoal then [ "goal_decide" ] else [])
+                                            @ (if turns = 1 then [] else selected)
+                                        )
+
+                                    Expect.equal
+                                        (Set.ofList names)
+                                        expected
+                                        "catalog deferral and explicit selection still restrict ordinary tools"
+
+                                    match turns with
+                                    | 1 -> response [ native "tools" ]
+                                    | 2 ->
+                                        response
+                                            [ ModelItem.ToolCall
+                                                  { name = "goal_decide"
+                                                    providerCallId = "wait"
+                                                    arguments =
+                                                      exact
+                                                          """{"action":"wait","reason":"Need input","next":"User input","progress":[],"relevant":[]}""" } ]
+                                    | 3 -> response []
+                                    | _ -> failtest "Tool publication caused an extra model request")
+
+                            let configuration = settings adapter tools
+                            run store configuration receipt.session
+                            Expect.equal turns 2 "discovery and the main model decision need two requests"
+                            Expect.equal discoveries 1 "catalog selection executes once"
+
+                            Expect.equal
+                                (store.ToolSelection receipt.session |> ok)
+                                (Some selected)
+                                "the selection omits the goal decision contract"
+
+                            Expect.equal
+                                (store.Goal receipt.session |> ok |> Option.get).state
+                                GoalState.Waiting
+                                "the decision remains executable with restricted selection"
+
+                            control store receipt.session "clear" (SessionControl.Goal None)
+                            admit store root "after-clear" (tools |> List.map _.declaration.name) |> ignore
+                            run store configuration receipt.session
+                            Expect.equal turns 3 "the user message after clear reaches one ordinary request")
+                testCase "ordinary goal response retries use the current model and retain its inputs"
                 <| fun () ->
                     temporary (fun root store ->
                         let receipt = admit store root "first" []
@@ -532,6 +625,7 @@ let tests =
 
                         let requests = ResizeArray<TurnRequest>()
                         let mutable rebound = false
+                        let mutable usefulInputs = Set.empty
 
                         let family (binding: SessionBinding) =
                             { adapter = "fixture:" + binding.model
@@ -539,27 +633,44 @@ let tests =
                                 fun context request _ ->
                                     Expect.equal context.binding request.binding "context uses this attempt binding"
 
-                                    match request.purpose with
-                                    | ModelPurpose.Assess _ ->
-                                        requests.Add request
+                                    Expect.equal
+                                        request.purpose
+                                        ModelPurpose.Respond
+                                        "retry remains an ordinary response"
 
-                                        if requests.Count < 3 then
-                                            Task.FromResult(
-                                                CallOutcome.RetryAt(now (), Problem.create (body "Retry later."))
-                                            )
-                                        else
-                                            Task.FromResult(
-                                                CallOutcome.Returned(
-                                                    response
-                                                        [ ModelItem.Text(
-                                                              body
-                                                                  """{"action":"wait","reason":"Need input","next":"User input","progress":[],"relevant":[]}"""
-                                                          ) ]
-                                                )
-                                            )
-                                    | _ ->
+                                    Expect.contains
+                                        (request.tools |> List.map _.name)
+                                        "goal_decide"
+                                        "decision tool remains published"
+
+                                    if requests.Count = 0 then
+                                        usefulInputs <-
+                                            store.Transact(fun transaction ->
+                                                StoreRecords.query
+                                                    transaction
+                                                    "SELECT id FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1;"
+                                                    [ "@session", box (SessionId.toText receipt.session) ]
+                                                    (fun reader -> InputId.tryParse (reader.GetString 0) |> ok)
+                                                |> Set.ofList)
+                                            |> ok
+
+                                    requests.Add request
+
+                                    if requests.Count < 3 then
                                         Task.FromResult(
-                                            CallOutcome.Returned(response [ ModelItem.Text(body "Please clarify.") ])
+                                            CallOutcome.RetryAt(now (), Problem.create (body "Retry later."))
+                                        )
+                                    else
+                                        Task.FromResult(
+                                            CallOutcome.Returned(
+                                                response
+                                                    [ ModelItem.ToolCall
+                                                          { name = "goal_decide"
+                                                            providerCallId = "wait"
+                                                            arguments =
+                                                              exact
+                                                                  """{"action":"wait","reason":"Need input","next":"User input","progress":[],"relevant":[]}""" } ]
+                                            )
                                         ) }
 
                         let notify =
@@ -590,16 +701,215 @@ let tests =
                             [ "fixture"; "model-b"; "model-b" ]
                             "current model"
 
+                        Expect.isNonEmpty usefulInputs "the first request contains authorized useful work"
+
+                        Expect.isTrue
+                            (requests
+                             |> Seq.forall (fun request -> Set.isSubset usefulInputs (Set.ofList request.inputs)))
+                            "retry retains unconsumed inputs while refreshing presentation for the new binding"
+
+                        let attempts =
+                            store.Attempts() |> ok |> List.filter (fun attempt -> attempt.request.IsSome)
+
                         Expect.equal
-                            (requests |> Seq.map _.purpose |> Seq.distinct |> Seq.length)
+                            (attempts |> List.map _.call |> List.distinct |> List.length)
                             1
-                            "same assessment evidence"
+                            "retries share the original model Call"
+
+                        Expect.equal attempts.Length 3 "two retry outcomes and one committed response"
 
                         Expect.equal
                             (store.Goal receipt.session |> ok |> Option.get).state
                             GoalState.Waiting
                             "decision commits")
-                testCase "goal revision and compaction rebuild exact goal inputs without changing prefix"
+                testCase "a refreshed Respond retry can complete using a check received after its first attempt"
+                <| fun () ->
+                    temporary (fun root store ->
+                        store.ConfigureChecks(set [ "artifact" ])
+                        let receipt = admit store root "first" [ "check" ]
+                        let session = receipt.session
+
+                        control
+                            store
+                            session
+                            "goal"
+                            (SessionControl.Goal(
+                                Some
+                                    { objective = exact "Verify the artifact"
+                                      requiredChecks = set [ "artifact" ]
+                                      deadline = None }
+                            ))
+
+                        let checker =
+                            tool "check" (fun _ _ _ -> failtest "The test completes the recorded check directly")
+
+                        let bind id (request: ToolRequest) =
+                            if request.name = "goal_decide" then
+                                Ok(GoalPolicy.fingerprint, ReplayPolicy.Repeatable, None)
+                            else
+                                checker.bind id request
+
+                        let request () : TurnRequest =
+                            let pending = store.PendingInputs session |> ok
+                            let history, envelopes = store.Conversation(session, limits) |> ok
+
+                            { session = session
+                              purpose = ModelPurpose.Respond
+                              binding = (store.Session session |> ok |> Option.get).binding
+                              prefix = body "Goal decision instructions"
+                              prefixDigest = "goal-prefix"
+                              tools = [ checker.declaration; GoalPolicy.declaration ]
+                              inputs = pending |> List.map _.id
+                              conversation = Transcript.appendInputs history pending
+                              envelopes = envelopes }
+
+                        let _, first = store.ClaimTurn(request (), "fixture", now ()) |> ok
+
+                        let _, calls =
+                            store.CommitTurn(limits, first.id, response [ native "check" ], bind, now ())
+                            |> ok
+
+                        let check = List.exactlyOne calls
+                        let _, checking = store.ClaimCall(limits, check.id, now ()) |> ok
+                        store.PendingResults(limits, session) |> ok
+                        admit store root "inspect-pending" [ "check" ] |> ignore
+                        let parent, original = store.ClaimTurn(request (), "fixture", now ()) |> ok
+
+                        store.FailTurn(
+                            original.id,
+                            CallOutcome.RetryAt(now (), Problem.create (body "Retry after pending evidence")),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let version = ContentDigest.compute (Utf8.encode "verified artifact")
+
+                        let report =
+                            { requirement = "artifact"
+                              version = Some version
+                              verdict = CheckVerdict.Pass
+                              details = body "The artifact passed after the first response attempt." }
+
+                        store.CompleteCall(
+                            limits,
+                            checking.id,
+                            CallOutcome.Returned(Some(CheckResults.content limits report)),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let refreshed = request ()
+
+                        Expect.stringContains
+                            (text refreshed)
+                            "passed after"
+                            "the retry reads the newly committed result"
+
+                        let sameCall, retry =
+                            store.ClaimCall(limits, parent.id, now (), retryRequest = refreshed) |> ok
+
+                        Expect.equal sameCall.id parent.id "the refreshed request retains the original Call"
+
+                        let decision =
+                            ModelItem.ToolCall
+                                { name = "goal_decide"
+                                  providerCallId = "complete"
+                                  arguments =
+                                    exact (
+                                        System.Text.Json.JsonSerializer.Serialize
+                                            {| action = "complete"
+                                               reason = "The refreshed request read a passing check."
+                                               versions = Map.ofList [ "artifact", ContentDigest.toText version ]
+                                               evidence = [ CallId.toText check.id ]
+                                               progress = [ CallId.toText check.id ]
+                                               relevant = ([]: string list) |}
+                                    ) }
+
+                        let _, decisions =
+                            store.CommitTurn(limits, retry.id, response [ decision ], bind, now ()) |> ok
+
+                        let decision = List.exactlyOne decisions
+                        let _, deciding = store.ClaimCall(limits, decision.id, now ()) |> ok
+
+                        store.CompleteCall(limits, deciding.id, CallOutcome.Returned None, now (), goalBinding = bind)
+                        |> ok
+                        |> ignore
+
+                        Expect.equal
+                            (store.Goal session |> ok |> Option.get).state
+                            GoalState.Completed
+                            "the successful retry snapshot accepts the newer evidence")
+                testCase "new guidance wakes a waiting goal and missing decisions receive bounded reminders"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let receipt = admit store root "first" []
+
+                        control
+                            store
+                            receipt.session
+                            "goal"
+                            (SessionControl.Goal(
+                                Some
+                                    { objective = exact "Finish after the user supplies guidance"
+                                      requiredChecks = Set.empty
+                                      deadline = None }
+                            ))
+
+                        let mutable turns = 0
+
+                        let adapter =
+                            model (fun _ ->
+                                turns <- turns + 1
+
+                                if turns = 1 then
+                                    response
+                                        [ ModelItem.ToolCall
+                                              { name = "goal_decide"
+                                                providerCallId = "wait"
+                                                arguments =
+                                                  exact
+                                                      """{"action":"wait","reason":"Need guidance","next":"User input","progress":[],"relevant":[]}""" } ]
+                                else
+                                    response
+                                        [ ModelItem.Text(body "I read the new guidance but omitted the decision.") ])
+
+                        let configuration =
+                            { settings adapter [] with
+                                limits =
+                                    { ExecutionLimits.defaults with
+                                        maxGoalContinuations = 2 } }
+
+                        run store configuration receipt.session
+                        Expect.equal turns 1 "the successful wait receipt does not wake another turn"
+
+                        Expect.equal
+                            (store.Goal receipt.session |> ok |> Option.get).state
+                            GoalState.Waiting
+                            "the goal waits for guidance"
+
+                        admit store root "guidance" [] |> ignore
+                        run store configuration receipt.session
+                        let goal = store.Goal receipt.session |> ok |> Option.get
+                        Expect.equal goal.state GoalState.Active "consuming guidance leaves the old wait"
+                        Expect.equal turns 3 "guidance and one reminder each receive an ordinary response"
+                        Expect.equal goal.noProgress 2 "missing decisions count toward the existing continuation limit"
+
+                        Expect.equal
+                            (store.SessionState receipt.session |> ok)
+                            "paused"
+                            "the second missing decision pauses pursuit"
+
+                        let reminders =
+                            store.PendingInputs receipt.session
+                            |> ok
+                            |> List.filter (fun input -> input.kind = InputKind.Continuation)
+
+                        Expect.equal reminders.Length 1 "one ready reminder remains for resume"
+                        run store configuration receipt.session
+                        Expect.equal turns 3 "another scheduler instance does not bypass the pause or duplicate work")
+                testCase "goal revision refreshes its prefix and compaction rebuilds exact goal inputs"
                 <| fun () ->
                     temporary (fun root store ->
                         let receipt = admit store root "first" []
@@ -610,14 +920,16 @@ let tests =
                                 match request.purpose with
                                 | ModelPurpose.Respond ->
                                     requests.Add request
-                                    response [ ModelItem.Text(body (String.replicate 2000 "wait ")) ]
-                                | ModelPurpose.Compact _ -> response [ ModelItem.Text(body "Earlier discussion.") ]
-                                | ModelPurpose.Assess _ ->
+
                                     response
-                                        [ ModelItem.Text(
-                                              body
-                                                  """{"action":"wait","reason":"Need input","next":"User input","progress":[],"relevant":[]}"""
-                                          ) ])
+                                        [ ModelItem.Text(body (String.replicate 2000 "wait "))
+                                          ModelItem.ToolCall
+                                              { name = "goal_decide"
+                                                providerCallId = "wait"
+                                                arguments =
+                                                  exact
+                                                      """{"action":"wait","reason":"Need input","next":"User input","progress":[],"relevant":[]}""" } ]
+                                | ModelPurpose.Compact _ -> response [ ModelItem.Text(body "Earlier discussion.") ])
 
                         let due = DateTimeOffset.UtcNow.AddHours(1.).ToUnixTimeMilliseconds()
 
@@ -665,10 +977,20 @@ let tests =
                             3
                             "requests before and after revision and compaction"
 
+                        Expect.stringContains
+                            (Content.preview requests[0].prefix)
+                            "Objective A"
+                            "first revision is authoritative in the prefix"
+
+                        Expect.notEqual
+                            requests[0].prefixDigest
+                            requests[1].prefixDigest
+                            "revising the goal refreshes its authority prefix"
+
                         Expect.equal
-                            (requests |> Seq.map _.prefixDigest |> Seq.distinct |> Seq.length)
-                            1
-                            "goal changes do not invalidate prefix"
+                            requests[1].prefixDigest
+                            requests[requests.Count - 1].prefixDigest
+                            "compaction preserves the current revision prefix"
 
                         let last = requests[requests.Count - 1]
                         Expect.stringContains (text last) "Objective B" "current objective rebuilt"
@@ -679,7 +1001,14 @@ let tests =
                             (DateTimeOffset.FromUnixTimeMilliseconds(due).ToString("O"))
                             "exact deadline rebuilt"
 
-                        Expect.isFalse ((Content.preview last.prefix).Contains "Objective") "goal stays outside prefix")
+                        Expect.stringContains
+                            (Content.preview last.prefix)
+                            "Objective B"
+                            "current goal remains authoritative after compaction"
+
+                        Expect.isFalse
+                            ((Content.preview last.prefix).Contains "Objective A")
+                            "obsolete objective is absent from the prefix")
                 testCase "failed compaction reconstructs a still-pending timer from the store"
                 <| fun () ->
                     temporary (fun root store ->

@@ -304,20 +304,43 @@ let tests =
                             |> ok
                             |> ignore
 
-                        let assessment decision =
+                        let nativeDecision decision =
+                            store.PrepareGoalWork(child, limits) |> ok |> ignore
+
                             let request =
-                                match store.PrepareGoalWork(child, limits, bind) |> ok with
-                                | Some(GoalWork.Assess request) -> request
-                                | _ -> failtest "Expected child assessment"
+                                { request store child with
+                                    tools = [ GoalPolicy.declaration ] }
 
-                            let _, attempt = store.ClaimAssessment(request, "policy", Instant 7L) |> ok
+                            let _, model = store.ClaimTurn(request, "model", Instant 7L) |> ok
 
-                            store.CompleteAssessment(
+                            let native =
+                                { name = "goal_decide"
+                                  providerCallId = "decision"
+                                  arguments = exact decision }
+
+                            let bind _ _ =
+                                Ok(GoalPolicy.fingerprint, ReplayPolicy.Repeatable, None)
+
+                            let _, calls =
+                                store.CommitTurn(
+                                    limits,
+                                    model.id,
+                                    { response [ ModelItem.ToolCall native ] with
+                                        stopReason = StopReason.ToolUse },
+                                    bind,
+                                    Instant 8L
+                                )
+                                |> ok
+
+                            let _, attempt =
+                                store.ClaimCall(limits, (List.exactlyOne calls).id, Instant 8L) |> ok
+
+                            store.CompleteCall(
                                 limits,
                                 attempt.id,
-                                response [ ModelItem.Text(body decision) ],
-                                bind,
-                                Instant 8L
+                                CallOutcome.Returned None,
+                                Instant 8L,
+                                goalBinding = bind
                             )
                             |> ok
                             |> ignore
@@ -329,7 +352,7 @@ let tests =
                             0
                             "natural stop cannot end a goal child"
 
-                        assessment
+                        nativeDecision
                             """{"action":"wait","reason":"Need a parent decision.","next":"Select an output format.","progress":[],"relevant":[]}"""
 
                         Expect.equal
@@ -364,14 +387,11 @@ let tests =
 
                         store.ClaimCall(limits, calls[1].id, Instant 8L) |> ok |> ignore
                         store.SteerChild(limits, calls[1].id, call.id, body "Use JSON.", None) |> ok
-                        turn ()
 
-                        assessment
+                        nativeDecision
                             """{"action":"continue","reason":"One task remains.","next":"Finish it.","progress":[],"relevant":[]}"""
 
-                        turn ()
-
-                        assessment
+                        nativeDecision
                             """{"action":"complete","reason":"Finished, without configured verification.","versions":{},"evidence":[],"progress":[],"relevant":[]}"""
 
                         Expect.equal

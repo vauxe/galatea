@@ -62,8 +62,9 @@ retention, and backup. A settled Call alone is not proof that delivery is done.
 
 Pending results alone do not make the Session runnable. A non-pending tool
 result does, including a `check` result with `pass`, `fail`, or `unknown`.
-Checks requested by Runtime feed the continuation decision, not an independent
-model wakeup. Successful reply delivery does not wake its sender;
+Checks requested by Runtime for ordinary children feed their final report,
+without independently waking the model. Successful reply delivery does not wake
+its sender;
 delivery problems notify the origin. Child replies can wake the parent. Results
 after cancellation follow the [cancellation
 boundary](../ARCHITECTURE.md#session-state).
@@ -74,7 +75,7 @@ Configuration and the Session binding define available authority: tools,
 read and write scopes, execution environments, and external services. Child
 briefs can only narrow it. Dispatch enforces authority changes since admission.
 The action adapter checks its preconditions before execution; see
-[Checks](#checks). A model assessment cannot grant authority or replace the
+[Checks](#checks). A model judgment cannot grant authority or replace the
 execution boundary.
 
 Galatea does not hold a Call for human approval. When an action needs the
@@ -104,7 +105,7 @@ withholds tools without deleting the Session's authorized tool selection.
 The adapter receives a `ToolRequest` containing the name and arguments. A
 model-issued Call separately retains the provider's tool-call identity for
 native result pairing. Runtime-issued checks have no provider identity and
-return their evidence to goal policy through the same Call and Attempt records.
+record their evidence through the same Call and Attempt records.
 
 The implementation is [`ToolAdapter`](../src/Galatea.Runtime/Execution.fs).
 
@@ -212,9 +213,37 @@ the [client protocol](client.md#outbound-objects). Runtime records a root goal
 outcome and a reply Call to its origin in one transaction; the callback receives
 its structured goal state. Delivery failure does not undo the goal outcome.
 
+## Goal decisions
+
+Runtime offers `goal_decide` whenever the Session has an open goal, including
+when tool discovery has selected a smaller catalog. The authorized goal and
+required check names remain in the request prefix through compaction. This
+runtime tool needs no filesystem or process grant. Its decision authority
+comes from the goal; ordinary Sessions cannot use it to create one.
+
+Arguments contain `action`, `reason`, `progress`, and `relevant`. `progress`
+names recorded result Call IDs; `relevant` names unfinished Calls that still
+matter. `continue` and `wait` also require `next`. `complete` requires
+`versions`, mapping required check names to exact input digests, and `evidence`,
+listing the corresponding check Call IDs. `fail` needs no passing evidence.
+The tool rejects additional fields, including objective or requirement changes.
+
+The decision must be the response's only tool request. Runtime verifies its
+native parent, published declaration, goal revision, and request snapshot
+before applying it. Waiting and terminal decisions retain their native result
+for future replay without independently waking the model. A rejected decision
+returns a normal tool result for correction. Invalid decisions from a current
+request count toward the no-progress limit; obsolete or unauthorized decisions
+do not. Decision effects and their receipt commit in one transaction.
+
+Check receipts identify their Runtime Call so the model can cite them directly.
+`status` also lists current check evidence and recent result Call IDs, including
+after context has been compacted. Required checks are obtained through ordinary
+`check` calls; a natural model stop does not schedule them automatically.
+
 ## Completion and publication
 
-A goal succeeds when the continuation policy judges the objective met and all
+A goal succeeds when the working model submits a valid completion decision and all
 required checks pass for the reported outputs. Relevant unfinished work must
 be resolved first. Missing, failed, or unknown checks prevent success, but
 never prevent progress updates or failure reports. [Goals](../ARCHITECTURE.md#goals)
@@ -253,10 +282,12 @@ results; an old pass cannot hide a newer failure or unknown result.
   private plan by default; the brief may provide attributed context. A review
   is fallible and returns through the ordinary report path.
 
-The `check` tool runs a named `tools.checks` entry. The continuation policy uses
-it for missing required evidence and yields while it runs, releasing the model
-slot. Results resume that decision unless new guidance needs a turn first;
-returning a check result does not itself require another model assessment.
+The `check` tool runs a named `tools.checks` entry. The working model requests
+checks when it needs evidence and can reuse available passing evidence for the
+reported version. Waiting or continuing does not require those checks. A
+pending review releases the model slot; its final result arrives through the
+ordinary deferred report path. The working model reads it before deciding
+whether to complete or continue.
 
 An action adapter may require confirmation or matching check evidence before
 execution. It validates these against the exact request and returns `Refused`

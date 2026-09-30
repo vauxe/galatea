@@ -23,12 +23,12 @@ module internal GoalRecords =
     let save transaction session (goal: Goal) =
         execute
             transaction
-            "INSERT INTO goals(session_id, revision, source_input, state, assessment_id, payload) VALUES (@session, @revision, @source, @state, @assessment, @payload) ON CONFLICT(session_id) DO UPDATE SET revision = excluded.revision, source_input = excluded.source_input, state = excluded.state, assessment_id = excluded.assessment_id, payload = excluded.payload;"
+            "INSERT INTO goals(session_id, revision, source_input, state, decision_id, payload) VALUES (@session, @revision, @source, @state, @decision, @payload) ON CONFLICT(session_id) DO UPDATE SET revision = excluded.revision, source_input = excluded.source_input, state = excluded.state, decision_id = excluded.decision_id, payload = excluded.payload;"
             [ "@session", box (SessionId.toText session)
               "@revision", box goal.revision
               "@source", box (InputId.toText goal.source)
               "@state", box (state goal.state)
-              "@assessment", goal.lastAssessment |> Option.map AttemptId.toText |> Database.optionalText
+              "@decision", goal.lastDecision |> Option.map AttemptId.toText |> Database.optionalText
               "@payload", Database.blob goal ]
         |> ignore
 
@@ -56,9 +56,9 @@ module internal GoalRecords =
                     (if goal.state = GoalState.Waiting then
                          CallId.derive
                              [ "goal-wait"
-                               goal.lastAssessment
+                               goal.lastDecision
                                |> Option.map AttemptId.toText
-                               |> Option.defaultWith (fun () -> invalidOp "Waiting requires an assessment.") ]
+                               |> Option.defaultWith (fun () -> invalidOp "Waiting requires a recorded decision.") ]
                      else
                          CallId.derive [ "goal-outcome"; InputId.toText goal.source ])
                     |> Database.require
@@ -126,7 +126,7 @@ module internal GoalRecords =
                     |> Database.require
                   versions = Map.empty
                   evidence = []
-                  lastAssessment = None
+                  lastDecision = None
                   waitingFor = []
                   noProgress = 0
                   progressThrough = source.position }
@@ -143,7 +143,11 @@ module internal GoalRecords =
                           origin = InputOrigin.Runtime "goal" }
                     kind = InputKind.Continuation
                     content =
-                        content limits ("Pursue the authorized objective:\n" + ExactText.value definition.objective) }
+                        content
+                            limits
+                            ("Pursue the authorized objective:\n"
+                             + ExactText.value definition.objective
+                             + "\nUse goal_decide to continue, wait, complete, or fail. Run configured checks with check before requesting completion; cite their exact versions and Call IDs. The objective and required checks remain fixed.") }
 
             appendInput transaction continuation "goal"
 

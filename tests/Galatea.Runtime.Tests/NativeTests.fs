@@ -289,7 +289,7 @@ let tests =
 
                         let database = Path.Combine(directory, "agent.sqlite")
 
-                        do
+                        let updateDatabase sql =
                             use connection =
                                 new SqliteConnection(
                                     SqliteConnectionStringBuilder(DataSource = database, Pooling = false).ToString()
@@ -297,13 +297,24 @@ let tests =
 
                             connection.Open()
                             use command = connection.CreateCommand()
-                            command.CommandText <- "PRAGMA user_version;"
-                            Expect.equal (unbox<int64> (command.ExecuteScalar())) 1L "new stores use format version 1"
-                            command.CommandText <- "PRAGMA user_version = 11; PRAGMA wal_checkpoint(TRUNCATE);"
+                            command.CommandText <- sql
                             command.ExecuteNonQuery() |> ignore
 
+                        updateDatabase "PRAGMA user_version = 11;"
+
+                        do
+                            use reopened = Store.openDirectory directory |> ok
+
+                            Expect.equal
+                                reopened.Directory
+                                directory
+                                "matching structure opens regardless of unused version metadata"
+
+                        updateDatabase
+                            "ALTER TABLE attempts DROP COLUMN request_position; PRAGMA wal_checkpoint(TRUNCATE);"
+
                         let before = File.ReadAllBytes database
-                        Expect.isError (Store.openDirectory directory) "incompatible schema is refused"
+                        Expect.isError (Store.openDirectory directory) "incompatible structure is refused"
 
                         Expect.equal
                             (File.ReadAllBytes database)

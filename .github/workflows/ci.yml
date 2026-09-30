@@ -115,4 +115,6 @@ jobs:
           dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list e2e
           dotnet run --project tests/Galatea.Terminal.Tests --no-build -- --filter-test-list e2e
       - name: Native artifact regressions
-        run: dotnet fsi eval/run.fsx -- --executor eval/executors/scripted.json --output artifacts/eval/scripted --trials 1
+        run: |
+          dotnet fsi --warnaserror+ eval/usage-tests.fsx
+          dotnet fsi eval/run.fsx -- --executor eval/executors/scripted.json --output artifacts/eval/scripted --trials 1

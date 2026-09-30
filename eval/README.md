@@ -256,3 +256,17 @@ The independent-totals task checks the integrated artifact, not whether calls
 actually overlapped. Scheduler tests establish concurrency. See
 [Evaluation](../docs/evaluation.md) for task selection and comparison rules,
 and [Implementation status](../docs/status.md) for measured progress.
+
+## Usage summary checks
+
+After building `eval/Galatea.Eval`, run
+`dotnet fsi --warnaserror+ eval/usage-tests.fsx` to verify usage aggregation with
+local SQLite fixtures; it does not call a provider. Live scenario summaries
+count durable model request Attempts, response/assessment/compaction Attempts,
+and check Calls/Attempts. An Attempt does not prove an HTTP request was sent.
+Known input, output, and cache counts remain separate. Missing usage is counted;
+`actual_tokens` is null when the total cannot be established. `tokens_charged`
+is the current ledger charge, including unresolved reservations. The original
+reservation has been overwritten when actual usage is known, so
+`initial_reserved_tokens` and unpriced cost remain null. The script's native
+SQLite asset loading has been verified on Linux only.
