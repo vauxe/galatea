@@ -662,19 +662,23 @@ module internal StoreRecords =
 
         execute
             transaction
-            "INSERT INTO attempts(id, call_id, number, position, completed, charge, purpose, metadata, payload) VALUES (@id, @call, @number, @position, 0, @charge, @purpose, @metadata, @payload);"
+            "INSERT INTO attempts(id, call_id, number, position, request_position, completed, charge, purpose, metadata, payload) VALUES (@id, @call, @number, @position, @request_position, 0, @charge, @purpose, @metadata, @payload);"
             [ "@id", box (AttemptId.toText attempt.id)
               "@call", box (CallId.toText call.id)
               "@number", box number
               "@position", box attempt.position
+              "@request_position",
+              (if request.IsSome then
+                   box attempt.position
+               else
+                   box DBNull.Value)
               "@charge", box reservation
               "@purpose",
               request
               |> Option.map (fun value ->
                   match value.purpose with
                   | ModelPurpose.Respond -> "respond"
-                  | ModelPurpose.Compact _ -> "compact"
-                  | ModelPurpose.Assess _ -> "assess")
+                  | ModelPurpose.Compact _ -> "compact")
               |> Database.optionalText
               "@metadata", attemptMetadata transaction attempt
               "@payload", Database.blob attempt ]

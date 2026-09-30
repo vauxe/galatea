@@ -377,34 +377,46 @@ let tests =
                                                   body
                                                       "The scan retained the original numeric input. Two children wrote independent artifacts; combine them and run the total check."
                                               ) ]
-                                        | ModelPurpose.Assess _ ->
-                                            let evidence =
-                                                store.CheckEvidence(parent, "check-total", version ())
-                                                |> ok
-                                                |> List.exactlyOne
-
-                                            [ ModelItem.Text(
-                                                  body (
-                                                      JsonSerializer.Serialize
-                                                          {| action = "complete"
-                                                             reason = "The final artifact passed its required check."
-                                                             versions =
-                                                              Map.ofList [ "total", ContentDigest.toText (version ()) ]
-                                                             evidence = [ CallId.toText evidence.call ]
-                                                             progress = ([]: string list)
-                                                             relevant = ([]: string list) |}
-                                                  )
-                                              ) ]
                                         | ModelPurpose.Respond ->
                                             Expect.isGreaterThan
                                                 summaries
                                                 0
                                                 "recovery finishes compaction before task work"
 
-                                            if File.Exists totalPath then
-                                                [ ModelItem.Text(body "The final artifact is ready for verification.") ]
-                                            else
+                                            if not (File.Exists totalPath) then
                                                 [ native "merge" "merge" ]
+                                            else
+                                                match store.CheckEvidence(parent, "check-total", version ()) |> ok with
+                                                | [] ->
+                                                    [ ModelItem.ToolCall
+                                                          { name = "check"
+                                                            providerCallId = "check-total"
+                                                            arguments = exact """{"name":"total"}""" } ]
+                                                | evidence ->
+                                                    let evidence = List.exactlyOne evidence
+
+                                                    Expect.equal
+                                                        evidence.verdict
+                                                        CheckVerdict.Pass
+                                                        "the model reads passing evidence"
+
+                                                    [ ModelItem.ToolCall
+                                                          { name = "goal_decide"
+                                                            providerCallId = "complete"
+                                                            arguments =
+                                                              exact (
+                                                                  JsonSerializer.Serialize
+                                                                      {| action = "complete"
+                                                                         reason =
+                                                                          "The final artifact passed its required check."
+                                                                         versions =
+                                                                          Map.ofList
+                                                                              [ "total",
+                                                                                ContentDigest.toText (version ()) ]
+                                                                         evidence = [ CallId.toText evidence.call ]
+                                                                         progress = [ CallId.toText evidence.call ]
+                                                                         relevant = ([]: string list) |}
+                                                              ) } ]
 
                                     Task.FromResult(CallOutcome.Returned(response items)) }
 

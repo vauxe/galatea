@@ -451,8 +451,9 @@ reservation. An authorized `budget` control can raise a Session's token budget;
 `resume` does not bypass that budget.
 
 `max_goal_continuations` caps consecutive goal continuations without cited new
-progress. Reaching it pauses work; `resume` resets the allowance. Invalid
-assessments retry under `max_attempts`, then block. Neither condition means success.
+progress. Reaching it pauses work; `resume` resets the allowance.
+Invalid decisions from current requests and missing-decision reminders count
+toward the same no-progress bound. Neither condition means success.
 
 `limits.max_history_bytes` optionally enables history cleanup; it accepts a
 nonnegative byte count and is unset by default. It counts retained record

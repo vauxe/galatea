@@ -95,10 +95,9 @@ or grant authority. Stored timestamps use UTC.
 
 The new implementation starts with a new store and does not preserve old data
 formats, APIs, or configuration. It has no migration or compatibility layer.
-The schema version identifies both table structure and serialized record format.
-Runtime opens only a matching version and schema;
-a mismatch fails without modifying the store. Restart and backup recovery
-operate within that format.
+Runtime compares the exact SQL schema before opening a store and parses records
+using the current types. A schema mismatch fails without modifying the store.
+Restart and backup recovery operate within that format.
 
 ## From input to result
 
@@ -165,14 +164,21 @@ The principal sets, revises, or clears a root goal through `goal`; a child brief
 can request continued work. Messages guide the task, but the model cannot
 weaken the objective or required checks. Plans and notes do not grant authority.
 
-At a natural model stop, one continuation policy chooses to continue, wait,
-complete, or fail. It first handles new guidance and missing required checks.
-If a decision still needs model judgment, it records an assessment using the
-objective, latest response, and relevant results. A continuation names the next
-action; waiting names the input or work needed. Relevant pending work delays
-completion; unrelated work does not. Success requires the
-[completion conditions](docs/tool-interface.md#completion-and-publication).
+The working model submits `goal_decide` to continue, wait, complete, or fail.
+A continuation names the next action; waiting names the input or unfinished
+Calls needed. The tool cannot revise the objective, requirements, or authority.
+It must be the only tool in its response, so completion cannot race sibling
+actions the model has not observed. Runtime validates the decision against the
+parent request, current revision, guidance, and recorded evidence. Success
+requires the [completion conditions](docs/tool-interface.md#completion-and-publication).
 Pausing or exhausting resources never counts as success.
+
+Checks run when the model requests them through `check`; a natural stop does
+not automatically run required checks or start a separate model assessment.
+Missing or stale evidence refuses completion and returns the reason to the
+working model. An active goal that stops without a decision receives one
+bounded continuation reminder for that stop. Waiting goals remain quiet until
+new useful input arrives or a named pending Call finishes.
 
 Goal states are `active`, `waiting`, `completed`, `failed`, and `cancelled`.
 A finished goal leaves the root Session open; a child returns its
@@ -191,22 +197,24 @@ these rules:
   obsolete work; Runtime enforces cancellation and permission changes.
 - At most one continuation is ready per revision, naming the next action and
   reason. A useful message or result is consumed with it, avoiding an extra turn.
-- The policy owns judgments about task progress and relevance; Runtime owns
-  scheduling, limits, and authority. Policy changes are tested through
-  [Evaluation](docs/evaluation.md). Ordinary turns retain their native format;
-  ordinary conversations need no assessment. Success without required checks
-  remains unverified.
-- An assessment records the revision, guidance, and evidence it used. A revision,
-  new guidance, or changed evidence invalidates it; unrelated results do not.
-  Its decision and continuation commit together, keyed by revision, evaluated
-  stop, and evidence versions.
-  Recovery resumes undecided stops without duplicating continuations.
-- The policy records whether work made progress and cites the result supporting
-  that judgment; activity alone is not progress. Runtime caps consecutive
-  goal continuations without recorded progress, then pauses with a reason.
-  Output-limit repairs have their own bounded retry count, including without
-  a goal. `resume` permits another bounded run. Assessment failures retry under
-  `limits.max_attempts`, then block.
+- The working model judges progress and relevance; Runtime owns scheduling,
+  limits, authority, and completion validation. Strategy changes are tested
+  through [Evaluation](docs/evaluation.md). Ordinary conversations need no
+  goal decision. Success without required checks remains unverified.
+- Each decision belongs to the committed response that requested its native
+  tool. Its model Attempt retains a request position even after completion,
+  including when a retry composes a fresh request. New guidance, a newer
+  model request, changed cited results, or superseding check observations
+  refuse stale decisions. Unrelated settled results do not invalidate them.
+- The decision, tool completion, native receipt, continuation, and goal notice
+  commit together. A waiting or terminal receipt remains in history without
+  independently scheduling a model request. Recovery never reapplies a
+  completed decision or duplicates its continuation.
+- Progress cites recorded results; activity alone is not progress. Runtime
+  caps continuations, invalid decisions from current requests, and
+  missing-decision reminders without new progress, then pauses with a reason.
+  Output-limit repairs have their own bounded retry count, including without a goal. `resume` permits
+  another bounded run.
 
 Completion or clearing removes queued continuations. Clearing records
 `cancelled` but leaves admitted actions alone. Failure or explicit cancellation
@@ -232,9 +240,9 @@ use the first matching row:
 | state | when |
 |---|---|
 | ended | a child delivered its report or was cancelled, or a root Session was closed |
-| blocked | its turn, compaction, or assessment Call is blocked |
+| blocked | its turn or compaction Call is blocked |
 | paused | an explicit pause, insufficient token budget, or no-progress limit prevents dispatch |
-| running | a turn, compaction, or assessment Attempt is running |
+| running | a turn or compaction Attempt is running |
 | runnable | a useful Input is ready |
 | idle | nothing useful is ready; pending completions may still arrive |
 
@@ -252,7 +260,7 @@ budget or deadline.
 
 `cancel` records a control boundary at its committed `position`. It refuses
 unstarted Calls, retires ready task Inputs, cancels the goal, and signals running
-model, compaction, and assessment requests. Responses committed before the
+model and compaction requests. Responses committed before the
 boundary remain history. After the boundary, a cancelled request cannot commit
 actions, summaries, or continuation decisions, even if its response has arrived.
 
@@ -319,7 +327,7 @@ admitted, are exempt from pending-Input capacity. Continuations follow the
 
 ## Calls
 
-Model turns, compaction, assessments, tools, and replies use the same Call
+Model turns, compaction, tools, and replies use the same Call
 lifecycle. Runtime requests model work; the model requests tools and replies.
 Runtime can also request checks, review children, and goal notices. Their
 [adapters](docs/tool-interface.md) define the result each produces.
@@ -337,7 +345,7 @@ Runtime checks each requested Call separately and commits accepted Calls with
 the turn. They execute independently; the database transaction does not cover
 external actions.
 
-A Session runs at most one turn, compaction, or assessment at a time.
+A Session runs at most one turn or compaction at a time.
 Independent tools and other Sessions can run concurrently within the
 [resource limits](#budgets-and-limits). Calls sharing an exclusion key run in
 `position` order. The [provider contract](docs/providers.md#turn) defines turn
@@ -385,8 +393,8 @@ Observed usage replaces that Attempt's reservation; missing usage keeps it.
 Estimates are not a provider-enforced spending cap: any observed excess remains
 charged and prevents further dispatch when the budget is insufficient.
 Tool Calls and executable checks consume tokens only through the turns that read
-their results, so they carry no reservation. Children, retries, compaction, and
-model assessments charge the root. A `budget` control raises the budget and
+their results, so they carry no reservation. Children, retries, and compaction
+charge the root. A `budget` control raises the budget and
 work may resume when its reservation fits and no other pause reason remains.
 
 A goal or assignment deadline stops its new work and descendant work and

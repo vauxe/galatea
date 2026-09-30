@@ -34,7 +34,7 @@ module internal BuiltinTools =
         let status =
             declaration
                 "status"
-                "Show current Session state, token usage, and up to 32 unfinished Calls."
+                "Show Session state, token usage, unfinished Calls, and recorded check evidence and recent result Call IDs for goal_decide."
                 "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 
         [ { declaration = status
@@ -55,12 +55,30 @@ module internal BuiltinTools =
                       | Ok _ ->
                           let session = store.Session context.session |> require |> Option.get
                           let resources = store.Resources context.session |> require
+                          let goal = store.Goal context.session |> require
 
                           let offered =
                               ToolAdapter.offered
                                   (store.ToolSelection context.session |> require)
                                   session.binding
                                   (catalog ())
+                              |> fun declarations ->
+                                  if goal |> Option.exists Goals.isOpen then
+                                      GoalPolicy.declaration :: declarations
+                                  else
+                                      declarations
+
+                          let evidence, results =
+                              if goal |> Option.exists Goals.isOpen then
+                                  let bind id request =
+                                      catalog ()
+                                      |> List.tryFind (fun tool -> tool.declaration.name = request.name)
+                                      |> Option.map (ToolAdapter.bind id request)
+                                      |> Option.defaultValue (Error "Tool adapter is unavailable.")
+
+                                  store.GoalDecisionContext(context.session, bind) |> require
+                              else
+                                  [], []
 
                           let calls =
                               store.ActiveCalls()
@@ -69,7 +87,15 @@ module internal BuiltinTools =
 
                           let value =
                               {| state = store.SessionState context.session |> require
-                                 goal = store.Goal context.session |> require |> Option.map GoalPresentation.snapshot
+                                 goal = goal |> Option.map GoalPresentation.snapshot
+                                 check_evidence =
+                                  evidence
+                                  |> List.map (fun item ->
+                                      {| call = CallId.toText item.call
+                                         requirement = item.requirement
+                                         version = item.version |> Option.map ContentDigest.toText
+                                         verdict = CheckResults.verdict item.verdict |})
+                                 recent_results = results |> List.map (fun (id, _) -> CallId.toText id)
                                  binding = session.binding
                                  balance = resources.balance
                                  tokens_charged = resources.tokens_charged

@@ -95,11 +95,11 @@ without calling a real provider:
   separate charges and unknown usage retains its reservation.
 - Content-reference reads work without workspace access, and overlapping
   patches cannot both pass a stale version check and overwrite each other.
-- Changes to relevant evidence invalidate an assessment; unrelated results do
+- Changes to cited evidence invalidate a goal decision; unrelated settled results do
   not force it to start over. Evidence for an older output cannot verify a new one.
 - Undelivered timer notices and child reports survive compaction, retention,
   backup, and restart, and are delivered once or explicitly cancelled.
-- Ordinary children report without another model assessment, and failed checks
+- Ordinary children report without a goal decision, and failed checks
   do not prevent truthful reports.
 - Child feedback and results are delivered without duplicates, writes stay
   within their authorized scope, and uncertain actions are not blindly repeated.

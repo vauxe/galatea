@@ -19,9 +19,7 @@ module RecoveryStore =
                 for attempt in attempts do
                     let call, _ = callIn transaction attempt.call
 
-                    let cancelled =
-                        callCancelled transaction call
-                        || GoalSnapshots.obsolete transaction call.session attempt
+                    let cancelled = callCancelled transaction call
 
                     let state =
                         if cancelled && call.target = CallTarget.Model then

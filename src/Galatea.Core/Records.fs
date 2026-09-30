@@ -148,7 +148,6 @@ type CompactionCut =
 type ModelPurpose =
     | Respond
     | Compact of CompactionCut
-    | Assess of GoalAssessment
 
 type TurnRequest =
     { session: SessionId

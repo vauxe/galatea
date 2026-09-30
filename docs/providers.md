@@ -135,8 +135,9 @@ remains evidence.
 A retry keeps the Call's identity and admitted adapter fingerprint. Runtime checks
 that fingerprint against the original binding to detect a changed installation.
 Each new Attempt uses the current Session binding; an explicit compaction model
-still overrides model selection. Compaction retries retain their cut, and
-assessment retries retain their evidence snapshot while it remains valid.
+still overrides model selection. Compaction retries retain their cut. Response
+retries rebuild the current request; each Attempt records its own snapshot
+position for goal decisions.
 
 ## Two representations
 
