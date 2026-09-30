@@ -67,12 +67,13 @@ module internal ReviewCheck =
                             if
                                 preset
                                 |> Option.exists (fun value ->
-                                    value.workingDirectory.IsSome
+                                    value.isolated
+                                    || value.workingDirectory.IsSome
                                     || (value.readScope |> Option.exists (List.isEmpty >> not))
                                     || (value.writeScope |> Option.exists (List.isEmpty >> not)))
                             then
                                 invalidOp
-                                    "Snapshot review presets select a model and tools; files come from the configured snapshot."
+                                    "Snapshot review presets select a model, reasoning effort, and read-only tools; workspace isolation and file access settings are unavailable."
 
                             let offered =
                                 Set.intersect offered (Set.intersect parent.binding.tools context.binding.tools)

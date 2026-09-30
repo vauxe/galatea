@@ -283,8 +283,9 @@ larger than the 256 KiB complete-file read limit is refused. The reviewer gets
 this snapshot and rubric, without the producer's conversation or private plan.
 It uses `open` to read the saved content; it has no live filesystem access.
 The parent must grant `check`, `delegate`, and `open`. A review preset may
-select the model and a subset of `open`, `status`, and `recall`; it cannot add
-file access or change the working directory.
+select the model, reasoning effort, and a subset of `open`, `status`, and `recall`.
+It cannot add file access, change the working directory, or use `isolated: true`;
+the reviewer reads the retained snapshot rather than a workspace copy.
 
 The initial result is pending and unknown. The child later returns a JSON
 verdict and reason through its ordinary report. Runtime attaches the saved
