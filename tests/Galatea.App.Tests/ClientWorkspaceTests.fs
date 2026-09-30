@@ -58,7 +58,7 @@ let private git root args =
 
 let tests =
     testList
-        "client workspace"
+        "client workspace/integration"
         [ testCase "list, search and preview obey authority and expose limits"
           <| fun () ->
               temporary (fun root ->

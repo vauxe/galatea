@@ -1,0 +1,128 @@
+{
+  "version": 2,
+  "dependencies": {
+    "net10.0": {
+      "Fake.Core.Process": {
+        "type": "Direct",
+        "requested": "[6.1.4, )",
+        "resolved": "6.1.4",
+        "contentHash": "9B59+kfNJ1GfOnCGWnLMDjOlzZSh1rwZikLb/8USl7n9Bj2T5uAdWs9cjgq6NjAdcgUKThjqlYB1BYI1aB0qqg==",
+        "dependencies": {
+          "FSharp.Core": "8.0.400",
+          "Fake.Core.Environment": "6.1.4",
+          "Fake.Core.FakeVar": "6.1.4",
+          "Fake.Core.String": "6.1.4",
+          "Fake.Core.Trace": "6.1.4",
+          "Fake.IO.FileSystem": "6.1.4"
+        }
+      },
+      "Fake.Core.Target": {
+        "type": "Direct",
+        "requested": "[6.1.4, )",
+        "resolved": "6.1.4",
+        "contentHash": "Rq+H3YesYtL//EEiQZmUD73c9V7YyYLoU/P7j42FhV+qifIJ1TMCbLY7x56i64/TDgVvL1ZzXL2gJhMxf5+nOA==",
+        "dependencies": {
+          "FSharp.Control.Reactive": "5.0.2",
+          "FSharp.Core": "8.0.400",
+          "Fake.Core.CommandLineParsing": "6.1.4",
+          "Fake.Core.Context": "6.1.4",
+          "Fake.Core.Environment": "6.1.4",
+          "Fake.Core.FakeVar": "6.1.4",
+          "Fake.Core.Process": "6.1.4",
+          "Fake.Core.String": "6.1.4",
+          "Fake.Core.Trace": "6.1.4"
+        }
+      },
+      "Fake.Core.CommandLineParsing": {
+        "type": "Transitive",
+        "resolved": "6.1.4",
+        "contentHash": "/kdI8EhEcOWJUvoNRe4weCxBXEJE/8eS9/mycknUt9dv+O//yDoLjaFoVdVboOAxHzAWFZ8k/Oaz0oqLX3uRZw==",
+        "dependencies": {
+          "FParsec": "1.1.1",
+          "FSharp.Core": "8.0.400"
+        }
+      },
+      "Fake.Core.Context": {
+        "type": "Transitive",
+        "resolved": "6.1.4",
+        "contentHash": "qzVws3oSCE0BOksvmGd9/FFL3I1hCi9uGgDuR0905RadjmFvyqMIyWcQBeaS1Ffg3TEZaavwm51Xl6rxdprenA==",
+        "dependencies": {
+          "FSharp.Core": "8.0.400"
+        }
+      },
+      "Fake.Core.Environment": {
+        "type": "Transitive",
+        "resolved": "6.1.4",
+        "contentHash": "EJ92OAJV4cfkYWHi+H+CqxeS6Eu6y3iu2N08mBeegS3PSPlWZJIglOmi2gLIYW67gAYZRT925RokzUAXLQJV2Q==",
+        "dependencies": {
+          "FSharp.Core": "8.0.400"
+        }
+      },
+      "Fake.Core.FakeVar": {
+        "type": "Transitive",
+        "resolved": "6.1.4",
+        "contentHash": "ZVG5LxcO+1xL63aQPyQKnmZQSkAv2oS8FGK6Q4PY0ln+Zy1wadt6Xmg0EwiIhCKhmeSGe5F4VjtYWJoY/+N0mw==",
+        "dependencies": {
+          "FSharp.Core": "8.0.400",
+          "Fake.Core.Context": "6.1.4"
+        }
+      },
+      "Fake.Core.String": {
+        "type": "Transitive",
+        "resolved": "6.1.4",
+        "contentHash": "anjC8k6nZSwz+4M5GjDZ4zQ+itFB2eO9d4IjEGECivhtML726C2Wt7fehQMZMb0g/45UeHcWdaHjRbF/JHuSsg==",
+        "dependencies": {
+          "FSharp.Core": "8.0.400"
+        }
+      },
+      "Fake.Core.Trace": {
+        "type": "Transitive",
+        "resolved": "6.1.4",
+        "contentHash": "824KE6pBhSzRJ+SeWZYqp3xLxMYJRClQc77tnjCDiaOxgIt3+UV2KxmgAEjE/DusUJgfdcL0AP7bSvdI96Aw4A==",
+        "dependencies": {
+          "FSharp.Core": "8.0.400",
+          "Fake.Core.Environment": "6.1.4",
+          "Fake.Core.FakeVar": "6.1.4"
+        }
+      },
+      "Fake.IO.FileSystem": {
+        "type": "Transitive",
+        "resolved": "6.1.4",
+        "contentHash": "zXThg200ZNokGiryPccqRMKigQjR0p25ChG9rXo0+erynqCnD6XrERIZcRTWLW3oBLgobVVW24JWGIZVeEhoNg==",
+        "dependencies": {
+          "FSharp.Core": "8.0.400",
+          "Fake.Core.String": "6.1.4",
+          "Fake.Core.Trace": "6.1.4"
+        }
+      },
+      "FParsec": {
+        "type": "Transitive",
+        "resolved": "1.1.1",
+        "contentHash": "Wdjf/gCNLEwd+0nUCDh9jAIIcKGwfhRramySTnTcVVgNC6i4Vp5aJklUJJfvFkEZMYNZEDGcI8pCa36/TmwmSg==",
+        "dependencies": {
+          "FSharp.Core": "4.3.4"
+        }
+      },
+      "FSharp.Control.Reactive": {
+        "type": "Transitive",
+        "resolved": "5.0.2",
+        "contentHash": "XyPAAe1xnKVF5HRMaRBdrXPkj7lPvx3sy2j0xb1cHZCv8Nrvyzb/EtbUZU/QowiRB5Oi2DTP/rChi3REUOeJRA==",
+        "dependencies": {
+          "FSharp.Core": "4.7.2",
+          "System.Reactive": "5.0.0"
+        }
+      },
+      "System.Reactive": {
+        "type": "Transitive",
+        "resolved": "5.0.0",
+        "contentHash": "erBZjkQHWL9jpasCE/0qKAryzVBJFxGHVBAvgRN1bzM0q2s1S4oYREEEL0Vb+1kA/6BKb5FjUZMp5VXmy+gzkQ=="
+      },
+      "FSharp.Core": {
+        "type": "CentralTransitive",
+        "requested": "[10.1.302, )",
+        "resolved": "10.1.302",
+        "contentHash": "bN7XMQrAQg1dyHScJ7FcsznERBkvm74LtIo1O6C5mUzgbDqSwNbDpb3+nBGaJAjDmtC/suK5Vx5pFysKY6Hm+Q=="
+      }
+    }
+  }
+}

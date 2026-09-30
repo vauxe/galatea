@@ -1,0 +1,6 @@
+<Project>
+  <Target Name="AnalyzeFSharpProject" Condition="'$(PkgG-Research_FSharp_Analyzers)' != ''">
+    <Exec WorkingDirectory="$(MSBuildThisFileDirectory)"
+          Command="dotnet fsharp-analyzers --project &quot;$(MSBuildProjectFullPath)&quot; --analyzers-path &quot;$(PkgG-Research_FSharp_Analyzers)/analyzers/dotnet/fs&quot; --code-root . --treat-as-error GRA-STRING-001 GRA-STRING-002" />
+  </Target>
+</Project>

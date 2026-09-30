@@ -188,7 +188,9 @@ let tests =
 
                         Expect.isTrue
                             (SpinWait.SpinUntil(
-                                (fun () -> (fst (snapshot ())).interaction.editors["$preferences.keys"].Text = "F9"),
+                                (fun () ->
+                                    (fst (snapshot ())).interaction.editors.TryFind "$preferences.keys"
+                                    |> Option.exists (fun editor -> editor.Text = "F9")),
                                 TimeSpan.FromSeconds 2.
                             ))
                             "key editor receives text"
@@ -217,7 +219,8 @@ let tests =
                                     let current, _ = snapshot ()
 
                                     current.interaction.preferenceAction = secondAction
-                                    && current.interaction.editors["$preferences.keys"].Text = ""),
+                                    && (current.interaction.editors.TryFind "$preferences.keys"
+                                        |> Option.exists (fun editor -> editor.Text = ""))),
                                 TimeSpan.FromSeconds 2.
                             ))
                             "switching options loads the second action's keys"

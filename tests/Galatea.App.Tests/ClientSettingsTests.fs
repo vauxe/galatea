@@ -27,7 +27,7 @@ let private temporary action =
 
 let tests =
     testList
-        "client settings"
+        "client settings/integration"
         [ testCase "validated default edit is atomic, versioned and requires restart"
           <| fun () ->
               temporary (fun root ->
