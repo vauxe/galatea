@@ -5,7 +5,7 @@ open System.Collections.Generic
 open System.Text.Json
 open Galatea.Core
 
-module internal GoalPolicy =
+module internal GoalTool =
     let toolName = "goal_decide"
     let fingerprint = "goal-decide:v1"
 

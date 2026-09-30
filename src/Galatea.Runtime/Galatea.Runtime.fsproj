@@ -13,7 +13,7 @@
     <Compile Include="Authority.fs" />
     <Compile Include="StoreRecords.fs" />
     <Compile Include="GoalRecords.fs" />
-    <Compile Include="GoalPolicy.fs" />
+    <Compile Include="GoalTool.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="SessionStore.fs" />
     <Compile Include="CheckStore.fs" />

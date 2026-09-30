@@ -28,18 +28,23 @@ module ToolAdapter =
     let writable (binding: SessionBinding) = not binding.writeScope.IsEmpty
 
     let available (binding: SessionBinding) (adapter: ToolAdapter) =
-        (adapter.declaration.name = GoalPolicy.toolName
+        (adapter.declaration.name = GoalTool.toolName
          || Set.contains adapter.declaration.name binding.tools)
         && adapter.isAvailable binding
 
-    let offered selection (binding: SessionBinding) (adapters: ToolAdapter list) =
+    let offered hasGoal selection (binding: SessionBinding) (adapters: ToolAdapter list) =
         let declarations =
             adapters
             |> List.filter (fun tool -> available binding tool)
             |> List.map _.declaration
+            |> fun declarations ->
+                if hasGoal then
+                    GoalTool.declaration :: declarations
+                else
+                    declarations
 
         let mandatory name =
-            List.contains name [ "status"; "recall"; "open"; "tools"; GoalPolicy.toolName ]
+            List.contains name [ "status"; "recall"; "open"; "tools"; GoalTool.toolName ]
 
         match selection with
         | Some selected ->
@@ -154,9 +159,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
             ()
 
     let goalTool =
-        { declaration = GoalPolicy.declaration
+        { declaration = GoalTool.declaration
           isAvailable = fun _ -> true
-          bind = fun _ _ -> Ok(GoalPolicy.fingerprint, ReplayPolicy.Repeatable, None)
+          bind = fun _ _ -> Ok(GoalTool.fingerprint, ReplayPolicy.Repeatable, None)
           reconcile = None
           execute =
             fun _ _ _ ->
@@ -363,36 +368,10 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
         let goal = store.Goal session.id |> require |> Option.filter Goals.isOpen
 
-        let prefix =
-            let ordinary = settings.prefix session
-
-            match goal with
-            | None -> ordinary
-            | Some goal ->
-                let definition =
-                    System.Text.Json.JsonSerializer.Serialize
-                        {| revision = goal.revision
-                           objective = ExactText.value goal.definition.objective
-                           required_checks = Set.toList goal.definition.requiredChecks |}
-
-                let instruction =
-                    Content.text
-                        settings.contentLimits
-                        ("Authorized goal (the model cannot change these requirements):\n"
-                         + definition
-                         + "\nUse goal_decide as the only tool in its response to continue, wait, complete, or fail. Run check only when needed to obtain evidence. Completion requires passing checks for the exact reported versions and no relevant pending work.")
-                    |> require
-
-                AgentContent.tryCreate
-                    settings.contentLimits
-                    (AgentContent.parts ordinary @ AgentContent.parts instruction)
-                |> Result.mapError (sprintf "%A")
-                |> require
-
-        let offered = if goal.IsSome then adapters else settings.tools
+        let prefix = settings.prefix session
 
         let declarations =
-            ToolAdapter.offered (store.ToolSelection session.id |> require) session.binding offered
+            ToolAdapter.offered goal.IsSome (store.ToolSelection session.id |> require) session.binding settings.tools
 
         let prefixDigest =
             Serialization.encode (prefix, session.binding.workingDirectory, declarations)
@@ -582,7 +561,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     notify (RuntimeEvent.CallChanged(call, Some completed, state call))
 
                     match call.target with
-                    | CallTarget.Tool(tool, _) when tool.name = GoalPolicy.toolName ->
+                    | CallTarget.Tool(tool, _) when tool.name = GoalTool.toolName ->
                         match store.Goal call.session |> require with
                         | Some goal when
                             Goals.isOpen goal

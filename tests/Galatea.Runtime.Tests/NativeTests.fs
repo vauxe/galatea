@@ -67,6 +67,52 @@ let private response items =
       stopReason = StopReason.Natural
       usage = ModelUsage.unknown }
 
+let private admittedTool (store: Store) directory name =
+    let admitted =
+        { admission directory "request" "run the tool" with
+            binding =
+                { binding directory with
+                    tools = set [ name ] } }
+
+    let receipt = store.AdmitMessage(limits, admitted) |> ok
+    let inputs = store.PendingInputs receipt.session |> ok
+
+    let request =
+        { session = receipt.session
+          binding = admitted.binding
+          prefix = body "instruction"
+          purpose = ModelPurpose.Respond
+          prefixDigest = "prefix"
+          tools = [ { declaration with name = name } ]
+          conversation = Transcript.appendInputs [] inputs
+          envelopes = []
+          inputs = inputs |> List.map _.id }
+
+    let _, model = store.ClaimTurn(request, "model-v1", Instant 1L) |> ok
+
+    let _, calls =
+        store.CommitTurn(
+            limits,
+            model.id,
+            response
+                [ ModelItem.ToolCall
+                      { providerCallId = "native-tool"
+                        name = name
+                        arguments = exact (if name = "check" then """{"name":"artifact"}""" else "{}") } ],
+            (fun _ _ -> Ok("tool-v1", ReplayPolicy.AtMostOnce, None)),
+            Instant 2L
+        )
+        |> ok
+
+    let call = List.exactlyOne calls
+    let _, attempt = store.ClaimCall(limits, call.id, Instant 3L) |> ok
+    receipt.session, call, attempt
+
+let private deliveredResults (store: Store) session call =
+    store.PendingInputs session
+    |> ok
+    |> List.filter (fun input -> input.source.origin = InputOrigin.Call call)
+
 let tests =
     testList
         "native"
@@ -280,6 +326,216 @@ let tests =
                             "model outcome precedes its actions"
 
                         Expect.isEmpty (store.PendingInputs receipt.session |> ok) "input is consumed only on success")
+                testCase "resolved checks retain one native pairing and identify their actual Call"
+                <| fun () ->
+                    for acknowledged in [ false; true ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+                            store.ConfigureChecks(set [ "artifact" ])
+                            let session, call, _ = admittedTool store directory "check"
+
+                            if acknowledged then
+                                store.PendingResults(limits, session) |> ok
+
+                            store.AbandonRunning(limits, Instant 4L) |> ok
+                            let version = ContentDigest.compute (Utf8.encode "artifact")
+
+                            let report =
+                                CheckResults.content
+                                    limits
+                                    { requirement = "artifact"
+                                      version = Some version
+                                      verdict = CheckVerdict.Pass
+                                      details = body "Verified by the operator." }
+
+                            let source = (admission directory "request" "").source
+
+                            let resolve () =
+                                store.Resolve(
+                                    limits,
+                                    call.id,
+                                    "resolve",
+                                    source,
+                                    BlockedCallResolution.Returned(Some report),
+                                    Instant 5L
+                                )
+                                |> ok
+
+                            let first = resolve ()
+                            let results = deliveredResults store session call.id
+
+                            Expect.equal
+                                results.Length
+                                (if acknowledged then 2 else 1)
+                                "one initial pairing and, when needed, one later completion"
+
+                            let result = List.last results
+
+                            Expect.equal
+                                result.kind
+                                (if acknowledged then
+                                     InputKind.Completion
+                                 else
+                                     InputKind.ToolResult "native-tool")
+                                "resolution respects whether the native result was already paired"
+
+                            match AgentContent.parts result.content with
+                            | ContentPart.Text header :: _ ->
+                                use json = System.Text.Json.JsonDocument.Parse(ExactText.value header)
+
+                                Expect.equal
+                                    (json.RootElement.GetProperty("call").GetString())
+                                    (CallId.toText call.id)
+                                    "the delivered check receipt names the actual Runtime Call"
+                            | _ -> failtest "Check receipt is missing"
+
+                            let evidence =
+                                store.CheckEvidence(session, "tool-v1", version) |> ok |> List.exactlyOne
+
+                            Expect.equal
+                                evidence.call
+                                call.id
+                                "the receipt and durable check evidence identify the same Call"
+
+                            let repeated = resolve ()
+                            Expect.isTrue repeated.duplicate "resolution redelivery is deduplicated"
+                            Expect.equal repeated.input first.input "redelivery returns the original admission receipt"
+
+                            Expect.equal
+                                (deliveredResults store session call.id)
+                                results
+                                "redelivery adds no result or completion"
+
+                            let history, _ = store.Conversation(session, limits) |> ok
+
+                            Expect.isTrue
+                                (Context.closed (Transcript.appendInputs history (store.PendingInputs session |> ok)))
+                                "the resolved native call has exactly one paired result")
+                testCase "resolved deferred execution acknowledges once and leaves its final notification pending"
+                <| fun () ->
+                    for acknowledged in [ false; true ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+                            let session, call, _ = admittedTool store directory "timer"
+                            store.ScheduleTimer(limits, call.id, Instant 100L, body "Wake up later.") |> ok
+
+                            if acknowledged then
+                                store.PendingResults(limits, session) |> ok
+
+                            store.AbandonRunning(limits, Instant 4L) |> ok
+                            let source = (admission directory "request" "").source
+
+                            let resolve () =
+                                store.Resolve(
+                                    limits,
+                                    call.id,
+                                    "resolve",
+                                    source,
+                                    BlockedCallResolution.Returned(Some(body "Timer was scheduled.")),
+                                    Instant 5L
+                                )
+                                |> ok
+
+                            resolve () |> ignore
+                            let results = deliveredResults store session call.id
+                            Expect.equal results.Length 1 "resolution does not invent a deferred completion"
+
+                            Expect.equal
+                                results.Head.kind
+                                (InputKind.PendingResult "native-tool")
+                                "only the native acknowledgement is delivered"
+
+                            Expect.equal
+                                (store.DeferredResults session |> ok).Length
+                                1
+                                "the final notification is still owed"
+
+                            resolve () |> ignore
+
+                            Expect.equal
+                                (deliveredResults store session call.id)
+                                results
+                                "repeated resolution preserves the same acknowledgement"
+
+                            Expect.equal
+                                (store.DeliverDueTimers(session, Instant 99L) |> ok)
+                                0
+                                "resolution does not change the timer deadline"
+
+                            Expect.equal
+                                (store.DeliverDueTimers(session, Instant 100L) |> ok)
+                                1
+                                "the timer delivers its own final notification"
+
+                            Expect.equal
+                                (store.DeliverDueTimers(session, Instant 101L) |> ok)
+                                0
+                                "the final notification is delivered once"
+
+                            Expect.equal
+                                (deliveredResults store session call.id |> List.map _.kind)
+                                [ InputKind.PendingResult "native-tool"; InputKind.Completion ]
+                                "execution acknowledgement and deferred completion stay distinct")
+                testCase "resolution after cancellation preserves native pairing without waking the cancelled tool"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+                        let session, call, _ = admittedTool store directory "sum"
+                        let source = (admission directory "request" "").source
+
+                        store.ApplyControl(limits, session, "cancel", source, SessionControl.Cancel, Instant 4L)
+                        |> ok
+                        |> ignore
+
+                        store.AbandonRunning(limits, Instant 5L) |> ok
+
+                        store.Resolve(
+                            limits,
+                            call.id,
+                            "resolve",
+                            source,
+                            BlockedCallResolution.Returned(Some(body "The original effect is confirmed.")),
+                            Instant 6L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let results = deliveredResults store session call.id
+
+                        Expect.equal
+                            results.Length
+                            1
+                            "the cancellation acknowledgement remains available for native pairing"
+
+                        Expect.equal
+                            results.Head.kind
+                            (InputKind.PendingResult "native-tool")
+                            "late completion does not add a second native result"
+
+                        let history, _ = store.Conversation(session, limits) |> ok
+
+                        Expect.isTrue
+                            (Context.closed (Transcript.appendInputs history (store.PendingInputs session |> ok)))
+                            "cancelled native tool retains its paired acknowledgement"
+
+                        let resultState =
+                            store.Transact(fun transaction ->
+                                StoreRecords.query
+                                    transaction
+                                    "SELECT kind, useful, retired FROM inputs WHERE json_extract(metadata, '$.parent') = @call ORDER BY position;"
+                                    [ "@call", box (CallId.toText call.id) ]
+                                    (fun reader -> reader.GetString 0, reader.GetInt64 1, reader.GetInt64 2))
+                            |> ok
+
+                        Expect.contains
+                            resultState
+                            ("completion", 1L, 1L)
+                            "late completion is retained as retired evidence"
+
+                        Expect.contains
+                            resultState
+                            ("pending", 0L, 0L)
+                            "the native acknowledgement cannot wake ordinary work")
                 testCase "occupied and incompatible stores are not reset"
                 <| fun () ->
                     temporary (fun directory ->

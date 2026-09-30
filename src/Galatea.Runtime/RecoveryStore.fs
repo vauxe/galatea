@@ -269,28 +269,15 @@ module RecoveryStore =
                                 InputKind.Continuation
                                 evidence
                             |> ignore
-                        | CallTarget.Tool(_, Some providerCallId) ->
-                            let initial =
-                                scalar
-                                    transaction
-                                    "SELECT initial_result FROM calls WHERE id = @id;"
-                                    [ "@id", box (CallId.toText id) ]
-                                |> unbox<int64>
-
-                            let kind, suffix =
-                                if initial = 0L then
-                                    InputKind.ToolResult providerCallId, "initial"
-                                else
-                                    InputKind.Completion, "resolution:" + string (number: int64)
-
-                            derivedInput transaction call.session id suffix kind evidence |> ignore
-
-                            execute
+                        | CallTarget.Tool _ ->
+                            deliverToolResult
                                 transaction
-                                "UPDATE calls SET initial_result = 1 WHERE id = @id;"
-                                [ "@id", box (CallId.toText id) ]
+                                contentLimits
+                                call
+                                outcome
+                                ("resolution:" + string (number: int64))
+                                evidence
                             |> ignore
-                        | CallTarget.Tool(_, None)
                         | CallTarget.Reply _ -> ()
 
                     { input = input.id

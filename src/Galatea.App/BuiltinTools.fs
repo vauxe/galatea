@@ -59,14 +59,10 @@ module internal BuiltinTools =
 
                           let offered =
                               ToolAdapter.offered
+                                  (goal |> Option.exists Goals.isOpen)
                                   (store.ToolSelection context.session |> require)
                                   session.binding
                                   (catalog ())
-                              |> fun declarations ->
-                                  if goal |> Option.exists Goals.isOpen then
-                                      GoalPolicy.declaration :: declarations
-                                  else
-                                      declarations
 
                           let evidence, results =
                               if goal |> Option.exists Goals.isOpen then

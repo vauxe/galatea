@@ -788,6 +788,55 @@ module internal StoreRecords =
 
         input
 
+    let deliverToolResult transaction limits (call: Call) (outcome: CallOutcome<AttemptOutput>) completionSuffix body =
+        match call.target with
+        | CallTarget.Tool(tool, Some providerCallId) ->
+            let initial =
+                scalar
+                    transaction
+                    "SELECT initial_result FROM calls WHERE id = @id;"
+                    [ "@id", box (CallId.toText call.id) ]
+                |> unbox<int64>
+
+            let deferred =
+                match outcome with
+                | CallOutcome.Returned _ ->
+                    scalar
+                        transaction
+                        "SELECT COUNT(*) FROM deferred_results WHERE call_id = @call;"
+                        [ "@call", box (CallId.toText call.id) ]
+                    |> unbox<int64> > 0L
+                | _ -> false
+
+            let input =
+                if deferred && initial <> 0L then
+                    None
+                else
+                    let kind, suffix =
+                        if deferred then
+                            InputKind.PendingResult providerCallId, "initial"
+                        elif initial = 0L then
+                            InputKind.ToolResult providerCallId, "initial"
+                        else
+                            InputKind.Completion, completionSuffix
+
+                    let body =
+                        match outcome with
+                        | CallOutcome.Returned(AttemptOutput.Content(Some _)) when tool.name = "check" ->
+                            CheckResults.identifyCall limits call.id body
+                        | _ -> body
+
+                    Some(derivedInput transaction call.session call.id suffix kind body)
+
+            execute
+                transaction
+                "UPDATE calls SET initial_result = 1 WHERE id = @id;"
+                [ "@id", box (CallId.toText call.id) ]
+            |> ignore
+
+            input
+        | _ -> None
+
     let cancelCalls transaction contentLimits sessionId now (revision: int64 option) =
         execute
             transaction

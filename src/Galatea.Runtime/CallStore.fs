@@ -337,7 +337,7 @@ module CallStore =
 
                 let isDecision =
                     match call.target with
-                    | CallTarget.Tool(tool, _) -> tool.name = GoalPolicy.toolName
+                    | CallTarget.Tool(tool, _) -> tool.name = GoalTool.toolName
                     | _ -> false
 
                 let prepared =
@@ -426,70 +426,27 @@ module CallStore =
                 |> ignore
 
                 let result =
-                    match call.target with
-                    | CallTarget.Tool(_, Some providerCallId) when state <> "admitted" ->
-                        let initial =
-                            scalar
-                                transaction
-                                "SELECT initial_result FROM calls WHERE id = @id;"
-                                [ "@id", box (CallId.toText call.id) ]
-                            |> unbox<int64>
-
-                        let kind, suffix =
-                            if initial = 0L then
-                                InputKind.ToolResult providerCallId, "initial"
-                            else
-                                InputKind.Completion, "completion:" + string (attempt.number: int64)
-
-                        let deferred =
-                            match outcome with
-                            | CallOutcome.Returned _ ->
-                                scalar
-                                    transaction
-                                    "SELECT COUNT(*) FROM deferred_results WHERE call_id = @call;"
-                                    [ "@call", box (CallId.toText call.id) ]
-                                |> unbox<int64> > 0L
-                            | _ -> false
-
-                        let input =
-                            if deferred && initial <> 0L then
-                                None
-                            else
-                                let kind =
-                                    if deferred then
-                                        InputKind.PendingResult providerCallId
-                                    else
-                                        kind
-
-                                let body =
-                                    match call.target, outcome with
-                                    | CallTarget.Tool(tool, _), CallOutcome.Returned(Some _) when tool.name = "check" ->
-                                        CheckResults.identifyCall contentLimits call.id body
-                                    | _ -> body
-
-                                Some(derivedInput transaction call.session call.id suffix kind body)
-
-                        execute
+                    if state = "admitted" then
+                        None
+                    else
+                        deliverToolResult
                             transaction
-                            "UPDATE calls SET initial_result = 1 WHERE id = @id;"
-                            [ "@id", box (CallId.toText call.id) ]
-                        |> ignore
+                            contentLimits
+                            call
+                            recorded
+                            ("completion:" + string (attempt.number: int64))
+                            body
 
-                        match prepared, input with
-                        | Some(Ok(_, decision, _)), Some receipt when
-                            (match decision.action with
-                             | GoalAction.Continue _ -> false
-                             | _ -> true)
-                            ->
-                            execute
-                                transaction
-                                "UPDATE inputs SET useful = 0 WHERE id = @id;"
-                                [ "@id", box (InputId.toText receipt.id) ]
-                            |> ignore
-                        | _ -> ()
-
-                        input
-                    | _ -> None
+                match prepared, result with
+                | Some(Ok _), Some receipt ->
+                    // Goal continuation is scheduled by its tracked Input. The receipt
+                    // preserves native pairing without independently waking the model.
+                    execute
+                        transaction
+                        "UPDATE inputs SET useful = 0 WHERE id = @id;"
+                        [ "@id", box (InputId.toText receipt.id) ]
+                    |> ignore
+                | _ -> ()
 
                 completed, result)
 
