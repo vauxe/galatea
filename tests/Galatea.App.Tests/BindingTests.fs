@@ -250,7 +250,7 @@ let tests =
                             "notes access does not grant external writes"
 
                         Expect.isTrue
-                            (ToolAdapter.offered None binding tools
+                            (ToolAdapter.offered false None binding tools
                              |> List.exists (fun tool -> tool.name = "apply_patch"))
                             "authorized note editing remains available"
 
@@ -260,7 +260,7 @@ let tests =
                         Expect.isFalse (ToolAdapter.available readOnly writer) "external writes withheld"
 
                         Expect.isFalse
-                            (ToolAdapter.offered None readOnly tools
+                            (ToolAdapter.offered false None readOnly tools
                              |> List.exists (fun tool -> tool.name = "apply_patch"))
                             "patch withheld"
 
@@ -275,7 +275,7 @@ let tests =
                         Expect.isTrue (ToolAdapter.available writable writer) "external writes restored"
 
                         Expect.isTrue
-                            (ToolAdapter.offered None writable tools
+                            (ToolAdapter.offered false None writable tools
                              |> List.exists (fun tool -> tool.name = "apply_patch"))
                             "patch restored"
 

@@ -36,7 +36,6 @@ type SkillNotice = { source: string; reason: string }
 
 type SkillActivation =
     { registration: ToolAdapter option
-      names: string list
       catalog: SkillCatalogEntry list
       notices: SkillNotice list }
 
@@ -564,7 +563,6 @@ module Skills =
                                         | Ok content -> return CallOutcome.Returned(Some content)
                                         | Error reason -> return CallOutcome.Refused(diagnostic limits reason)
                                     } }
-                  names = skills |> List.map _.name
                   catalog =
                     skills
                     |> List.map (fun skill ->
@@ -576,6 +574,3 @@ module Skills =
                     discoveryNotices
                     @ List.rev duplicateNotices
                     @ List.choose id materializationNotices })
-
-    let create directory limits store =
-        activate [ directory ] None limits store |> Result.map _.registration

@@ -49,7 +49,7 @@ records read by these operations.
 | [ContentPreview.fs](ContentPreview.fs) | Make bounded text previews without splitting UTF-8 characters. |
 | [RecallStore.fs](RecallStore.fs) | Search retained history and content with bounded pages and byte ranges. |
 | [GoalRecords.fs](GoalRecords.fs) | Transaction helpers to read, set, cancel, and save goals and manage their notices and continuations. |
-| [GoalPolicy.fs](GoalPolicy.fs) | Native goal-decision declaration and strict argument decoding. |
+| [GoalTool.fs](GoalTool.fs) | Native goal-decision declaration and strict argument decoding. |
 | [GoalStore.fs](GoalStore.fs) | Validate and commit native goal decisions; wake waiting goals, bound reminders, and enforce deadlines. |
 | [CheckResults.fs](CheckResults.fs) | Encode and decode check receipts and parse reviewer verdicts. |
 | [CheckStore.fs](CheckStore.fs) | Query check evidence for an adapter fingerprint and content version. |

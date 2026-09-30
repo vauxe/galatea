@@ -187,20 +187,25 @@ earlier build, not current graphical-terminal latency or renderer-only profiling
 ### Goal decisions
 
 On 2026-10-01, the solution graph build passed with no warnings or errors.
-All **748 regression cases passed: Core 13, Runtime 128, App 511, Terminal 96**.
+All **752 regression cases passed: Core 13, Runtime 132, App 511, Terminal 96**.
 Formatting, all production analyzer error rules, evaluation-runner and usage
 checks, and five scripted artifact scenarios passed. Advisory type-annotation
 warnings remain. These checks used local fixtures and no real provider.
 
 The working model now uses Runtime's native `goal_decide` tool. Required checks
 run only through ordinary `check` calls, and natural stops no longer start an
-independent assessment. Waiting and terminal receipts retain provider pairing
+independent assessment. Successful receipts retain provider pairing
 without triggering another model request. Decision effects, completion,
 continuation, and notices commit together. Each model Attempt keeps a request
 position so retries can use evidence included in their fresh request.
 
-Snapshot review presets explicitly refuse `isolated: true`; a regression covers
-model settings, read-only tools, and unsupported workspace options.
+Goal text now uses the existing recorded presentation instead of a second copy
+in the instruction prefix. Model requests and `status` share tool publication
+rules. Normal completion and operator resolution share native result delivery,
+including check Call identifiers and deferred acknowledgements. Only the tracked
+continuation wakes further goal work; clearing it preserves native pairing.
+Unused Skills interfaces and duplicate activation fields have been removed.
+Snapshot review presets now refuse `isolated: true` rather than silently ignoring it.
 
 Deterministic tests cover model-driven checks, exact and superseded evidence,
 native caller and revision validation, new guidance, waiting, restart, missing

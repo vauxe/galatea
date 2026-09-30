@@ -25,7 +25,6 @@ type ActivatedPlugin =
 
 type PluginActivation =
     { plugins: ActivatedPlugin list
-      skillDirectories: string list
       notices: PluginNotice list }
 
 module AgentPlugins =
@@ -268,10 +267,7 @@ module AgentPlugins =
 
     let activate pluginsRoot selections =
         if List.isEmpty selections then
-            Ok
-                { plugins = []
-                  skillDirectories = []
-                  notices = [] }
+            Ok { plugins = []; notices = [] }
         elif selections.Length <> (selections |> List.distinct |> List.length) then
             invalidDirectory "plugin selections must be unique"
         elif not (Directory.Exists pluginsRoot) then
@@ -286,7 +282,6 @@ module AgentPlugins =
 
                     Ok
                         { plugins = activated
-                          skillDirectories = activated |> List.choose _.skillsDirectory
                           notices = List.rev notices |> List.collect id }
                 | selection :: tail ->
                     activateOne pluginsRoot selection
