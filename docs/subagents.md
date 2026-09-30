@@ -59,7 +59,10 @@ child returns a patch or artifact references and the parent integrates them.
 Integration is a separate action and may need new validation. Returned content
 references are readable by the parent; a child-local path alone is not a
 transfer mechanism. Notes follow the inherited scope and any narrowing in the
-brief; a read-only or isolated review is a preset, not a separate runtime mode.
+brief. An ordinary delegated reviewer can use a read-only or isolated preset.
+A [configured snapshot review](layout-and-config.md#named-checks) reads saved content
+without live filesystem access and rejects workspace isolation settings. Both
+use the same child Session lifecycle.
 
 ## Running
 
