@@ -25,7 +25,7 @@ let private temporary action =
 
 let tests =
     testList
-        "client preferences"
+        "client preferences/integration"
         [ testCase "basic application actions need no shortcut"
           <| fun () ->
               let isFunctionKey (chord: string) =
