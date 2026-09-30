@@ -424,7 +424,6 @@ module ClientPresentation =
             | CallTarget.Model ->
                 match attempt |> Option.bind _.request |> Option.map _.purpose with
                 | Some(ModelPurpose.Compact _) -> "compact"
-                | Some(ModelPurpose.Assess _) -> "assessment"
                 | _ -> "model"
             | CallTarget.Reply _ -> "reply"
             | CallTarget.Tool(tool, _) -> tool.name

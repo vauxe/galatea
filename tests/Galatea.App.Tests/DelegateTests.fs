@@ -91,14 +91,8 @@ let tests =
 
                                         let! items =
                                             task {
-                                                match request.purpose, session.assignment with
-                                                | ModelPurpose.Assess _, Some _ ->
-                                                    return
-                                                        [ ModelItem.Text(
-                                                              body
-                                                                  """{"action":"complete","reason":"The child supplied its artifact; no checks were configured.","versions":{},"evidence":[],"progress":[],"relevant":[]}"""
-                                                          ) ]
-                                                | _, Some assignment ->
+                                                match session.assignment with
+                                                | Some assignment ->
                                                     children.Add session.id
 
                                                     lock gate (fun () ->
@@ -109,13 +103,26 @@ let tests =
 
                                                     do! barrier.Task.WaitAsync(cancellation)
 
+                                                    let artifact =
+                                                        ModelItem.Text(
+                                                            body (
+                                                                ExactText.value assignment.brief.objective + " result"
+                                                            )
+                                                        )
+
                                                     return
-                                                        [ ModelItem.Text(
-                                                              body (
-                                                                  ExactText.value assignment.brief.objective + " result"
-                                                              )
-                                                          ) ]
-                                                | _, None when not parentStarted ->
+                                                        [ yield artifact
+                                                          if assignment.brief.goal then
+                                                              yield
+                                                                  ModelItem.ToolCall
+                                                                      { name = "goal_decide"
+                                                                        providerCallId = "complete-goal"
+                                                                        arguments =
+                                                                          ExactText.tryCreate
+                                                                              4096L
+                                                                              """{"action":"complete","reason":"The child supplied its artifact; no checks were configured.","versions":{},"evidence":[],"progress":[],"relevant":[]}"""
+                                                                          |> ok } ]
+                                                | None when not parentStarted ->
                                                     parentStarted <- true
 
                                                     return
@@ -133,7 +140,7 @@ let tests =
                                                                                + (if name = "A" then "true" else "false")
                                                                                + "}")
                                                                           |> ok } ]
-                                                | _, None ->
+                                                | None ->
                                                     for item in request.conversation do
                                                         match item with
                                                         | TranscriptItem.Input({ origin = InputOrigin.Session child }, _) ->
@@ -246,9 +253,11 @@ let tests =
                             Expect.equal
                                 goals.Head.state
                                 GoalState.Completed
-                                "delegated goal completed through assessment"
+                                "delegated goal completed through its native decision"
 
-                            Expect.isFalse execution.IsBusy "the family reaches idle without a finish tool"
+                            Expect.isFalse
+                                execution.IsBusy
+                                "the family reaches idle after the goal decision and ordinary child report"
                         finally
                             stop.Cancel()
 

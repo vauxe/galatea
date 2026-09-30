@@ -71,7 +71,7 @@ Session's budget.
   and authority. Runtime records a revision and presents the updated brief on
   the next request; retrying the same steer cannot overwrite a later revision.
   Compatible work continues; irrelevant results do not invalidate
-  an outstanding assessment.
+  an outstanding goal decision.
 - Child replies deliver progress, questions, findings, or blockers to the
   parent as message Inputs. They do not finish the assignment or replace its
   final report.
@@ -91,8 +91,8 @@ Session's budget.
 An ordinary child finishes when the model gives a final response and has no new
 tool requests, unread guidance, or relevant work still pending. A response that
 requests tools or reaches its output limit does not end the assignment.
-Returning needs no separate model assessment. Configured checks use ordinary
-Calls. Their verdicts accompany the result, including missing or failed
+Returning needs no goal decision. Configured checks use ordinary Calls.
+Their verdicts accompany the result, including missing or failed
 evidence. A child pursuing a goal returns when that goal ends.
 
 The report is the deferred completion of the parent's `delegate` Call. It

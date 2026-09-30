@@ -28,7 +28,8 @@ module ToolAdapter =
     let writable (binding: SessionBinding) = not binding.writeScope.IsEmpty
 
     let available (binding: SessionBinding) (adapter: ToolAdapter) =
-        Set.contains adapter.declaration.name binding.tools
+        (adapter.declaration.name = GoalPolicy.toolName
+         || Set.contains adapter.declaration.name binding.tools)
         && adapter.isAvailable binding
 
     let offered selection (binding: SessionBinding) (adapters: ToolAdapter list) =
@@ -38,7 +39,7 @@ module ToolAdapter =
             |> List.map _.declaration
 
         let mandatory name =
-            List.contains name [ "status"; "recall"; "open"; "tools" ]
+            List.contains name [ "status"; "recall"; "open"; "tools"; GoalPolicy.toolName ]
 
         match selection with
         | Some selected ->
@@ -152,10 +153,21 @@ type Execution(store: Store, settings: ExecutionSettings) =
         with :? SemaphoreFullException ->
             ()
 
+    let goalTool =
+        { declaration = GoalPolicy.declaration
+          isAvailable = fun _ -> true
+          bind = fun _ _ -> Ok(GoalPolicy.fingerprint, ReplayPolicy.Repeatable, None)
+          reconcile = None
+          execute =
+            fun _ _ _ ->
+                Task.FromResult(
+                    CallOutcome.Returned(Some(Content.text settings.contentLimits "Goal decision received." |> require))
+                ) }
+
+    let adapters = goalTool :: settings.tools
+
     let tools =
-        settings.tools
-        |> List.map (fun tool -> tool.declaration.name, tool)
-        |> Map.ofList
+        adapters |> List.map (fun tool -> tool.declaration.name, tool) |> Map.ofList
 
     let modelFor (request: TurnRequest) =
         let selected =
@@ -163,16 +175,12 @@ type Execution(store: Store, settings: ExecutionSettings) =
             | ModelPurpose.Compact _, Some selected -> selected.adapter
             | _ -> settings.model request.binding
 
-        match request.purpose with
-        | ModelPurpose.Assess _ ->
-            { selected with
-                adapter = selected.adapter + ":goal-policy:1" }
-        | _ -> selected
+        selected
 
     do
         store.Configure settings.limits
 
-        if tools.Count <> settings.tools.Length then
+        if tools.Count <> adapters.Length then
             invalidArg "settings" "Duplicate tool names."
 
         if
@@ -353,10 +361,38 @@ type Execution(store: Store, settings: ExecutionSettings) =
         let history, envelopes =
             store.Conversation(session.id, settings.contentLimits) |> require
 
-        let prefix = settings.prefix session
+        let goal = store.Goal session.id |> require |> Option.filter Goals.isOpen
+
+        let prefix =
+            let ordinary = settings.prefix session
+
+            match goal with
+            | None -> ordinary
+            | Some goal ->
+                let definition =
+                    System.Text.Json.JsonSerializer.Serialize
+                        {| revision = goal.revision
+                           objective = ExactText.value goal.definition.objective
+                           required_checks = Set.toList goal.definition.requiredChecks |}
+
+                let instruction =
+                    Content.text
+                        settings.contentLimits
+                        ("Authorized goal (the model cannot change these requirements):\n"
+                         + definition
+                         + "\nUse goal_decide as the only tool in its response to continue, wait, complete, or fail. Run check only when needed to obtain evidence. Completion requires passing checks for the exact reported versions and no relevant pending work.")
+                    |> require
+
+                AgentContent.tryCreate
+                    settings.contentLimits
+                    (AgentContent.parts ordinary @ AgentContent.parts instruction)
+                |> Result.mapError (sprintf "%A")
+                |> require
+
+        let offered = if goal.IsSome then adapters else settings.tools
 
         let declarations =
-            ToolAdapter.offered (store.ToolSelection session.id |> require) session.binding settings.tools
+            ToolAdapter.offered (store.ToolSelection session.id |> require) session.binding offered
 
         let prefixDigest =
             Serialization.encode (prefix, session.binding.workingDirectory, declarations)
@@ -456,39 +492,6 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     | None -> ()
 
                     match request.purpose, outcome with
-                    | ModelPurpose.Assess _, CallOutcome.Returned response ->
-                        let completed, goal, replies =
-                            store.CompleteAssessment(
-                                settings.contentLimits,
-                                attempt.id,
-                                response,
-                                toolBinding,
-                                settings.clock ()
-                            )
-                            |> require
-
-                        notify (RuntimeEvent.CallChanged(call, Some completed, state call))
-
-                        for reply in replies do
-                            notify (RuntimeEvent.CallChanged(reply, None, CallState.Admitted))
-
-                        match goal with
-                        | Some goal when
-                            Goals.isOpen goal
-                            || (store.Session call.session |> require |> Option.bind _.assignment).IsSome
-                            ->
-                            notify (RuntimeEvent.GoalChanged(call.session, completed.position, goal))
-                        | _ -> ()
-
-                        match goal with
-                        | Some goal when goal.noProgress >= settings.limits.maxGoalContinuations ->
-                            notify (
-                                RuntimeEvent.Problem(
-                                    call.session,
-                                    "Goal continuation paused because no new progress was recorded. Resume permits another bounded run."
-                                )
-                            )
-                        | _ -> ()
                     | ModelPurpose.Compact _, _ ->
                         let completed =
                             store.CompleteCompaction(
@@ -567,10 +570,35 @@ type Execution(store: Store, settings: ExecutionSettings) =
                         store.WithContentLock(fun () ->
                             let outcome = presentOutcome call outcome
 
-                            store.CompleteCall(settings.contentLimits, attempt.id, outcome, settings.clock ())
+                            store.CompleteCall(
+                                settings.contentLimits,
+                                attempt.id,
+                                outcome,
+                                settings.clock (),
+                                goalBinding = toolBinding
+                            )
                             |> require)
 
-                    notify (RuntimeEvent.CallChanged(call, Some completed, state call)))
+                    notify (RuntimeEvent.CallChanged(call, Some completed, state call))
+
+                    match call.target with
+                    | CallTarget.Tool(tool, _) when tool.name = GoalPolicy.toolName ->
+                        match store.Goal call.session |> require with
+                        | Some goal when
+                            Goals.isOpen goal
+                            || (store.Session call.session |> require |> Option.bind _.assignment).IsSome
+                            ->
+                            notify (RuntimeEvent.GoalChanged(call.session, completed.position, goal))
+
+                            if goal.noProgress >= settings.limits.maxGoalContinuations then
+                                notify (
+                                    RuntimeEvent.Problem(
+                                        call.session,
+                                        "Goal continuation paused because no new progress was recorded."
+                                    )
+                                )
+                        | _ -> ()
+                    | _ -> ())
 
             // A completion can make a child report ready after this scheduler pass
             // already checked reports. Keep the host alive until the next scan.
@@ -637,8 +665,6 @@ type Execution(store: Store, settings: ExecutionSettings) =
                 with
                 | Some call -> notify (RuntimeEvent.CallChanged(call, None, CallState.Admitted))
                 | None -> ()
-
-                store.RetireObsoleteAssessments sessionId |> require
 
                 store.AdvanceChildren(settings.contentLimits, settings.clock (), toolBinding)
                 |> require
@@ -739,8 +765,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                     try
                                         if call.target = CallTarget.Model then
                                             match store.LatestRequest call.id |> require with
-                                            | Some({ purpose = ModelPurpose.Compact _ } as original)
-                                            | Some({ purpose = ModelPurpose.Assess _ } as original) ->
+                                            | Some({ purpose = ModelPurpose.Compact _ } as original) ->
                                                 let session = store.Session call.session |> require |> Option.get
 
                                                 let binding =
@@ -927,12 +952,6 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                                 settings.clock (),
                                                 expectedBinding = session.binding
                                             )
-                                        | ModelPurpose.Assess _ ->
-                                            store.ClaimAssessment(
-                                                request,
-                                                (modelFor request).adapter,
-                                                settings.clock ()
-                                            )
 
                                     match claimed with
                                     | Ok(call, attempt) ->
@@ -944,40 +963,22 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                         started <- true
                                     | Error reason -> reportDispatch sessionId reason
                             else
-                                match store.PrepareGoalWork(sessionId, settings.contentLimits, toolBinding) with
-                                | Error reason when reason = StoreRecords.staleRequest -> started <- true
-                                | Error reason ->
-                                    store.PauseContext(settings.contentLimits, sessionId, reason) |> require
-                                    reportDispatch sessionId reason
+                                match store.PrepareGoalWork(sessionId, settings.contentLimits) with
+                                | Error reason -> reportDispatch sessionId reason
                                 | Ok None -> ()
-                                | Ok(Some(GoalWork.Checks calls)) ->
-                                    for call in calls do
-                                        notify (RuntimeEvent.CallChanged(call, None, CallState.Admitted))
+                                | Ok(Some _) ->
+                                    started <- true
+                                    notify (RuntimeEvent.SessionChanged sessionId)
 
-                                    started <- started || not calls.IsEmpty
-                                | Ok(Some(GoalWork.Assess request)) ->
-                                    if
-                                        Context.estimate request + settings.limits.maxOutputTokens > settings.context.windowTokens
-                                    then
-                                        store.PauseContext(
-                                            settings.contentLimits,
-                                            sessionId,
-                                            "The goal assessment exceeds the configured context window."
-                                        )
-                                        |> require
-                                    else
-                                        match
-                                            store.ClaimAssessment(
-                                                request,
-                                                (modelFor request).adapter,
-                                                settings.clock ()
+                                    match store.Goal sessionId |> require with
+                                    | Some goal when goal.noProgress >= settings.limits.maxGoalContinuations ->
+                                        notify (
+                                            RuntimeEvent.Problem(
+                                                sessionId,
+                                                "Goal continuation paused because no new progress was recorded."
                                             )
-                                        with
-                                        | Ok(call, attempt) ->
-                                            start call attempt cancellation
-                                            started <- true
-                                        | Error reason when reason = StoreRecords.staleRequest -> started <- true
-                                        | Error reason -> reportDispatch sessionId reason
+                                        )
+                                    | _ -> ()
 
                     started)
 

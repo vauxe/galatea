@@ -170,12 +170,12 @@ let tests =
                         "ambiguous kind" ]
           testList
               "e2e"
-              [ testCase "required reviews release capacity and resume only the goal assessment"
+              [ testCase "native required reviews release capacity and return evidence to the main model"
                 <| fun () ->
                     temporary (fun root ->
                         File.WriteAllText(Path.Combine(root, "subject.txt"), "ORIGINAL")
                         use store = Store.openDirectory (Path.Combine(root, "data")) |> ok
-                        let _, tools = activate store root [ "correctness"; "quality" ]
+                        let checker, tools = activate store root [ "correctness"; "quality" ]
                         let session = admit store root
 
                         store.ApplyControl(
@@ -195,7 +195,8 @@ let tests =
                         |> ignore
 
                         let mutable ordinary = 0
-                        let mutable assessed = 0
+                        let mutable completed = 0
+                        let mutable checksRequested = false
                         let mutable reviewed = 0
                         let opened = Collections.Generic.HashSet<SessionId>()
 
@@ -204,8 +205,8 @@ let tests =
                                 let current = store.Session context.session |> ok |> Option.get
 
                                 let items =
-                                    match current.assignment, request.purpose with
-                                    | Some assignment, _ ->
+                                    match current.assignment with
+                                    | Some assignment ->
                                         reviewed <- reviewed + 1
                                         Expect.isEmpty current.binding.readScope "review sees saved evidence only"
                                         Expect.isEmpty current.binding.writeScope "review cannot mutate subject"
@@ -243,44 +244,117 @@ let tests =
                                                   body
                                                       """{"verdict":"pass","reason":"The saved document contains ORIGINAL."}"""
                                               ) ]
-                                    | None, ModelPurpose.Assess basis ->
-                                        assessed <- assessed + 1
-                                        Expect.equal basis.evidence.Length 2 "one final receipt per required check"
-
-                                        Expect.isTrue
-                                            (basis.evidence
-                                             |> List.forall (fun evidence -> evidence.verdict = CheckVerdict.Pass))
-                                            "pending unknown receipts have been superseded"
-
-                                        [ ModelItem.Text(
-                                              body (
-                                                  System.Text.Json.JsonSerializer.Serialize
-                                                      {| action = "complete"
-                                                         reason = "Both snapshots passed."
-                                                         versions =
-                                                          basis.evidence
-                                                          |> List.map (fun item ->
-                                                              item.requirement,
-                                                              ContentDigest.toText item.version.Value)
-                                                          |> Map.ofList
-                                                         evidence =
-                                                          basis.evidence
-                                                          |> List.map (fun item -> CallId.toText item.call)
-                                                         progress = ([]: int64 list)
-                                                         relevant = ([]: string list) |}
-                                              )
-                                          ) ]
-                                    | None, _ ->
+                                    | None ->
                                         ordinary <- ordinary + 1
-                                        [ ModelItem.Text(body "The output is ready for review.") ]
+
+                                        Expect.equal
+                                            request.purpose
+                                            ModelPurpose.Respond
+                                            "main model reads review evidence"
+
+                                        if not checksRequested then
+                                            checksRequested <- true
+
+                                            [ for name in [ "correctness"; "quality" ] do
+                                                  yield
+                                                      ModelItem.ToolCall
+                                                          { name = "check"
+                                                            providerCallId = name
+                                                            arguments =
+                                                              text (
+                                                                  System.Text.Json.JsonSerializer.Serialize
+                                                                      {| name = name |}
+                                                              ) } ]
+                                        else
+                                            let evidence =
+                                                store.Transact(fun transaction ->
+                                                    GoalSnapshots.evidence transaction session checker.bind)
+                                                |> ok
+
+                                            let decision =
+                                                if
+                                                    evidence.Length = 2
+                                                    && (evidence
+                                                        |> List.forall (fun item -> item.verdict = CheckVerdict.Pass))
+                                                then
+                                                    completed <- completed + 1
+
+                                                    Expect.stringContains
+                                                        (sprintf "%A" request.conversation)
+                                                        "pass"
+                                                        "review receipts reach the main model"
+
+                                                    System.Text.Json.JsonSerializer.Serialize
+                                                        {| action = "complete"
+                                                           reason = "Both snapshots passed."
+                                                           versions =
+                                                            evidence
+                                                            |> List.map (fun item ->
+                                                                item.requirement,
+                                                                ContentDigest.toText item.version.Value)
+                                                            |> Map.ofList
+                                                           evidence =
+                                                            evidence |> List.map (fun item -> CallId.toText item.call)
+                                                           progress =
+                                                            evidence |> List.map (fun item -> CallId.toText item.call)
+                                                           relevant = ([]: string list) |}
+                                                else
+                                                    let pending =
+                                                        store.Calls()
+                                                        |> ok
+                                                        |> List.choose (fun (call, state) ->
+                                                            match call.target with
+                                                            | CallTarget.Tool(tool, _) when
+                                                                call.session = session && tool.name = "check"
+                                                                ->
+                                                                let deferred =
+                                                                    store.DeferredResults session
+                                                                    |> ok
+                                                                    |> List.exists (fun item ->
+                                                                        item.call = CallId.toText call.id)
+
+                                                                if state <> "settled" || deferred then
+                                                                    Some(CallId.toText call.id)
+                                                                else
+                                                                    None
+                                                            | _ -> None)
+
+                                                    Expect.isNonEmpty pending "incomplete reviews remain pending"
+
+                                                    System.Text.Json.JsonSerializer.Serialize
+                                                        {| action = "wait"
+                                                           reason = "Review children are still working."
+                                                           next = "Both final review receipts."
+                                                           progress = ([]: string list)
+                                                           relevant = pending |}
+
+                                            [ ModelItem.ToolCall
+                                                  { name = "goal_decide"
+                                                    providerCallId = "review-decision"
+                                                    arguments = text decision } ]
 
                                 return CallOutcome.Returned(response items)
                             }
 
                         run store tools turn (fun () ->
-                            Expect.equal ordinary 1 "review progress and Runtime receipts do not start ordinary turns"
+                            Expect.isGreaterThanOrEqual
+                                ordinary
+                                2
+                                "main model requests checks and reads their results"
+
                             Expect.equal reviewed 4 "both review children read evidence before returning"
-                            Expect.equal assessed 1 "one isolated completion assessment"
+                            Expect.equal completed 1 "one native completion decision"
+
+                            let checks =
+                                store.Calls()
+                                |> ok
+                                |> List.filter (fun (call, _) ->
+                                    call.session = session
+                                    && match call.target with
+                                       | CallTarget.Tool(tool, _) -> tool.name = "check"
+                                       | _ -> false)
+
+                            Expect.equal checks.Length 2 "each required review is requested once"
 
                             Expect.equal
                                 (store.Goal session |> ok |> Option.get).state

@@ -3,8 +3,6 @@ namespace Galatea.Runtime
 open Microsoft.Data.Sqlite
 
 module internal Schema =
-    let version = 1L
-
     let statements =
         [ """
           CREATE TABLE metadata (
@@ -71,7 +69,8 @@ module internal Schema =
               completed INTEGER NOT NULL CHECK (completed IN (0, 1)),
               charge INTEGER NOT NULL DEFAULT 0 CHECK (charge >= 0),
               context_committed INTEGER NOT NULL DEFAULT 0 CHECK (context_committed IN (0, 1)),
-              purpose TEXT CHECK (purpose IN ('respond', 'compact', 'assess')),
+              request_position INTEGER CHECK (request_position > 0),
+              purpose TEXT CHECK (purpose IN ('respond', 'compact')),
               metadata BLOB NOT NULL,
               payload BLOB,
               UNIQUE (call_id, number)
@@ -141,7 +140,7 @@ module internal Schema =
               source_input TEXT NOT NULL REFERENCES inputs(id),
               state TEXT NOT NULL CHECK (state IN ('active', 'waiting', 'completed', 'failed', 'cancelled')),
               continuation_id TEXT REFERENCES inputs(id),
-              assessment_id TEXT REFERENCES attempts(id),
+              decision_id TEXT REFERENCES attempts(id),
               payload BLOB NOT NULL
           ) STRICT;
           """
@@ -184,7 +183,6 @@ module internal Schema =
             execute connection transaction statement
 
         execute connection transaction "INSERT INTO metadata(id, next_position) VALUES (1, 1);"
-        execute connection transaction $"PRAGMA user_version = %d{version};"
         transaction.Commit()
 
     let private catalog (connection: SqliteConnection) =
@@ -199,17 +197,11 @@ module internal Schema =
               yield reader.GetString 0, reader.GetString 1, (reader.GetString(2).Replace("\r\n", "\n")) ]
 
     let validate (connection: SqliteConnection) =
-        use command = connection.CreateCommand()
-        command.CommandText <- "PRAGMA user_version;"
+        use expected = new SqliteConnection("Data Source=:memory:")
+        expected.Open()
+        create expected
 
-        if unbox<int64> (command.ExecuteScalar()) <> version then
-            Error "Unsupported store schema version; use a new data directory."
+        if catalog connection = catalog expected then
+            Ok()
         else
-            use expected = new SqliteConnection("Data Source=:memory:")
-            expected.Open()
-            create expected
-
-            if catalog connection = catalog expected then
-                Ok()
-            else
-                Error "Store schema does not match this runtime."
+            Error "Store schema does not match this runtime."

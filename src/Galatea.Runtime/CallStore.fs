@@ -53,7 +53,19 @@ module CallStore =
                       exclusionKey = Some("model:" + SessionId.toText request.session) }
 
                 appendCall transaction call
-                call, claimIn transaction call (Some request) now)
+                let attempt = claimIn transaction call (Some request) now
+
+                match GoalRecords.read transaction call.session with
+                | Some goal when goal.state = GoalState.Waiting ->
+                    GoalRecords.save
+                        transaction
+                        call.session
+                        { goal with
+                            state = GoalState.Active
+                            waitingFor = [] }
+                | _ -> ()
+
+                call, attempt)
 
         member this.CommitTurn(limits, attemptId, response: TurnResponse, toolBinding, now) =
             this.Transact(fun transaction ->
@@ -247,7 +259,7 @@ module CallStore =
                     [ "@session", box (SessionId.toText session); "@now", box now ]
                     (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)))
 
-        member this.ClaimCall(contentLimits, id, now, ?retryRequest: TurnRequest, ?expectedBinding: SessionBinding) =
+        member this.ClaimCall(_contentLimits, id, now, ?retryRequest: TurnRequest, ?expectedBinding: SessionBinding) =
             this.Transact(fun transaction ->
                 let call, _ = callIn transaction id
 
@@ -270,7 +282,7 @@ module CallStore =
                                         binding = original.binding }
                                     <> original)
                             then
-                                invalidOp "Retry must retain its compaction cut or assessment snapshot."
+                                invalidOp "Retry must retain its compaction cut."
 
                             match original.purpose, retryRequest with
                             | ModelPurpose.Respond, Some fresh ->
@@ -280,49 +292,6 @@ module CallStore =
                                 validateTurnInputs transaction fresh
                                 validateBinding transaction fresh.session fresh.binding
                                 fresh
-                            | ModelPurpose.Assess basis, _ ->
-                                if not (GoalSnapshots.current transaction call.session basis) then
-                                    invalidOp "Assessment inputs have changed."
-
-                                let latest =
-                                    query
-                                        transaction
-                                        "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC LIMIT 1;"
-                                        [ "@id", box (CallId.toText id) ]
-                                        (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
-                                    |> List.exactlyOne
-
-                                let errors =
-                                    match latest.outcome with
-                                    | Some(CallOutcome.Returned(AttemptOutput.Model response)) ->
-                                        response.items
-                                        |> List.choose (function
-                                            | ModelItem.Invalid reason -> Some reason
-                                            | _ -> None)
-                                    | _ -> []
-
-                                if errors.IsEmpty then
-                                    selected
-                                else
-                                    let feedback =
-                                        TranscriptItem.Input(
-                                            { principal = "runtime"
-                                              channel = "goal"
-                                              origin = InputOrigin.Runtime "assessment-feedback" },
-                                            content
-                                                contentLimits
-                                                ("Previous assessment was rejected: " + String.concat "; " errors)
-                                        )
-
-                                    let conversation =
-                                        selected.conversation
-                                        |> List.filter (function
-                                            | TranscriptItem.Input({ origin = InputOrigin.Runtime "assessment-feedback" },
-                                                                   _) -> false
-                                            | _ -> true)
-
-                                    { selected with
-                                        conversation = conversation @ [ feedback ] }
                             | _ -> selected)
                     | _ -> None
 
@@ -358,11 +327,54 @@ module CallStore =
                         |> ignore
                     | _ -> ())
 
-        member this.CompleteCall(contentLimits, attemptId, outcome: CallOutcome<AgentContent option>, now) =
+        member this.CompleteCall
+            (contentLimits, attemptId, outcome: CallOutcome<AgentContent option>, now, ?goalBinding)
+            =
             this.Transact(fun transaction ->
                 let attempt = attemptIn transaction attemptId
                 let call, _ = callIn transaction attempt.call
                 let cancelled = callCancelled transaction call
+
+                let isDecision =
+                    match call.target with
+                    | CallTarget.Tool(tool, _) -> tool.name = GoalPolicy.toolName
+                    | _ -> false
+
+                let prepared =
+                    match isDecision, outcome with
+                    | true, CallOutcome.Returned _ ->
+                        Some(
+                            try
+                                let bind =
+                                    goalBinding
+                                    |> Option.defaultWith (fun () ->
+                                        invalidOp "Goal decisions require current tool bindings.")
+
+                                Ok(GoalTransitions.prepare transaction contentLimits call bind now)
+                            with failure ->
+                                Error failure.Message
+                        )
+                    | _ -> None
+
+                let outcome =
+                    match prepared with
+                    | Some(Error reason) -> CallOutcome.Refused(Problem.create (content contentLimits reason))
+                    | Some(Ok(goal, decision, _)) ->
+                        let action =
+                            match decision.action with
+                            | GoalAction.Continue _ -> "continue"
+                            | GoalAction.Wait _ -> "wait"
+                            | GoalAction.Complete _ -> "complete"
+                            | GoalAction.Fail -> "fail"
+
+                        let receipt =
+                            System.Text.Json.JsonSerializer.Serialize
+                                {| revision = goal.revision
+                                   action = action
+                                   reason = ExactText.value decision.reason |}
+
+                        CallOutcome.Returned(Some(content contentLimits receipt))
+                    | None -> outcome
 
                 let retry =
                     not cancelled
@@ -398,6 +410,14 @@ module CallStore =
                 | _ -> ()
 
                 let call, completed = completeIn transaction attemptId recorded state now
+
+                match prepared with
+                | Some(Ok decision) ->
+                    GoalTransitions.apply transaction contentLimits call completed decision now
+                    |> ignore
+                | Some(Error _) -> GoalTransitions.rejected transaction call now
+                | None -> ()
+
 
                 execute
                     transaction
@@ -441,6 +461,12 @@ module CallStore =
                                     else
                                         kind
 
+                                let body =
+                                    match call.target, outcome with
+                                    | CallTarget.Tool(tool, _), CallOutcome.Returned(Some _) when tool.name = "check" ->
+                                        CheckResults.identifyCall contentLimits call.id body
+                                    | _ -> body
+
                                 Some(derivedInput transaction call.session call.id suffix kind body)
 
                         execute
@@ -448,6 +474,19 @@ module CallStore =
                             "UPDATE calls SET initial_result = 1 WHERE id = @id;"
                             [ "@id", box (CallId.toText call.id) ]
                         |> ignore
+
+                        match prepared, input with
+                        | Some(Ok(_, decision, _)), Some receipt when
+                            (match decision.action with
+                             | GoalAction.Continue _ -> false
+                             | _ -> true)
+                            ->
+                            execute
+                                transaction
+                                "UPDATE inputs SET useful = 0 WHERE id = @id;"
+                                [ "@id", box (InputId.toText receipt.id) ]
+                            |> ignore
+                        | _ -> ()
 
                         input
                     | _ -> None
@@ -460,10 +499,7 @@ module CallStore =
                 let call, _ = callIn transaction attempt.call
 
                 let state, due =
-                    if
-                        callCancelled transaction call
-                        || GoalSnapshots.obsolete transaction call.session attempt
-                    then
+                    if callCancelled transaction call then
                         "settled", 0L
                     else
                         match outcome with
