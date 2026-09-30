@@ -102,7 +102,7 @@ let private decide raw =
 
 let private bind _ (tool: ToolRequest) =
     if tool.name = "goal_decide" then
-        Ok(GoalPolicy.fingerprint, ReplayPolicy.Repeatable, None)
+        Ok(GoalTool.fingerprint, ReplayPolicy.Repeatable, None)
     else
         Error "No configured tools"
 
@@ -155,7 +155,7 @@ let private finish (store: Store) (call: Call) =
     store.CompleteCall(limits, attempt.id, CallOutcome.Returned None, Instant 5L, goalBinding = bind)
 
 let private recordDecision store session raw =
-    let _, calls = stage store session [ GoalPolicy.declaration ] (decide raw)
+    let _, calls = stage store session [ GoalTool.declaration ] (decide raw)
     finish store (List.exactlyOne calls) |> ok |> ignore
 
 let private refused result message =
@@ -267,9 +267,9 @@ let tests =
                                  match input.kind with
                                  | InputKind.ToolResult _ -> true
                                  | _ -> false))
-                            "useful decision receipt accompanies continuation"
+                            "native decision receipt accompanies continuation"
 
-                        let next = request store session [ GoalPolicy.declaration ]
+                        let next = request store session [ GoalTool.declaration ]
 
                         Expect.equal
                             (Set.ofList next.inputs)
@@ -433,7 +433,7 @@ let tests =
                                        relevant = ([]: string list) |}
                             )
 
-                        let _, calls = stage store session [ GoalPolicy.declaration ] output
+                        let _, calls = stage store session [ GoalTool.declaration ] output
 
                         for index in 1..40 do
                             let unrelated =
@@ -463,6 +463,39 @@ let tests =
                         let goal = store.Goal session |> ok |> Option.get
                         Expect.equal goal.noProgress 0 "new progress resets the continuation allowance"
                         Expect.isSome goal.lastDecision "the current decision commits despite unrelated activity")
+                testCase "clearing a continued goal removes its wake without removing native pairing"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = prepare store root None
+                        recordDecision store session (decision "continue")
+                        Expect.isTrue (store.HasUsefulInput session |> ok) "the tracked continuation can run"
+
+                        control store session "clear" (SessionControl.Goal None)
+
+                        Expect.isFalse
+                            (store.HasUsefulInput session |> ok)
+                            "the receipt does not independently continue cleared work"
+
+                        let pending = store.PendingInputs session |> ok
+
+                        Expect.isFalse
+                            (pending |> List.exists (fun input -> input.kind = InputKind.Continuation))
+                            "the tracked continuation is retired"
+
+                        Expect.isTrue
+                            (pending
+                             |> List.exists (fun input ->
+                                 match input.kind with
+                                 | InputKind.ToolResult _ -> true
+                                 | _ -> false))
+                            "the native receipt remains available for the next user request"
+
+                        let history, _ = store.Conversation(session, limits) |> ok
+
+                        Expect.isTrue
+                            (Context.closed (Transcript.appendInputs history pending))
+                            "clearing work preserves a closed native tool round")
                 testCase "bounded continuation pauses and resume permits another bounded run"
                 <| fun () ->
                     temporary (fun root ->
@@ -624,7 +657,7 @@ let tests =
                                     (fun () -> Instant 5L)
                             )
 
-                        stage store session [ GoalPolicy.declaration ] (response [] StopReason.Natural)
+                        stage store session [ GoalTool.declaration ] (response [] StopReason.Natural)
                         |> ignore
 
                         let reminder = store.PrepareGoalWork(session, limits) |> ok |> Option.get
@@ -650,7 +683,7 @@ let tests =
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
                         let session = prepare store root None
-                        let _, calls = stage store session [ GoalPolicy.declaration ] (decide "not json")
+                        let _, calls = stage store session [ GoalTool.declaration ] (decide "not json")
                         let call = List.exactlyOne calls
                         let _, attempt = store.ClaimCall(limits, call.id, Instant 4L) |> ok
 
@@ -687,10 +720,10 @@ let tests =
                 <| fun () ->
                     for declarations, items in
                         [ [], [ native "decision" (decision "complete") ]
-                          [ GoalPolicy.declaration ],
+                          [ GoalTool.declaration ],
                           [ native "one" (decision "complete"); native "two" (decision "complete") ]
-                          [ GoalPolicy.declaration
-                            { GoalPolicy.declaration with
+                          [ GoalTool.declaration
+                            { GoalTool.declaration with
                                 name = "other" } ],
                           [ native "decision" (decision "complete")
                             ModelItem.ToolCall
@@ -747,7 +780,7 @@ let tests =
                             let session = prepare store root None
 
                             let model, calls =
-                                stage store session [ GoalPolicy.declaration ] (decide (decision "complete"))
+                                stage store session [ GoalTool.declaration ] (decide (decision "complete"))
 
                             let _, attempt =
                                 store.ClaimCall(limits, (List.exactlyOne calls).id, Instant 4L) |> ok
@@ -804,7 +837,7 @@ let tests =
                                     |> ok
                                     |> ignore
 
-                                stage store session [ GoalPolicy.declaration ] (response [] StopReason.Natural)
+                                stage store session [ GoalTool.declaration ] (response [] StopReason.Natural)
                                 |> ignore
 
                                 if change = "consumed-guidance" then
@@ -844,7 +877,7 @@ let tests =
                             let session = prepare store root None
 
                             let _, calls =
-                                stage store session [ GoalPolicy.declaration ] (decide (decision "complete"))
+                                stage store session [ GoalTool.declaration ] (decide (decision "complete"))
 
                             store.ClaimCall(limits, (List.exactlyOne calls).id, Instant 4L) |> ok |> ignore
                             control store session "clear" (SessionControl.Goal None)

@@ -216,9 +216,11 @@ its structured goal state. Delivery failure does not undo the goal outcome.
 ## Goal decisions
 
 Runtime offers `goal_decide` whenever the Session has an open goal, including
-when tool discovery has selected a smaller catalog. The authorized goal and
-required check names remain in the request prefix through compaction. This
-runtime tool needs no filesystem or process grant. Its decision authority
+when tool discovery has selected a smaller catalog. Model requests and `status`
+use the same tool catalog rules. The request presents the exact recorded goal
+and required checks before the first turn, after revision, and after compaction,
+outside the stable instruction prefix. This runtime tool needs no filesystem
+or process grant. Its decision authority
 comes from the goal; ordinary Sessions cannot use it to create one.
 
 Arguments contain `action`, `reason`, `progress`, and `relevant`. `progress`
@@ -230,9 +232,10 @@ The tool rejects additional fields, including objective or requirement changes.
 
 The decision must be the response's only tool request. Runtime verifies its
 native parent, published declaration, goal revision, and request snapshot
-before applying it. Waiting and terminal decisions retain their native result
-for future replay without independently waking the model. A rejected decision
-returns a normal tool result for correction. Invalid decisions from a current
+before applying it. Successful decisions retain their native result for future
+replay without independently waking the model. A `continue` decision schedules
+work through its tracked continuation, which revision or clearing can retire.
+A rejected decision returns a normal tool result for correction. Invalid decisions from a current
 request count toward the no-progress limit; obsolete or unauthorized decisions
 do not. Decision effects and their receipt commit in one transaction.
 

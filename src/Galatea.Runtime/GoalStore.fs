@@ -169,7 +169,7 @@ module internal GoalTransitions =
     let source transaction (call: Call) =
         let tool, providerId =
             match call.target with
-            | CallTarget.Tool(tool, Some id) when tool.name = GoalPolicy.toolName -> tool, id
+            | CallTarget.Tool(tool, Some id) when tool.name = GoalTool.toolName -> tool, id
             | _ -> invalidOp "A goal decision requires a native tool Call."
 
         let parentId =
@@ -202,7 +202,7 @@ module internal GoalTransitions =
             parent.session <> call.session
             || request.session <> call.session
             || request.purpose <> ModelPurpose.Respond
-            || not (request.tools |> List.exists (fun tool -> tool.name = GoalPolicy.toolName))
+            || not (request.tools |> List.exists (fun tool -> tool.name = GoalTool.toolName))
         then
             invalidOp "The parent request did not authorize this goal decision."
 
@@ -287,7 +287,7 @@ module internal GoalTransitions =
         then
             invalidOp "goal_decide must be the only tool in a complete model response."
 
-        let decision = GoalPolicy.decodeArguments limits tool.arguments |> Database.require
+        let decision = GoalTool.decodeArguments limits tool.arguments |> Database.require
         let seen = GoalSnapshots.evidenceAt transaction call.session bind requestPosition
         let evidence = GoalSnapshots.evidence transaction call.session bind
 
@@ -364,8 +364,6 @@ module internal GoalTransitions =
                     { goal with
                         state = GoalState.Active
                         noProgress = if progress.IsEmpty then goal.noProgress + 1 else 0 }
-
-                GoalRecords.save transaction call.session active
 
                 let input =
                     derivedInput

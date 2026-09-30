@@ -182,7 +182,7 @@ new useful input arrives or a named pending Call finishes.
 
 Goal states are `active`, `waiting`, `completed`, `failed`, and `cancelled`.
 A finished goal leaves the root Session open; a child returns its
-[report](docs/subagents.md#report). Ordinary children report without goal policy.
+[report](docs/subagents.md#report). Ordinary children report without a goal decision.
 
 #### Updates and recovery
 
@@ -190,10 +190,12 @@ Each goal retains its objective, authorizing Input, revision, required checks,
 optional UTC deadline, and state with a reason and evidence. Runtime applies
 these rules:
 
+- The request presents the recorded goal before its first turn, after revision,
+  and after compaction. Goal text stays outside the stable instruction prefix.
 - Creation commits the goal and its first continuation together. Revision
   replaces queued continuations with one for the new revision and preserves
   compatible work. Each Call keeps its admitted revision; old results may
-  inform new work but cannot revive an old revision. The model or policy identifies
+  inform new work but cannot revive an old revision. The working model identifies
   obsolete work; Runtime enforces cancellation and permission changes.
 - At most one continuation is ready per revision, naming the next action and
   reason. A useful message or result is consumed with it, avoiding an extra turn.
@@ -207,8 +209,9 @@ these rules:
   model request, changed cited results, or superseding check observations
   refuse stale decisions. Unrelated settled results do not invalidate them.
 - The decision, tool completion, native receipt, continuation, and goal notice
-  commit together. A waiting or terminal receipt remains in history without
-  independently scheduling a model request. Recovery never reapplies a
+  commit together. A successful receipt remains in history without
+  independently scheduling a model request; the tracked continuation schedules
+  further work. Recovery never reapplies a
   completed decision or duplicates its continuation.
 - Progress cites recorded results; activity alone is not progress. Runtime
   caps continuations, invalid decisions from current requests, and

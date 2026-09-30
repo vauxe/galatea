@@ -745,7 +745,7 @@ let tests =
 
                         let bind id (request: ToolRequest) =
                             if request.name = "goal_decide" then
-                                Ok(GoalPolicy.fingerprint, ReplayPolicy.Repeatable, None)
+                                Ok(GoalTool.fingerprint, ReplayPolicy.Repeatable, None)
                             else
                                 checker.bind id request
 
@@ -758,7 +758,7 @@ let tests =
                               binding = (store.Session session |> ok |> Option.get).binding
                               prefix = body "Goal decision instructions"
                               prefixDigest = "goal-prefix"
-                              tools = [ checker.declaration; GoalPolicy.declaration ]
+                              tools = [ checker.declaration; GoalTool.declaration ]
                               inputs = pending |> List.map _.id
                               conversation = Transcript.appendInputs history pending
                               envelopes = envelopes }
@@ -909,7 +909,7 @@ let tests =
                         Expect.equal reminders.Length 1 "one ready reminder remains for resume"
                         run store configuration receipt.session
                         Expect.equal turns 3 "another scheduler instance does not bypass the pause or duplicate work")
-                testCase "goal revision refreshes its prefix and compaction rebuilds exact goal inputs"
+                testCase "goal revision refreshes its presentation and compaction rebuilds exact goal inputs"
                 <| fun () ->
                     temporary (fun root store ->
                         let receipt = admit store root "first" []
@@ -977,20 +977,20 @@ let tests =
                             3
                             "requests before and after revision and compaction"
 
-                        Expect.stringContains
+                        Expect.equal
                             (Content.preview requests[0].prefix)
-                            "Objective A"
-                            "first revision is authoritative in the prefix"
+                            "Stable instruction."
+                            "the goal uses its sourced presentation"
 
-                        Expect.notEqual
+                        Expect.equal
                             requests[0].prefixDigest
                             requests[1].prefixDigest
-                            "revising the goal refreshes its authority prefix"
+                            "goal revisions preserve the unchanged instruction and tool prefix"
 
                         Expect.equal
                             requests[1].prefixDigest
                             requests[requests.Count - 1].prefixDigest
-                            "compaction preserves the current revision prefix"
+                            "compaction preserves the instruction and tool prefix"
 
                         let last = requests[requests.Count - 1]
                         Expect.stringContains (text last) "Objective B" "current objective rebuilt"
@@ -1001,14 +1001,10 @@ let tests =
                             (DateTimeOffset.FromUnixTimeMilliseconds(due).ToString("O"))
                             "exact deadline rebuilt"
 
-                        Expect.stringContains
+                        Expect.equal
                             (Content.preview last.prefix)
-                            "Objective B"
-                            "current goal remains authoritative after compaction"
-
-                        Expect.isFalse
-                            ((Content.preview last.prefix).Contains "Objective A")
-                            "obsolete objective is absent from the prefix")
+                            "Stable instruction."
+                            "exact goal details stay in the rebuilt presentation")
                 testCase "failed compaction reconstructs a still-pending timer from the store"
                 <| fun () ->
                     temporary (fun root store ->

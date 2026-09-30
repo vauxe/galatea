@@ -167,7 +167,8 @@ module internal AgentHost =
 
                 let skills =
                     Skills.activate
-                        (Path.Combine(directory, "skills") :: plugins.skillDirectories)
+                        (Path.Combine(directory, "skills")
+                         :: (plugins.plugins |> List.choose _.skillsDirectory))
                         (if config.materializeSkills then
                              Some(
                                  Path.Combine(

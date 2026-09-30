@@ -41,7 +41,6 @@ let ``plugin activation validates the manifest and reports ignored components`` 
         Expect.equal package.selection "selected" "configuration selects the package directory"
         Expect.equal package.name "portable-name" "the manifest owns the portable package name"
         Expect.equal package.skillsDirectory (Some skills) "skills use the standard fixed location"
-        Expect.equal activation.skillDirectories [ skills ] "supported components become skill roots"
 
         Expect.equal
             (activation.notices |> List.map _.subject)

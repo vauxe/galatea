@@ -104,7 +104,7 @@ let tests =
                                     store
                                 |> ok
 
-                            Expect.isEmpty activation.names "unsafe package is not activated with fallback resources"
+                            Expect.isEmpty activation.catalog "unsafe package is not activated with fallback resources"
                             Expect.hasLength activation.notices 1 "materialization failure is visible"
                     finally
                         for path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories) do
@@ -132,7 +132,7 @@ let tests =
                         File.WriteAllText(Path.Combine(skill, "reference.txt"), "resource fact")
                         use store = Store.openDirectory (Path.Combine(root, "store")) |> ok
                         let activation = Skills.activate [ directory ] None limits store |> ok
-                        Expect.equal activation.names [ "example" ] "manifest is discovered"
+                        Expect.equal (activation.catalog |> List.map _.name) [ "example" ] "manifest is discovered"
                         let tool = activation.registration |> Option.get
 
                         let context =

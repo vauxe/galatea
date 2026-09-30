@@ -309,7 +309,7 @@ let tests =
 
                             let request =
                                 { request store child with
-                                    tools = [ GoalPolicy.declaration ] }
+                                    tools = [ GoalTool.declaration ] }
 
                             let _, model = store.ClaimTurn(request, "model", Instant 7L) |> ok
 
@@ -319,7 +319,7 @@ let tests =
                                   arguments = exact decision }
 
                             let bind _ _ =
-                                Ok(GoalPolicy.fingerprint, ReplayPolicy.Repeatable, None)
+                                Ok(GoalTool.fingerprint, ReplayPolicy.Repeatable, None)
 
                             let _, calls =
                                 store.CommitTurn(

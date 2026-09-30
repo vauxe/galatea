@@ -290,7 +290,6 @@ let tests =
                     fixture (fun _ store session ->
                         let skills: SkillActivation =
                             { registration = None
-                              names = [ "example" ]
                               catalog =
                                 [ { name = "example"
                                     description = String.replicate 5000 "x"
@@ -300,10 +299,7 @@ let tests =
                                 [ { source = "/skills/broken"
                                     reason = "Invalid Skill metadata." } ] }
 
-                        let plugins: PluginActivation =
-                            { plugins = []
-                              skillDirectories = []
-                              notices = [] }
+                        let plugins: PluginActivation = { plugins = []; notices = [] }
 
                         let mounted =
                             { registrations = [ tool "second" (fun _ -> true) ]

@@ -817,7 +817,7 @@ let tests =
                                   binding = (store.Session session |> ok |> Option.get).binding
                                   prefix = body "instructions"
                                   prefixDigest = "prefix"
-                                  tools = [ GoalPolicy.declaration ]
+                                  tools = [ GoalTool.declaration ]
                                   conversation = Transcript.appendInputs history inputs
                                   envelopes = envelopes
                                   inputs = inputs |> List.map _.id }
@@ -840,7 +840,7 @@ let tests =
 
                             let bind _ (tool: ToolRequest) =
                                 if tool.name = "goal_decide" then
-                                    Ok(GoalPolicy.fingerprint, ReplayPolicy.Repeatable, None)
+                                    Ok(GoalTool.fingerprint, ReplayPolicy.Repeatable, None)
                                 elif tool.name = "check" then
                                     Ok(
                                         (if case = "changed-adapter" then "check-v2" else "check-v1"),
