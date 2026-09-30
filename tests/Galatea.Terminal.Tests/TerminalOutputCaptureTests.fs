@@ -9,7 +9,7 @@ let private bytes (text: string) = Encoding.UTF8.GetBytes text
 
 let tests =
     testList
-        "terminal output capture"
+        "terminal output capture/unit"
         [ testCase "split UTF-8, SGR, OSC, and terminal queries retain ordinary text"
           <| fun () ->
               let capture = TerminalOutputCapture()

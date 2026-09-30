@@ -306,9 +306,9 @@ let private expectRequest
 
     loop ()
 
-let tests =
+let private completionTests =
     testList
-        "terminal interaction"
+        "unit"
         [ testCase "completion transitions preserve the previous snapshot"
           <| fun _ ->
               let original =
@@ -443,7 +443,12 @@ let tests =
               Expect.stringContains help "pending interruption keep the draft" "pending cancel is explained"
               Expect.stringContains help "unsent reference remains" "reference draft prevents contextual exit"
               Expect.stringContains help "Up/Down browse inputs" "composer history is explained"
-              Expect.isFalse (help.Contains "Send or execute: Enter") "default send chord is not shown as active"
+              Expect.isFalse (help.Contains "Send or execute: Enter") "default send chord is not shown as active" ]
+
+let tests =
+    testList
+        "terminal interaction"
+        [ completionTests
           testList
               "integration"
               [ testCase "panel dismissal restores the exact control through resize and late replies"

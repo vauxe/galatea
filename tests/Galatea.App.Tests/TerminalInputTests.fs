@@ -15,7 +15,7 @@ let private decode (chunks: byte array list) =
 
 let tests =
     testList
-        "terminal input"
+        "terminal input/unit"
         [ testCase "ordinary Ctrl+_ is the undo chord and legacy aliases name the keys terminals send"
           <| fun () ->
               Expect.equal

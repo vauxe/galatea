@@ -33,7 +33,7 @@
   <ItemGroup><PackageReference Include="Markdig" /></ItemGroup>
   <ItemGroup><InternalsVisibleTo Include="Galatea.App.Tests" /></ItemGroup>
   <ItemGroup>
-    <PackageReference Include="G-Research.FSharp.Analyzers">
+    <PackageReference Include="G-Research.FSharp.Analyzers" GeneratePathProperty="true">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>analyzers</IncludeAssets>
     </PackageReference>

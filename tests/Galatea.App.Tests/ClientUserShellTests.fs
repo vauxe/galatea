@@ -25,7 +25,7 @@ let private awaitResult (work: Task<'T>) =
 
 let tests =
     testList
-        "client user shell"
+        "client user shell/integration"
         [ testCase "cancellation before launch never executes the command"
           <| fun () ->
               if OperatingSystem.IsLinux() then

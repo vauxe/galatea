@@ -80,24 +80,33 @@ Galatea.App -> Galatea.Protocol <- Galatea.Tui -> Galatea.Terminal
 ## Build, test, and run
 
 ```sh
-dotnet restore galatea.slnx --locked-mode
-dotnet build galatea.slnx --no-restore -v quiet -graphBuild -m:1
-dotnet run --project tests/Galatea.Core.Tests --no-build
-dotnet run --project tests/Galatea.Runtime.Tests --no-build
-dotnet run --project tests/Galatea.App.Tests --no-build
-dotnet run --project tests/Galatea.Terminal.Tests --no-build
-dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
-dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
-dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
-dotnet run --project tests/Galatea.Terminal.Tests --no-build -- --filter-test-list unit
-dotnet fsi --warnaserror+ eval/tests.fsx
+dotnet run --project tools/Build -- --target check
+dotnet run --project tools/Build -- --target unit
+dotnet run --project tools/Build -- --target full
 dotnet run --project src/Galatea.App
 dotnet run --project src/Galatea.App -- serve
 dotnet run --project src/Galatea.App -- open
 ```
 
-Use the solution graph build as the repository-wide gate. During an edit loop,
-build the owning project; its referenced projects are still included:
+`tools/Build` is a dedicated FAKE build project shared by local development and
+CI. Its dependencies use central package versions and a committed lock file;
+implicit restore runs in locked mode. Use `-- --list` to list targets.
+`check` runs lint, one solution build, and CI's unit, integration, and e2e
+suites. Shared target dependencies run once. `unit` and `full` each restore
+locked packages and build before running their suites. `full` covers
+integration, e2e, usage regressions, and one trial of every scripted task;
+it excludes unit tests because CI runs them separately. Scripted artifacts
+use a new `ge-*` directory under the system temporary directory on each run.
+The build prints its path and retains the results there. A short temporary
+path keeps the native executor's Unix socket within the platform path limit.
+`full` and `check` require Linux for the native scripted executor; `unit`,
+`lint`, `build`, and `format` also run on macOS and Windows.
+
+The build derives test projects from `galatea.slnx`; the analyzer target runs
+on projects with the analyzer package reference. Keep test projects in the
+solution's `tests/` folder so new projects join the checks.
+Use `build` for locked restore and the solution graph build alone. During an
+edit loop, build the owning project; its referenced projects are still included:
 
 ```sh
 dotnet build src/Galatea.App/Galatea.App.fsproj --no-restore -v quiet -m:1
@@ -111,6 +120,14 @@ dotnet build tests/Galatea.App.Tests/Galatea.App.Tests.fsproj --no-restore -v qu
 | `e2e` | fully wired Runtime with a scripted or fake model adapter |
 | `live` | separately authorized real-provider checks; none belong to the ordinary suite |
 
+Every test must belong to a list whose name includes its test kind so CI
+filters select it.
+Core properties use FsCheck within the existing Expecto runner. Keep case
+counts and generated input sizes bounded, preserve shrinking and failure
+replay diagnostics, and add properties for contracts rather than restating
+implementation steps. Specific interruption and recovery cases remain example
+tests.
+
 Shell tests use Unix commands and are skipped elsewhere. Shell resolution
 remains platform-aware. Full App tests bind loopback fake servers. If a
 restricted sandbox causes `TcpListener` to report `SocketException (13)`,
@@ -121,15 +138,18 @@ rerun those tests outside that sandbox.
 - `global.json` pins the .NET 10 SDK.
 - `Directory.Build.props` treats compiler warnings as errors.
 - Committed `packages.lock.json` files support locked restore.
-- CI audits packages with
-  `dotnet list galatea.slnx package --vulnerable --include-transitive --no-restore`.
-- Fantomas is pinned in `.config/dotnet-tools.json`. Run `dotnet tool restore`
-  once, then use `dotnet fantomas src tests eval` or
-  `dotnet fantomas --check src tests eval`.
+- `dotnet run --project tools/Build -- --target lint` restores tools, checks formatting,
+  restores locked packages, audits application and build dependencies, and
+  runs analyzers.
+- Fantomas is pinned in `.config/dotnet-tools.json`. Use
+  `dotnet run --project tools/Build -- --target format` to format `src`, `tests`, `eval`,
+  and `tools`.
 - G-Research F# analyzers run through the pinned `fsharp-analyzers` CLI.
-  Production projects include analyzers-only package references. Point
-  `--analyzers-path` to
-  `~/.nuget/packages/g-research.fsharp.analyzers/<version>/analyzers/dotnet/fs`.
+  Production projects include analyzers-only package references with
+  `GeneratePathProperty`. `Directory.Build.targets` uses the NuGet-generated
+  package path; it never searches the cache or reads `project.assets.json`.
+  After restoring tools and locked packages, run the analyzer alone with
+  `dotnet msbuild galatea.slnx -t:AnalyzeFSharpProject -v:quiet -m:1`.
 - CI promotes `GRA-STRING-001` and `GRA-STRING-002` to errors. Other analyzer
   findings remain warnings.
 

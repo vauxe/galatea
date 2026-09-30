@@ -25,7 +25,7 @@ let private ctrl = Modifiers.Ctrl
 
 let tests =
     testList
-        "terminal keys"
+        "terminal keys/unit"
         [ testCase "control activation follows every configured key and keeps the pointer"
           <| fun () ->
               let target = bindings ()

@@ -28,32 +28,8 @@ jobs:
           global-json-file: global.json
           cache: true
           cache-dependency-path: '**/packages.lock.json'
-      - name: Restore tools
-        run: dotnet tool restore
-      - name: Format check (Fantomas)
-        run: dotnet fantomas --check src tests eval
-      - name: Restore packages (locked)
-        run: dotnet restore galatea.slnx --locked-mode
-      - name: Dependency audit
-        run: dotnet list galatea.slnx package --vulnerable --include-transitive --no-restore
-      - name: Static analysis (G-Research F# analyzers)
-        # The unit and full jobs own the solution build gate. The analyzer evaluates restored projects directly, so
-        # lint does not compile the solution again.
-        # Analyzers run out-of-band via the fsharp-analyzers CLI, not the F# compiler. GRA-STRING-001/002 (culture-
-        # sensitive String.StartsWith/EndsWith) are promoted to errors and block the job; every other finding stays an
-        # advisory warning. Promote more codes by adding them to --treat-as-error. Analyzer DLLs come from the
-        # analyzers-only PackageReference on each production project.
-        run: |
-          analyzers=$(find ~/.nuget/packages/g-research.fsharp.analyzers -type d -path '*analyzers/dotnet/fs' | head -1)
-          dotnet fsharp-analyzers \
-            --project src/Galatea.Core/Galatea.Core.fsproj \
-            --project src/Galatea.Runtime/Galatea.Runtime.fsproj \
-            --project src/Galatea.App/Galatea.App.fsproj \
-            --project src/Galatea.Protocol/Galatea.Protocol.fsproj \
-            --project src/Galatea.Terminal/Galatea.Terminal.fsproj \
-            --project src/Galatea.Tui/Galatea.Tui.fsproj \
-            --analyzers-path "$analyzers" --code-root . \
-            --treat-as-error GRA-STRING-001 GRA-STRING-002
+      - name: Run lint checks
+        run: dotnet run --project tools/Build -- --target lint
 
   unit:
     name: Unit (${{ matrix.os }})
@@ -72,18 +48,8 @@ jobs:
           global-json-file: global.json
           cache: true
           cache-dependency-path: '**/packages.lock.json'
-      - name: Restore packages (locked)
-        run: dotnet restore galatea.slnx --locked-mode
-      - name: Build
-        run: dotnet build galatea.slnx --no-restore -v quiet -graphBuild -m:1
-      - name: Run unit suites
-        run: |
-          dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
-          dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
-          dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
-          dotnet run --project tests/Galatea.Terminal.Tests --no-build -- --filter-test-list unit
-      - name: Evaluation runner checks
-        run: dotnet fsi --warnaserror+ eval/tests.fsx
+      - name: Build and run unit suites
+        run: dotnet run --project tools/Build -- --target unit
 
   full:
     name: Full suite (ubuntu)
@@ -98,23 +64,6 @@ jobs:
           global-json-file: global.json
           cache: true
           cache-dependency-path: '**/packages.lock.json'
-      - name: Restore packages (locked)
-        run: dotnet restore galatea.slnx --locked-mode
-      - name: Build
-        run: dotnet build galatea.slnx --no-restore -v quiet -graphBuild -m:1
-      # Unit tests already run on Ubuntu in the matrix above. Cover every remaining non-live kind explicitly so this
-      # job does not duplicate them and a future integration/e2e test in any project is still selected automatically.
-      - name: Run integration and e2e suites
-        run: |
-          dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list integration
-          dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list integration
-          dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list integration
-          dotnet run --project tests/Galatea.Terminal.Tests --no-build -- --filter-test-list integration
-          dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list e2e
-          dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list e2e
-          dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list e2e
-          dotnet run --project tests/Galatea.Terminal.Tests --no-build -- --filter-test-list e2e
-      - name: Native artifact regressions
-        run: |
-          dotnet fsi --warnaserror+ eval/usage-tests.fsx
-          dotnet fsi eval/run.fsx -- --executor eval/executors/scripted.json --output artifacts/eval/scripted --trials 1
+      # Unit tests already run in the matrix. Full covers integration, e2e, and scripted evaluation.
+      - name: Build and run full suites
+        run: dotnet run --project tools/Build -- --target full

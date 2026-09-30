@@ -10,11 +10,13 @@
     <Compile Include="DomainTests.fs" />
     <Compile Include="NativeTests.fs" />
     <Compile Include="GoalTests.fs" />
+    <Compile Include="PropertyTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Expecto" />
+    <PackageReference Include="FsCheck" />
   </ItemGroup>
 
   <ItemGroup>
