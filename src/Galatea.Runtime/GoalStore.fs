@@ -162,7 +162,7 @@ module internal GoalSnapshots =
 
 module internal GoalTransitions =
     let pauseIfNeeded transaction session (goal: Goal) =
-        if goal.noProgress >= transaction.limits.maxGoalContinuations then
+        if GoalPolicy.shouldPause transaction.limits.maxGoalContinuations goal.noProgress then
             let controls = controlsIn transaction session
             saveControls transaction session { controls with paused = true }
 
@@ -363,7 +363,7 @@ module internal GoalTransitions =
                 let active =
                     { goal with
                         state = GoalState.Active
-                        noProgress = if progress.IsEmpty then goal.noProgress + 1 else 0 }
+                        noProgress = GoalPolicy.afterContinuation (not progress.IsEmpty) goal.noProgress }
 
                 let input =
                     derivedInput
@@ -423,7 +423,7 @@ module internal GoalTransitions =
         | Some goal ->
             let goal =
                 { goal with
-                    noProgress = goal.noProgress + 1 }
+                    noProgress = GoalPolicy.withoutProgress goal.noProgress }
 
             GoalRecords.save transaction call.session goal
             pauseIfNeeded transaction call.session goal
@@ -525,9 +525,7 @@ module GoalStore =
                                 decision.call
                                 "goal-wake"
                                 InputKind.Continuation
-                                (content
-                                    limits
-                                    "The work named in your goal wait has produced a result. Inspect it and use goal_decide for the next action.")
+                                (content limits GoalPolicy.wakeContinuation)
 
                         GoalRecords.save
                             transaction
@@ -559,13 +557,11 @@ module GoalStore =
                                         stop.call
                                         ("goal-reminder:" + AttemptId.toText stop.id)
                                         InputKind.Continuation
-                                        (content
-                                            limits
-                                            "The authorized goal remains active. Continue the next useful action or call goal_decide to wait, complete with valid check evidence, or fail. A final response alone does not complete the goal.")
+                                        (content limits GoalPolicy.missingDecisionReminder)
 
                                 let goal =
                                     { goal with
-                                        noProgress = goal.noProgress + 1 }
+                                        noProgress = GoalPolicy.withoutProgress goal.noProgress }
 
                                 GoalRecords.save transaction session goal
 

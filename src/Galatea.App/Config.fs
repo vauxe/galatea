@@ -173,24 +173,11 @@ module Config =
                   "capabilities" ]
                 model
 
-            let kind = required model "kind"
+            let kind =
+                required model "kind" |> ProviderKind.parse |> Result.defaultWith invalidOp
 
-            if
-                not (
-                    List.contains
-                        kind
-                        [ "stub"
-                          "openai-responses"
-                          "openai-chat"
-                          "anthropic"
-                          "openai-chatgpt"
-                          "openai-chatgpt-lite" ]
-                )
-            then
-                invalidOp "Unknown model dialect."
-
-            let stub = kind = "stub"
-            let subscription = kind = "openai-chatgpt" || kind = "openai-chatgpt-lite"
+            let stub = kind = ProviderKind.Stub
+            let subscription = ProviderKind.isCodex kind
 
             let key =
                 if stub || subscription then
@@ -223,12 +210,9 @@ module Config =
             if not subscription && (optional model "auth_file").IsSome then
                 invalidOp "This model does not use auth_file."
 
-            let defaultUrl =
-                if subscription then "https://chatgpt.com/backend-api/codex"
-                elif kind = "anthropic" then "https://api.anthropic.com/v1"
-                else "https://api.openai.com/v1"
+            let baseUrl =
+                text model "base_url" |> Option.defaultValue (ProviderKind.defaultBaseUrl kind)
 
-            let baseUrl = text model "base_url" |> Option.defaultValue defaultUrl
             let uri = Uri(baseUrl, UriKind.Absolute)
 
             if
@@ -239,18 +223,8 @@ module Config =
             then
                 invalidOp "base_url must be an HTTP(S) endpoint without credentials, query, or fragment."
 
-            let chat = kind = "openai-chat"
-
-            let defaults =
-                { parallelTools = not chat
-                  strictSchema = not chat
-                  reasoningReplay =
-                    if chat || stub then
-                        ReasoningReplay.None
-                    else
-                        ReasoningReplay.SameModel
-                  reasoningField = None
-                  reasoningSummary = if chat || stub then None else Some "summary" }
+            let chat = kind = ProviderKind.Chat
+            let defaults = ProviderKind.defaultCapabilities kind
 
             let capabilities =
                 match optional model "capabilities" with

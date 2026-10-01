@@ -282,10 +282,7 @@ let tests =
 
                         match nextUserRequest reader writer cancellation with
                         | Request.Sessions(id, payload) ->
-                            Expect.equal
-                                (ClientJson.field "attention_only" payload |> Option.map _.GetBoolean())
-                                (Some true)
-                                "attention is a backend filter"
+                            Expect.equal payload.attention_only true "attention is a backend filter"
 
                             respond writer "sessions" id "{\"sessions\":[],\"cursor\":null}" cancellation
                         | request -> failtestf "Expected attention Sessions query, got %A" request

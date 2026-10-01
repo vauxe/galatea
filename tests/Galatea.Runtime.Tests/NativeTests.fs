@@ -644,6 +644,7 @@ let tests =
                                   model = fun _ -> model
                                   compactionModel = None
                                   tools = [ tool ]
+                                  toolPublication = ToolPublicationPolicy.empty
                                   prefix = fun _ -> body "instruction"
                                   presentation = fun _ -> None
                                   reply =

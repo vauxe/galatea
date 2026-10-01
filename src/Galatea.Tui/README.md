@@ -15,6 +15,7 @@ terminal controls and drawing primitives.
 
 | file | responsibility |
 |---|---|
+| [ClientTransition.fs](ClientTransition.fs) | Complete pure transition: event handling, navigation, Git refresh decisions, and affected presentation reconciliation. Shared by the host and interaction scenarios. |
 | [ClientFeedback.fs](ClientFeedback.fs) | Retain owned unresolved conditions and derive stable, dismissible announcements without a notification history. |
 | [ClientState.fs](ClientState.fs) | Pure transitions for messages, notifications, history, references, reader and Settings visibility, picker fields, capability paging, goal edits, and per-message admission recovery. Keeps each pending submission's draft and recovery status together; returns effects instead of performing I/O. |
 | [ClientNavigation.fs](ClientNavigation.fs) | Restore nested and cross-Session source pages, controls, and per-Session browser scroll, including accepted replies while the page is hidden; Terminal resolves available controls. |
@@ -34,7 +35,7 @@ terminal controls and drawing primitives.
 | [TerminalPanels.fs](TerminalPanels.fs) | Build Session selection, search, file and Git pickers, reader controls, Settings and interface preference forms. Own panel editing and dismissal bindings; read preferences and drafts from the client snapshot. |
 | [TerminalLayout.fs](TerminalLayout.fs) | Derive composer, picker, and conversation/reader arrangement from terminal rows and columns. |
 | [TerminalTheme.fs](TerminalTheme.fs) | Define shared text, surface, focus, and selection styles for Auto and explicit high-contrast appearances; preserve terminal defaults when its background is unknown. |
-| [TerminalClient.fs](TerminalClient.fs) | Run the client, hold its current snapshot and resources, reconcile interaction, compose the screen, dispatch events, execute effects, and run noninteractive local commands and the single-request client. |
+| [TerminalClient.fs](TerminalClient.fs) | Run the client, hold its current snapshot and resources, compose the screen, commit transitions, execute effects, and run noninteractive local commands and the single-request client. |
 | [UserShell.fs](UserShell.fs) | Run and interrupt client-owned local commands, capture bounded output, and clean up child processes. |
 | [ClientPreferences.fs](ClientPreferences.fs) | Validate and save local display and key preferences, and access the clipboard. |
 | [TerminalKeys.fs](TerminalKeys.fs), [TerminalInput.fs](TerminalInput.fs) | Apply TUI key bindings, normalize legacy key chords, and keep wheel scrolling from changing keyboard focus. |
@@ -42,21 +43,19 @@ terminal controls and drawing primitives.
 ```text
 User action / backend notification
                  ↓
-         ClientState.update
+         ClientTransition.update
             ↙          ↘
      updated state    effects
            ↓             ↓
-    ClientNavigation   ClientEffects / host resources
-    ClientPresentation   ↓
+    Terminal elements ClientEffects / host resources
+           |             ↓
            ↓          result events → update
-    Terminal elements
-           ↓
     Terminal.UiApp
            ↓
      terminal frames
 ```
 
-Start with `ClientState.update`, then `TerminalClient.runWith`. Editor and
+Start with `ClientTransition.update`, then `TerminalClient.runWith`. Editor and
 reader state survive redraws and Session changes. The full-width composer and
 footer follow the [screen layout](../../docs/client.md#screen), keeping context,
 action hints and bottom spacing stable in ordinary windows. Empty conversations show brief

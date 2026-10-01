@@ -190,6 +190,7 @@ let tests =
                                                     model.turn context request cancellation }
                                   compactionModel = None
                                   tools = [ delegateTool ]
+                                  toolPublication = BuiltinTools.publication
                                   prefix = fun _ -> body "instructions"
                                   presentation = fun _ -> None
                                   reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)

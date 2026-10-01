@@ -24,6 +24,7 @@
     <Compile Include="ToolPresentation.fs" />
     <Compile Include="TerminalPanels.fs" />
     <Compile Include="ClientPresentation.fs" />
+    <Compile Include="ClientTransition.fs" />
     <Compile Include="TerminalClient.fs" />
   </ItemGroup>
   <ItemGroup>

@@ -59,7 +59,7 @@ module internal CodexTransport =
                 metadata["session_id"] <- ProviderJson.text sessionId
                 metadata["thread_id"] <- ProviderJson.text sessionId
 
-                if configuration.kind = "openai-chatgpt-lite" then
+                if configuration.kind = ProviderKind.ChatGptLite then
                     metadata["ws_request_header_x_openai_internal_codex_responses_lite"] <- ProviderJson.text "true"
 
                 request["client_metadata"] <- metadata

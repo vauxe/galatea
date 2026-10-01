@@ -395,12 +395,16 @@ module HistoryStore =
                         (fun reader -> AttemptId.tryParse (reader.GetString 0) |> Database.require)
                     |> List.tryHead)
 
-        member this.ActiveCalls() =
+        member this.ActiveCalls(?session: SessionId) =
             this.Transact(fun transaction ->
                 query
                     transaction
-                    "SELECT payload, state FROM calls WHERE state <> 'settled' ORDER BY position;"
-                    []
+                    ("SELECT payload, state FROM calls WHERE state <> 'settled'"
+                     + (if session.IsSome then " AND session_id = @session" else "")
+                     + " ORDER BY position;")
+                    (session
+                     |> Option.map (fun id -> [ "@session", box (SessionId.toText id) ])
+                     |> Option.defaultValue [])
                     (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1))
 
         member this.CallState(id) =

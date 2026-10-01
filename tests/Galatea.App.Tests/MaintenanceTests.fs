@@ -35,7 +35,7 @@ let tests =
 
                         Expect.equal
                             (Config.load target |> ok).model.kind
-                            "stub"
+                            ProviderKind.Stub
                             "restored data cannot call a paid provider by default"
 
                         Expect.isFalse

@@ -102,10 +102,9 @@ module TerminalClient =
 
             let apply event =
                 let before = state
-                let next, effects = ClientState.update event before
-                let next = ClientNavigation.afterUpdate before event next
                 let struct (columns, lines) = device.Size
-                state <- ClientPresentation.reconcileChanged before (max 1 columns) (max 1 lines) next
+                let next, effects = ClientTransition.update columns lines event before
+                state <- next
 
                 if before.interaction.preferences <> state.interaction.preferences then
                     app |> Option.iter _.RefreshTheme()
@@ -600,20 +599,6 @@ module TerminalClient =
                     gitTasks.RemoveAll(fun work -> work.IsCompleted) |> ignore
                     gitTasks.Add running
                 | ClientEffect.RunShell(target, id, directory, command, share) ->
-                    lock gate (fun () ->
-                        let previous =
-                            match state.interaction.shellHistory.TryFind target with
-                            | Some values -> values
-                            | _ -> []
-
-                        updateInteraction (fun current ->
-                            { current with
-                                shellHistory =
-                                    current.shellHistory.Add(
-                                        target,
-                                        command :: (previous |> List.filter ((<>) command))
-                                    ) }))
-
                     let shell =
                         new UserShell(command, directory, fun text -> post (ClientEvent.ShellOutput(target, id, text)))
 
@@ -665,19 +650,10 @@ module TerminalClient =
                                     )
                                 | _ -> event
 
-                            let gitTarget () =
-                                let view = ClientState.conversation state
-                                state.selected, view.session, view.workdir
-
-                            let previousTarget = gitTarget ()
                             let effects = apply event
 
                             for effect in effects do
                                 execute effect
-
-                            if previousTarget <> gitTarget () then
-                                for effect in apply (ClientEvent.Act ClientAction.RefreshGitBranch) do
-                                    execute effect
 
                             if pendingChanged.CurrentCount = 0 then
                                 pendingChanged.Release() |> ignore

@@ -443,6 +443,7 @@ let tests =
                                                 ) }
                                   compactionModel = None
                                   tools = [ adapter ]
+                                  toolPublication = ToolPublicationPolicy.empty
                                   prefix = fun _ -> body "instructions"
                                   presentation = fun _ -> None
                                   reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)

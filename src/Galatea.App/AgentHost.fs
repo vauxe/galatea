@@ -299,6 +299,7 @@ module internal AgentHost =
                                   windowTokens = selected.contextWindow
                                   adapter = providers.Create limits resolveMedia selected })
                           tools = tools
+                          toolPublication = BuiltinTools.publication
                           prefix = prefix
                           presentation = AgentContext.presentation limits store notes
                           reply = reply
@@ -727,28 +728,20 @@ module internal AgentHost =
                                         execution.Wake()
                                 | Ok(Request.Sessions(id, request)) ->
                                     try
-                                        let includeEnded =
-                                            match request.TryGetProperty "include_ended" with
-                                            | true, value -> value.GetBoolean()
-                                            | _ -> false
-
                                         let page =
                                             store.ListSessions(
                                                 source.principal,
                                                 source.channel,
                                                 connection.isOperator,
-                                                includeEnded,
-                                                optionalText request "query",
-                                                optionalText request "directory",
-                                                optionalText request "state",
-                                                optionalText request "cursor",
-                                                number request "page_size" 30,
-                                                attentionOnly =
-                                                    (match request.TryGetProperty "attention_only" with
-                                                     | true, value -> value.GetBoolean()
-                                                     | _ -> false),
+                                                request.include_ended,
+                                                request.query,
+                                                request.directory,
+                                                request.state,
+                                                request.cursor,
+                                                defaultArg request.page_size 30,
+                                                attentionOnly = request.attention_only,
                                                 ?sessionId =
-                                                    (optionalText request "session_id"
+                                                    (request.session_id
                                                      |> Option.map (fun value ->
                                                          SessionId.tryParse value
                                                          |> Result.mapError (sprintf "%A")
@@ -924,7 +917,7 @@ module internal AgentHost =
 
                                                 let field = optionalText request "field" |> Option.defaultValue "text"
 
-                                                let readReference (part: ClientPresentation.HistoryPart) offset count =
+                                                let readReference (part: HistoryPart) offset count =
                                                     let digest =
                                                         part.digest
                                                         |> Option.defaultWith (fun () ->

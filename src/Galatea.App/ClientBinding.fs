@@ -41,7 +41,7 @@ module internal ClientBinding =
             if binding.dialect <> ProviderJson.dialect configuration then
                 invalidOp "The binding must use the configured provider dialect."
 
-            if configuration.kind = "stub" && binding.model <> configuration.model then
+            if configuration.kind = ProviderKind.Stub && binding.model <> configuration.model then
                 invalidOp "The stub provider supports only its configured model."
 
             if

@@ -67,12 +67,16 @@ module RecoveryStore =
                         now
                     |> ignore)
 
-        member this.ReconciliationCalls() =
+        member this.ReconciliationCalls(?session: SessionId) =
             this.Transact(fun transaction ->
                 query
                     transaction
-                    "SELECT payload FROM calls WHERE state = 'blocked' AND kind = 'tool' ORDER BY position;"
-                    []
+                    ("SELECT payload FROM calls WHERE state = 'blocked' AND kind = 'tool'"
+                     + (if session.IsSome then " AND session_id = @session" else "")
+                     + " ORDER BY position;")
+                    (session
+                     |> Option.map (fun id -> [ "@session", box (SessionId.toText id) ])
+                     |> Option.defaultValue [])
                     (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0))
                 |> List.filter (fun call -> reconciliationAttempts transaction call.id |> Result.isOk))
 

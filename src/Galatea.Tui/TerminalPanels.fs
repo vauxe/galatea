@@ -1794,7 +1794,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         change (TerminalPanelAction.SetAttentionOnly(not (model ()).attentionOnly))
                         change (TerminalPanelAction.PrepareSessions false)
                         let latest = model ()
-                        query "sessions" "sessions" (ClientState.sessionQueryFields latest))
+                        dispatch (ClientAction.QuerySessions(ClientState.sessionQuery latest)))
             )
 
             rows.Add(
@@ -1809,17 +1809,21 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     change (TerminalPanelAction.SetStateFilter choices[(index + 1) % choices.Length]))
             )
 
-            let fetch cursor =
-                change (TerminalPanelAction.PrepareSessions(not (List.isEmpty cursor)))
+            let fetch (cursor: string option) =
+                change (TerminalPanelAction.PrepareSessions(cursor.IsSome))
                 let latest = model ()
 
-                query "sessions" "sessions" (ClientState.sessionQueryFields latest @ cursor)
+                dispatch (
+                    ClientAction.QuerySessions
+                        { ClientState.sessionQuery latest with
+                            cursor = cursor }
+                )
 
-            enterAction <- (fun () -> fetch [])
+            enterAction <- (fun () -> fetch None)
 
             rows.Add(
                 buttons
-                    [ button "Search" (fun () -> fetch [])
+                    [ button "Search" (fun () -> fetch None)
                       button "New session" (fun () -> dispatch (ClientAction.NewSession(Guid.NewGuid().ToString("N")))) ]
             )
 
@@ -2096,7 +2100,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 ))
 
             if cursor <> "" then
-                rows.Add(button "More sessions" (fun () -> fetch [ str "cursor" cursor ]))
+                rows.Add(button "More sessions" (fun () -> fetch (Some cursor)))
         | "search" ->
             let search cursor =
                 query "recall" "search" ([ str "view" "conversation"; str "query" (model ()).queryText ] @ cursor)

@@ -83,7 +83,7 @@ let private withSessionPanel entries check =
                 | ClientAction.SelectSession id -> selected.Enqueue id
                 | _ -> ()
 
-                let next, _ = ClientState.update (ClientEvent.Act action) state
+                let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                 state <- next
                 invalidate ())
           append = (fun _ _ -> ())
@@ -470,7 +470,9 @@ let tests =
                         "old panel data does not consume paging intent"
 
                     let request =
-                        ClientState.query "sessions" "sessions" [ "cursor", ClientJson.value "next" ] prepared
+                        ClientAction.QuerySessions
+                            { SessionsQuery.empty with
+                                cursor = Some "next" }
 
                     let pending, _ = ClientState.update (ClientEvent.Act request) prepared
                     let secondId = pending.panel.Value.request.Value
@@ -579,7 +581,7 @@ let tests =
                           dispatch =
                             (fun action ->
                                 actionsSeen.Enqueue action
-                                let next, _ = ClientState.update (ClientEvent.Act action) state
+                                let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                                 state <- next
                                 invalidate ())
                           append = (fun _ _ -> ())
@@ -654,7 +656,7 @@ let tests =
                           dispatch =
                             (fun action ->
                                 actionsSeen.Enqueue action
-                                let next, _ = ClientState.update (ClientEvent.Act action) state
+                                let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                                 state <- next
                                 invalidate ())
                           append = (fun _ _ -> ())

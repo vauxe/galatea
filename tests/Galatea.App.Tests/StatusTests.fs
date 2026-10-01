@@ -132,6 +132,7 @@ let tests =
                               model = fun _ -> adapter
                               compactionModel = None
                               tools = catalog
+                              toolPublication = BuiltinTools.publication
                               prefix = fun _ -> body "Instructions."
                               presentation = fun _ -> None
                               reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)

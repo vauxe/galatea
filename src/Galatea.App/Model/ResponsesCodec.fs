@@ -48,10 +48,7 @@ module internal ResponsesCodec =
             |> List.sumBy (fun (saved, length) ->
                 let item = JsonNode.Parse(saved.GetRawText()) |> nonNull
 
-                if
-                    configuration.kind = "openai-chatgpt"
-                    || configuration.kind = "openai-chatgpt-lite"
-                then
+                if ProviderKind.isCodex configuration.kind then
                     match item["id"] with
                     | null -> ()
                     | id ->
@@ -113,7 +110,7 @@ module internal ResponsesCodec =
                 :> JsonNode)
             |> array
 
-        let lite = configuration.kind = "openai-chatgpt-lite"
+        let lite = configuration.kind = ProviderKind.ChatGptLite
         let session = SessionId.toText request.session
         // The API limits cache keys to 64 characters; derived Session IDs are longer.
         let cacheKey = digest session
@@ -157,7 +154,7 @@ module internal ResponsesCodec =
             root["instructions"] <- text instructions
             root["tools"] <- tools
 
-        if configuration.kind = "openai-responses" then
+        if configuration.kind = ProviderKind.Responses then
             root["max_output_tokens"] <- number configuration.maxOutputTokens
 
         if configuration.capabilities.reasoningReplay <> ReasoningReplay.None then

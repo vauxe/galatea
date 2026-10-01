@@ -4,6 +4,23 @@ open System
 open Microsoft.Data.Sqlite
 open Galatea.Core
 
+[<RequireQualifiedAccess>]
+type internal DispatchError =
+    | StaleRequest
+    | BudgetInsufficient
+    | Rejected of string
+
+module internal DispatchError =
+    let message =
+        function
+        | DispatchError.StaleRequest -> "Request context changed before dispatch."
+        | DispatchError.BudgetInsufficient -> "Token budget cannot cover the next Attempt."
+        | DispatchError.Rejected detail -> detail
+
+type internal DispatchException(error) =
+    inherit InvalidOperationException(DispatchError.message error)
+    member _.Error = error
+
 module internal Database =
     let command (connection: SqliteConnection) (transaction: SqliteTransaction) sql parameters =
         let command = connection.CreateCommand()
@@ -34,6 +51,11 @@ module internal Database =
         function
         | Ok value -> value
         | Error error -> invalidOp (sprintf "%A" error)
+
+    let requireDispatch =
+        function
+        | Ok value -> value
+        | Error error -> raise (DispatchException error)
 
     let blob value = Serialization.encode value |> box
 
@@ -499,11 +521,9 @@ module internal StoreRecords =
         | None -> epoch
         | Some goal -> epoch + ":goal:" + string goal.revision + ":" + string (Goals.isOpen goal)
 
-    let staleRequest = "Request context changed before dispatch."
-
     let validateBinding transaction session binding =
         if (effectiveSessionIn transaction session |> Option.get).binding <> binding then
-            invalidOp staleRequest
+            raise (DispatchException DispatchError.StaleRequest)
 
     let validatePresentation transaction session =
         let presented =
@@ -516,7 +536,7 @@ module internal StoreRecords =
             not (isNull presented || presented = box DBNull.Value)
             && presented <> box (presentationEpochIn transaction session)
         then
-            invalidOp staleRequest
+            raise (DispatchException DispatchError.StaleRequest)
 
     let validateTurnInputs transaction (request: TurnRequest) =
         validatePresentation transaction request.session
@@ -626,7 +646,7 @@ module internal StoreRecords =
                     controls.budget
                     |> Option.exists (fun budget -> estimate > budget - min budget charged)
                 then
-                    invalidOp "Token budget cannot cover the next Attempt."
+                    raise (DispatchException DispatchError.BudgetInsufficient)
 
                 estimate
 

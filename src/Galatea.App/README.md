@@ -25,13 +25,13 @@ coordinates recovery, scheduling, client requests, and Runtime notifications.
 | [AgentHost.fs](AgentHost.fs) | Assemble the store, adapters, execution engine, and client services; manage host lifetime. |
 | [ClientWorkspace.fs](ClientWorkspace.fs), [ClientSettings.fs](ClientSettings.fs) | Authorized file and Git inspection, retained reference capture, and atomic configuration updates. |
 | [Config.fs](Config.fs), [AgentDirectory.fs](AgentDirectory.fs), [Maintenance.fs](Maintenance.fs) | Parse configuration, initialize application data, and expose backup/restore commands. |
-| [Model/ProviderFactory.fs](Model/ProviderFactory.fs) and the other `Model/` files | Create model adapters; encode provider protocols, process streams, resolve media, and handle authentication and transports. |
+| [Model/ProviderTypes.fs](Model/ProviderTypes.fs), [Model/ProviderFactory.fs](Model/ProviderFactory.fs), and the other `Model/` files | Classify providers and create model adapters; encode provider protocols, process streams, resolve media, and handle authentication and transports. |
 | [FileTools.fs](FileTools.fs), `LocalFile*.fs`, [WorkspaceCopy.fs](WorkspaceCopy.fs) | Scoped file tools, version-checked patches, and isolated workspace copies. |
 | [Shell.fs](Shell.fs), `Shell*.fs`, [DockerSandbox.fs](DockerSandbox.fs) | Shell adapter, durable worker evidence, command checks, and Docker Sandbox integration. |
 | [McpTools.fs](McpTools.fs) and the other `Mcp*.fs` files | MCP connections, discovery, and tool adapters. |
 | [Skills.fs](Skills.fs), [AgentPlugins.fs](AgentPlugins.fs) | Load packages and Skills from their installed directories and read confined resources. |
 | [DelegateTool.fs](DelegateTool.fs), [CheckTool.fs](CheckTool.fs), [ReviewCheck.fs](ReviewCheck.fs) | Delegation, configured checks, and snapshot reviews. |
-| [BuiltinTools.fs](BuiltinTools.fs), [RecallTool.fs](RecallTool.fs), [TimerTool.fs](TimerTool.fs), [ToolDiscovery.fs](ToolDiscovery.fs) | Shared tool declarations, status, recall, timers, and tool selection. |
+| [BuiltinTools.fs](BuiltinTools.fs), [RecallTool.fs](RecallTool.fs), [TimerTool.fs](TimerTool.fs), [ToolDiscovery.fs](ToolDiscovery.fs) | Shared tool declarations and publication policy, status, recall, timers, and tool selection. |
 | [ClientTransport.fs](ClientTransport.fs), [HttpInput.fs](HttpInput.fs), the other `Client*.fs` files, [GoalPresentation.fs](GoalPresentation.fs), [Attachments.fs](Attachments.fs) | Client transport, binding and control validation, protocol notifications, and attachment admission. |
 | [AgentContext.fs](AgentContext.fs) | Assemble instructions and notes for model requests. |
 | [Json.fs](Json.fs), [UnicodeText.fs](UnicodeText.fs), [BoundedIO.fs](BoundedIO.fs), [HttpBody.fs](HttpBody.fs), [ContentMedia.fs](ContentMedia.fs) | Shared parsing, text, size-limited stream and HTTP body reading, and media helpers. |

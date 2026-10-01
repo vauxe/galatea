@@ -29,6 +29,17 @@ module CheckResults =
         | "unknown" -> CheckVerdict.Unknown
         | _ -> invalidOp "Invalid check verdict."
 
+    let private reviewVerdictField = "verdict"
+    let private reviewReasonField = "reason"
+
+    let reviewOutputInstructions =
+        let verdicts =
+            String.concat ", " [ verdict CheckVerdict.Pass; verdict CheckVerdict.Fail ]
+            + ", or "
+            + verdict CheckVerdict.Unknown
+
+        $"Return only a JSON object with %s{reviewVerdictField} (%s{verdicts}) and a nonempty %s{reviewReasonField}. Return unknown if the evidence is insufficient."
+
     let content limits (report: CheckReport) =
         let header =
             { kind = "check-result"
@@ -111,17 +122,22 @@ module CheckResults =
             let root = document.RootElement
             let fields = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
 
-            if fields.Length <> 2 || Set.ofList fields <> set [ "verdict"; "reason" ] then
-                invalidOp "The review must return verdict and reason only."
+            if
+                fields.Length <> 2
+                || Set.ofList fields <> set [ reviewVerdictField; reviewReasonField ]
+            then
+                invalidOp $"The review must return %s{reviewVerdictField} and %s{reviewReasonField} only."
 
             let reason =
-                root.GetProperty("reason").GetString() |> Option.ofObj |> Option.defaultValue ""
+                root.GetProperty(reviewReasonField).GetString()
+                |> Option.ofObj
+                |> Option.defaultValue ""
 
             if String.IsNullOrWhiteSpace reason then
                 invalidOp "The review must explain its verdict."
 
             parseVerdict (
-                root.GetProperty("verdict").GetString()
+                root.GetProperty(reviewVerdictField).GetString()
                 |> Option.ofObj
                 |> Option.defaultValue ""
             ),
