@@ -138,12 +138,7 @@ let private count (connection: SqliteConnection) sql =
 type private Host(directory: string, workspace: string, log: StreamWriter, app: string) as this =
     let events = new BlockingCollection<JsonNode option>()
 
-    let environment =
-        [ "XDG_DATA_HOME",
-          (Directory.GetParent(directory)
-           |> Option.ofObj
-           |> Option.defaultWith (fun () -> failwith "Data directory has no parent"))
-              .FullName ]
+    let environment = [ "GALATEA_HOME", directory ]
 
     let mutable backend: Process option = None
     let mutable client: Process option = None

@@ -48,13 +48,13 @@ let private alive pid =
     | :? FileNotFoundException
     | :? DirectoryNotFoundException -> false
 
-let private start data work arguments =
+let private start dataDirectory work arguments =
     let info =
         ProcessStartInfo("dotnet", WorkingDirectory = work, UseShellExecute = false)
 
     info.ArgumentList.Add(typeof<HostConfiguration>.Assembly.Location)
     arguments |> List.iter info.ArgumentList.Add
-    info.Environment["XDG_DATA_HOME"] <- data
+    info.Environment["GALATEA_HOME"] <- dataDirectory
     info.Environment["GALATEA_FIXTURE_KEY"] <- "local-fixture"
     info.RedirectStandardInput <- true
     info.RedirectStandardOutput <- true
@@ -293,8 +293,7 @@ let tests =
                     let root =
                         Path.Combine(Path.GetTempPath(), "galatea-host-" + Guid.NewGuid().ToString("N"))
 
-                    let dataRoot = Path.Combine(root, "data")
-                    let data = Path.Combine(dataRoot, "galatea")
+                    let data = Path.Combine(root, "data", "galatea")
                     let firstWork, secondWork = Path.Combine(root, "a"), Path.Combine(root, "b")
 
                     for path in [ data; firstWork; secondWork ] do
@@ -305,7 +304,7 @@ let tests =
                     let hosts = HashSet<int>()
 
                     let client work =
-                        let value = new Client(dataRoot, work)
+                        let value = new Client(data, work)
                         clients.Add value
                         value
 
@@ -488,7 +487,7 @@ let tests =
 
                         Expect.isTrue provider.SawTimer "timer delivered to model"
 
-                        use foreground = start dataRoot firstWork [ "serve" ]
+                        use foreground = start data firstWork [ "serve" ]
                         let errors = foreground.StandardError.ReadToEndAsync()
                         let output = foreground.StandardOutput.ReadToEndAsync()
                         hosts.Add foreground.Id |> ignore

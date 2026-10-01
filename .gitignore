@@ -6,7 +6,6 @@ research/
 # Local overrides are never committed.
 galatea.config.json
 galatea.config.local.json
-.galatea/
 *.secrets.json
 
 # Trimmed from `dotnet new gitignore` to the tooling this repo actually uses:

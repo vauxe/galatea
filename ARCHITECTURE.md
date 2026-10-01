@@ -487,6 +487,13 @@ App connects external systems through adapters and loads extensions from package
 
 App loads configured adapters, tools, and packages at startup. The registry
 stays fixed until restart; there is no hot reload or registry version history.
+User configuration and durable state live in the selected user application
+directory, defaulting to `~/.galatea`. A workspace's `.galatea/config.json`
+can supply model and reasoning defaults when a local operator creates a new
+Session. These defaults select within the activated provider; they cannot
+change credentials, tools, or authority. The admitted Session binding remains
+authoritative after configuration changes or restart. See
+[project configuration](docs/layout-and-config.md#project-configuration).
 Calls retain their adapter fingerprint, and a mismatch blocks recovery.
 Session controls can still narrow permissions or change bindings among loaded
 capabilities between turns.

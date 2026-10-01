@@ -141,7 +141,7 @@ let tests =
                 testCase "cancelled and linked captures never publish a completed workspace"
                 <| fun () ->
                     fixture (fun root authority context binding ->
-                        let copies = Path.Combine(root, ".galatea", "delegates")
+                        let copies = Path.Combine(root, "artifacts", "galatea", "delegates")
                         let destination = Path.Combine(copies, CallId.toText context.callId)
                         use stop = new CancellationTokenSource()
                         stop.Cancel()

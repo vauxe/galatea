@@ -169,18 +169,6 @@ module internal AgentHost =
                     Skills.activate
                         (Path.Combine(directory, "skills")
                          :: (plugins.plugins |> List.choose _.skillsDirectory))
-                        (if config.materializeSkills then
-                             Some(
-                                 Path.Combine(
-                                     config.localRoot
-                                     |> Option.defaultWith (fun () ->
-                                         invalidOp "Skill materialization requires tools.local.root."),
-                                     ".galatea",
-                                     "skills"
-                                 )
-                             )
-                         else
-                             None)
                         limits
                         store
                     |> Result.mapError (sprintf "%A")
@@ -556,12 +544,18 @@ module internal AgentHost =
 
                                             let body = Content.text limits message.text |> require
 
+                                            let defaults =
+                                                if existing.IsNone && connection.isOperator then
+                                                    Config.projectModel directory workingDirectory config.model
+                                                    |> require
+                                                else
+                                                    config.model
+
                                             let binding =
-                                                { model = message.model |> Option.defaultValue config.model.model
+                                                { model = message.model |> Option.defaultValue defaults.model
                                                   dialect = ProviderJson.dialect config.model
                                                   reasoningEffort =
-                                                    message.reasoning_effort
-                                                    |> Option.orElse config.model.reasoningEffort
+                                                    message.reasoning_effort |> Option.orElse defaults.reasoningEffort
                                                   workingDirectory = Path.GetFullPath workingDirectory
                                                   tools =
                                                     tools |> List.map (fun tool -> tool.declaration.name) |> Set.ofList

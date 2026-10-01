@@ -150,7 +150,7 @@ type private CStringVector(values: string list) =
             strings |> List.iter Marshal.FreeCoTaskMem
             Marshal.FreeHGlobal vector
 
-let private startClient repository dataDirectory (environmentOverrides: Map<string, string>) =
+let private startClient repository agentDirectory (environmentOverrides: Map<string, string>) =
     let mutable master = -1
     let mutable slave = -1
     checkedCall "openpty" (Linux.openpty (&master, &slave, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero))
@@ -193,7 +193,7 @@ let private startClient repository dataDirectory (environmentOverrides: Map<stri
                         |> Seq.cast<DictionaryEntry>
                         |> Seq.map (fun entry -> string entry.Key, string entry.Value)
                         |> Map.ofSeq
-                        |> Map.add "XDG_DATA_HOME" dataDirectory
+                        |> Map.add "GALATEA_HOME" agentDirectory
                         |> Map.add "TERM" "xterm-256color"
                         |> fun inherited ->
                             environmentOverrides
@@ -258,7 +258,7 @@ let private run () =
     try
         listener.Bind(UnixDomainSocketEndPoint(Path.Combine(agent, "clients.socket")))
         listener.Listen 1
-        let childPid, masterFd = startClient repository data Map.empty
+        let childPid, masterFd = startClient repository agent Map.empty
         pid <- childPid
         master <- masterFd
 
@@ -866,7 +866,7 @@ let private runKeyboardWorkflow () =
     try
         listener.Bind(UnixDomainSocketEndPoint(Path.Combine(agent, "clients.socket")))
         listener.Listen 1
-        let childPid, masterFd = startClient repository data environment
+        let childPid, masterFd = startClient repository agent environment
         pid <- childPid
         master <- masterFd
 
@@ -1090,7 +1090,10 @@ let private runKeyboardWorkflow () =
         write "/model\r"
 
         let modelQuery =
-            expectRequest "model settings" (fun request -> text "kind" request = "settings")
+            expectRequest "model settings" (fun request ->
+                text "kind" request = "settings"
+                && text "operation" request = "get"
+                && not (fst (request.TryGetProperty "workdir")))
 
         respond "settings" (text "id" modelQuery) settings
         until (fun () -> screen.Contains "Current model:" && screen.Contains "Candidate:") "model panel"
@@ -1274,7 +1277,10 @@ let private runKeyboardWorkflow () =
             (text "id" copyRead)
             """{"entry":"call:reply-call","field":"text","range_start":0,"range_end":22,"total_bytes":22,"complete":true,"text":"reply selection marker"}"""
 
-        until (fun () -> File.Exists clipboard) "fake clipboard captured reply"
+        until
+            (fun () -> File.Exists clipboard && File.ReadAllText clipboard = "reply selection marker")
+            "fake clipboard captured complete reply"
+
         Expect.equal (File.ReadAllText clipboard) "reply selection marker" "fake clipboard receives exact reply"
 
         write "/changes\r"

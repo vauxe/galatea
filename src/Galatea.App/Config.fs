@@ -40,7 +40,6 @@ type HostConfiguration =
       resultWindow: TimeSpan
       notesRoot: string option
       localRoot: string option
-      materializeSkills: bool
       localEnabled: bool
       localExcluded: string list
       mcp: McpMountOptions list
@@ -339,23 +338,7 @@ module Config =
                     maxOutputTokens = outputTokens }
 
             let tools = optional root "tools" |> Option.defaultValue emptyDocument.RootElement
-            fields [ "result_window_ms"; "inline_result_bytes"; "local"; "checks"; "skills" ] tools
-
-            let skills =
-                optional tools "skills" |> Option.defaultValue emptyDocument.RootElement
-
-            fields [ "materialize" ] skills
-            let materializeSkills = flag skills "materialize" false
-
-            if
-                materializeSkills
-                && not (
-                    optional tools "local"
-                    |> Option.map (fun local -> flag local "enabled" true)
-                    |> Option.defaultValue true
-                )
-            then
-                invalidOp "Skill materialization requires local workspace access."
+            fields [ "result_window_ms"; "inline_result_bytes"; "local"; "checks" ] tools
 
             let checks =
                 optional tools "checks"
@@ -706,7 +689,6 @@ module Config =
                   mcp = mounts
                   notesRoot = notesRoot
                   localRoot = localRoot
-                  materializeSkills = materializeSkills
                   localEnabled = flag local "enabled" true
                   localExcluded = localExcluded
                   historyBytes = historyBytes
@@ -721,5 +703,63 @@ module Config =
             BoundedIO.readFile 1_048_576 "configuration" (Path.Combine(directory, "config.json"))
             |> Utf8.decode
             |> parse
+        with failure ->
+            Error failure.Message
+
+    let projectModel (applicationDirectory: string) (workingDirectory: string) (fallback: ProviderConfiguration) =
+        try
+            if not (Path.IsPathFullyQualified workingDirectory && Directory.Exists workingDirectory) then
+                invalidOp "Project workdir must be an existing absolute directory."
+
+            let workingDirectory = Path.GetFullPath workingDirectory
+            let projectDirectory = Path.Combine(workingDirectory, ".galatea")
+            let path = Path.Combine(projectDirectory, "config.json")
+
+            if
+                LocalFilePath.samePath
+                    (Path.TrimEndingDirectorySeparator(Path.GetFullPath applicationDirectory))
+                    (Path.TrimEndingDirectorySeparator projectDirectory)
+            then
+                Ok fallback
+            elif LocalFilePath.detectedLink workingDirectory path then
+                Error "Project configuration must not use links."
+            else
+                let attributes =
+                    try
+                        Some(File.GetAttributes path)
+                    with
+                    | :? FileNotFoundException
+                    | :? DirectoryNotFoundException -> None
+
+                match attributes with
+                | None -> Ok fallback
+                | Some attributes when attributes.HasFlag FileAttributes.Directory ->
+                    Error "Project configuration must be a regular file."
+                | Some _ ->
+                    let root =
+                        BoundedIO.readDirectFile 65_536 "project configuration" path
+                        |> Utf8.decode
+                        |> MachineJson.parseObject "project configuration"
+                        |> require
+
+                    fields [ "model"; "reasoning_effort" ] root
+
+                    let setting name =
+                        optional root name
+                        |> Option.map (fun value ->
+                            if value.ValueKind <> JsonValueKind.String then
+                                invalidOp (name + " must be text.")
+
+                            let value = value.GetString() |> Option.ofObj |> Option.defaultValue ""
+
+                            if String.IsNullOrWhiteSpace value || Utf8.byteCount value > 256 then
+                                invalidOp (name + " must be nonempty and at most 256 UTF-8 bytes.")
+
+                            value)
+
+                    Ok
+                        { fallback with
+                            model = setting "model" |> Option.defaultValue fallback.model
+                            reasoningEffort = setting "reasoning_effort" |> Option.orElse fallback.reasoningEffort }
         with failure ->
             Error failure.Message

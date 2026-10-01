@@ -28,9 +28,7 @@ type private ActivatedSkill =
       description: string
       directory: string
       instructions: string
-      digest: ContentDigest
-      packageDigest: ContentDigest option
-      resourceDigests: Map<string, ContentDigest> }
+      digest: ContentDigest }
 
 type SkillNotice = { source: string; reason: string }
 
@@ -248,9 +246,7 @@ module Skills =
                                                description = description
                                                directory = skillDirectory
                                                instructions = source
-                                               digest = digest
-                                               packageDigest = None
-                                               resourceDigests = Map.empty }
+                                               digest = digest }
                                              :: activated)
                                             notices
                                             tail
@@ -408,13 +404,6 @@ module Skills =
 
                             let resourceDigest = ContentDigest.compute bytes
 
-                            if
-                                not skill.resourceDigests.IsEmpty
-                                && Map.tryFind (Path.GetRelativePath(skill.directory, path)) skill.resourceDigests
-                                   <> Some resourceDigest
-                            then
-                                invalidOp "The saved Skill resource was modified."
-
                             let inlineText =
                                 try
                                     Some(UTF8Encoding(false, true).GetString bytes)
@@ -462,7 +451,7 @@ module Skills =
                 | "resource" -> resource limits store skills root
                 | _ -> Error "skill operation must be catalog, load, or resource"))
 
-    let activate directories materializeRoot limits store =
+    let activate directories limits store =
         if
             limits.maxInlineUtf8Bytes < 1024L
             || limits.maxInlineUtf8Bytes > int64 Int32.MaxValue
@@ -495,35 +484,7 @@ module Skills =
                                 skill :: accepted, skipped, Set.add skill.name names)
                         ([], [], Set.empty)
 
-                let skills, materializationNotices =
-                    List.rev activated
-                    |> List.map (fun skill ->
-                        match materializeRoot with
-                        | None -> Some skill, None
-                        | Some root ->
-                            try
-                                let directory, digest, resources =
-                                    SkillMaterialization.create root skill.name skill.directory
-
-                                if Map.tryFind "SKILL.md" resources <> Some skill.digest then
-                                    invalidOp "Skill instructions changed during activation."
-
-                                let copied =
-                                    { skill with
-                                        directory = directory
-                                        instructions = Path.Combine(directory, "SKILL.md")
-                                        packageDigest = Some digest
-                                        resourceDigests = resources }
-
-                                Some copied, None
-                            with failure ->
-                                None,
-                                Some
-                                    { source = skill.instructions
-                                      reason = "Skill materialization failed: " + failure.Message })
-                    |> List.unzip
-
-                let skills = List.choose id skills
+                let skills = List.rev activated
 
                 { registration =
                     match skills with
@@ -544,12 +505,7 @@ module Skills =
                                         declaration.contractKey
                                         :: (skills
                                             |> List.collect (fun skill ->
-                                                [ skill.name
-                                                  skill.directory
-                                                  ContentDigest.toText skill.digest
-                                                  skill.packageDigest
-                                                  |> Option.map ContentDigest.toText
-                                                  |> Option.defaultValue "" ]))
+                                                [ skill.name; skill.directory; ContentDigest.toText skill.digest ]))
                                     ))
                                     ReplayPolicy.Repeatable
                                     (fun _ _ -> Ok None)
@@ -569,8 +525,5 @@ module Skills =
                         { name = skill.name
                           description = skill.description
                           source = skill.instructions
-                          version = skill.packageDigest |> Option.defaultValue skill.digest |> ContentDigest.toText })
-                  notices =
-                    discoveryNotices
-                    @ List.rev duplicateNotices
-                    @ List.choose id materializationNotices })
+                          version = ContentDigest.toText skill.digest })
+                  notices = discoveryNotices @ List.rev duplicateNotices })

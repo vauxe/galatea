@@ -11,6 +11,23 @@ module internal LocalFilePatch =
 
     open LocalFilePath
 
+    let resolveWritable limits authority workingDirectory requested =
+        resolve limits authority workingDirectory requested
+        |> Result.bind (fun path ->
+            let root = LocalAuthority.root authority
+            let rootName = Path.GetFileName root |> Option.ofObj |> Option.defaultValue ""
+
+            let segments =
+                Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+
+            if
+                samePath rootName ".galatea"
+                || segments |> Array.exists (fun part -> samePath part ".galatea")
+            then
+                error (Some path) LocalFileFailure.Excluded
+            else
+                Ok path)
+
     [<RequireQualifiedAccess>]
     type private PreparedPatchKind =
         | Create
@@ -425,7 +442,7 @@ module internal LocalFilePatch =
                             ())
 
     let applyPatchWith hooks limits authority workingDirectory request =
-        applyPatchUsing hooks limits (resolve limits authority workingDirectory) request
+        applyPatchUsing hooks limits (resolveWritable limits authority workingDirectory) request
 
     let applyPatch limits authority workingDirectory request =
         applyPatchWith { beforeCommit = ignore } limits authority workingDirectory request
@@ -507,7 +524,7 @@ module internal LocalFilePatch =
                         | LocalPatchChange.Update(path, _, _)
                         | LocalPatchChange.Delete(path, _) -> path
 
-                    match resolve limits authority workingDirectory requested with
+                    match resolveWritable limits authority workingDirectory requested with
                     | Error localFailure -> failure <- Some localFailure
                     | Ok path ->
                         match change with

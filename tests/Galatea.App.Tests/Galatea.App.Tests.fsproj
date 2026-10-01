@@ -10,6 +10,8 @@
   <ItemGroup>
     <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
     <Compile Include="NativeTests.fs" />
+    <Compile Include="AgentDirectoryTests.fs" />
+    <Compile Include="ProjectConfigurationTests.fs" />
     <Compile Include="LocalFileToolTests.fs" />
     <Compile Include="ProviderTests.fs" />
     <Compile Include="CodexTransportTests.fs" />

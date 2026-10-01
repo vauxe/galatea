@@ -70,6 +70,26 @@ let private sentRecall effects =
         | ClientEffect.Send(Request.Recall(_, body)) -> Some body
         | _ -> None)
 
+let private sentSettings effects =
+    effects
+    |> List.pick (function
+        | ClientEffect.Send(Request.Settings(id, body)) -> Some(id, body)
+        | _ -> None)
+
+let private projectDefaults workdir model effort =
+    ClientJson.objectValue
+        [ "effective",
+          ClientJson.objectValue
+              [ "kind", ClientJson.value "openai-responses"
+                "model", ClientJson.value "global"
+                "reasoning_effort", ClientJson.value "low" ]
+          "saved", ClientJson.objectValue [ "model", ClientJson.value "saved-global" ]
+          "project",
+          ClientJson.objectValue
+              [ "workdir", ClientJson.value workdir
+                "model", ClientJson.value model
+                "reasoning_effort", ClientJson.value effort ] ]
+
 let tests =
     testList
         "terminal client"
@@ -852,6 +872,248 @@ let tests =
                     let fresh, _ = act (ClientAction.NewSession "another") learned
                     Expect.equal (ClientState.conversation fresh).model (Some "default") "new draft uses effective"
                     Expect.equal (ClientState.conversation fresh).effort (Some "high") "new effort uses effective"
+                testCase "project defaults are displayed without becoming explicit first-message overrides"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+                    let loading, effects = act (ClientState.queryConfiguration ()) initial
+                    let id, request = sentSettings effects
+                    Expect.equal (ClientJson.text "workdir" request) "/project" "query names this draft directory"
+
+                    let _, effects = act (ClientAction.SendMessage("before-defaults", "hello")) loading
+                    let before = sentMessage effects
+                    Expect.isNone before.model "first message need not wait for model defaults"
+                    Expect.isNone before.reasoning_effort "first message need not wait for effort defaults"
+
+                    let loaded, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Query("settings", id, projectDefaults "/project" "project-model" "high")
+                            ))
+                            loading
+
+                    Expect.equal (ClientState.conversation loaded).model (Some "project-model") "project model is shown"
+                    Expect.equal (ClientState.conversation loaded).effort (Some "high") "project effort is shown"
+
+                    Expect.equal
+                        (ClientJson.text "model" (ClientJson.field "effective" loaded.configuration.Value |> Option.get))
+                        "global"
+                        "effective remains the backend configuration"
+
+                    let _, effects = act (ClientAction.SendMessage("after-defaults", "hello")) loaded
+                    let after = sentMessage effects
+                    Expect.isNone after.model "automatic model is resolved by the backend at admission"
+                    Expect.isNone after.reasoning_effort "automatic effort is resolved by the backend at admission"
+                testCase "directory changes refresh automatic defaults and preserve explicit choices"
+                <| fun _ ->
+                    let initial = ClientState.create "/first" "main"
+                    let loading, effects = act (ClientState.queryConfiguration ()) initial
+                    let id, _ = sentSettings effects
+
+                    let loaded, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Query("settings", id, projectDefaults "/first" "first-model" "medium")
+                            ))
+                            loading
+
+                    let chosen, _ =
+                        act (ClientAction.SetBinding(None, Some "personal-model", None)) loaded
+
+                    let moved, effects =
+                        act (ClientAction.SetBinding(Some "/second", None, None)) chosen
+
+                    let id, request = sentSettings effects
+                    Expect.equal (ClientJson.text "workdir" request) "/second" "new directory receives its own query"
+
+                    Expect.equal
+                        (ClientState.conversation moved).model
+                        (Some "personal-model")
+                        "explicit model survives directory change"
+
+                    Expect.isNone
+                        (ClientState.conversation moved).effort
+                        "old automatic effort is cleared while loading"
+
+                    let refreshed, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Query("settings", id, projectDefaults "/second" "second-model" "high")
+                            ))
+                            moved
+
+                    Expect.equal
+                        (ClientState.conversation refreshed).model
+                        (Some "personal-model")
+                        "query preserves explicit model"
+
+                    Expect.equal
+                        (ClientState.conversation refreshed).effort
+                        (Some "high")
+                        "query refreshes automatic effort"
+
+                    let explicit, _ = act (ClientAction.SetBinding(None, None, Some "max")) refreshed
+                    let _, effects = act (ClientAction.SendMessage("explicit", "hello")) explicit
+                    let message = sentMessage effects
+                    Expect.equal message.model (Some "personal-model") "first message carries explicit model"
+                    Expect.equal message.reasoning_effort (Some "max") "first message carries explicit effort"
+
+                    let cleared, effects = act ClientAction.ClearEffort explicit
+                    let id, _ = sentSettings effects
+
+                    let reset, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Query("settings", id, projectDefaults "/second" "second-model" "high")
+                            ))
+                            cleared
+
+                    Expect.equal
+                        (ClientState.conversation reset).effort
+                        (Some "high")
+                        "clearing restores project default"
+
+                    let _, effects = act (ClientAction.SendMessage("reset", "hello")) reset
+                    Expect.isNone (sentMessage effects).reasoning_effort "cleared selection inherits at admission"
+                testCase "late defaults stay with their originating draft and latest directory query"
+                <| fun _ ->
+                    let initial = ClientState.create "/first" "main"
+                    let loading, effects = act (ClientState.queryConfiguration ()) initial
+                    let firstId, _ = sentSettings effects
+                    let second, _ = act (ClientAction.SetBinding(Some "/second", None, None)) loading
+                    let back, effects = act (ClientAction.SetBinding(Some "/first", None, None)) second
+                    let latestId, _ = sentSettings effects
+
+                    let latest, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Query("settings", latestId, projectDefaults "/first" "latest-model" "high")
+                            ))
+                            back
+
+                    let stale, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Query("settings", firstId, projectDefaults "/first" "old-model" "low")
+                            ))
+                            latest
+
+                    Expect.equal
+                        (ClientState.conversation stale).model
+                        (Some "latest-model")
+                        "old response from the same directory cannot replace a newer query"
+
+                    let loading, effects = act (ClientState.queryConfiguration ()) stale
+                    let id, _ = sentSettings effects
+                    let other, _ = act (ClientAction.NewSession "other") loading
+                    let other, _ = act (ClientAction.SetBinding(Some "/third", None, None)) other
+
+                    let received, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Query("settings", id, projectDefaults "/first" "main-model" "medium")
+                            ))
+                            other
+
+                    Expect.equal received.selected "other" "reply does not change selected draft"
+
+                    Expect.equal
+                        received.conversations["main"].model
+                        (Some "main-model")
+                        "reply updates its source draft"
+
+                    Expect.isNone received.conversations["other"].model "reply does not seed another directory"
+                testCase "defaults replies cannot rebind an admitted Session"
+                <| fun _ ->
+                    let initial = ClientState.create "/tmp" "main"
+                    let loading, effects = act (ClientState.queryConfiguration ()) initial
+                    let id, _ = sentSettings effects
+
+                    let bound, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Session session)) loading
+
+                    let after, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Query("settings", id, projectDefaults "/tmp" "project-model" "low")
+                            ))
+                            bound
+
+                    Expect.equal
+                        (ClientState.conversation after).model
+                        (Some session.binding.model)
+                        "saved binding remains authoritative"
+
+                    Expect.equal
+                        (ClientState.conversation after).effort
+                        session.binding.reasoning_effort
+                        "saved effort remains authoritative"
+                testCase "failed project defaults clear automatic display values and keep explicit choices"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+                    let loading, effects = act (ClientState.queryConfiguration ()) initial
+                    let id, _ = sentSettings effects
+
+                    let loaded, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Query("settings", id, projectDefaults "/project" "project-model" "high")
+                            ))
+                            loading
+
+                    let chosen, _ =
+                        act (ClientAction.SetBinding(None, Some "personal-model", None)) loaded
+
+                    let loading, effects = act (ClientState.queryConfiguration ()) chosen
+                    let id, _ = sentSettings effects
+
+                    let failed, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some id
+                                      text = "Invalid project configuration." }
+                            ))
+                            loading
+
+                    Expect.equal
+                        (ClientState.conversation failed).model
+                        (Some "personal-model")
+                        "explicit model remains available"
+
+                    Expect.isNone (ClientState.conversation failed).effort "failed automatic effort is unavailable"
+                    Expect.equal failed.notice (Some "Invalid project configuration.") "configuration error is visible"
+                testCase "global configuration with a null project loads without rebinding a Session"
+                <| fun _ ->
+                    let initial = ClientState.create "/tmp" "main"
+
+                    let bound, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Session session)) initial
+
+                    let loading, effects = act (ClientState.queryConfiguration ()) bound
+                    let id, request = sentSettings effects
+                    Expect.isNone (ClientJson.field "workdir" request) "existing Session queries global configuration"
+
+                    use response =
+                        JsonDocument.Parse
+                            """{"effective":{"kind":"openai-responses","model":"global"},"saved":{"model":"saved-global"},"project":null}"""
+
+                    let loaded, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("settings", id, response.RootElement)))
+                            loading
+
+                    Expect.isSome loaded.configuration "global response is retained"
+                    let configuration = loaded.configuration.Value
+
+                    Expect.equal
+                        (ClientJson.text "model" (ClientJson.field "effective" configuration |> Option.get))
+                        "global"
+                        "global model is available"
+
+                    Expect.equal
+                        (ClientState.conversation loaded).model
+                        (Some session.binding.model)
+                        "existing binding is preserved"
                 testCase "history around target remains until revealed"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"
@@ -1642,7 +1904,7 @@ let tests =
                                 info.ArgumentList.Add "serve"
                                 info.ArgumentList.Add "--idle-exit"
                                 info.ArgumentList.Add "--detach"
-                                info.Environment["XDG_DATA_HOME"] <- root
+                                info.Environment["GALATEA_HOME"] <- Path.Combine(root, "galatea")
                                 info.WorkingDirectory <- root
                                 info
 

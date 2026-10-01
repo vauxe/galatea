@@ -133,7 +133,14 @@ module internal FileTools =
                 |> Option.defaultWith (fun () -> invalidOp "Path is outside local file authority.")
 
             let path =
-                LocalFiles.resolve limits authority (LocalAuthority.root authority) requested
+                (if writing then
+                     LocalFilePatch.resolveWritable
+                 else
+                     LocalFiles.resolve)
+                    limits
+                    authority
+                    (LocalAuthority.root authority)
+                    requested
                 |> require
 
             let scopes (binding: SessionBinding) =

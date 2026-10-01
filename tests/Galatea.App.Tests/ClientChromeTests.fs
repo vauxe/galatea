@@ -44,7 +44,7 @@ let private state () =
                 "main",
                 { initial.conversations["main"] with
                     session = Some "abcd-one"
-                    model = Some "fixture" }
+                    modelChoice = BindingChoice.Inherited(Some "fixture") }
             ) }
 
 let tests =
