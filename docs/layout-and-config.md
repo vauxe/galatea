@@ -16,7 +16,7 @@ directories are neither discovered nor migrated.
 ```text
 config.json
 tui.json
-seed.md
+AGENTS.md                 # optional user instructions
 notes/
 skills/<skill>/SKILL.md
 plugins/<package>/plugin.json
@@ -29,13 +29,34 @@ store/content/<sha256>
 store/shell-sessions/
 ```
 
-First launch installs missing bundled configuration and seed files and creates
-a fresh store. Existing data is preserved. Missing configuration for an
-existing store is an error. `seed.md` supplies identity instructions and is
-reread for each model request. App combines it with operating guidance,
-working paths, and readable workspace `AGENTS.md` files from the Session's
-authorized workspace root to its working directory. The combined text is
-bounded at 64 KiB; unchanged sources produce the same prefix.
+First launch installs missing bundled configuration and creates a fresh store.
+Existing data is preserved. Missing configuration for an existing store is an
+error. Default agent instructions are bundled in the application.
+
+### User instructions
+
+For each model request, App combines the bundled instructions and working paths,
+then optional `AGENTS.md` in the selected application directory, then readable
+workspace `AGENTS.md` files from the Session's authorized workspace root to its
+working directory. The user file is `~/.galatea/AGENTS.md` by default, or
+`$GALATEA_HOME/AGENTS.md` when that directory is selected. Workspace instructions
+remain subject to the Session's read scope, file exclusions, and link checks.
+
+The user file is optional and is never created automatically. It can set
+preferences or a fictional persona for roleplay, for example:
+
+```markdown
+Use concise Chinese replies.
+For roleplay, speak as Galatea, a fictional observatory guide.
+```
+
+Instruction files must be valid UTF-8, are read as direct file entries without
+following a final symbolic link, and are bounded at 64 KiB each. The combined
+text is also bounded at 64 KiB. A missing user file contributes nothing; an
+existing file that cannot be read, decoded, or fit prevents the model request
+with an explicit error. Galatea does not load or fall back to `seed.md`.
+Changes take effect on the next model request; unchanged sources produce the
+same prefix.
 
 ## Commands
 
@@ -530,13 +551,14 @@ dotnet run --project src/Galatea.App --no-build -- backup /absolute/backup
 SHA-256 manifest. It refuses running or unresolved shell workers, unread shell
 output, changed note files, links, and an existing destination. Avoid editing
 notes during the snapshot. It excludes workspace files, shell workers,
-configuration, credentials, packages, and the seed profile; preserve those
+configuration, credentials, packages, and user `AGENTS.md`; preserve those
 separately when needed.
 
 `restore /absolute/backup` verifies the manifest and database before publishing
-them in the default application data directory, which must not already exist.
-It installs the bundled credential-free configuration and seed profile. Configure
-the intended providers and tools before resuming work. Every restored Session
+them in the selected application data directory, which must not already exist.
+It installs the bundled credential-free configuration. Restore user `AGENTS.md`
+separately when needed. Configure the intended providers and tools before
+resuming work. Every restored Session
 starts paused; children inherit the root pause and retain their own controls.
 Notes paths follow the restored directory. Existing Calls
 keep their recorded bindings and unknown effects are never blindly retried.

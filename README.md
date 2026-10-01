@@ -43,9 +43,8 @@ See the operations guide for [a real model](docs/operations.md#use-a-real-model-
 Use [project configuration](docs/layout-and-config.md#project-configuration)
 for workspace-specific model defaults on new conversations.
 
-To test streaming reasoning summaries and a complete tool round without a model
-account, use the [local Responses simulator](eval/README.md#manual-responses-stream-simulator).
-It opens the real terminal client and saves request and response artifacts.
+Add preferences or a fictional role to the optional user-level `AGENTS.md`
+described under [user instructions](docs/layout-and-config.md#user-instructions).
 
 ## Documentation
 

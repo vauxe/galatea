@@ -38,7 +38,10 @@ let tests =
                             "stub"
                             "restored data cannot call a paid provider by default"
 
-                        Expect.isTrue (File.Exists(Path.Combine(target, "seed.md"))) "fresh profile is usable"
+                        Expect.isFalse
+                            (File.Exists(Path.Combine(target, "AGENTS.md")))
+                            "restore does not create user instructions"
+
                         Expect.isError (Maintenance.restore target archive) "restore never overwrites existing data"
                         use restored = Store.openDirectory (Path.Combine(target, "store")) |> ok
                         Expect.isEmpty (restored.Sessions() |> ok) "restored database opens"

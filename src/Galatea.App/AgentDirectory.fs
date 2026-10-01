@@ -34,35 +34,32 @@ module AgentDirectory =
             )
             |> ignore
 
-        let install name resource =
-            let target = Path.Combine(path, name)
+        let target = Path.Combine(path, "config.json")
 
-            if not (File.Exists target) then
-                let temporary = Path.Combine(path, "." + name + "." + Guid.NewGuid().ToString("N"))
+        if not (File.Exists target) then
+            let temporary = Path.Combine(path, ".config.json." + Guid.NewGuid().ToString("N"))
+
+            try
+                do
+                    use source =
+                        System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream
+                            "Galatea.default-config.json"
+                        |> Option.ofObj
+                        |> Option.defaultWith (fun () -> invalidOp "Missing bundled configuration.")
+
+                    use output =
+                        new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+
+                    source.CopyTo output
+                    output.Flush true
 
                 try
-                    do
-                        use source =
-                            System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream resource
-                            |> Option.ofObj
-                            |> Option.defaultWith (fun () -> invalidOp ("Missing bundled resource: " + resource))
-
-                        use output =
-                            new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-
-                        source.CopyTo output
-                        output.Flush true
-
-                    try
-                        File.Move(temporary, target)
-                    with :? IOException when File.Exists target ->
-                        ()
-                finally
-                    if File.Exists temporary then
-                        File.Delete temporary
-
-        install "config.json" "Galatea.default-config.json"
-        install "seed.md" "Galatea.seed.md"
+                    File.Move(temporary, target)
+                with :? IOException when File.Exists target ->
+                    ()
+            finally
+                if File.Exists temporary then
+                    File.Delete temporary
 
     let initialize path =
         // Missing configuration for an existing store is an error, not permission

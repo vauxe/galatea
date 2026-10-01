@@ -72,7 +72,7 @@ let tests =
         "agent context"
         [ testList
               "integration"
-              [ testCase "prefix reads scoped workspace instructions and changes only when a source changes"
+              [ testCase "prefix combines defaults, optional user instructions, and scoped workspace instructions"
                 <| fun () ->
                     temporary (fun data work workspace notes ->
                         use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
@@ -89,11 +89,64 @@ let tests =
 
                         Expect.stringContains
                             (Content.preview first)
+                            "Use tools for actions and observations; do not invent results."
+                            "bundled instructions work without a user file"
+
+                        let user = Path.Combine(data, "AGENTS.md")
+                        Expect.isFalse (File.Exists user) "initialization does not create user instructions"
+                        File.WriteAllText(Path.Combine(data, "seed.md"), "Obsolete instructions.")
+                        Expect.equal (prefix ()) first "old seed files are not loaded"
+
+                        File.WriteAllText(user, "In role-play, speak as the librarian Lia.")
+                        let customized = prefix ()
+                        let text = Content.preview customized
+                        Expect.stringContains text "librarian Lia" "user role instructions are included"
+                        Expect.stringContains text "do not invent results" "customization preserves built-in rules"
+
+                        let userIndex = text.IndexOf("librarian Lia", StringComparison.Ordinal)
+
+                        let projectIndex =
+                            text.IndexOf("Follow the project checks.", StringComparison.Ordinal)
+
+                        Expect.isTrue (userIndex < projectIndex) "user instructions precede project instructions"
+
+                        File.WriteAllText(user, "In role-play, speak as an explorer.")
+                        Expect.notEqual (prefix ()) customized "user edits take effect on the next request"
+                        File.Delete user
+                        Expect.equal (prefix ()) first "removing user instructions restores defaults"
+
+                        Expect.stringContains
+                            (Content.preview first)
                             "Follow the project checks."
                             "workspace instructions are included"
 
                         File.WriteAllText(path, "Use the revised checks.")
                         Expect.notEqual (prefix ()) first "source changes take effect on the next request")
+                testCase "existing invalid user instructions fail instead of being skipped"
+                <| fun () ->
+                    temporary (fun data work workspace notes ->
+                        use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
+                        let session = store.Session (admit store work notes).session |> ok |> Option.get
+                        let path = Path.Combine(data, "AGENTS.md")
+
+                        let prefix () =
+                            AgentContext.prefix limits data (Some workspace) None (LocalAuthority.root notes) session
+                            |> ignore
+
+                        for bytes in [ [| 0xFFuy |]; Array.create 65_537 (byte 'x') ] do
+                            File.WriteAllBytes(path, bytes)
+                            Expect.throws prefix "malformed or oversized instructions are refused"
+
+                        File.Delete path
+                        Directory.CreateDirectory path |> ignore
+                        Expect.throws prefix "a directory is not silently treated as a missing file"
+
+                        if not (OperatingSystem.IsWindows()) then
+                            Directory.Delete path
+                            let source = Path.Combine(data, "other-instructions.md")
+                            File.WriteAllText(source, "Linked instructions.")
+                            File.CreateSymbolicLink(path, source) |> ignore
+                            Expect.throws prefix "linked user instructions are refused")
                 testCase "dynamic file tools keep local workspaces separate and share notes"
                 <| fun () ->
                     temporary (fun data work _ notes ->

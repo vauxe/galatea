@@ -1,8 +1,0 @@
-{
-  "id": "repository-fix",
-  "objective": "Fix Pricing.fsx so total returns the sum of all prices and returns 0.0 for an empty list. Preserve the function name. Run checks on empty, single-item, and mixed-price inputs.",
-  "timeoutSeconds": 120,
-  "budgetTokens": 16000,
-  "requires": [],
-  "grader": ["dotnet", "fsi", "{task}/grade.fsx", "--", "{workspace}"]
-}
