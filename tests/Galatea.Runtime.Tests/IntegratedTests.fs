@@ -282,10 +282,25 @@ let tests =
                             let execution = Execution(store, settings childModel [ writer ])
                             use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
-                            children
-                            |> List.map (fun child -> execution.RunUntilIdle(child, timeout.Token))
-                            |> Task.WhenAll
-                            |> fun work -> work.GetAwaiter().GetResult() |> ignore
+                            let mutable active = true
+
+                            while active do
+                                for child in children do
+                                    execution.Step(child, timeout.Token).GetAwaiter().GetResult() |> ignore
+
+                                active <-
+                                    children
+                                    |> List.exists (fun child ->
+                                        let state = store.SessionState child |> ok
+
+                                        state = "runnable"
+                                        || state = "running"
+                                        || (store.ActiveCalls(session = child)
+                                            |> ok
+                                            |> List.exists (fun (_, state) -> state = "admitted" || state = "running")))
+
+                                if active then
+                                    Task.Delay(5, timeout.Token).GetAwaiter().GetResult()
 
                             Expect.equal started 2 "both artifact writes overlap and execute once"
 

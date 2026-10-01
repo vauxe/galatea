@@ -137,6 +137,37 @@ no-progress rules share one policy helper without moving transaction boundaries.
 These changes consolidate existing behavior; they do not establish improved
 task outcomes for goal continuation or model review.
 
+Instruction and notes preparation now runs separately for each Session, so a
+slow file read does not stop other Sessions from dispatching. Completed
+preparation is checked against its binding, presentation epoch, and cancellation
+boundary before current records are composed into a request. Context display
+reuses the latest prepared estimate;
+Session publication deduplicates the complete visible snapshot.
+
+Execution now has a single scheduler owner for dispatch and completion, with no
+cross-Session transition lock. Background Attempts return results for the owner
+to commit. Completed results remain tracked until committed, and pending child
+report scans keep execution busy; transaction failures can retry the commit
+without repeating the adapter. Concurrent or reentrant drivers fail immediately,
+while read-only work queries continue to include newly admitted database work.
+SQLite transactions and physical-work capacity checks remain in place. Shutdown
+joins preparation and Attempt workers and records their available results before
+closing the store, including after a cancellation or scheduler failure. The
+synchronous file callbacks still cannot be forcibly cancelled.
+
+`Execution.Run` now owns recovery, scheduling, and drain under one owner for
+its whole lifetime. Low-level drivers are internal test entry points. The host
+cancels and awaits Run instead of arranging separate recovery and drain calls.
+It also stops and joins the client transport if execution exits, including
+stdio reads, so a failed scheduler cannot leave a listener admitting new work.
+Startup still records interrupted Attempts before adapter activation, preserving
+their unknown outcomes even when configuration or activation fails.
+
+Result-window deadlines derive from the committed Attempt rather than a second
+completion field. Window and dispatch-error caches are owned solely by the
+scheduler and use ordinary dictionaries; concurrently queried work collections
+retain synchronized access.
+
 ## Verification
 
 Ordinary checks use the tracked test projects: `unit` runs their unit lists,
@@ -147,8 +178,8 @@ solution, and CI. A fresh checkout does not include them. Earlier evaluation
 results below describe completed runs under the checks available at that time.
 
 On 2026-10-02, the full `check` target passed. The solution graph build had no
-warnings or errors, and all **816 regression cases passed: Core 16, Runtime 142,
-App 555, Terminal 103**. Formatting, locked restore, dependency audit, and the
+warnings or errors, and all **840 regression cases passed: Core 16, Runtime 158,
+App 563, Terminal 103**. Formatting, locked restore, dependency audit, and the
 configured analyzer error rules passed; advisory analyzer warnings remain.
 These checks used local fixtures, without real-provider or Docker qualification.
 Commands and CI gates are in [AGENTS.md](../AGENTS.md).

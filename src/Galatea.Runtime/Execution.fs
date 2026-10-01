@@ -2,9 +2,11 @@ namespace Galatea.Runtime
 
 open System
 open System.Text
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 open System.Collections.Concurrent
+open System.Collections.Generic
 open Galatea.Core
 
 type ModelAdapter =
@@ -150,19 +152,59 @@ type internal VisibleReasoningCapture(maximumChars: int) =
         else
             value.ToString()
 
+type private PreparationKey =
+    { binding: SessionBinding
+      epoch: string option
+      cancelPosition: int64 }
+
+type private RequestSources =
+    { prefix: AgentContent
+      presentation: AgentContent option }
+
+type private RequestPreparation =
+    { key: PreparationKey
+      work: Task<Result<RequestSources, DispatchError>> }
+
+type private PreparedEstimate = { key: PreparationKey; tokens: int64 }
+
+type private AttemptResult =
+    | ModelResult of CallOutcome<TurnResponse> * Task option
+    | ToolResult of CallOutcome<AgentContent option> * Task option
+    | ChildReplyResult of AgentContent
+
+type private CommittedResult =
+    { attempt: Attempt
+      admitted: Call list }
+
+type private RunningAttempt =
+    { call: Call
+      attempt: Attempt
+      cancellation: CancellationTokenSource
+      work: Task<AttemptResult>
+      mutable committed: CommittedResult option }
+
 type Execution(store: Store, settings: ExecutionSettings) =
     let require =
         function
         | Ok value -> value
         | Error error -> invalidOp error
 
-    let transitionGate = obj ()
+    let mutable schedulerOwner = 0
     let mutable completionNeedsScan = false
-    let running = ConcurrentDictionary<CallId, Call * CancellationTokenSource * Task>()
+    let preparations = ConcurrentDictionary<SessionId, RequestPreparation>()
+    let estimates = ConcurrentDictionary<SessionId, PreparedEstimate>()
+    let running = ConcurrentDictionary<CallId, RunningAttempt>()
     let physical = ConcurrentDictionary<CallId, Call * Task>()
-    let windowEnds = ConcurrentDictionary<SessionId, int64>()
-    let dispatchProblems = ConcurrentDictionary<SessionId, string>()
+    let windowEnds = Dictionary<SessionId, int64>()
+    let dispatchProblems = Dictionary<SessionId, string>()
     let pulse = new SemaphoreSlim(0, 1)
+
+    let ownScheduler () =
+        if Interlocked.CompareExchange(&schedulerOwner, 1, 0) <> 0 then
+            invalidOp "Execution already has an active scheduler owner."
+
+        { new IDisposable with
+            member _.Dispose() = Volatile.Write(&schedulerOwner, 0) }
 
     let wake () =
         try
@@ -274,6 +316,8 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
     let executeTool (call: Call) (attempt: Attempt) cancellation =
         task {
+            let mutable physicalWork = None
+
             use timeout =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
 
@@ -320,14 +364,17 @@ type Execution(store: Store, settings: ExecutionSettings) =
                             CallOutcome.Refused(problem "Model Calls are dispatched through the model adapter.")
                         )
 
-                physical[call.id] <- call, pending
-                return! pending.WaitAsync timeout.Token
+                physicalWork <- Some(pending :> Task)
+                let! outcome = pending.WaitAsync timeout.Token
+                return outcome, physicalWork
             with failure ->
-                return CallOutcome.Indeterminate(problem failure.Message)
+                return CallOutcome.Indeterminate(problem failure.Message), physicalWork
         }
 
     let executeModel (call: Call) (attempt: Attempt) request cancellation =
         task {
+            let mutable physicalWork = None
+
             use timeout =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
 
@@ -351,7 +398,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
             try
                 try
                     let pending = (modelFor request).turn context request timeout.Token
-                    physical[call.id] <- call, pending
+                    physicalWork <- Some(pending :> Task)
                     let! outcome = pending.WaitAsync timeout.Token
 
                     let summary =
@@ -359,28 +406,28 @@ type Execution(store: Store, settings: ExecutionSettings) =
                             streaming <- false
                             visibleReasoning.Snapshot())
 
-                    return
+                    let recorded =
                         match outcome with
                         | CallOutcome.Returned response when response.visibleReasoning.IsNone && summary.Length > 0 ->
                             CallOutcome.Returned
                                 { response with
                                     visibleReasoning = Some summary }
                         | _ -> outcome
+
+                    return recorded, physicalWork
                 with failure ->
-                    return CallOutcome.Indeterminate(problem failure.Message)
+                    return CallOutcome.Indeterminate(problem failure.Message), physicalWork
             finally
                 lock streamGate (fun () -> streaming <- false)
         }
 
-    let composeRequest (session: Session) =
+    let composeRequest (session: Session) prefix =
         let inputs = store.PendingInputs session.id |> require
 
         let history, envelopes =
             store.Conversation(session.id, settings.contentLimits) |> require
 
         let goal = store.Goal session.id |> require |> Option.filter Goals.isOpen
-
-        let prefix = settings.prefix session
 
         let declarations =
             ToolAdapter.offered
@@ -405,20 +452,72 @@ type Execution(store: Store, settings: ExecutionSettings) =
           envelopes = envelopes
           inputs = inputs |> List.map (fun (input: Input) -> input.id) }
 
-    let makeRequest (session: Session) =
-        match store.PresentationEpoch session.id |> require with
-        | Some epoch ->
-            store.RecordPresentationForDispatch(
-                settings.contentLimits,
-                session.id,
-                epoch,
-                settings.presentation session,
-                expectedBinding = session.binding
-            )
-            |> Database.requireDispatch
-        | None -> ()
+    let preparationKey (session: Session) =
+        { binding = session.binding
+          epoch = store.PresentationEpoch session.id |> require
+          cancelPosition = (store.Controls session.id |> require).cancelPosition }
 
-        composeRequest session
+    let tryMakeRequest (session: Session) =
+        let key = preparationKey session
+
+        match preparations.TryGetValue session.id with
+        | true, preparation when not preparation.work.IsCompleted -> None
+        | true, preparation ->
+            preparations.TryRemove session.id |> ignore
+
+            // Check the generation before observing a failure from the old scope.
+            if preparation.key <> key then
+                estimates.TryRemove session.id |> ignore
+                raise (DispatchException DispatchError.StaleRequest)
+
+            let sources = preparation.work.GetAwaiter().GetResult() |> Database.requireDispatch
+
+            match key.epoch with
+            | Some epoch ->
+                store.RecordPresentationForDispatch(
+                    settings.contentLimits,
+                    session.id,
+                    epoch,
+                    sources.presentation,
+                    expectedBinding = session.binding,
+                    expectedCancelPosition = key.cancelPosition
+                )
+                |> Database.requireDispatch
+            | None -> ()
+
+            let request = composeRequest session sources.prefix
+
+            estimates[session.id] <-
+                { key = preparationKey session
+                  tokens = Context.estimate request }
+
+            Some(request, key.cancelPosition)
+        | _ ->
+            let work =
+                Task.Run(fun () ->
+                    try
+                        Ok
+                            { prefix = settings.prefix session
+                              presentation =
+                                if key.epoch.IsSome then
+                                    settings.presentation session
+                                else
+                                    None }
+                    with
+                    | :? DispatchException as failure -> Error failure.Error
+                    | failure -> Error(DispatchError.Rejected failure.Message))
+
+            preparations[session.id] <- { key = key; work = work }
+
+            work.ContinueWith(
+                (fun (_: Task<_>) -> wake ()),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            )
+            |> ignore
+
+            None
 
     let state (call: Call) =
         store.CallState call.id
@@ -477,141 +576,190 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     attempt.request
                     |> Option.defaultWith (fun () -> invalidOp "Model request is missing.")
 
-                let! outcome = executeModel call attempt request cancellation
-
-                lock transitionGate (fun () ->
-                    match
-                        store.ExpireGoal(call.session, settings.contentLimits, settings.clock ())
-                        |> require
-                    with
-                    | Some notice -> notify (RuntimeEvent.CallChanged(notice, None, CallState.Admitted))
-                    | None -> ()
-
-                    match request.purpose, outcome with
-                    | ModelPurpose.Compact _, _ ->
-                        let completed =
-                            store.CompleteCompaction(
-                                settings.contentLimits,
-                                min
-                                    settings.context.summaryBytes
-                                    (max 1L (settings.contentLimits.maxInlineUtf8Bytes - 512L)),
-                                attempt.id,
-                                outcome,
-                                settings.clock ()
-                            )
-                            |> require
-
-                        notify (RuntimeEvent.CallChanged(call, Some completed, state call))
-
-                        if state call = CallState.Blocked then
-                            notify (
-                                RuntimeEvent.Problem(
-                                    call.session,
-                                    "Compaction could not reduce the context. Change the input or context settings before resuming."
-                                )
-                            )
-                    | ModelPurpose.Respond, CallOutcome.Returned response ->
-                        let completed, admitted =
-                            store.CommitTurn(
-                                settings.contentLimits,
-                                attempt.id,
-                                response,
-                                toolBinding,
-                                settings.clock ()
-                            )
-                            |> require
-
-                        let (Instant now) = settings.clock ()
-                        windowEnds[call.session] <- now + int64 settings.resultWindow.TotalMilliseconds
-                        notify (RuntimeEvent.CallChanged(call, Some completed, state call))
-
-                        for child in admitted do
-                            notify (RuntimeEvent.CallChanged(child, None, CallState.Admitted))
-                    | _ ->
-                        let recorded =
-                            match outcome with
-                            | CallOutcome.Refused detail -> CallOutcome.Refused detail
-                            | CallOutcome.Failed detail -> CallOutcome.Failed detail
-                            | CallOutcome.RetryAt(at, detail) -> CallOutcome.RetryAt(at, detail)
-                            | CallOutcome.Indeterminate detail -> CallOutcome.Indeterminate detail
-                            | CallOutcome.Returned _ -> invalidOp "Unexpected model outcome."
-
-                        let completed = store.FailTurn(attempt.id, recorded, settings.clock ()) |> require
-                        notify (RuntimeEvent.CallChanged(call, Some completed, state call)))
+                let! outcome, physicalWork = executeModel call attempt request cancellation
+                return ModelResult(outcome, physicalWork)
             | CallTarget.Reply(body, _) when (store.Session call.session |> require |> Option.bind _.assignment).IsSome ->
-                lock transitionGate (fun () ->
-                    let completed =
-                        match
-                            store.CompleteChildReply(settings.contentLimits, attempt.id, body, settings.clock ())
-                        with
-                        | Ok completed -> completed
-                        | Error detail ->
-                            let (Instant now) = settings.clock ()
-
-                            store.CompleteCall(
-                                settings.contentLimits,
-                                attempt.id,
-                                CallOutcome.RetryAt(Instant(now + 1000L), problem detail),
-                                settings.clock ()
-                            )
-                            |> require
-                            |> fst
-
-                    notify (RuntimeEvent.CallChanged(call, Some completed, state call)))
+                return ChildReplyResult body
             | _ ->
-                let! outcome = executeTool call attempt cancellation
-
-                lock transitionGate (fun () ->
-                    let completed, _ =
-                        store.WithContentLock(fun () ->
-                            let outcome = presentOutcome call outcome
-
-                            store.CompleteCall(
-                                settings.contentLimits,
-                                attempt.id,
-                                outcome,
-                                settings.clock (),
-                                goalBinding = toolBinding
-                            )
-                            |> require)
-
-                    notify (RuntimeEvent.CallChanged(call, Some completed, state call))
-
-                    match call.target with
-                    | CallTarget.Tool(tool, _) when tool.name = GoalTool.toolName ->
-                        match store.Goal call.session |> require with
-                        | Some goal when
-                            Goals.isOpen goal
-                            || (store.Session call.session |> require |> Option.bind _.assignment).IsSome
-                            ->
-                            notify (RuntimeEvent.GoalChanged(call.session, completed.position, goal))
-
-                            if goal.noProgress >= settings.limits.maxGoalContinuations then
-                                notify (
-                                    RuntimeEvent.Problem(
-                                        call.session,
-                                        "Goal continuation paused because no new progress was recorded."
-                                    )
-                                )
-                        | _ -> ()
-                    | _ -> ())
-
-            // A completion can make a child report ready after this scheduler pass
-            // already checked reports. Keep the host alive until the next scan.
-            lock transitionGate (fun () -> completionNeedsScan <- true)
-            wake ()
+                let! outcome, physicalWork = executeTool call attempt cancellation
+                return ToolResult(outcome, physicalWork)
         }
+
+    let commitResult (pending: RunningAttempt) result =
+        let call, attempt = pending.call, pending.attempt
+        let at = settings.clock ()
+
+        match result with
+        | ModelResult(outcome, _) ->
+            match store.ExpireGoal(call.session, settings.contentLimits, at) |> require with
+            | Some notice -> notify (RuntimeEvent.CallChanged(notice, None, CallState.Admitted))
+            | None -> ()
+
+            let request =
+                attempt.request
+                |> Option.defaultWith (fun () -> invalidOp "Model request is missing.")
+
+            match request.purpose, outcome with
+            | ModelPurpose.Compact _, _ ->
+                { attempt =
+                    store.CompleteCompaction(
+                        settings.contentLimits,
+                        min settings.context.summaryBytes (max 1L (settings.contentLimits.maxInlineUtf8Bytes - 512L)),
+                        attempt.id,
+                        outcome,
+                        at
+                    )
+                    |> require
+                  admitted = [] }
+            | ModelPurpose.Respond, CallOutcome.Returned response ->
+                let completed, admitted =
+                    store.CommitTurn(settings.contentLimits, attempt.id, response, toolBinding, at)
+                    |> require
+
+                { attempt = completed
+                  admitted = admitted }
+            | _ ->
+                let recorded =
+                    match outcome with
+                    | CallOutcome.Refused detail -> CallOutcome.Refused detail
+                    | CallOutcome.Failed detail -> CallOutcome.Failed detail
+                    | CallOutcome.RetryAt(at, detail) -> CallOutcome.RetryAt(at, detail)
+                    | CallOutcome.Indeterminate detail -> CallOutcome.Indeterminate detail
+                    | CallOutcome.Returned _ -> invalidOp "Unexpected model outcome."
+
+                { attempt = store.FailTurn(attempt.id, recorded, at) |> require
+                  admitted = [] }
+        | ChildReplyResult body ->
+            let completed =
+                match store.CompleteChildReply(settings.contentLimits, attempt.id, body, at) with
+                | Ok completed -> completed
+                | Error detail ->
+                    let (Instant now) = at
+
+                    store.CompleteCall(
+                        settings.contentLimits,
+                        attempt.id,
+                        CallOutcome.RetryAt(Instant(now + 1000L), problem detail),
+                        at
+                    )
+                    |> require
+                    |> fst
+
+            { attempt = completed; admitted = [] }
+        | ToolResult(outcome, _) ->
+            let completed, _ =
+                store.WithContentLock(fun () ->
+                    store.CompleteCall(
+                        settings.contentLimits,
+                        attempt.id,
+                        presentOutcome call outcome,
+                        at,
+                        goalBinding = toolBinding
+                    )
+                    |> require)
+
+            { attempt = completed; admitted = [] }
+
+    let finishResult (pending: RunningAttempt) (committed: CommittedResult) =
+        let call = pending.call
+        // Build the notifications before publishing any of them. A failed read can
+        // retry this finish without replaying the already committed transaction.
+        let currentState = state call
+
+        let events =
+            [ yield RuntimeEvent.CallChanged(call, Some committed.attempt, currentState)
+              for admitted in committed.admitted do
+                  yield RuntimeEvent.CallChanged(admitted, None, CallState.Admitted)
+
+              match pending.attempt.request with
+              | Some { purpose = ModelPurpose.Compact _ } when currentState = CallState.Blocked ->
+                  yield
+                      RuntimeEvent.Problem(
+                          call.session,
+                          "Compaction could not reduce the context. Change the input or context settings before resuming."
+                      )
+              | _ -> ()
+
+              match call.target with
+              | CallTarget.Tool(tool, _) when tool.name = GoalTool.toolName ->
+                  match store.Goal call.session |> require with
+                  | Some goal when
+                      Goals.isOpen goal
+                      || (store.Session call.session |> require |> Option.bind _.assignment).IsSome
+                      ->
+                      yield RuntimeEvent.GoalChanged(call.session, committed.attempt.position, goal)
+
+                      if goal.noProgress >= settings.limits.maxGoalContinuations then
+                          yield
+                              RuntimeEvent.Problem(
+                                  call.session,
+                                  "Goal continuation paused because no new progress was recorded."
+                              )
+                  | _ -> ()
+              | _ -> () ]
+
+        match committed.attempt.request, committed.attempt.outcome, committed.attempt.completedAt with
+        | Some { purpose = ModelPurpose.Respond }, Some(CallOutcome.Returned(AttemptOutput.Model _)), Some(Instant at) ->
+            windowEnds[call.session] <- at + int64 settings.resultWindow.TotalMilliseconds
+        | _ -> ()
+
+        for event in events do
+            notify event
+
+    let collectResult (pending: RunningAttempt) =
+        let result = pending.work.GetAwaiter().GetResult()
+
+        let physicalWork =
+            match result with
+            | ModelResult(_, work)
+            | ToolResult(_, work) -> work
+            | ChildReplyResult _ -> None
+
+        physicalWork
+        |> Option.iter (fun work ->
+            if not work.IsCompleted then
+                physical[pending.call.id] <- pending.call, work
+            elif work.IsFaulted then
+                work.Exception |> ignore)
+
+        let committed =
+            match pending.committed with
+            | Some completed -> completed
+            | None ->
+                let completed = commitResult pending result
+                pending.committed <- Some completed
+                completed
+
+        finishResult pending committed
+        // Keep read-only clients busy between releasing this result and scanning
+        // the child reports made ready by its commit.
+        Volatile.Write(&completionNeedsScan, true)
+        running.TryRemove pending.call.id |> ignore
+        pending.cancellation.Dispose()
 
     let start call attempt cancellation =
         notify (RuntimeEvent.CallChanged(call, Some attempt, CallState.Running))
 
         let cancel =
             CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
-        // Schedule after committing the Attempt. The scheduler itself is the sole dispatcher.
-        let work =
-            Task.Run((fun () -> runAttempt call attempt cancel.Token :> Task), CancellationToken.None)
 
-        running[call.id] <- call, cancel, work
+        let work =
+            Task.Run<AttemptResult>((fun () -> runAttempt call attempt cancel.Token), CancellationToken.None)
+
+        running[call.id] <-
+            { call = call
+              attempt = attempt
+              cancellation = cancel
+              work = work
+              committed = None }
+
+        work.ContinueWith(
+            (fun (_: Task<_>) -> wake ()),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        )
+        |> ignore
 
     let bindingMatches (call: Call) =
         match call.target with
@@ -634,7 +782,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
     let hasCapacity target =
         let occupied =
             seq {
-                yield! running.Values |> Seq.map (fun (call, _, _) -> call)
+                yield! running.Values |> Seq.map _.call
 
                 yield!
                     physical.Values
@@ -673,361 +821,412 @@ type Execution(store: Store, settings: ExecutionSettings) =
             notify (RuntimeEvent.Problem(session, error))
 
     let prepareSession sessionId =
-        lock transitionGate (fun () ->
-            match
-                store.ExpireGoal(sessionId, settings.contentLimits, settings.clock ())
-                |> require
-            with
-            | Some call -> notify (RuntimeEvent.CallChanged(call, None, CallState.Admitted))
-            | None -> ()
+        match
+            store.ExpireGoal(sessionId, settings.contentLimits, settings.clock ())
+            |> require
+        with
+        | Some call -> notify (RuntimeEvent.CallChanged(call, None, CallState.Admitted))
+        | None -> ()
 
-            store.DeliverDueTimers(sessionId, settings.clock ()) |> require |> ignore)
+        store.DeliverDueTimers(sessionId, settings.clock ()) |> require |> ignore
 
     member _.Wake() = wake ()
 
-    member _.Recover() =
+    member private _.RecoverCore() =
+        if
+            not running.IsEmpty
+            || not preparations.IsEmpty
+            || (physical.Values |> Seq.exists (fun (_, work) -> not work.IsCompleted))
+        then
+            invalidOp "Recovery requires an Execution with no active work."
+
         store.AbandonRunning(settings.contentLimits, settings.clock ()) |> require
 
         for call, state in store.ActiveCalls() |> require do
             if state = "blocked" && bindingMatches call then
                 store.ReopenRepeatable(call.id, call.adapterFingerprint) |> require
 
+    member internal this.Recover() =
+        use _owner = ownScheduler ()
+        this.RecoverCore()
+
     member private _.Maintain(cancellation: CancellationToken) =
-        task {
-            cancellation.ThrowIfCancellationRequested()
+        cancellation.ThrowIfCancellationRequested()
 
-            lock transitionGate (fun () ->
-                store.AdvanceChildren(settings.contentLimits, settings.clock (), toolBinding)
-                |> require
-                |> ignore
+        for pair in running.ToArray() do
+            if pair.Value.work.IsCompleted then
+                collectResult pair.Value
 
-                completionNeedsScan <- false)
+        store.AdvanceChildren(settings.contentLimits, settings.clock (), toolBinding)
+        |> require
+        |> ignore
 
-            for pair in running.ToArray() do
-                let _, cancel, work = pair.Value
+        Volatile.Write(&completionNeedsScan, false)
 
-                if work.IsCompleted then
-                    running.TryRemove pair.Key |> ignore
-                    cancel.Dispose()
-                    do! work
+        for pair in estimates.ToArray() do
+            match store.Session pair.Key |> require with
+            | Some session when not (store.Controls session.id |> require).ended -> ()
+            | _ -> estimates.TryRemove pair.Key |> ignore
 
-            for pair in physical.ToArray() do
-                let _, work = pair.Value
+        for pair in preparations.ToArray() do
+            if pair.Value.work.IsCompleted then
+                match store.Session pair.Key |> require with
+                | Some session ->
+                    let controls = store.Controls session.id |> require
 
-                if work.IsCompleted then
-                    if work.IsFaulted then
-                        work.Exception |> ignore
+                    if
+                        controls.ended
+                        || controls.paused
+                        || controls.budgetPaused
+                        || preparationKey session <> pair.Value.key
+                        || (not controls.compactRequested
+                            && not (store.HasUsefulInput session.id |> require)
+                            && (store.ActiveCalls(session = session.id)
+                                |> require
+                                |> List.forall (fun (call, state) ->
+                                    call.target <> CallTarget.Model || state <> "admitted")))
+                    then
+                        preparations.TryRemove pair.Key |> ignore
+                | None -> preparations.TryRemove pair.Key |> ignore
 
-                    physical.TryRemove pair.Key |> ignore
-        }
+        for pair in physical.ToArray() do
+            let _, work = pair.Value
+
+            if work.IsCompleted then
+                if work.IsFaulted then
+                    work.Exception |> ignore
+
+                physical.TryRemove pair.Key |> ignore
 
     member private _.StepSession(sessionId, cancellation: CancellationToken) =
-        task {
-            cancellation.ThrowIfCancellationRequested()
+        cancellation.ThrowIfCancellationRequested()
 
-            let started =
-                lock transitionGate (fun () ->
-                    let controls = store.Controls sessionId |> require
+        let started =
+            let controls = store.Controls sessionId |> require
 
-                    for call, cancel, _ in running.Values do
-                        if
-                            call.session = sessionId
-                            && call.target = CallTarget.Model
-                            && (store.CallCancelled call.id |> require)
-                        then
-                            cancel.Cancel()
+            for pending in running.Values do
+                let call, cancel = pending.call, pending.cancellation
 
-                    let mutable started = false
+                if
+                    call.session = sessionId
+                    && call.target = CallTarget.Model
+                    && (store.CallCancelled call.id |> require)
+                then
+                    cancel.Cancel()
 
-                    for call in reconciliationCalls (Some sessionId) do
-                        if hasCapacity call.target && physicallyEligible call then
-                            match store.ClaimReconciliation(call.id, call.adapterFingerprint, settings.clock ()) with
+            let mutable started = false
+
+            for call in reconciliationCalls (Some sessionId) do
+                if hasCapacity call.target && physicallyEligible call then
+                    match store.ClaimReconciliation(call.id, call.adapterFingerprint, settings.clock ()) with
+                    | Ok(call, attempt) ->
+                        start call attempt cancellation
+                        started <- true
+                    | Error _ -> ()
+
+            for call in store.EligibleCalls(sessionId, settings.clock ()) |> require do
+                if
+                    StoreRecords.isGoalNotice call
+                    && hasCapacity call.target
+                    && physicallyEligible call
+                    && (store.CanDeliverReply call.session |> require)
+                then
+                    match store.ClaimCallForDispatch(settings.contentLimits, call.id, settings.clock ()) with
+                    | Ok(call, attempt) ->
+                        start call attempt cancellation
+                        started <- true
+                    | Error reason -> reportDispatch sessionId reason
+
+            if not controls.ended && not controls.paused && not controls.budgetPaused then
+                let (Instant now) = settings.clock ()
+
+                for call in store.EligibleCalls(sessionId, Instant now) |> require do
+                    if not (bindingMatches call) then
+                        store.BlockBinding call.id |> require
+
+                        notify (
+                            RuntimeEvent.Problem(
+                                sessionId,
+                                "Recorded adapter fingerprint does not match the loaded adapter."
+                            )
+                        )
+                    elif
+                        hasCapacity call.target
+                        && physicallyEligible call
+                        && (match call.target with
+                            | CallTarget.Reply _ -> store.CanDeliverReply call.session |> require
+                            | _ -> true)
+                    then
+                        let prepared =
+                            try
+                                if call.target = CallTarget.Model then
+                                    match store.LatestRequest call.id |> require with
+                                    | Some({ purpose = ModelPurpose.Compact _ } as original) ->
+                                        let session = store.Session call.session |> require |> Option.get
+
+                                        let binding =
+                                            match original.purpose, settings.compactionModel with
+                                            | ModelPurpose.Compact _, Some selected ->
+                                                { session.binding with
+                                                    model = selected.model
+                                                    reasoningEffort = selected.reasoningEffort }
+                                            | _ -> session.binding
+
+                                        Some(Some({ original with binding = binding }, session.binding, None))
+                                    | _ ->
+                                        let session = store.Session call.session |> require |> Option.get
+
+                                        match tryMakeRequest session with
+                                        | None ->
+                                            started <- true
+                                            None
+                                        | Some(request, cancelPosition) ->
+                                            if
+                                                Context.estimate request + settings.limits.maxOutputTokens > settings.context.windowTokens
+                                            then
+                                                store.WaitForContext call.id |> require
+                                                None
+                                            else
+                                                Some(Some(request, session.binding, Some cancelPosition))
+                                else
+                                    Some None
+                            with
+                            | :? DispatchException as failure when failure.Error = DispatchError.StaleRequest ->
+                                started <- true
+                                None
+                            | failure ->
+                                store.PauseContext(settings.contentLimits, sessionId, failure.Message)
+                                |> require
+
+                                reportDispatch sessionId (DispatchError.Rejected failure.Message)
+                                None
+
+                        match prepared with
+                        | None -> ()
+                        | Some retryRequest ->
+                            match
+                                store.ClaimCallForDispatch(
+                                    settings.contentLimits,
+                                    call.id,
+                                    settings.clock (),
+                                    ?retryRequest = (retryRequest |> Option.map (fun (request, _, _) -> request)),
+                                    ?expectedBinding = (retryRequest |> Option.map (fun (_, binding, _) -> binding)),
+                                    ?expectedCancelPosition =
+                                        (retryRequest |> Option.bind (fun (_, _, position) -> position))
+                                )
+                            with
                             | Ok(call, attempt) ->
                                 start call attempt cancellation
                                 started <- true
-                            | Error _ -> ()
-
-                    for call in store.EligibleCalls(sessionId, settings.clock ()) |> require do
-                        if
-                            StoreRecords.isGoalNotice call
-                            && hasCapacity call.target
-                            && physicallyEligible call
-                            && (store.CanDeliverReply call.session |> require)
-                        then
-                            match store.ClaimCallForDispatch(settings.contentLimits, call.id, settings.clock ()) with
-                            | Ok(call, attempt) ->
-                                start call attempt cancellation
-                                started <- true
+                            | Error DispatchError.StaleRequest -> started <- true
                             | Error reason -> reportDispatch sessionId reason
 
-                    if not controls.ended && not controls.paused && not controls.budgetPaused then
-                        let (Instant now) = settings.clock ()
+                let waitingForContext = store.WaitingForContext sessionId |> require
 
-                        for call in store.EligibleCalls(sessionId, Instant now) |> require do
-                            if not (bindingMatches call) then
-                                store.BlockBinding call.id |> require
+                let activeModel =
+                    store.ActiveCalls(session = sessionId)
+                    |> require
+                    |> List.exists (fun (call, _) ->
+                        call.target = CallTarget.Model && Some call.id <> waitingForContext)
 
+                if
+                    not activeModel
+                    && (physical.Values
+                        |> Seq.forall (fun (call, work) ->
+                            call.session <> sessionId || call.target <> CallTarget.Model || work.IsCompleted))
+                    && hasCapacity CallTarget.Model
+                then
+                    let useful = store.HasUsefulInput sessionId |> require
+
+                    let windowExpired =
+                        match windowEnds.TryGetValue sessionId with
+                        | true, due when now < due -> false
+                        | true, _ ->
+                            windowEnds.Remove sessionId |> ignore
+                            true
+                        | _ -> true
+
+                    if useful || windowExpired then
+                        store.PendingResults(settings.contentLimits, sessionId) |> require
+
+                    if useful || controls.compactRequested then
+                        let session =
+                            store.Session sessionId
+                            |> require
+                            |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+
+                        let prepared =
+                            try
+                                match tryMakeRequest session with
+                                | None ->
+                                    started <- true
+                                    Ok None
+                                | Some(request, cancelPosition) ->
+                                    let estimated = Context.estimate request
+                                    let rejected = waitingForContext.IsSome
+
+                                    if
+                                        controls.compactRequested
+                                        || rejected
+                                        || estimated > settings.context.thresholdTokens
+                                        || estimated + settings.limits.maxOutputTokens > settings.context.windowTokens
+                                    then
+                                        match
+                                            store.CompactionRequest(
+                                                request,
+                                                request.conversation.Length - request.inputs.Length,
+                                                (settings.compactionModel
+                                                 |> Option.map _.windowTokens
+                                                 |> Option.defaultValue settings.context.windowTokens),
+                                                settings.context.keepRecentTurns,
+                                                settings.contentLimits
+                                            )
+                                            |> require
+                                        with
+                                        | Some compact ->
+                                            let compact =
+                                                match settings.compactionModel with
+                                                | Some selected ->
+                                                    { compact with
+                                                        binding =
+                                                            { compact.binding with
+                                                                model = selected.model
+                                                                reasoningEffort = selected.reasoningEffort } }
+                                                | None -> compact
+
+                                            Ok(Some(compact, cancelPosition))
+                                        | None when
+                                            not rejected
+                                            && not controls.compactRequested
+                                            && estimated + settings.limits.maxOutputTokens
+                                               <= settings.context.windowTokens
+                                            ->
+                                            Ok(Some(request, cancelPosition))
+                                        | None when not rejected && not controls.compactRequested ->
+                                            let included = Set.ofList request.inputs
+
+                                            let pending =
+                                                store.PendingInputs sessionId
+                                                |> require
+                                                |> List.filter (fun input -> Set.contains input.id included)
+
+                                            match
+                                                Context.fitPending
+                                                    settings.context.windowTokens
+                                                    settings.limits.maxOutputTokens
+                                                    request
+                                                    pending
+                                            with
+                                            | Error reason -> Error(DispatchError.Rejected reason)
+                                            | Ok(fitted, refused) ->
+                                                for input in refused do
+                                                    store.RefuseContextInput(settings.contentLimits, input.id)
+                                                    |> require
+                                                    |> Option.iter (fun detail ->
+                                                        notify (RuntimeEvent.Problem(sessionId, detail)))
+                                                // Schedule the durable refusal replies even if every input
+                                                // was rejected and no model request remains.
+                                                if not refused.IsEmpty then
+                                                    started <- true
+
+                                                if fitted.inputs.IsEmpty then
+                                                    Ok None
+                                                else
+                                                    Ok(Some(fitted, cancelPosition))
+                                        | None ->
+                                            Error(
+                                                DispatchError.Rejected
+                                                    "The request cannot fit the context window without dropping input or splitting a tool round. Reduce the input or increase the configured context window."
+                                            )
+                                    else
+                                        Ok(Some(request, cancelPosition))
+                            with
+                            | :? DispatchException as failure -> Error failure.Error
+                            | failure -> Error(DispatchError.Rejected failure.Message)
+
+                        match prepared with
+                        | Error DispatchError.StaleRequest -> started <- true
+                        | Error reason ->
+                            store.PauseContext(settings.contentLimits, sessionId, DispatchError.message reason)
+                            |> require
+
+                            reportDispatch sessionId reason
+                        | Ok None -> ()
+                        | Ok(Some(request, cancelPosition)) ->
+                            let claimed =
+                                match request.purpose with
+                                | ModelPurpose.Respond ->
+                                    store.ClaimTurnForDispatch(
+                                        request,
+                                        (modelFor request).adapter,
+                                        settings.clock (),
+                                        expectedCancelPosition = cancelPosition
+                                    )
+                                | ModelPurpose.Compact _ ->
+                                    store.ClaimCompactionForDispatch(
+                                        request,
+                                        (modelFor request).adapter,
+                                        settings.clock (),
+                                        expectedBinding = session.binding,
+                                        expectedCancelPosition = cancelPosition
+                                    )
+
+                            match claimed with
+                            | Ok(call, attempt) ->
+                                dispatchProblems.Remove sessionId |> ignore
+                                start call attempt cancellation
+                                started <- true
+                            | Error DispatchError.StaleRequest ->
+                                // Nothing was dispatched. Retry composition from committed settings.
+                                started <- true
+                            | Error reason -> reportDispatch sessionId reason
+                    else
+                        match store.PrepareGoalWork(sessionId, settings.contentLimits) with
+                        | Error reason -> reportDispatch sessionId (DispatchError.Rejected reason)
+                        | Ok None -> ()
+                        | Ok(Some _) ->
+                            started <- true
+                            notify (RuntimeEvent.SessionChanged sessionId)
+
+                            match store.Goal sessionId |> require with
+                            | Some goal when goal.noProgress >= settings.limits.maxGoalContinuations ->
                                 notify (
                                     RuntimeEvent.Problem(
                                         sessionId,
-                                        "Recorded adapter fingerprint does not match the loaded adapter."
+                                        "Goal continuation paused because no new progress was recorded."
                                     )
                                 )
-                            elif
-                                hasCapacity call.target
-                                && physicallyEligible call
-                                && (match call.target with
-                                    | CallTarget.Reply _ -> store.CanDeliverReply call.session |> require
-                                    | _ -> true)
-                            then
-                                let prepared =
-                                    try
-                                        if call.target = CallTarget.Model then
-                                            match store.LatestRequest call.id |> require with
-                                            | Some({ purpose = ModelPurpose.Compact _ } as original) ->
-                                                let session = store.Session call.session |> require |> Option.get
+                            | _ -> ()
 
-                                                let binding =
-                                                    match original.purpose, settings.compactionModel with
-                                                    | ModelPurpose.Compact _, Some selected ->
-                                                        { session.binding with
-                                                            model = selected.model
-                                                            reasoningEffort = selected.reasoningEffort }
-                                                    | _ -> session.binding
+            started
 
-                                                Some(Some({ original with binding = binding }, session.binding))
-                                            | _ ->
-                                                let session = store.Session call.session |> require |> Option.get
+        notify (RuntimeEvent.SessionChanged sessionId)
+        started
 
-                                                let request = makeRequest session
+    member private this.StepCore(sessionId, cancellation: CancellationToken) =
+        cancellation.ThrowIfCancellationRequested()
+        prepareSession sessionId
+        this.Maintain cancellation
+        this.StepSession(sessionId, cancellation)
 
-                                                if
-                                                    Context.estimate request + settings.limits.maxOutputTokens > settings.context.windowTokens
-                                                then
-                                                    store.WaitForContext call.id |> require
-                                                    None
-                                                else
-                                                    Some(Some(request, session.binding))
-                                        else
-                                            Some None
-                                    with
-                                    | :? DispatchException as failure when failure.Error = DispatchError.StaleRequest ->
-                                        started <- true
-                                        None
-                                    | failure ->
-                                        store.PauseContext(settings.contentLimits, sessionId, failure.Message)
-                                        |> require
-
-                                        reportDispatch sessionId (DispatchError.Rejected failure.Message)
-                                        None
-
-                                match prepared with
-                                | None -> ()
-                                | Some retryRequest ->
-                                    match
-                                        store.ClaimCallForDispatch(
-                                            settings.contentLimits,
-                                            call.id,
-                                            settings.clock (),
-                                            ?retryRequest = (retryRequest |> Option.map fst),
-                                            ?expectedBinding = (retryRequest |> Option.map snd)
-                                        )
-                                    with
-                                    | Ok(call, attempt) ->
-                                        start call attempt cancellation
-                                        started <- true
-                                    | Error DispatchError.StaleRequest -> started <- true
-                                    | Error reason -> reportDispatch sessionId reason
-
-                        let waitingForContext = store.WaitingForContext sessionId |> require
-
-                        let activeModel =
-                            store.ActiveCalls(session = sessionId)
-                            |> require
-                            |> List.exists (fun (call, _) ->
-                                call.target = CallTarget.Model && Some call.id <> waitingForContext)
-
-                        if
-                            not activeModel
-                            && (physical.Values
-                                |> Seq.forall (fun (call, work) ->
-                                    call.session <> sessionId || call.target <> CallTarget.Model || work.IsCompleted))
-                            && hasCapacity CallTarget.Model
-                        then
-                            let useful = store.HasUsefulInput sessionId |> require
-
-                            let windowExpired =
-                                match windowEnds.TryGetValue sessionId with
-                                | true, due -> now >= due
-                                | _ -> true
-
-                            if useful || windowExpired then
-                                store.PendingResults(settings.contentLimits, sessionId) |> require
-
-                            if useful || controls.compactRequested then
-                                let session =
-                                    store.Session sessionId
-                                    |> require
-                                    |> Option.defaultWith (fun () -> invalidOp "Session not found.")
-
-                                let prepared =
-                                    try
-                                        let request = makeRequest session
-                                        let estimated = Context.estimate request
-                                        let rejected = waitingForContext.IsSome
-
-                                        if
-                                            controls.compactRequested
-                                            || rejected
-                                            || estimated > settings.context.thresholdTokens
-                                            || estimated + settings.limits.maxOutputTokens > settings.context.windowTokens
-                                        then
-                                            match
-                                                store.CompactionRequest(
-                                                    request,
-                                                    request.conversation.Length - request.inputs.Length,
-                                                    (settings.compactionModel
-                                                     |> Option.map _.windowTokens
-                                                     |> Option.defaultValue settings.context.windowTokens),
-                                                    settings.context.keepRecentTurns,
-                                                    settings.contentLimits
-                                                )
-                                                |> require
-                                            with
-                                            | Some compact ->
-                                                let compact =
-                                                    match settings.compactionModel with
-                                                    | Some selected ->
-                                                        { compact with
-                                                            binding =
-                                                                { compact.binding with
-                                                                    model = selected.model
-                                                                    reasoningEffort = selected.reasoningEffort } }
-                                                    | None -> compact
-
-                                                Ok(Some compact)
-                                            | None when
-                                                not rejected
-                                                && not controls.compactRequested
-                                                && estimated + settings.limits.maxOutputTokens
-                                                   <= settings.context.windowTokens
-                                                ->
-                                                Ok(Some request)
-                                            | None when not rejected && not controls.compactRequested ->
-                                                let included = Set.ofList request.inputs
-
-                                                let pending =
-                                                    store.PendingInputs sessionId
-                                                    |> require
-                                                    |> List.filter (fun input -> Set.contains input.id included)
-
-                                                match
-                                                    Context.fitPending
-                                                        settings.context.windowTokens
-                                                        settings.limits.maxOutputTokens
-                                                        request
-                                                        pending
-                                                with
-                                                | Error reason -> Error(DispatchError.Rejected reason)
-                                                | Ok(fitted, refused) ->
-                                                    for input in refused do
-                                                        store.RefuseContextInput(settings.contentLimits, input.id)
-                                                        |> require
-                                                        |> Option.iter (fun detail ->
-                                                            notify (RuntimeEvent.Problem(sessionId, detail)))
-                                                    // Schedule the durable refusal replies even if every input
-                                                    // was rejected and no model request remains.
-                                                    if not refused.IsEmpty then
-                                                        started <- true
-
-                                                    if fitted.inputs.IsEmpty then Ok None else Ok(Some fitted)
-                                            | None ->
-                                                Error(
-                                                    DispatchError.Rejected
-                                                        "The request cannot fit the context window without dropping input or splitting a tool round. Reduce the input or increase the configured context window."
-                                                )
-                                        else
-                                            Ok(Some request)
-                                    with
-                                    | :? DispatchException as failure -> Error failure.Error
-                                    | failure -> Error(DispatchError.Rejected failure.Message)
-
-                                match prepared with
-                                | Error DispatchError.StaleRequest -> started <- true
-                                | Error reason ->
-                                    store.PauseContext(settings.contentLimits, sessionId, DispatchError.message reason)
-                                    |> require
-
-                                    reportDispatch sessionId reason
-                                | Ok None -> ()
-                                | Ok(Some request) ->
-                                    let claimed =
-                                        match request.purpose with
-                                        | ModelPurpose.Respond ->
-                                            store.ClaimTurnForDispatch(
-                                                request,
-                                                (modelFor request).adapter,
-                                                settings.clock ()
-                                            )
-                                        | ModelPurpose.Compact _ ->
-                                            store.ClaimCompactionForDispatch(
-                                                request,
-                                                (modelFor request).adapter,
-                                                settings.clock (),
-                                                expectedBinding = session.binding
-                                            )
-
-                                    match claimed with
-                                    | Ok(call, attempt) ->
-                                        dispatchProblems.TryRemove sessionId |> ignore
-                                        start call attempt cancellation
-                                        started <- true
-                                    | Error DispatchError.StaleRequest ->
-                                        // Nothing was dispatched. Retry composition from committed settings.
-                                        started <- true
-                                    | Error reason -> reportDispatch sessionId reason
-                            else
-                                match store.PrepareGoalWork(sessionId, settings.contentLimits) with
-                                | Error reason -> reportDispatch sessionId (DispatchError.Rejected reason)
-                                | Ok None -> ()
-                                | Ok(Some _) ->
-                                    started <- true
-                                    notify (RuntimeEvent.SessionChanged sessionId)
-
-                                    match store.Goal sessionId |> require with
-                                    | Some goal when goal.noProgress >= settings.limits.maxGoalContinuations ->
-                                        notify (
-                                            RuntimeEvent.Problem(
-                                                sessionId,
-                                                "Goal continuation paused because no new progress was recorded."
-                                            )
-                                        )
-                                    | _ -> ()
-
-                    started)
-
-            notify (RuntimeEvent.SessionChanged sessionId)
-            return started
+    member internal this.Step(sessionId, cancellation: CancellationToken) =
+        task {
+            use _owner = ownScheduler ()
+            return this.StepCore(sessionId, cancellation)
         }
 
-    member this.Step(sessionId, cancellation: CancellationToken) =
+    member internal this.RunUntilIdle(session, cancellation) =
         task {
-            cancellation.ThrowIfCancellationRequested()
-            prepareSession sessionId
-            do! this.Maintain cancellation
-            return! this.StepSession(sessionId, cancellation)
-        }
-
-    member this.RunUntilIdle(session, cancellation) =
-        task {
+            use _owner = ownScheduler ()
             let mutable active = true
 
             while active do
-                let! started = this.Step(session, cancellation)
+                let started = this.StepCore(session, cancellation)
 
                 active <-
                     started
-                    || (running.Values |> Seq.exists (fun (call, _, _) -> call.session = session))
+                    || preparations.ContainsKey session
+                    || (running.Values |> Seq.exists (fun pending -> pending.call.session = session))
 
                 if active then
                     let! _ = pulse.WaitAsync(20, cancellation)
@@ -1036,107 +1235,184 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
     member this.Run(cancellation: CancellationToken) =
         task {
-            while not cancellation.IsCancellationRequested do
-                let sessions =
-                    [ yield! store.Sessions() |> require |> List.map _.id
-                      yield! store.ActiveCalls() |> require |> List.map (fun (call, _) -> call.session)
-                      yield! running.Values |> Seq.map (fun (call, _, _) -> call.session)
-                      yield! physical.Values |> Seq.map (fun (call, _) -> call.session) ]
-                    |> List.distinct
+            use _owner = ownScheduler ()
+            // A rejected recovery must not drain work owned by an earlier test driver.
+            this.RecoverCore()
+            let mutable schedulerFailure: exn option = None
 
-                for session in sessions do
-                    prepareSession session
+            try
+                while not cancellation.IsCancellationRequested do
+                    let sessions =
+                        [ yield! store.Sessions() |> require |> List.map _.id
+                          yield! store.ActiveCalls() |> require |> List.map (fun (call, _) -> call.session)
+                          yield! running.Values |> Seq.map (fun pending -> pending.call.session)
+                          yield! physical.Values |> Seq.map (fun (call, _) -> call.session) ]
+                        |> List.distinct
 
-                do! this.Maintain cancellation
+                    for session in sessions do
+                        prepareSession session
 
-                for session in sessions do
-                    let! _ = this.StepSession(session, cancellation)
+                    this.Maintain cancellation
+
+                    for session in sessions do
+                        this.StepSession(session, cancellation) |> ignore
+
+                    let! _ = pulse.WaitAsync(20, cancellation)
                     ()
-
-                let! _ = pulse.WaitAsync(20, cancellation)
+            with
+            | :? OperationCanceledException as failure when
+                cancellation.IsCancellationRequested && failure.CancellationToken = cancellation
+                ->
                 ()
+            | failure -> schedulerFailure <- Some failure
+
+            let mutable drainFailure: exn option = None
+
+            try
+                do! this.DrainCore()
+            with failure ->
+                drainFailure <- Some failure
+
+            match schedulerFailure, drainFailure with
+            | None, None -> ()
+            | Some primary, Some cleanup -> raise (AggregateException(primary, cleanup))
+            | Some failure, None
+            | None, Some failure -> ExceptionDispatchInfo.Capture(failure).Throw()
         }
 
     member _.EstimateContext(sessionId) =
-        lock transitionGate (fun () ->
+        // This query never takes scheduler ownership or reads instruction/notes files.
+        // Keep the last prepared estimate only while its authority generation matches.
+        match estimates.TryGetValue sessionId with
+        | true, estimate ->
             try
-                // A refreshed notes presentation is recorded only when a real
-                // request starts. A client query never writes that presentation.
-                if (store.PresentationEpoch sessionId |> require).IsSome then
-                    None
-                else
-                    store.Session sessionId
-                    |> require
-                    |> Option.map (composeRequest >> Context.estimate)
+                match store.Session sessionId |> require with
+                | Some session when
+                    not (store.Controls sessionId |> require).ended
+                    && preparationKey session = estimate.key
+                    ->
+                    Some estimate.tokens
+                | _ -> None
             with _ ->
-                None)
+                None
+        | _ -> None
 
     member _.IsBusy =
-        lock transitionGate (fun () ->
-            completionNeedsScan
-            || not running.IsEmpty
-            || (store.Sessions()
-                |> require
-                |> List.exists (fun session ->
-                    let state = store.SessionState session.id |> require
-                    let controls = store.Controls session.id |> require
+        Volatile.Read(&completionNeedsScan)
+        || not preparations.IsEmpty
+        || not running.IsEmpty
+        || (store.Sessions()
+            |> require
+            |> List.exists (fun session ->
+                let state = store.SessionState session.id |> require
+                let controls = store.Controls session.id |> require
 
-                    (store.EligibleCalls(session.id, settings.clock ())
-                     |> require
-                     |> List.exists (fun call ->
-                         StoreRecords.isGoalNotice call && (store.CanDeliverReply session.id |> require)))
-                    || state = "runnable"
-                    || state = "running"
-                    || (not controls.paused
-                        && not controls.budgetPaused
-                        && not controls.ended
-                        && ((store.HasGoalWork session.id |> require)
-                            || (store.ActiveCalls(session = session.id)
-                                |> require
-                                |> List.exists (fun (_, state) -> state = "admitted")))))))
+                (store.EligibleCalls(session.id, settings.clock ())
+                 |> require
+                 |> List.exists (fun call ->
+                     StoreRecords.isGoalNotice call && (store.CanDeliverReply session.id |> require)))
+                || state = "runnable"
+                || state = "running"
+                || (not controls.paused
+                    && not controls.budgetPaused
+                    && not controls.ended
+                    && ((store.HasGoalWork session.id |> require)
+                        || (store.ActiveCalls(session = session.id)
+                            |> require
+                            |> List.exists (fun (_, state) -> state = "admitted"))))))
+        || Volatile.Read(&completionNeedsScan)
+        || not preparations.IsEmpty
+        || not running.IsEmpty
 
     /// Work that can progress without another client request, including future retries,
     /// deadlines, and deferred completions. This also covers startup before the first scan.
     member this.HasPendingWork =
-        lock transitionGate (fun () ->
-            completionNeedsScan
-            || not running.IsEmpty
-            || (physical.Values |> Seq.exists (fun (_, work) -> not work.IsCompleted))
-            || (store.HasPendingTimer() |> require)
-            || (store.Sessions()
+        Volatile.Read(&completionNeedsScan)
+        || not preparations.IsEmpty
+        || not running.IsEmpty
+        || (physical.Values |> Seq.exists (fun (_, work) -> not work.IsCompleted))
+        || (store.HasPendingTimer() |> require)
+        || (store.Sessions()
+            |> require
+            |> List.exists (fun session ->
+                store.Goal session.id
                 |> require
-                |> List.exists (fun session ->
-                    store.Goal session.id
-                    |> require
-                    |> Option.exists (fun goal -> Goals.isOpen goal && goal.definition.deadline.IsSome)))
-            || not (reconciliationCalls None).IsEmpty
-            || (store.ActiveCalls()
-                |> require
-                |> List.exists (fun (call, state) ->
-                    if state = "running" then
-                        true
-                    elif state = "admitted" && not (store.CallCancelled call.id |> require) then
-                        let controls = store.Controls call.session |> require
+                |> Option.exists (fun goal -> Goals.isOpen goal && goal.definition.deadline.IsSome)))
+        || not (reconciliationCalls None).IsEmpty
+        || (store.ActiveCalls()
+            |> require
+            |> List.exists (fun (call, state) ->
+                if state = "running" then
+                    true
+                elif state = "admitted" && not (store.CallCancelled call.id |> require) then
+                    let controls = store.Controls call.session |> require
 
-                        (StoreRecords.isGoalNotice call
-                         && (store.CanDeliverReply call.session |> require))
-                        || (not controls.ended
-                            && not controls.paused
-                            && not controls.budgetPaused
-                            && (match call.target with
-                                | CallTarget.Reply _ -> store.CanDeliverReply call.session |> require
-                                | _ -> true))
-                    else
-                        false))
-            || (store.HasPendingChildReport(settings.clock ()) |> require)
-            || this.IsBusy)
+                    (StoreRecords.isGoalNotice call
+                     && (store.CanDeliverReply call.session |> require))
+                    || (not controls.ended
+                        && not controls.paused
+                        && not controls.budgetPaused
+                        && (match call.target with
+                            | CallTarget.Reply _ -> store.CanDeliverReply call.session |> require
+                            | _ -> true))
+                else
+                    false))
+        || (store.HasPendingChildReport(settings.clock ()) |> require)
+        || this.IsBusy
+        || (physical.Values |> Seq.exists (fun (_, work) -> not work.IsCompleted))
 
-    member _.Drain() =
+    member private _.DrainCore() =
         task {
             let active = running.Values |> Seq.toArray
+            let preparing = preparations.Values |> Seq.map _.work |> Seq.toArray
+            let failures = ResizeArray<exn>()
 
-            for _, cancel, _ in active do
-                cancel.Cancel()
+            let cancellationFailures =
+                active
+                |> Array.choose (fun pending ->
+                    try
+                        pending.cancellation.Cancel()
+                        None
+                    with failure ->
+                        Some(Task.FromException failure))
 
-            do! active |> Array.map (fun (_, _, work) -> work) |> Task.WhenAll
+            let joined =
+                Array.concat
+                    [ active |> Array.map (fun pending -> pending.work :> Task)
+                      preparing |> Array.map (fun work -> work :> Task)
+                      cancellationFailures ]
+                |> Task.WhenAll
+
+            try
+                do! joined
+            with failure ->
+                match joined.Exception |> Option.ofObj with
+                | None -> failures.Add failure
+                | Some aggregate -> failures.AddRange aggregate.InnerExceptions
+
+            for pending in active do
+                try
+                    collectResult pending
+                with failure ->
+                    failures.Add failure
+
+            try
+                store.AdvanceChildren(settings.contentLimits, settings.clock (), toolBinding)
+                |> require
+                |> ignore
+
+                Volatile.Write(&completionNeedsScan, false)
+            with failure ->
+                failures.Add failure
+
+            preparations.Clear()
+
+            if failures.Count > 0 then
+                raise (AggregateException(failures))
+        }
+
+    member internal this.Drain() =
+        task {
+            use _owner = ownScheduler ()
+            do! this.DrainCore()
         }

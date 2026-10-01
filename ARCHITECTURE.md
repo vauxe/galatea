@@ -361,6 +361,36 @@ being dispatched. A stale request snapshot causes recomposition; insufficient
 budget pauses dispatch. These decisions use typed failures, independently of
 their diagnostic wording.
 
+One scheduler owns each Execution's dispatch and completion state. Background
+Attempts return their results to that scheduler; they do not commit completion
+or update scheduling state themselves. The scheduler records each result and
+keeps execution busy until it has advanced child reporting. A failed
+transaction keeps the result in memory for another commit attempt without
+executing the adapter again. Streaming text and observed usage retain their
+separate adapter paths.
+
+The production execution loop owns recovery, scheduling, and shutdown for its
+whole lifetime. Concurrent or reentrant drivers are rejected rather than waiting
+on a cross-Session transition lock.
+Read-only work queries remain available during execution and include newly
+admitted database work, even before the next scheduler round. SQLite
+transactions still protect shared records and dispatch preconditions.
+
+Instruction and notes files are prepared in a separate task for each Session.
+The scheduler continues dispatching other Sessions while those files are read.
+Before using the result, it checks the Session binding, presentation epoch, and
+cancellation boundary, then composes the request from current records. A
+changed boundary discards the preparation. Preparation does not claim an
+Attempt or reserve provider capacity; dispatch checks those limits afterward.
+The claim transaction also checks the captured cancellation boundary, so a
+concurrent cancel followed by new input cannot admit an old preparation.
+On cancellation or scheduler failure, the same execution loop stops dispatch,
+waits for preparation and Attempt workers, and records their available results
+before returning. The host awaits this lifecycle before closing the store and
+adapters. It stops accepting client requests when execution exits. An underlying
+operation that outlives its Attempt's timeout retains the existing unknown-effect
+and physical-capacity semantics.
+
 ## Attempts and recovery
 
 Recovery checks the recorded evidence. An interrupted attempt may already have

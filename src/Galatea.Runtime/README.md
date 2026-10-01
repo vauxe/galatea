@@ -14,7 +14,7 @@ with operations for particular tasks; they do not own separate databases.
 Follow an ordinary tool interaction through these methods:
 
 ```text
-AdmitMessage → Execution.Step → ClaimTurn → model adapter → CommitTurn
+AdmitMessage → Execution.Run → ClaimTurn → model adapter → CommitTurn
                      ↑                                      ↓
              result becomes Input ← CompleteCall ← tool adapter ← ClaimCall
 ```
@@ -22,6 +22,18 @@ AdmitMessage → Execution.Step → ClaimTurn → model adapter → CommitTurn
 Runtime records an Attempt before invoking an adapter and commits its result
 afterward. External execution happens outside the database transaction.
 Recovery therefore distinguishes a confirmed result from an unknown effect.
+
+`Execution.Run` owns recovery, scheduling, and shutdown as one lifecycle.
+Cancellation stops dispatch; Run then waits for preparation and Attempt workers
+and commits available results before returning. A scheduler failure also runs
+this cleanup and remains a failure. The host cancels and awaits Run before
+disposing the store or adapters; it does not call recovery or drain separately.
+Work and context queries are read-only and may run concurrently.
+
+The internal `Step`, `RunUntilIdle`, `Recover`, and `Drain` methods support
+controlled tests. Overlapping or reentrant drivers fail immediately. Recovery
+rejects an Execution that still holds preparation tasks, Attempt results, or
+unfinished underlying operations, without cancelling or draining that work.
 
 `StoreRecords` and `GoalRecords` take an existing transaction. Higher-level
 Store operations can combine their changes in one commit, such as updating a
@@ -60,7 +72,7 @@ records read by these operations.
 | [RetentionStore.fs](RetentionStore.fs) | Remove eligible history payloads and unreferenced content while preserving active work and recovery data. |
 | [Backup.fs](Backup.fs) | Create and verify backups of the store, content, and notes; restore with root Sessions paused. |
 
-Start with `Execution.Step`, then follow the Store methods it calls.
+Start with `Execution.Run`, then follow its scheduling and Store operations.
 [Galatea.Runtime.fsproj](Galatea.Runtime.fsproj) lists compilation order, not
 runtime execution order.
 

@@ -34,6 +34,12 @@ Rules:
   file locations, loading order, and failure behavior. Source changes take effect
   on the next turn without forcing compaction; envelope validity follows
   [Provider boundary](providers.md#envelope-validity).
+- File preparation runs separately from the scheduler, with at most one
+  preparation task per Session. Runtime validates the captured binding,
+  presentation epoch, and cancellation boundary before using its result, then
+  reads current conversation records and pending Inputs to compose the request.
+  Client snapshots reuse the latest prepared request's token estimate and do
+  not reread instruction or notes files.
 - The prefix contains nothing that depends on the turn number, the clock,
   queue depth, or omission counts. Detailed snapshots come from `status`.
   Changes that affect the next decision, such as goal revisions, deadline
