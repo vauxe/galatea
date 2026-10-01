@@ -176,6 +176,8 @@ module SessionStore =
         captures
         (target: SessionId option)
         contextOnly
+        requestedModel
+        requestedReasoningEffort
         =
         let session =
             target
@@ -196,7 +198,10 @@ module SessionStore =
                   Canonical.encodeFields attachments
                   Canonical.encodeFields captures
                   target |> Option.map SessionId.toText |> Canonical.encodeOptionalString
-                  Canonical.encodeOptionalString contextOnly ]
+                  Canonical.encodeOptionalString contextOnly
+                  if Option.isSome requestedModel || Option.isSome requestedReasoningEffort then
+                      Canonical.encodeOptionalString requestedModel
+                      Canonical.encodeOptionalString requestedReasoningEffort ]
             |> Utf8.encode
             |> ContentDigest.compute
             |> ContentDigest.toText
@@ -328,7 +333,9 @@ module SessionStore =
                 ?captures: string list,
                 ?capture: unit -> Result<AgentContent, string>,
                 ?target: SessionId,
-                ?contextOnly: string
+                ?contextOnly: string,
+                ?requestedModel: string,
+                ?requestedReasoningEffort: string
             ) =
             // Keep the usual content-lock -> database-lock order. Capture can retain
             // bytes through this Store, but runs outside any SQL transaction.
@@ -342,7 +349,14 @@ module SessionStore =
                             invalidOp "Attachments need a content capture."
 
                         let sessionId, inputId, meaning =
-                            messageIdentity admission attachments captures target contextOnly
+                            messageIdentity
+                                admission
+                                attachments
+                                captures
+                                target
+                                contextOnly
+                                requestedModel
+                                requestedReasoningEffort
 
                         match
                             this.Transact(fun transaction ->

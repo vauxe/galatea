@@ -112,6 +112,11 @@ continued goal; `cancelled` reports cancellation. Missing evidence never blocks
 reporting a failure or partial result. The parent decides how to use the work;
 only satisfied requirements support a verified-success claim.
 
+For an ordinary child, a blocked model Call with a definitive failure or refusal
+ends the assignment and reports the failure reason. Retryable outcomes, unknown
+results, and refusals that need context repair remain available for recovery;
+reaching an Attempt limit does not turn them into a known failure.
+
 Runtime records the terminal outcome, ends the assignment, and admits the
 report on the parent atomically. Unstarted Calls are refused; active unrelated
 work is cancelled where possible and reconciles otherwise. No later turn

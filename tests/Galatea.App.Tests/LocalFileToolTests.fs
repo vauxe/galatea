@@ -281,12 +281,50 @@ let ``apply_patch validates all work and exposes an indeterminate partial write`
         [ LocalPatchObservedState.Intended; LocalPatchObservedState.Original ]
         "reconciliation identifies the exact intended and original values"
 
+let ``authority paths are rechecked after a directory becomes a link`` () =
+    for replaceAncestor in [ false; true ] do
+        let root = tempRoot ()
+        let granted = Path.Combine(root, "granted")
+        let outside = Path.Combine(root, "outside")
+        let nested = if replaceAncestor then "nested" else ""
+        let work = Path.Combine(granted, nested)
+        Directory.CreateDirectory work |> ignore
+        Directory.CreateDirectory(Path.Combine(outside, nested)) |> ignore
+        File.WriteAllText(Path.Combine(outside, nested, "note.txt"), "outside authority")
+        let authority = LocalAuthority.tryCreate work [] |> requireOk "authority"
+        Directory.Move(granted, Path.Combine(root, "original"))
+        Directory.CreateSymbolicLink(granted, outside) |> ignore
+
+        try
+            Expect.equal
+                (LocalAuthority.tryCreate work [])
+                (Error LocalAuthorityFailure.RootIsLink)
+                "new grants reject linked roots and ancestors"
+
+            match
+                LocalFiles.openPath
+                    limits
+                    authority
+                    work
+                    { path = "note.txt"
+                      offset = 0L
+                      maximumBytes = None }
+            with
+            | Error { reason = LocalFileFailure.LinkNotAllowed } -> ()
+            | result -> failtestf "retained authority followed a replaced directory: %A" result
+        finally
+            Directory.Delete granted
+            Directory.Delete(root, true)
+
 let tests =
     testList
         "Galatea.App.LocalFileToolTests"
         [ testList
               "integration"
               [ testCase
+                    "authority paths are rechecked after a directory becomes a link"
+                    ``authority paths are rechecked after a directory becomes a link``
+                testCase
                     "open reads successive exact ranges of a large file"
                     ``open reads successive exact ranges of a large file``
                 testCase

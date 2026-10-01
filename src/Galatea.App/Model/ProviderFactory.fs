@@ -1,6 +1,8 @@
 namespace Galatea.App
 
 open System
+open System.Collections.Generic
+open System.IO
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
@@ -28,17 +30,15 @@ module internal ProviderFactory =
         |> ContentDigest.compute
         |> ContentDigest.toText
 
-    let private createAuthorizer (configuration: ProviderConfiguration) : SessionId -> ProviderHttp.RequestAuthorizer =
+    let private createAuthorizer
+        sourceFor
+        (configuration: ProviderConfiguration)
+        : SessionId -> ProviderHttp.RequestAuthorizer =
         if
             configuration.kind = "openai-chatgpt"
             || configuration.kind = "openai-chatgpt-lite"
         then
-            let source =
-                CodexAuth.createSource
-                    configuration.maxResponseBytes
-                    (configuration.authFile |> Option.defaultWith CodexAuth.defaultAuthPath)
-                    "galatea"
-                |> Option.defaultWith (fun () -> invalidOp "The selected Codex authentication file is unavailable.")
+            let source: CodexAuth.Source = sourceFor configuration
 
             fun session cancellation ->
                 task {
@@ -221,17 +221,59 @@ module internal ProviderFactory =
                     else
                         adapter.turn context request cancellation }
 
+    // A host owns this scope so response and compaction adapters share credential
+    // rotation without retaining sources beyond that host's lifetime.
+    type Scope(createSource: int -> string -> string -> CodexAuth.Source option) =
+        let comparer =
+            if OperatingSystem.IsWindows() then
+                StringComparer.OrdinalIgnoreCase
+            else
+                StringComparer.Ordinal
+
+        let sources = Dictionary<string, CodexAuth.Source>(comparer)
+
+        let sourceFor configuration =
+            let path =
+                configuration.authFile
+                |> Option.defaultWith CodexAuth.defaultAuthPath
+                |> Path.GetFullPath
+
+            let path =
+                match File.ResolveLinkTarget(path, true) with
+                | null -> path
+                | target -> target.FullName
+
+            lock sources (fun () ->
+                match sources.TryGetValue path with
+                | true, source -> source
+                | _ ->
+                    let source =
+                        createSource configuration.maxResponseBytes path "galatea"
+                        |> Option.defaultWith (fun () ->
+                            invalidOp "The selected Codex authentication file is unavailable.")
+
+                    sources.Add(path, source)
+                    source)
+
+        new() = Scope(CodexAuth.createSource)
+
+        member _.Create limits resolve configuration =
+            bind limits resolve configuration (createAuthorizer sourceFor configuration)
+
+        member _.Family limits resolve configuration =
+            let authorize = createAuthorizer sourceFor configuration
+
+            fun (binding: SessionBinding) ->
+                bind
+                    limits
+                    resolve
+                    { configuration with
+                        model = binding.model
+                        reasoningEffort = binding.reasoningEffort }
+                    authorize
+
     let create limits resolve configuration =
-        bind limits resolve configuration (createAuthorizer configuration)
+        Scope().Create limits resolve configuration
 
     let family limits resolve configuration =
-        let authorize = createAuthorizer configuration
-
-        fun (binding: SessionBinding) ->
-            bind
-                limits
-                resolve
-                { configuration with
-                    model = binding.model
-                    reasoningEffort = binding.reasoningEffort }
-                authorize
+        Scope().Family limits resolve configuration

@@ -69,7 +69,8 @@ module internal AgentHost =
                         )
                     | _ -> Error "Media is unavailable or outside this Session's content access."
 
-                let model = ProviderFactory.family limits resolveMedia config.model
+                let providers = ProviderFactory.Scope()
+                let model = providers.Family limits resolveMedia config.model
 
                 let mutable publishSession: SessionId -> unit = ignore
 
@@ -296,7 +297,7 @@ module internal AgentHost =
                                 { model = selected.model
                                   reasoningEffort = selected.reasoningEffort
                                   windowTokens = selected.contextWindow
-                                  adapter = ProviderFactory.create limits resolveMedia selected })
+                                  adapter = providers.Create limits resolveMedia selected })
                           tools = tools
                           prefix = prefix
                           presentation = AgentContext.presentation limits store notes
@@ -508,17 +509,8 @@ module internal AgentHost =
 
                                             if message.session_id.IsSome then
                                                 match existing with
-                                                | Some session when
-                                                    visible session && (store.SessionState target |> require) <> "ended"
-                                                    ->
-                                                    ()
+                                                | Some session when visible session -> ()
                                                 | _ -> invalidOp "Session is unavailable."
-
-                                            if
-                                                existing.IsSome
-                                                && (message.model.IsSome || message.reasoning_effort.IsSome)
-                                            then
-                                                invalidOp "Model selection is accepted only with a new root selector."
 
                                             let workingDirectory =
                                                 match existing with
@@ -581,6 +573,8 @@ module internal AgentHost =
                                                   content = body },
                                                 attachments = message.attachments,
                                                 captures = message.captures,
+                                                ?requestedModel = message.model,
+                                                ?requestedReasoningEffort = message.reasoning_effort,
                                                 ?target = (if message.session_id.IsSome then Some target else None),
                                                 ?contextOnly =
                                                     (if message.context_only then
@@ -593,7 +587,16 @@ module internal AgentHost =
                                                          None),
                                                 capture =
                                                     (fun () ->
-                                                        if (store.Session target |> require).IsNone then
+                                                        let current = store.Session target |> require
+
+                                                        if
+                                                            current.IsSome
+                                                            && (message.model.IsSome || message.reasoning_effort.IsSome)
+                                                        then
+                                                            invalidOp
+                                                                "Model selection is accepted only with a new root selector."
+
+                                                        if current.IsNone then
                                                             if
                                                                 not (Path.IsPathFullyQualified workingDirectory)
                                                                 || not (Directory.Exists workingDirectory)
@@ -606,8 +609,7 @@ module internal AgentHost =
                                                             |> ignore
 
                                                         let attachmentDirectory =
-                                                            store.Session target
-                                                            |> require
+                                                            current
                                                             |> Option.map _.binding.workingDirectory
                                                             |> Option.defaultValue workingDirectory
 

@@ -113,6 +113,18 @@ module internal ProviderJson =
 
     let content limits value = Content.text limits value |> require
 
+    let visibleReasoning values =
+        let value = String.concat "" values
+        let count = min 65_536 value.Length
+
+        let count =
+            if count > 0 && Char.IsHighSurrogate value[count - 1] then
+                count - 1
+            else
+                count
+
+        if count = 0 then None else Some(value.Substring(0, count))
+
     let sourceHeader (source: InputSource) =
         let attribution =
             JsonSerializer.Serialize

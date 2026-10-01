@@ -49,8 +49,13 @@ interact or terminate Call has its own stable identity. Durable state below
 - captured output segments and the consumed byte position;
 - one bounded output-slice selection per Call.
 
-A client lock serializes control calls for one session. The worker processes
-request files in sequence and writes one acknowledgement for each Call.
+A client lock serializes control calls for one session. The worker delivers
+input requests in sequence and writes one acknowledgement for each Call.
+Input may queue while the worker starts, including after an immediate `run`
+result; the worker delivers it when the command pipes are ready.
+An input write waiting for pipe capacity leaves the control loop available
+to process termination. Termination closes stdin and interrupts the pending
+write; input that may have been delivered partially remains indeterminate.
 Reconciliation finds an existing request or acknowledgement before sending
 input or termination, so retry does not duplicate the logical control action.
 
@@ -111,7 +116,8 @@ The adapter uses `ReplayPolicy.AtMostOnce` with reconciliation. On recovery:
 
 - launch derives the same session and returns its durable snapshot;
 - an acknowledged control request returns the resulting snapshot;
-- a queued request remains tied to the same Call identity;
+- a queued request remains tied to the same Call identity; losing its worker
+  or closing stdin cannot prove that the original input was never delivered;
 - an absent request is enqueued once;
 - missing or conflicting ownership evidence returns `Indeterminate`.
 

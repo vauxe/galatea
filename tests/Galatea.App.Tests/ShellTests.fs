@@ -1,6 +1,7 @@
 module Galatea.App.ShellTests
 
 open System
+open System.Diagnostics
 open System.IO
 open System.Text.Json
 open System.Threading
@@ -36,10 +37,224 @@ let private response items =
       stopReason = StopReason.Natural
       usage = ModelUsage.unknown }
 
+let private withWorker test =
+    if not (OperatingSystem.IsLinux()) then
+        skiptest "Linux shell worker test"
+
+    let root =
+        Path.Combine(Path.GetTempPath(), "galatea-shell-control-" + Guid.NewGuid().ToString("N"))
+
+    Directory.CreateDirectory root |> ignore
+
+    try
+        use store = Store.openDirectory (Path.Combine(root, "store")) |> ok
+        let sessions = Path.Combine(root, "sessions")
+
+        let bounds =
+            ShellWorkerLimits.tryCreate 65_536L 65_536L 1_048_576L 65_536 1000 8 |> ok
+
+        let backend = ShellWorker.Backend(sessions, "/bin/sh", [ "-c" ], bounds, store)
+
+        try
+            test root sessions backend
+        finally
+            if Directory.Exists sessions then
+                for directory in Directory.EnumerateDirectories sessions do
+                    let state = ShellWorkerStore.readState directory
+
+                    // Kill the fixture's process group even if the test deliberately lost its worker.
+                    state.childPid
+                    |> Option.iter (fun pid -> ShellWorkerProcess.signalGroup pid 9 |> ignore)
+
+                    if ShellWorkerProcess.workerAlive state then
+                        use worker = Process.GetProcessById state.workerPid
+
+                        if not (worker.WaitForExit 2000) then
+                            worker.Kill true
+                            worker.WaitForExit()
+    finally
+        Directory.Delete(root, true)
+
+let private startWorker root (backend: ShellWorker.Backend) command =
+    backend
+        .StartAsync(CallId.derive [ "start" ] |> ok, root, command, 200, CancellationToken.None)
+        .GetAwaiter()
+        .GetResult()
+    |> ok
+    |> ShellSnapshot.session
+
+let private fillInput (backend: ShellWorker.Backend) session =
+    let bytes = Some(Array.create 65_536 65uy)
+    let mutable blocked = None
+    let mutable index = 0
+
+    while blocked.IsNone && index < 32 do
+        let action = CallId.derive [ "input"; string index ] |> ok
+
+        match
+            backend.InteractAsync(action, session, bytes, false, 0, CancellationToken.None).GetAwaiter().GetResult()
+        with
+        | Error(ShellBackendFailure.Indeterminate _) -> blocked <- Some action
+        | result -> result |> ok |> ignore
+
+        index <- index + 1
+
+    let action =
+        blocked |> Option.defaultWith (fun () -> failtest "fixture stdin did not fill")
+
+    Expect.equal (backend.OperationState(session, action)) ShellOperationState.Queued "input has no acknowledgement"
+    action, bytes
+
 let tests =
     testList
         "durable shell"
         [ testList
+              "integration"
+              [ testCase "input and EOF queue while the worker is starting"
+                <| fun () ->
+                    withWorker (fun root sessions backend ->
+                        let launchId = CallId.derive [ "start" ] |> ok
+                        let session = ShellWorker.deriveSession launchId
+                        let directory = Path.Combine(sessions, session)
+
+                        // Hold supervisor startup until input has been durably queued.
+                        for path in
+                            [ sessions
+                              directory
+                              ShellWorkerStore.requestDirectory directory
+                              ShellWorkerStore.acknowledgementDirectory directory
+                              ShellWorkerStore.observationDirectory directory
+                              ShellWorkerStore.outputDirectory directory ] do
+                            ShellWorkerStore.Durable.ensureDirectory path
+
+                        ShellWorkerStore.launchJson
+                            { session = session
+                              actionId = launchId
+                              program = "/bin/sh"
+                              arguments = [ "-c"; "cat > received" ]
+                              workingDirectory = root
+                              terminationIsConclusive = true
+                              maximumBufferedOutputBytes = 1_048_576L
+                              maximumInputBytes = 65_536L }
+                        |> ShellWorkerStore.Durable.writeJsonNew (ShellWorkerStore.launchPath directory)
+
+                        ShellWorkerStore.initialState () |> ShellWorkerStore.writeState directory
+
+                        ShellWorkerStore.controlJson 1L
+                        |> ShellWorkerStore.Durable.writeJsonNew (ShellWorkerStore.controlPath directory)
+
+                        ShellWorkerStore.consumerJson 0L
+                        |> ShellWorkerStore.Durable.writeJsonNew (ShellWorkerStore.consumerPath directory)
+
+                        let action = CallId.derive [ "eof" ] |> ok
+
+                        let pending =
+                            backend.InteractAsync(action, session, Some [| 65uy |], true, 1000, CancellationToken.None)
+
+                        Expect.equal
+                            (backend.OperationState(session, action))
+                            ShellOperationState.Queued
+                            "starting accepts durable input before the supervisor opens its pipes"
+
+                        use worker =
+                            new Process(StartInfo = ShellWorkerProcess.workerProcessStartInfo directory)
+
+                        Expect.isTrue (worker.Start()) "fixture supervisor starts"
+                        worker.StandardInput.Dispose()
+                        worker.StandardOutput.Dispose()
+                        worker.StandardError.Dispose()
+                        pending.GetAwaiter().GetResult() |> ok |> ignore
+
+                        Expect.equal (File.ReadAllText(Path.Combine(root, "received"))) "A" "queued input is delivered"
+
+                        Expect.equal
+                            (backend.OperationState(session, action))
+                            ShellOperationState.Applied
+                            "EOF is acknowledged")
+                testCase "termination interrupts a blocked input write"
+                <| fun () ->
+                    withWorker (fun root _ backend ->
+                        let session =
+                            startWorker root backend "dd bs=1 count=1 of=received status=none; exec sleep 60"
+
+                        let action, _ = fillInput backend session
+                        Expect.isTrue (File.Exists(Path.Combine(root, "received"))) "command consumed input"
+
+                        let snapshot =
+                            backend
+                                .TerminateAsync(CallId.derive [ "stop" ] |> ok, session, 1000, CancellationToken.None)
+                                .GetAwaiter()
+                                .GetResult()
+                            |> ok
+
+                        match ShellSnapshot.commandState snapshot with
+                        | ShellCommandState.Terminated _ -> ()
+                        | state -> failtestf "termination must complete: %A" state
+
+                        Expect.isTrue (ShellSnapshot.ownershipComplete snapshot) "all owned fixture processes stopped"
+
+                        match backend.OperationState(session, action) with
+                        | ShellOperationState.Indeterminate _ -> ()
+                        | state -> failtestf "partially delivered input must stay indeterminate: %A" state)
+                testCase "a queued input stays indeterminate after its worker is lost"
+                <| fun () ->
+                    withWorker (fun root sessions backend ->
+                        let session =
+                            startWorker root backend "dd bs=1 count=1 of=received status=none; exec sleep 60"
+
+                        let action, bytes = fillInput backend session
+                        let requests = ShellWorkerStore.requestDirectory (Path.Combine(sessions, session))
+                        let requestCount = Directory.GetFiles(requests).Length
+                        let state = ShellWorkerStore.readState (Path.Combine(sessions, session))
+                        use worker = Process.GetProcessById state.workerPid
+                        worker.Kill()
+                        worker.WaitForExit()
+
+                        let recovered =
+                            backend
+                                .InteractAsync(action, session, bytes, false, 0, CancellationToken.None)
+                                .GetAwaiter()
+                                .GetResult()
+
+                        match recovered with
+                        | Error(ShellBackendFailure.Indeterminate _) -> ()
+                        | result -> failtestf "worker loss does not prove that input was never sent: %A" result
+
+                        Expect.equal
+                            (backend.OperationState(session, action))
+                            ShellOperationState.Queued
+                            "original request is retained"
+
+                        Expect.equal
+                            (Directory.GetFiles(requests).Length)
+                            requestCount
+                            "recovery does not enqueue the operation again")
+                testCase "acknowledged EOF remains applied after input closes"
+                <| fun () ->
+                    withWorker (fun root _ backend ->
+                        let session = startWorker root backend "cat > received"
+                        let action = CallId.derive [ "eof" ] |> ok
+
+                        let send () =
+                            backend
+                                .InteractAsync(action, session, Some [| 65uy |], true, 1000, CancellationToken.None)
+                                .GetAwaiter()
+                                .GetResult()
+                            |> ok
+
+                        send () |> ignore
+                        send () |> ignore
+
+                        Expect.equal
+                            (File.ReadAllText(Path.Combine(root, "received")))
+                            "A"
+                            "recovery never repeats input"
+
+                        Expect.equal
+                            (backend.OperationState(session, action))
+                            ShellOperationState.Applied
+                            "original acknowledgement wins") ]
+          testList
               "e2e"
               [ testCase "a new runtime reconnects and sends each interaction once"
                 <| fun () ->
