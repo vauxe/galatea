@@ -207,6 +207,7 @@ does not read its source path again.
 For user-provided text, `source_verified` is false; this capture remains
 available when local file tools are disabled. `mkdir` returns its path
 and whether it created the directory; retrying a lost response is idempotent.
+Every missing ancestor it creates must also be within write scope.
 Workspace and settings operations require a local operator.
 `git_status` accepts optional `path`, `page_size` (1–128), and opaque `cursor`.
 It returns structured `entries`, `total_entries`, `source_version`, `cursor`,
@@ -218,6 +219,11 @@ and `expected_version`. It returns `comparison`, `diff`, `range_start`,
 `range_end` with the returned version; a changed diff fails instead of mixing
 versions. Each diff page ends at a UTF-8 boundary. Git source output over the
 process's 1 MiB capture ceiling reports an explicit error.
+Git queries use a temporary, controlled metadata directory with the repository's
+read-only index and objects. They do not run repository-configured filters,
+filesystem monitors, text converters, or external diff commands, and do not
+inspect submodule working trees. Results can therefore differ from a Git CLI
+configured with those features. Repository and user ignore patterns still apply.
 
 `settings` `get` returns a configuration version, saved and effective provider
 values, model and reasoning choices, local-file settings, and whether restart is
@@ -569,7 +575,8 @@ Prepare a frame from one committed snapshot and terminal size. Layout preparatio
 returns any updated editor viewport, resolved focus and reader layout explicitly;
 commit these together before drawing. The frame's hit regions and cursor belong
 to the snapshot actually presented. A pointer event uses that geometry even if
-a newer backend event is waiting. Preparation never sends a protocol request,
+a newer backend event is waiting. Editor gestures cannot write an older text
+snapshot over edits accepted since that frame. Preparation never sends a protocol request,
 copies text or starts a process.
 
 Reconcile only conversations and controls affected by a transition. A keystroke

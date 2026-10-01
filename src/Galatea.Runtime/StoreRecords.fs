@@ -722,8 +722,8 @@ module internal StoreRecords =
             invalidOp "Attempt changed during completion."
 
         match outcome with
-        | CallOutcome.Returned(AttemptOutput.Model response) ->
-            match response.usage.inputTokens, response.usage.outputTokens with
+        | CallOutcome.Returned(AttemptOutput.Model _) ->
+            match completed.usage.inputTokens, completed.usage.outputTokens with
             | Some input, Some output when input >= 0L && output >= 0L && input <= System.Int64.MaxValue - output ->
                 execute
                     transaction

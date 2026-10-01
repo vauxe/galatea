@@ -180,7 +180,56 @@ let tests =
         "codex transport"
         [ testList
               "unit"
-              [ testCase "host provider scope shares credential rotation across response and compaction adapters"
+              [ testCase "late old-credential rejections preserve a rejected replacement's refresh fence"
+                <| fun () ->
+                    for action in [ ProviderHttp.RecordRejection; ProviderHttp.RecoverRejection ] do
+                        let mutable refreshes = 0
+
+                        let refresh (current: CodexAuth.Tokens) _ =
+                            refreshes <- refreshes + 1
+
+                            Task.FromResult(
+                                CodexAuth.Refreshed
+                                    { current with
+                                        accessToken = "replacement-" + string refreshes
+                                        refreshToken = "refresh-" + string refreshes
+                                        refreshAfter = Some(DateTimeOffset.UtcNow.AddHours 1.0) }
+                            )
+
+                        let path, source = fixtureAuthSource refresh
+
+                        try
+                            let authorize session =
+                                source.authorize session CancellationToken.None
+                                |> fun work -> work.GetAwaiter().GetResult()
+
+                            let reject (authorization: ProviderHttp.RequestAuthorization) action =
+                                authorization.onUnauthorized.Value action CancellationToken.None
+                                |> fun work -> work.GetAwaiter().GetResult()
+
+                            let primary = authorize "primary"
+                            let delayed = authorize "delayed"
+                            Expect.isTrue (reject primary ProviderHttp.RecoverRejection) "the original bearer refreshes"
+
+                            let replacement = authorize "primary"
+
+                            Expect.isFalse
+                                (reject replacement ProviderHttp.RecordRejection)
+                                "a second rejection ends that request"
+
+                            reject delayed action |> ignore
+
+                            let resumed = authorize "delayed"
+
+                            Expect.contains
+                                resumed.headers
+                                ("Authorization", "Bearer replacement-2")
+                                "the known-rejected replacement is refreshed before reuse"
+
+                            Expect.equal refreshes 2 "a stale rejection cannot clear the current refresh fence"
+                        finally
+                            File.Delete path
+                testCase "host provider scope shares credential rotation across response and compaction adapters"
                 <| fun () ->
                     let mutable creations = 0
                     let mutable captured = None
@@ -391,7 +440,74 @@ let tests =
                         File.Delete cancellingAuthPath ]
           testList
               "integration"
-              [ testCase "Codex sends one response.create and reads bounded native frames"
+              [ testCase "Codex handshake HTTP refusals and Retry-After use the HTTP outcome contract"
+                <| fun () ->
+                    let config =
+                        Config.parse """{"model":{"kind":"openai-chatgpt","model":"fixture"}}"""
+                        |> ok
+                        |> _.model
+
+                    let limits =
+                        { maxParts = 8
+                          maxInlineUtf8Bytes = 16384L
+                          maxReferencedBytes = 65536L
+                          maxPreviewUtf8Bytes = 1024L }
+
+                    let session = SessionId.derive [ "codex-handshake-outcomes" ] |> ok
+
+                    let authorization: ProviderHttp.RequestAuthorization =
+                        { headers = []; onUnauthorized = None }
+
+                    for status in [ 400; 403; 413; 408; 425; 429; 500; 503 ] do
+                        let listener, endpoint = fixtureListener ()
+                        use listener = listener
+                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+
+                        let server =
+                            task {
+                                let! incoming = listener.GetContextAsync().WaitAsync deadline.Token
+                                incoming.Response.StatusCode <- status
+                                incoming.Response.Headers["Retry-After"] <- "2"
+                                incoming.Response.Close()
+                            }
+
+                        let started = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+
+                        let pending =
+                            ProviderHttp.captureOutcome limits deadline.Token (fun () ->
+                                task {
+                                    do!
+                                        CodexTransport.read
+                                            { config with baseUrl = endpoint }
+                                            session
+                                            authorization
+                                            "{}"
+                                            (fun _ -> false)
+                                            deadline.Token
+
+                                    return
+                                        { items = []
+                                          envelope = None
+                                          visibleReasoning = None
+                                          stopReason = StopReason.Natural
+                                          usage = ModelUsage.unknown }
+                                })
+
+                        let outcome = pending.GetAwaiter().GetResult()
+                        server.GetAwaiter().GetResult()
+
+                        match status, outcome with
+                        | (400 | 403), CallOutcome.Refused problem ->
+                            Expect.equal
+                                problem.kind
+                                ProblemKind.General
+                                "definitive refusal is not uncertain transport"
+                        | 413, CallOutcome.Refused problem ->
+                            Expect.equal problem.kind ProblemKind.TooLarge "handshake size rejection is typed"
+                        | (408 | 425 | 429 | 500 | 503), CallOutcome.RetryAt(Instant due, _) ->
+                            Expect.isGreaterThanOrEqual due (started + 2000L) "handshake honors Retry-After"
+                        | _, other -> failtestf "Handshake HTTP %d returned %A" status other
+                testCase "Codex sends one response.create and reads bounded native frames"
                 <| fun () ->
                     use port = new TcpListener(IPAddress.Loopback, 0)
                     port.Start()

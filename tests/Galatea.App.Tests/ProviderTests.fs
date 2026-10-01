@@ -102,6 +102,9 @@ let private next request response =
 let private responseJson =
     """{"status":"completed","output":[{"type":"reasoning","id":"r1","encrypted_content":"cipher","summary":[]},{"type":"message","content":[{"type":"output_text","text":"Checking"}]},{"type":"function_call","id":"f1","call_id":"native-call","name":"sum","arguments":"{\"value\":42}","status":"completed"}],"usage":{"input_tokens":20,"output_tokens":8,"input_tokens_details":{"cached_tokens":10}}}"""
 
+let private contentFilteredJson =
+    """{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[{"type":"message","content":[{"type":"output_text","text":"progress"}]},{"type":"function_call","call_id":"good","name":"sum","arguments":"{}","status":"completed"},{"type":"function_call","call_id":"bad","name":"sum","arguments":"{","status":"incomplete"}],"usage":{"input_tokens":20,"output_tokens":8}}"""
+
 let private messageJson =
     """{"type":"message","content":[{"type":"thinking","thinking":"brief","signature":"signed"},{"type":"text","text":"Checking"},{"type":"tool_use","id":"native-call","name":"sum","input":{"value":42}}],"stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":8,"cache_read_input_tokens":10,"cache_creation_input_tokens":5}}"""
 
@@ -1312,6 +1315,30 @@ let tests =
                              | ModelItem.ToolCall _ -> true
                              | _ -> false))
                         "complete native calls remain admissible"
+                testCase "Responses content-filter stops preserve completed siblings and discard trailing partial calls"
+                <| fun () ->
+                    let config = configuration "openai-responses"
+                    let first = request "responses"
+                    let response = ResponsesCodec.decode limits config first (json contentFilteredJson)
+
+                    Expect.equal
+                        response.stopReason
+                        StopReason.Natural
+                        "content filtering is a terminal stop rather than output repair"
+
+                    Expect.equal response.usage.inputTokens (Some 20L) "known input usage survives"
+                    Expect.equal response.usage.outputTokens (Some 8L) "known output usage survives"
+                    let admitted = Admission.items limits first.tools response
+
+                    Expect.equal
+                        (admitted
+                         |> List.choose (function
+                             | ItemAdmission.Tool(_, call) -> Some call.providerCallId
+                             | _ -> None))
+                        [ "good" ]
+                        "completed calls survive and incomplete calls are not admitted"
+
+                    Expect.equal admitted.Length 3 "text, complete call, and incomplete-call diagnostic survive"
                 testCase "incomplete items do not discard complete siblings"
                 <| fun () ->
                     let configuration = configuration "openai-responses"
@@ -1362,7 +1389,48 @@ let tests =
                     | _ -> failtest "Expected one native tool call" ]
           testList
               "integration"
-              [ testCase "shared HTTP conformance replays native pairs and handles prefix and compaction cuts"
+              [ testCase "Responses JSON and SSE content-filter stops observe usage and retain completed output"
+                <| fun () ->
+                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                    try
+                        for contentType, payload in
+                            [ "application/json", contentFilteredJson
+                              "text/event-stream",
+                              "data: {\"type\":\"response.incomplete\",\"response\":"
+                              + contentFilteredJson
+                              + "}\n\n" ] do
+                            let observed = ResizeArray<ModelUsage>()
+
+                            let outcome, _ =
+                                serve 200 [] contentType payload (fun endpoint cancellation ->
+                                    let adapter =
+                                        ProviderFactory.create
+                                            limits
+                                            noMedia
+                                            { configuration "openai-responses" with
+                                                baseUrl = endpoint }
+
+                                    adapter.turn (context ignore observed.Add) (request "responses") cancellation
+                                    |> fun work -> work.GetAwaiter().GetResult())
+
+                            let response = returned outcome
+                            Expect.equal response.stopReason StopReason.Natural (contentType + " terminal stop")
+                            Expect.equal response.usage.outputTokens (Some 8L) (contentType + " charged output")
+
+                            Expect.equal
+                                (List.ofSeq observed)
+                                [ response.usage ]
+                                (contentType + " usage is observed once")
+
+                            Expect.equal
+                                (Admission.items limits [ declaration ] response).Length
+                                3
+                                (contentType + " valid work and repair diagnostic survive")
+                    finally
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                testCase "shared HTTP conformance replays native pairs and handles prefix and compaction cuts"
                 <| fun () ->
                     let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
                     Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")

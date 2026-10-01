@@ -134,9 +134,14 @@ let private tool policy key execute =
       reconcile = None
       execute = execute }
 
-let private prepare (store: Store) directory items policy key =
+let private prepareSession (store: Store) directory selector items policy key =
     let receipt =
-        store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+        store.AdmitMessage(
+            contentLimits,
+            { message directory selector "work" with
+                selector = selector }
+        )
+        |> ok
 
     let _, attempt =
         store.ClaimTurn(request store directory receipt, "model-v1", now ()) |> ok
@@ -146,6 +151,9 @@ let private prepare (store: Store) directory items policy key =
         |> ok
 
     receipt.session, calls
+
+let private prepare store directory items policy key =
+    prepareSession store directory "main" items policy key
 
 let tests =
     testList
@@ -254,7 +262,13 @@ let tests =
                                         return CallOutcome.Returned(Some(body "done"))
                                     })
 
-                            let execution = Execution(store, settings [ adapter ] emptyModel)
+                            let configuration =
+                                { settings [ adapter ] emptyModel with
+                                    limits =
+                                        { ExecutionLimits.defaults with
+                                            maxRunningCalls = 2 } }
+
+                            let execution = Execution(store, configuration)
                             let expected = if key.IsNone then 2 else 1
 
                             pump execution session (fun () -> Volatile.Read(&entered) >= expected)
@@ -272,6 +286,210 @@ let tests =
                             release.SetResult()
                             execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
                             Expect.equal entered 2 "both actions eventually execute")
+                testCase "timed-out physical work and newly dispatched work share one capacity limit"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let oldSession, oldCalls =
+                            prepare
+                                store
+                                directory
+                                [ toolCall "a"; toolCall "b"; toolCall "c" ]
+                                ReplayPolicy.AtMostOnce
+                                None
+
+                        let newSession, newCalls =
+                            prepareSession
+                                store
+                                directory
+                                "second"
+                                [ toolCall "d"; toolCall "e"; toolCall "f"; toolCall "g" ]
+                                ReplayPolicy.AtMostOnce
+                                None
+
+                        let oldPhysical =
+                            TaskCompletionSource<CallOutcome<AgentContent option>>(
+                                TaskCreationOptions.RunContinuationsAsynchronously
+                            )
+
+                        let newPhysical =
+                            TaskCompletionSource<CallOutcome<AgentContent option>>(
+                                TaskCreationOptions.RunContinuationsAsynchronously
+                            )
+
+                        use dispatch = new ManualResetEventSlim(false)
+                        let mutable newEntered = 0
+
+                        let adapter =
+                            tool ReplayPolicy.AtMostOnce (fun _ _ -> Ok None) (fun context _ _ ->
+                                if context.session = oldSession then
+                                    oldPhysical.Task
+                                else
+                                    // Adapter preparation can wait before it returns the physical Task.
+                                    dispatch.Wait()
+                                    Interlocked.Increment(&newEntered) |> ignore
+                                    newPhysical.Task)
+
+                        let configuration =
+                            { settings [ adapter ] emptyModel with
+                                attemptTimeout = TimeSpan.FromMilliseconds 50.0
+                                limits =
+                                    { ExecutionLimits.defaults with
+                                        maxRunningCalls = 4
+                                        maxAttempts = 1 } }
+
+                        let execution = Execution(store, configuration)
+
+                        try
+                            pump execution oldSession (fun () ->
+                                oldCalls |> List.forall (fun call -> store.CallState call.id |> ok = "blocked"))
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                            execution.Drain().GetAwaiter().GetResult()
+
+                            execution.Step(newSession, CancellationToken.None).GetAwaiter().GetResult()
+                            |> ignore
+
+                            let dispatched =
+                                newCalls |> List.filter (fun call -> store.CallState call.id |> ok = "running")
+
+                            Expect.equal
+                                dispatched.Length
+                                1
+                                "three unfinished old tasks leave one slot even before the new adapter returns its Task"
+
+                            dispatch.Set()
+
+                            pump execution newSession (fun () -> Volatile.Read(&newEntered) = 1)
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                            oldPhysical.SetResult(CallOutcome.Returned None)
+                            newPhysical.SetResult(CallOutcome.Returned None)
+                            execution.RunUntilIdle(newSession, CancellationToken.None).GetAwaiter().GetResult()
+                            Expect.equal newEntered 4 "physical completion releases slots for every queued Call"
+                        finally
+                            dispatch.Set()
+                            oldPhysical.TrySetResult(CallOutcome.Returned None) |> ignore
+                            newPhysical.TrySetResult(CallOutcome.Returned None) |> ignore
+                            execution.Drain().GetAwaiter().GetResult())
+                testCase "provider capacity includes timed-out physical turns across Sessions"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let first =
+                            store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                        let second =
+                            store.AdmitMessage(
+                                contentLimits,
+                                { message directory "second" "work" with
+                                    selector = "second" }
+                            )
+                            |> ok
+
+                        let physical =
+                            TaskCompletionSource<CallOutcome<TurnResponse>>(
+                                TaskCreationOptions.RunContinuationsAsynchronously
+                            )
+
+                        let mutable entered = 0
+
+                        let model =
+                            { adapter = "model-v1"
+                              turn =
+                                fun context _ _ ->
+                                    Interlocked.Increment(&entered) |> ignore
+
+                                    if context.session = first.session then
+                                        physical.Task
+                                    else
+                                        Task.FromResult(CallOutcome.Returned(response [])) }
+
+                        let configuration =
+                            { settings [] model with
+                                attemptTimeout = TimeSpan.FromMilliseconds 50.0
+                                limits =
+                                    { ExecutionLimits.defaults with
+                                        maxRunningCalls = 4
+                                        maxProviderTurns = 1
+                                        maxAttempts = 1 } }
+
+                        let execution = Execution(store, configuration)
+
+                        try
+                            pump execution first.session (fun () ->
+                                store.Calls()
+                                |> ok
+                                |> List.exists (fun (call, state) ->
+                                    call.session = first.session
+                                    && call.target = CallTarget.Model
+                                    && state = "blocked"))
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                            execution.Drain().GetAwaiter().GetResult()
+
+                            execution.Step(second.session, CancellationToken.None).GetAwaiter().GetResult()
+                            |> ignore
+
+                            Expect.isEmpty
+                                (store.Calls()
+                                 |> ok
+                                 |> List.filter (fun (call, _) -> call.session = second.session))
+                                "a completed timeout does not free provider IO capacity"
+
+                            Expect.equal (Volatile.Read(&entered)) 1 "the second provider has not been called"
+                            physical.SetResult(CallOutcome.Returned(response []))
+                            execution.RunUntilIdle(second.session, CancellationToken.None).GetAwaiter().GetResult()
+                            Expect.equal entered 2 "physical completion releases the provider slot"
+                        finally
+                            physical.TrySetResult(CallOutcome.Returned(response [])) |> ignore
+                            execution.Drain().GetAwaiter().GetResult())
+                testCase "model budget settles merged streamed and final usage"
+                <| fun () ->
+                    for input in [ 20L; 20_000L ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+
+                            let receipt =
+                                store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                            let model =
+                                { adapter = "model-v1"
+                                  turn =
+                                    fun context _ _ ->
+                                        context.observeUsage
+                                            { ModelUsage.unknown with
+                                                inputTokens = Some input }
+
+                                        Task.FromResult(
+                                            CallOutcome.Returned
+                                                { response [] with
+                                                    usage =
+                                                        { ModelUsage.unknown with
+                                                            outputTokens = Some 5L } }
+                                        ) }
+
+                            let configuration =
+                                { settings [] model with
+                                    limits =
+                                        { ExecutionLimits.defaults with
+                                            maxOutputTokens = 32L } }
+
+                            Execution(store, configuration)
+                                .RunUntilIdle(receipt.session, CancellationToken.None)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            let completed = store.Attempts() |> ok |> List.exactlyOne
+                            Expect.equal completed.usage.inputTokens (Some input) "streamed input usage is preserved"
+                            Expect.equal completed.usage.outputTokens (Some 5L) "final output usage is preserved"
+
+                            Expect.equal
+                                (store.BudgetUsage receipt.session |> ok)
+                                (input + 5L)
+                                "the merged usage replaces the reservation whether below or above the estimate")
                 testCase "new guidance reaches the next request while a slow tool remains pending"
                 <| fun () ->
                     temporary (fun directory ->

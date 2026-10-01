@@ -57,6 +57,9 @@ started request is not `Refused` merely because it was cancelled.
 An explicit HTTP or WebSocket-handshake 401 may recover the rejected credential
 and resend the same request once within its Attempt. HTTP fallback shares that
 allowance. Failed recovery or a second 401 ends the request as `Refused`.
+Other failed WebSocket handshakes follow the same HTTP status and retry-delay
+rules. A late rejection of an older credential cannot clear a rejection of the
+current credential.
 
 ## Visible reasoning
 
@@ -108,7 +111,10 @@ Rules:
   problem, and the model sees it as a result item on the next turn.
 - Usage is recorded per Attempt, including retries and interrupted requests
   when usage is available. Turn and root totals sum those charges; missing
-  usage remains unknown and retains its reservation.
+  usage remains unknown and retains its reservation. Observations during the
+  request and usage in the final response are merged before settlement.
+- A Responses `content_filter` stop preserves complete output and reported
+  usage as a natural stop; it does not trigger an output-limit continuation.
 - Diagnostics for items without a valid, unique provider call identity render
   as sourced user input, not fabricated native tool results.
 - A natural stop is a candidate stopping point, not proof of goal completion.
