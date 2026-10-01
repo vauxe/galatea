@@ -3,8 +3,6 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <OutputType>Exe</OutputType>
-    <!-- Outcome assertions name the expected cases; any omitted case still throws and fails the test. -->
-    <NoWarn>$(NoWarn);FS0025</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
