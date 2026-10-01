@@ -127,8 +127,265 @@ let tests =
     testList
         "execution contracts"
         [ testList
+              "integration"
+              [ testCase "cancelled source preparation cannot claim a turn with newer guidance"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let first = admit store root "first" []
+                        let beforeCancel = (store.Controls first.session |> ok).cancelPosition
+                        control store first.session "cancel" SessionControl.Cancel
+                        let fresh = admit store root "fresh" []
+                        let session = store.Session first.session |> ok |> Option.get
+                        let epoch = store.PresentationEpoch session.id |> ok |> Option.get
+                        let afterCancel = (store.Controls session.id |> ok).cancelPosition
+
+                        Expect.equal
+                            (store.RecordPresentationForDispatch(
+                                limits,
+                                session.id,
+                                epoch,
+                                Some(body "Prepared before cancellation."),
+                                expectedBinding = session.binding,
+                                expectedCancelPosition = beforeCancel
+                            ))
+                            (Error DispatchError.StaleRequest)
+                            "an old source generation cannot publish its presentation"
+
+                        let inputs = store.PendingInputs session.id |> ok
+
+                        Expect.isFalse
+                            (inputs |> List.exists (fun input -> input.kind = InputKind.Presentation))
+                            "the rejected presentation leaves no record"
+
+                        let request =
+                            { session = session.id
+                              binding = session.binding
+                              prefix = body "Prepared before cancellation."
+                              purpose = ModelPurpose.Respond
+                              prefixDigest = "old-prefix"
+                              tools = []
+                              conversation = Transcript.appendInputs [] inputs
+                              envelopes = []
+                              inputs = inputs |> List.map _.id }
+
+                        Expect.contains request.inputs fresh.input "the request contains ready post-cancel guidance"
+
+                        Expect.equal
+                            (store.ClaimTurnForDispatch(
+                                request,
+                                "fixture",
+                                now (),
+                                expectedCancelPosition = beforeCancel
+                            ))
+                            (Error DispatchError.StaleRequest)
+                            "ready new input does not authorize reusing pre-cancel sources"
+
+                        Expect.isEmpty (store.Calls() |> ok) "the stale claim leaves no admitted Call"
+                        Expect.isEmpty (store.Attempts() |> ok) "the stale claim leaves no Attempt or reservation"
+
+                        let current =
+                            { request with
+                                prefix = body "Prepared after cancellation."
+                                prefixDigest = "current-prefix" }
+
+                        let _, attempt =
+                            store.ClaimTurnForDispatch(
+                                current,
+                                "fixture",
+                                now (),
+                                expectedCancelPosition = afterCancel
+                            )
+                            |> ok
+
+                        Expect.equal attempt.request (Some current) "fresh preparation claims the current guidance") ]
+          testList
               "e2e"
-              [ testCase "large tool results use references through the loop even when retention fails"
+              [ testCase "drain waits for source preparation when an adapter cancellation callback fails"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let active = admit store root "active" []
+                        let binding = (store.Session active.session |> ok |> Option.get).binding
+
+                        let preparing =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = "preparing"
+                                  selector = "preparing"
+                                  source = owner
+                                  requestedWorkdir = None
+                                  binding = binding
+                                  content = body "Prepare another request." }
+                            )
+                            |> ok
+
+                        use modelEntered = new ManualResetEventSlim(false)
+                        use prefixEntered = new ManualResetEventSlim(false)
+                        use releasePrefix = new ManualResetEventSlim(false)
+                        use prefixFinished = new ManualResetEventSlim(false)
+                        use cancellationEntered = new ManualResetEventSlim(false)
+
+                        let pending =
+                            TaskCompletionSource<CallOutcome<TurnResponse>>(
+                                TaskCreationOptions.RunContinuationsAsynchronously
+                            )
+
+                        let adapter =
+                            { adapter = "fixture"
+                              turn =
+                                fun _ _ cancellation ->
+                                    cancellation.Register(fun () ->
+                                        cancellationEntered.Set()
+                                        invalidOp "Controlled cancellation callback failure.")
+                                    |> ignore
+
+                                    modelEntered.Set()
+                                    pending.Task }
+
+                        let configuration =
+                            { settings adapter [] with
+                                attemptTimeout = TimeSpan.FromSeconds 30.
+                                prefix =
+                                    fun session ->
+                                        if session.id = preparing.session then
+                                            prefixEntered.Set()
+
+                                            try
+                                                releasePrefix.Wait()
+                                            finally
+                                                prefixFinished.Set()
+
+                                        body "Prepared instructions." }
+
+                        let execution = Execution(store, configuration)
+
+                        let untilEntered session (entered: ManualResetEventSlim) =
+                            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                            while not entered.IsSet do
+                                execution.Step(session, timeout.Token).GetAwaiter().GetResult() |> ignore
+                                Task.Delay(5, timeout.Token).GetAwaiter().GetResult()
+
+                        try
+                            untilEntered active.session modelEntered
+                            untilEntered preparing.session prefixEntered
+                            let draining = execution.Drain()
+                            Expect.isTrue cancellationEntered.IsSet "Drain requests cancellation of active IO"
+                            Expect.isFalse draining.IsCompleted "callback failure cannot bypass unfinished preparation"
+                            releasePrefix.Set()
+                            let mutable failure = ""
+
+                            try
+                                draining.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                            with error ->
+                                failure <- error.ToString()
+
+                            Expect.isTrue prefixFinished.IsSet "the source callback exits before Drain returns"
+
+                            Expect.stringContains
+                                failure
+                                "Controlled cancellation callback failure."
+                                "Drain preserves the cancellation error after waiting for all work"
+                        finally
+                            releasePrefix.Set()
+                            pending.TrySetResult(CallOutcome.Returned(response [])) |> ignore
+
+                            try
+                                execution.Drain().GetAwaiter().GetResult()
+                            with _ ->
+                                ())
+                testCase "drain retries a rolled back completion without repeating provider IO"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let receipt = admit store root "first" [ "record" ]
+
+                        let changeTrigger sql =
+                            store.Transact(fun transaction ->
+                                use command = transaction.connection.CreateCommand()
+                                command.Transaction <- transaction.transaction
+                                command.CommandText <- sql
+                                command.ExecuteNonQuery() |> ignore)
+                            |> ok
+
+                        changeTrigger
+                            "CREATE TEMP TRIGGER refuse_completion BEFORE UPDATE OF completed ON attempts WHEN NEW.completed = 1 BEGIN SELECT RAISE(ABORT, 'injected completion failure'); END;"
+
+                        let mutable providerCalls = 0
+
+                        let adapter =
+                            model (fun _ ->
+                                Interlocked.Increment(&providerCalls) |> ignore
+                                response [ native "record" ])
+
+                        let record = tool "record" (fun _ _ _ -> Task.FromResult(CallOutcome.Returned None))
+                        let execution = Execution(store, settings adapter [ record ])
+                        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                        try
+                            let mutable failure = None
+
+                            while failure.IsNone do
+                                try
+                                    execution.Step(receipt.session, timeout.Token).GetAwaiter().GetResult()
+                                    |> ignore
+                                with error ->
+                                    failure <- Some(error.ToString())
+
+                                if failure.IsNone then
+                                    Task.Delay(5, timeout.Token).GetAwaiter().GetResult()
+
+                            Expect.stringContains
+                                failure.Value
+                                "injected completion failure"
+                                "the coordinator reports the failed completion transaction"
+
+                            let original = store.Attempts() |> ok |> List.exactlyOne
+                            Expect.isNone original.completedAt "the failed completion rolls back"
+
+                            Expect.equal
+                                (store.CallState original.call |> ok)
+                                "running"
+                                "the durable claim is retained"
+
+                            Expect.isTrue execution.HasPendingWork "an uncommitted result still needs coordination"
+                            Expect.equal (store.Calls() |> ok |> List.length) 1 "rollback admits no result actions"
+
+                            Expect.throws
+                                (fun () -> execution.Recover())
+                                "startup recovery cannot overwrite a result still owned by the coordinator"
+
+                            Expect.equal
+                                (store.Attempts() |> ok |> List.exactlyOne)
+                                original
+                                "rejected recovery leaves the pending Attempt unchanged"
+
+                            changeTrigger "DROP TRIGGER refuse_completion;"
+
+                            Expect.isNone
+                                (store.Attempts() |> ok |> List.exactlyOne).completedAt
+                                "restoring persistence does not commit the retained result without a coordinator"
+
+                            execution.Drain().GetAwaiter().GetResult()
+                            execution.Drain().GetAwaiter().GetResult()
+
+                            let completed = store.Attempts() |> ok |> List.exactlyOne
+                            Expect.equal completed.id original.id "Drain commits the original Attempt"
+                            Expect.isSome completed.completedAt "Drain retries the retained completion result"
+
+                            Expect.equal
+                                (Volatile.Read(&providerCalls))
+                                1
+                                "retrying persistence never repeats provider IO"
+
+                            let children =
+                                store.Calls()
+                                |> ok
+                                |> List.filter (fun (call, _) -> call.parent = Some original.call)
+
+                            Expect.equal children.Length 1 "the returned tool Call is admitted exactly once"
+                        finally
+                            changeTrigger "DROP TRIGGER IF EXISTS refuse_completion;"
+                            execution.Drain().GetAwaiter().GetResult())
+                testCase "large tool results use references through the loop even when retention fails"
                 <| fun () ->
                     for name in [ "large"; "check" ] do
                         for unavailable in [ false; true ] do

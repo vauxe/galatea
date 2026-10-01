@@ -61,9 +61,16 @@ module PresentationStore =
                 if presented = box epoch then None else Some epoch)
 
         member internal this.RecordPresentationForDispatch
-            (limits, session, epoch, presentation: AgentContent option, ?expectedBinding: SessionBinding)
-            =
+            (
+                limits,
+                session,
+                epoch,
+                presentation: AgentContent option,
+                ?expectedBinding: SessionBinding,
+                ?expectedCancelPosition: int64
+            ) =
             this.TransactDispatchWithContent(fun transaction ->
+                validateCancellation transaction session expectedCancelPosition
                 expectedBinding |> Option.iter (validateBinding transaction session)
 
                 if presentationEpochIn transaction session <> epoch then

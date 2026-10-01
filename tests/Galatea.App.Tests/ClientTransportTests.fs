@@ -79,12 +79,90 @@ let private waitSocket (server: Task<Result<unit, string>>) path =
 
     Expect.isTrue (File.Exists path) "server became available"
 
+/// Models stdin that ignores cancellation until its handle is closed.
+type private UncancellableInput() =
+    inherit Stream()
+
+    let entered =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let blocked =
+        TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    member _.Entered = entered.Task
+    override _.CanRead = true
+    override _.CanSeek = false
+    override _.CanWrite = false
+    override _.Length = raise (NotSupportedException())
+
+    override _.Position
+        with get () = raise (NotSupportedException())
+        and set _ = raise (NotSupportedException())
+
+    override _.Seek(_, _) = raise (NotSupportedException())
+    override _.SetLength _ = raise (NotSupportedException())
+    override _.Flush() = ()
+    override _.Read(_, _, _) = raise (NotSupportedException())
+    override _.Write(_, _, _) = raise (NotSupportedException())
+
+    override _.ReadAsync(_: Memory<byte>, _: CancellationToken) =
+        entered.TrySetResult() |> ignore
+        ValueTask<int>(blocked.Task)
+
+    override _.Dispose _ =
+        blocked.TrySetException(ObjectDisposedException "stdin") |> ignore
+
 let tests =
     testList
         "client transports"
         [ testList
               "unit"
-              [ testCase "message targets and first binding survive client codec round-trip"
+              [ testCase "stopping stdio wakes an uncancellable read and retains final output"
+                <| fun () ->
+                    use input = new UncancellableInput()
+                    use output = new StringWriter()
+                    use stop = new CancellationTokenSource()
+                    use transport = ClientTransports.stdio input output CancellationToken.None
+
+                    let running =
+                        transport.Run(
+                            (fun connection ->
+                                task {
+                                    let reader = LineReader(connection.input, 4096)
+                                    let! _ = reader.Read connection.cancellation
+                                    ()
+                                }),
+                            None,
+                            stop.Token
+                        )
+
+                    input.Entered.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
+                    stop.Cancel()
+
+                    try
+                        running.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
+                        failtest "stdio should observe its Run cancellation"
+                    with :? OperationCanceledException as failure ->
+                        Expect.equal
+                            failure.CancellationToken
+                            stop.Token
+                            "read cancellation is attributed to this transport Run"
+
+                    transport.Publish(
+                        None,
+                        Notification.Problem
+                            { id = None
+                              text = "final drainage notice" }
+                    )
+
+                    transport.Complete().WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
+
+                    match ClientProtocol.decode 4096 (output.ToString().Trim()) with
+                    | Ok(Notification.Problem problem) ->
+                        Expect.equal problem.text "final drainage notice" "final scheduler notifications still drain"
+                    | other -> failtestf "expected final output after input stop: %A" other
+
+                testCase "message targets and first binding survive client codec round-trip"
                 <| fun () ->
                     let raw =
                         """{"kind":"message","id":"one","session_id":"session-123","text":"context","context_only":true,"capture":{"command":"printf hi","exit_code":0},"captures":["token"]}"""

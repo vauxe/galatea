@@ -525,6 +525,12 @@ module internal StoreRecords =
         if (effectiveSessionIn transaction session |> Option.get).binding <> binding then
             raise (DispatchException DispatchError.StaleRequest)
 
+    let validateCancellation transaction session expected =
+        expected
+        |> Option.iter (fun position ->
+            if (dispatchControlsIn transaction session).cancelPosition <> position then
+                raise (DispatchException DispatchError.StaleRequest))
+
     let validatePresentation transaction session =
         let presented =
             scalar

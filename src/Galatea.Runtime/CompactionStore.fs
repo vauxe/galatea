@@ -104,9 +104,10 @@ module CompactionStore =
                         None))
 
         member internal this.ClaimCompactionForDispatch
-            (request: TurnRequest, fingerprint, now, ?expectedBinding: SessionBinding)
+            (request: TurnRequest, fingerprint, now, ?expectedBinding: SessionBinding, ?expectedCancelPosition: int64)
             =
             this.TransactDispatch(fun transaction ->
+                validateCancellation transaction request.session expectedCancelPosition
                 validateBinding transaction request.session (defaultArg expectedBinding request.binding)
 
                 match request.purpose with

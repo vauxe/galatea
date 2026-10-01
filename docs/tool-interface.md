@@ -49,6 +49,9 @@ window returns its result. A Call that has not settled returns a pending result
 naming the Call; its completion arrives later as another result Input. The
 model sees the same shape for a slow tool, a child Session, and a timer.
 
+The window starts at the responding model Attempt's committed completion time.
+Finishing or retrying its notifications does not start a new window.
+
 After a pending result, completion depends on the tool. A slow tool's Attempt keeps
 running past the window and completes when the adapter returns, within its deadline.
 `delegate` and `timer` settle at once: the child's report and Runtime's

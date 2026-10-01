@@ -199,6 +199,608 @@ let tests =
                         |> ignore
 
                         Expect.isFalse execution.HasPendingWork "paused retry cannot advance")
+                testCase "a running scheduler rejects another driver and permits live state queries"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let receipt =
+                            store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+                        let execution = Execution(store, settings [] emptyModel)
+                        let host = execution.Run(stop.Token)
+
+                        let rejected drive =
+                            let mutable error = ""
+
+                            try
+                                drive ()
+                            with :? InvalidOperationException as failure ->
+                                error <- failure.Message
+
+                            Expect.stringContains error "active scheduler owner" "concurrent driving fails immediately"
+
+                        try
+                            rejected (fun () ->
+                                execution.Step(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                                |> ignore)
+
+                            rejected (fun () ->
+                                execution
+                                    .RunUntilIdle(receipt.session, CancellationToken.None)
+                                    .GetAwaiter()
+                                    .GetResult())
+
+                            rejected (fun () -> execution.Drain().GetAwaiter().GetResult())
+                            rejected execution.Recover
+                            execution.IsBusy |> ignore
+                            execution.HasPendingWork |> ignore
+                            execution.EstimateContext receipt.session |> ignore
+                        finally
+                            stop.Cancel()
+
+                            try
+                                host.GetAwaiter().GetResult()
+                            with :? OperationCanceledException ->
+                                ()
+
+                            execution.Drain().GetAwaiter().GetResult()
+
+                        execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult())
+                testCase "run cancellation commits a returned model result before releasing ownership"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        store.AdmitMessage(contentLimits, message directory "first" "work")
+                        |> ok
+                        |> ignore
+
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+                        let mutable calls = 0
+
+                        let model =
+                            { emptyModel with
+                                turn =
+                                    fun _ _ _ ->
+                                        Interlocked.Increment(&calls) |> ignore
+                                        let returned = Task.FromResult(CallOutcome.Returned(response []))
+                                        stop.Cancel()
+                                        returned }
+
+                        let execution = Execution(store, settings [] model)
+                        execution.Run(stop.Token).WaitAsync(TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
+                        let attempts = store.Attempts() |> ok
+                        Expect.equal attempts.Length 1 "only one provider attempt was started"
+                        Expect.isSome attempts.Head.completedAt "Run committed the returned result during cleanup"
+                        Expect.equal attempts.Head.usage (response []).usage "known usage survives cancellation"
+                        Expect.equal calls 1 "cleanup does not repeat provider IO")
+                testCase "run retains a scheduler failure while committing already returned work"
+                <| fun () ->
+                    for failure in
+                        [ InvalidOperationException("scheduler failed") :> exn
+                          OperationCanceledException("foreign cancellation", CancellationToken(true)) :> exn ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+
+                            store.AdmitMessage(contentLimits, message directory "first" "work")
+                            |> ok
+                            |> ignore
+
+                            use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+                            let mutable failClock = 0
+                            let mutable calls = 0
+
+                            let model =
+                                { emptyModel with
+                                    turn =
+                                        fun _ _ _ ->
+                                            Interlocked.Increment(&calls) |> ignore
+                                            Volatile.Write(&failClock, 1)
+                                            Task.FromResult(CallOutcome.Returned(response [])) }
+
+                            let configuration =
+                                { settings [] model with
+                                    clock =
+                                        fun () ->
+                                            if Interlocked.Exchange(&failClock, 0) = 1 then
+                                                raise failure
+
+                                            now () }
+
+                            let execution = Execution(store, configuration)
+                            let mutable observed: exn option = None
+
+                            try
+                                execution.Run(stop.Token).WaitAsync(TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
+                            with error ->
+                                observed <- Some error
+
+                            Expect.isTrue
+                                (obj.ReferenceEquals(observed.Value, failure))
+                                "the primary failure is preserved"
+
+                            let attempts = store.Attempts() |> ok
+                            Expect.equal attempts.Length 1 "cleanup keeps the original Attempt"
+                            Expect.isSome attempts.Head.completedAt "scheduler failure still commits returned work"
+                            Expect.equal calls 1 "cleanup does not repeat provider IO")
+                testCase "run joins work and preserves scheduler and cancellation callback failures"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        store.AdmitMessage(contentLimits, message directory "first" "work")
+                        |> ok
+                        |> ignore
+
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+
+                        let pending =
+                            TaskCompletionSource<CallOutcome<TurnResponse>>(
+                                TaskCreationOptions.RunContinuationsAsynchronously
+                            )
+
+                        let mutable failClock = 0
+                        let primary = InvalidOperationException("scheduler failed")
+
+                        let model =
+                            { emptyModel with
+                                turn =
+                                    fun _ _ cancellation ->
+                                        cancellation.Register(fun () -> invalidOp "cancellation callback failed")
+                                        |> ignore
+
+                                        Volatile.Write(&failClock, 1)
+                                        pending.Task }
+
+                        let configuration =
+                            { settings [] model with
+                                clock =
+                                    fun () ->
+                                        if Interlocked.Exchange(&failClock, 0) = 1 then
+                                            raise primary
+
+                                        now () }
+
+                        let execution = Execution(store, configuration)
+                        let mutable observed: AggregateException option = None
+
+                        try
+                            execution.Run(stop.Token).WaitAsync(TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
+                        with :? AggregateException as error ->
+                            observed <- Some error
+
+                        let errors = observed.Value.Flatten().InnerExceptions
+                        Expect.isTrue (obj.ReferenceEquals(errors[0], primary)) "scheduler failure remains first"
+
+                        Expect.isTrue
+                            (errors
+                             |> Seq.exists (fun error -> error.Message = "cancellation callback failed"))
+                            "cleanup preserves the callback failure"
+
+                        let attempts = store.Attempts() |> ok
+                        Expect.isSome attempts.Head.completedAt "callback failure does not skip result collection"
+                        pending.TrySetResult(CallOutcome.Returned(response [])) |> ignore)
+                testCase "run recovery rejection leaves prior active work untouched"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let receipt =
+                            store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                        let entered = gates ()
+
+                        let pending =
+                            TaskCompletionSource<CallOutcome<TurnResponse>>(
+                                TaskCreationOptions.RunContinuationsAsynchronously
+                            )
+
+                        let mutable cancelled = 0
+
+                        let model =
+                            { emptyModel with
+                                turn =
+                                    fun _ _ cancellation ->
+                                        cancellation.Register(fun () -> Interlocked.Increment(&cancelled) |> ignore)
+                                        |> ignore
+
+                                        entered.TrySetResult() |> ignore
+                                        pending.Task }
+
+                        let execution = Execution(store, settings [] model)
+
+                        try
+                            (pump execution receipt.session (fun () -> entered.Task.IsCompleted))
+                                .GetAwaiter()
+                                .GetResult()
+
+                            let original = store.Attempts() |> ok
+                            let mutable rejected = false
+
+                            try
+                                execution.Run(CancellationToken.None).GetAwaiter().GetResult()
+                            with :? InvalidOperationException as error ->
+                                rejected <- error.Message.Contains "Recovery requires"
+
+                            Expect.isTrue rejected "Run rejects recovery over existing in-memory work"
+
+                            Expect.equal
+                                (store.Attempts() |> ok)
+                                original
+                                "rejected recovery does not alter the Attempt"
+
+                            Expect.equal (Volatile.Read(&cancelled)) 0 "rejected startup does not invoke cleanup"
+                        finally
+                            pending.TrySetResult(CallOutcome.Returned(response [])) |> ignore
+                            execution.Drain().GetAwaiter().GetResult())
+                testCase "run cancellation waits for source preparation without a separate drain"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        store.AdmitMessage(contentLimits, message directory "first" "work")
+                        |> ok
+                        |> ignore
+
+                        use entered = new ManualResetEventSlim(false)
+                        use release = new ManualResetEventSlim(false)
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+                        let mutable finished = 0
+
+                        let configuration =
+                            { settings [] emptyModel with
+                                prefix =
+                                    fun _ ->
+                                        entered.Set()
+                                        release.Wait()
+                                        Volatile.Write(&finished, 1)
+                                        body "instructions" }
+
+                        let execution = Execution(store, configuration)
+                        let host = execution.Run(stop.Token)
+
+                        try
+                            Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 3.0)) "source callback entered"
+                            stop.Cancel()
+                            Expect.isFalse host.IsCompleted "Run owns cleanup until source IO stops"
+                        finally
+                            release.Set()
+                            stop.Cancel()
+                            host.WaitAsync(TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
+
+                        Expect.equal (Volatile.Read(&finished)) 1 "source IO finished before Run returned")
+                testCase "run recovers abandoned attempts even when scheduling is already cancelled"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let receipt =
+                            store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                        let _, attempt =
+                            store.ClaimTurn(request store directory receipt, "model-v1", now ()) |> ok
+
+                        let execution = Execution(store, settings [] emptyModel)
+                        execution.Run(CancellationToken(true)).GetAwaiter().GetResult()
+
+                        let recovered =
+                            store.Attempts() |> ok |> List.find (fun current -> current.id = attempt.id)
+
+                        Expect.isSome recovered.completedAt "Run recovered the abandoned Attempt before stopping"
+                        Expect.notEqual recovered.outcome None "recovery records the unknown external outcome")
+                testCase "commit notifications can read state but cannot reenter the scheduler"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let receipt =
+                            store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                        let mutable current: Execution option = None
+                        let mutable rejections = 0
+                        let mutable sawCommitted = false
+
+                        let configuration =
+                            { settings [] emptyModel with
+                                notify =
+                                    fun event ->
+                                        let execution = current.Value
+                                        execution.IsBusy |> ignore
+                                        execution.HasPendingWork |> ignore
+                                        execution.EstimateContext receipt.session |> ignore
+
+                                        match event with
+                                        | RuntimeEvent.CallChanged(_, Some attempt, _) when attempt.completedAt.IsSome ->
+                                            sawCommitted <-
+                                                (store.Attempts()
+                                                 |> ok
+                                                 |> List.find (fun stored -> stored.id = attempt.id))
+                                                    .completedAt.IsSome
+
+                                            try
+                                                execution
+                                                    .Step(receipt.session, CancellationToken.None)
+                                                    .GetAwaiter()
+                                                    .GetResult()
+                                                |> ignore
+                                            with :? InvalidOperationException ->
+                                                rejections <- rejections + 1
+                                        | _ -> () }
+
+                        let execution = Execution(store, configuration)
+                        current <- Some execution
+                        execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.isTrue sawCommitted "the notification observes an already committed Attempt"
+                        Expect.equal rejections 1 "a notification cannot become another scheduling owner"
+                        Expect.isFalse execution.IsBusy "the completion scan finishes before idle is reported")
+                testCase "slow request files do not block another Session in the host loop"
+                <| fun () ->
+                    for slowSource in [ "prefix"; "presentation" ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+                            let slow = store.AdmitMessage(contentLimits, message directory "slow" "work") |> ok
+
+                            use entered = new ManualResetEventSlim(false)
+                            use release = new ManualResetEventSlim(false)
+                            use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.0)
+                            let fastEntered = gates ()
+
+                            let wait (session: Session) source =
+                                if session.id = slow.session && source = slowSource then
+                                    entered.Set()
+                                    release.Wait()
+
+                            let model =
+                                { emptyModel with
+                                    turn =
+                                        fun context _ _ ->
+                                            if context.session <> slow.session then
+                                                fastEntered.TrySetResult() |> ignore
+
+                                            Task.FromResult(CallOutcome.Returned(response [])) }
+
+                            let configuration =
+                                { settings [] model with
+                                    prefix =
+                                        fun session ->
+                                            wait session "prefix"
+                                            body "instructions"
+                                    presentation =
+                                        fun session ->
+                                            wait session "presentation"
+                                            Some(body "notes")
+                                    limits =
+                                        { ExecutionLimits.defaults with
+                                            maxRunningCalls = 1
+                                            maxProviderTurns = 1 } }
+
+                            let execution = Execution(store, configuration)
+                            let host = Task.Run(fun () -> execution.Run(stop.Token) :> Task)
+
+                            try
+                                Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 5.0)) "slow file preparation entered"
+
+                                store.AdmitMessage(
+                                    contentLimits,
+                                    { message directory "fast" "work" with
+                                        selector = "fast" }
+                                )
+                                |> ok
+                                |> ignore
+
+                                execution.Wake()
+
+                                Expect.isTrue
+                                    (fastEntered.Task.Wait(TimeSpan.FromSeconds 5.0))
+                                    "the host dispatches another Session before the slow files finish"
+
+                                Expect.isFalse release.IsSet "the slow preparation remains blocked"
+                                Expect.isTrue execution.HasPendingWork "physical file preparation keeps the host alive"
+
+                                Expect.isNone
+                                    (execution.EstimateContext slow.session)
+                                    "queries do not trigger file reads"
+                            finally
+                                release.Set()
+                                stop.Cancel()
+
+                                try
+                                    host.GetAwaiter().GetResult()
+                                with :? OperationCanceledException ->
+                                    ()
+
+                                execution.Drain().GetAwaiter().GetResult())
+                testCase "a failed preparation from an old binding cannot pause its replacement"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let receipt =
+                            store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                        use entered = new ManualResetEventSlim(false)
+                        use release = new ManualResetEventSlim(false)
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.0)
+                        let dispatched = Collections.Concurrent.ConcurrentQueue<string>()
+
+                        let model =
+                            { emptyModel with
+                                turn =
+                                    fun _ request _ ->
+                                        dispatched.Enqueue request.binding.model
+                                        Task.FromResult(CallOutcome.Returned(response [])) }
+
+                        let configuration =
+                            { settings [] model with
+                                prefix =
+                                    fun session ->
+                                        if session.binding.model = "test" then
+                                            entered.Set()
+                                            release.Wait()
+                                            invalidOp "The old instruction directory is unreadable."
+
+                                        body "new instructions" }
+
+                        let execution = Execution(store, configuration)
+                        let driving = execution.RunUntilIdle(receipt.session, stop.Token)
+
+                        try
+                            Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 5.0)) "old preparation entered"
+
+                            store.ApplyControl(
+                                contentLimits,
+                                receipt.session,
+                                "bind",
+                                source,
+                                SessionControl.Bind
+                                    { BindingChange.empty with
+                                        model = Some "replacement" },
+                                now ()
+                            )
+                            |> ok
+                            |> ignore
+
+                            release.Set()
+                            Expect.isTrue (driving.Wait(TimeSpan.FromSeconds 5.0)) "the replacement runs to idle"
+                            driving.GetAwaiter().GetResult()
+
+                            Expect.equal
+                                (List.ofSeq dispatched)
+                                [ "replacement" ]
+                                "only current sources reach a provider"
+
+                            Expect.isFalse (store.Controls receipt.session |> ok).paused "old IO failure is discarded"
+                        finally
+                            release.Set()
+                            stop.Cancel()
+
+                            try
+                                driving.GetAwaiter().GetResult()
+                            with :? OperationCanceledException ->
+                                ()
+
+                            execution.Drain().GetAwaiter().GetResult())
+                testCase "cancel pause and close discard completed preparations without keeping the host alive"
+                <| fun () ->
+                    for control in [ SessionControl.Cancel; SessionControl.Pause; SessionControl.Close ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+
+                            let receipt =
+                                store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                            use entered = new ManualResetEventSlim(false)
+                            use release = new ManualResetEventSlim(false)
+                            use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+
+                            let configuration =
+                                { settings [] emptyModel with
+                                    prefix =
+                                        fun _ ->
+                                            entered.Set()
+                                            release.Wait()
+                                            body "instructions" }
+
+                            let execution = Execution(store, configuration)
+
+                            try
+                                execution.Step(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                                |> ignore
+
+                                Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 5.0)) "preparation entered"
+
+                                store.ApplyControl(contentLimits, receipt.session, "stop", source, control, now ())
+                                |> ok
+                                |> ignore
+
+                                release.Set()
+                                execution.RunUntilIdle(receipt.session, stop.Token).GetAwaiter().GetResult()
+                                Expect.isEmpty (store.Attempts() |> ok) "stopped preparation cannot claim provider IO"
+                                Expect.isFalse execution.HasPendingWork "completed unused preparation is removed"
+                            finally
+                                release.Set()
+                                execution.Drain().GetAwaiter().GetResult())
+                testCase "context estimates reuse prepared values and immediately reject changed authority"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let receipt =
+                            store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                        let mutable reads = 0
+
+                        let configuration =
+                            { settings [] emptyModel with
+                                prefix =
+                                    fun _ ->
+                                        Interlocked.Increment(&reads) |> ignore
+                                        body "instructions" }
+
+                        let execution = Execution(store, configuration)
+
+                        Expect.isNone
+                            (execution.EstimateContext receipt.session)
+                            "queries do not prepare a first request"
+
+                        execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                        let estimate = execution.EstimateContext receipt.session
+                        Expect.isSome estimate "an idle Session retains its latest prepared request estimate"
+
+                        Expect.equal
+                            (execution.EstimateContext receipt.session)
+                            estimate
+                            "repeated queries use the cache"
+
+                        Expect.equal reads 1 "estimate queries never reread files"
+
+                        store.ApplyControl(
+                            contentLimits,
+                            receipt.session,
+                            "bind",
+                            source,
+                            SessionControl.Bind
+                                { BindingChange.empty with
+                                    model = Some "replacement" },
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.isNone
+                            (execution.EstimateContext receipt.session)
+                            "binding changes invalidate immediately"
+
+                        Expect.equal reads 1 "invalidating an estimate does not prepare another request"
+
+                        store.AdmitMessage(contentLimits, message directory "later" "new work")
+                        |> ok
+                        |> ignore
+
+                        execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+
+                        Expect.isSome
+                            (execution.EstimateContext receipt.session)
+                            "the next request refreshes the cache"
+
+                        Expect.equal reads 2 "a new turn rereads the prefix"
+
+                        store.ApplyControl(
+                            contentLimits,
+                            receipt.session,
+                            "cancel",
+                            source,
+                            SessionControl.Cancel,
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.isNone
+                            (execution.EstimateContext receipt.session)
+                            "a cancel boundary invalidates immediately")
                 testCase "ordinary failures cannot imitate typed dispatch decisions"
                 <| fun () ->
                     for detail in
@@ -216,11 +818,9 @@ let tests =
 
                             let execution = Execution(store, configuration)
 
-                            let started =
-                                execution.Step(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                            execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
 
                             let controls = store.Controls receipt.session |> ok
-                            Expect.isFalse started "an ordinary failure does not request stale-context recomposition"
                             Expect.isTrue controls.paused "a composition failure pauses the context"
                             Expect.isFalse controls.budgetPaused "only an actual budget precondition pauses the budget"
                             Expect.isEmpty (store.Attempts() |> ok) "no provider IO is claimed")
@@ -350,6 +950,9 @@ let tests =
 
                         use stop = new CancellationTokenSource(TimeSpan.FromSeconds 3.0)
                         let mutable visited = 0
+                        let mutable reportsBeforeCleanup = -1
+                        let mutable pendingBeforeCleanup = false
+                        let mutable current: Execution option = None
 
                         let configuration =
                             { settings [] emptyModel with
@@ -360,10 +963,19 @@ let tests =
                                         visited <- visited + 1
 
                                         if visited = sessions.Length then
+                                            pendingBeforeCleanup <- current.Value.HasPendingWork
+
+                                            reportsBeforeCleanup <-
+                                                store.PendingInputs parent.session
+                                                |> ok
+                                                |> List.filter (fun input -> input.kind = InputKind.Completion)
+                                                |> List.length
+
                                             stop.Cancel()
                                     | _ -> () }
 
                         let execution = Execution(store, configuration)
+                        current <- Some execution
 
                         try
                             execution.Run(stop.Token).GetAwaiter().GetResult()
@@ -376,18 +988,118 @@ let tests =
                             |> List.filter (fun input -> input.kind = InputKind.Completion)
 
                         Expect.equal visited sessions.Length "the test stops after one complete host round"
-                        Expect.isEmpty (reports ()) "one round inspects the first 128 waiting children only"
+                        Expect.equal reportsBeforeCleanup 0 "one round inspects the first 128 waiting children only"
+                        Expect.equal (reports ()).Length 1 "Run cleanup advances the next bounded report batch"
 
                         Expect.isTrue
-                            execution.HasPendingWork
-                            "the ready report beyond that batch keeps the host alive"
+                            pendingBeforeCleanup
+                            "the ready report beyond that batch keeps the host alive until cleanup"
 
                         execution.Step(parent.session, CancellationToken.None).GetAwaiter().GetResult()
                         |> ignore
 
-                        Expect.equal (reports ()).Length 1 "a standalone step advances the next global batch"
+                        Expect.equal (reports ()).Length 1 "a standalone step does not duplicate the drained report"
                         execution.RunUntilIdle(parent.session, CancellationToken.None).GetAwaiter().GetResult()
                         Expect.equal (reports ()).Length 1 "standalone idle driving does not duplicate a report")
+                testCase "result window expires from durable model completion rather than later preparation"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let receipt =
+                            store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                        let entered = gates ()
+
+                        let pending =
+                            TaskCompletionSource<CallOutcome<AgentContent option>>(
+                                TaskCreationOptions.RunContinuationsAsynchronously
+                            )
+
+                        let (Instant origin) = now ()
+                        let mutable elapsed = 750L
+
+                        let model =
+                            { emptyModel with
+                                turn =
+                                    fun _ _ _ -> Task.FromResult(CallOutcome.Returned(response [ toolCall "waiting" ])) }
+
+                        let work =
+                            tool ReplayPolicy.Repeatable (fun _ _ -> Ok None) (fun _ _ _ ->
+                                entered.TrySetResult() |> ignore
+                                pending.Task)
+
+                        let configuration =
+                            { settings [ work ] model with
+                                clock =
+                                    fun () ->
+                                        // Completion is stamped at origin. Any later clock read,
+                                        // including a repeated finish, sees time already advanced.
+                                        let completed =
+                                            store.Attempts()
+                                            |> ok
+                                            |> List.exists (fun attempt ->
+                                                attempt.completedAt.IsSome
+                                                && attempt.request
+                                                   |> Option.exists (fun request ->
+                                                       request.purpose = ModelPurpose.Respond))
+
+                                        Instant(origin + if completed then Volatile.Read(&elapsed) else 0L) }
+
+                        let execution = Execution(store, configuration)
+
+                        let pendingResults () =
+                            store.PendingInputs receipt.session
+                            |> ok
+                            |> List.filter (fun input ->
+                                match input.kind with
+                                | InputKind.PendingResult _ -> true
+                                | _ -> false)
+
+                        try
+                            (pump execution receipt.session (fun () -> entered.Task.IsCompleted))
+                                .GetAwaiter()
+                                .GetResult()
+
+                            let modelAttempt =
+                                store.Attempts() |> ok |> List.find (fun attempt -> attempt.request.IsSome)
+
+                            Expect.equal
+                                modelAttempt.completedAt
+                                (Some(Instant origin))
+                                "the model commit owns the timestamp"
+
+                            Expect.isEmpty
+                                (pendingResults ())
+                                "preparation does not prematurely release pending results"
+
+                            Volatile.Write(&elapsed, 999L)
+
+                            execution.Step(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                            |> ignore
+
+                            Expect.isEmpty (pendingResults ()) "the complete result window is preserved"
+
+                            Volatile.Write(&elapsed, 1000L)
+
+                            execution.Step(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                            |> ignore
+
+                            Expect.equal
+                                (pendingResults ()).Length
+                                1
+                                "pending delivery uses commit time, not a later clock"
+
+                            execution.Step(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                            |> ignore
+
+                            Expect.equal
+                                (pendingResults ()).Length
+                                1
+                                "expired windows do not duplicate the initial result"
+                        finally
+                            pending.TrySetResult(CallOutcome.Returned None) |> ignore
+                            execution.Drain().GetAwaiter().GetResult())
                 testCase "complete reasoning takes precedence over streamed reasoning"
                 <| fun () ->
                     for complete in [ None; Some "complete summary" ] do
@@ -1325,10 +2037,9 @@ let tests =
                         Expect.isEmpty (store.Attempts() |> ok) "failed reservation leaves no running attempt"
 
                         Execution(store, settings [] emptyModel)
-                            .Step(receipt.session, CancellationToken.None)
+                            .RunUntilIdle(receipt.session, CancellationToken.None)
                             .GetAwaiter()
                             .GetResult()
-                        |> ignore
 
                         let paused = store.Controls receipt.session |> ok
                         Expect.isTrue paused.budgetPaused "the typed budget precondition pauses provider scheduling"

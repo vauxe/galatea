@@ -7,8 +7,12 @@ open StoreRecords
 [<AutoOpen>]
 module CallStore =
     type Store with
-        member internal this.ClaimTurnForDispatch(request: TurnRequest, fingerprint, now) =
+        member internal this.ClaimTurnForDispatch
+            (request: TurnRequest, fingerprint, now, ?expectedCancelPosition: int64)
+            =
             this.TransactDispatch(fun transaction ->
+                validateCancellation transaction request.session expectedCancelPosition
+
                 if request.purpose <> ModelPurpose.Respond then
                     invalidOp "A normal turn requires a response request."
 
@@ -264,10 +268,17 @@ module CallStore =
                     (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)))
 
         member internal this.ClaimCallForDispatch
-            (_contentLimits, id, now, ?retryRequest: TurnRequest, ?expectedBinding: SessionBinding)
-            =
+            (
+                _contentLimits,
+                id,
+                now,
+                ?retryRequest: TurnRequest,
+                ?expectedBinding: SessionBinding,
+                ?expectedCancelPosition: int64
+            ) =
             this.TransactDispatch(fun transaction ->
                 let call, _ = callIn transaction id
+                validateCancellation transaction call.session expectedCancelPosition
 
                 let request =
                     match call.target with
