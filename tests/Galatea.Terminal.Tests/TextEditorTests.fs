@@ -165,6 +165,27 @@ let tests =
                     Expect.equal (redone.MoveRight()).Cursor 4 "right crosses the full emoji"
                     Expect.equal original.Text "e👍" "the original editor snapshot stays independent"
 
+                testCase "edits that join following graphemes place the cursor after the complete character"
+                <| fun () ->
+                    let original = (TextEditor "👩👧").SetCursor 2
+                    let joined = original.Insert "‍"
+                    Expect.equal joined.Text "👩‍👧" "insertion joins both neighbouring emoji"
+                    Expect.equal joined.Cursor joined.Length "cursor is after the entire joined character"
+                    Expect.equal (joined.DeleteBackward()).Text "" "backspace deletes the complete character"
+                    Expect.equal (joined.DeleteForward()).Text joined.Text "delete cannot remove part of the character"
+                    let undone = joined.Undo()
+                    Expect.equal undone.Text original.Text "undo restores the exact insertion range"
+                    Expect.equal undone.Cursor original.Cursor "undo restores the original boundary"
+                    let redone = undone.Redo()
+                    Expect.equal redone.Text joined.Text "redo restores the joined character"
+                    Expect.equal redone.Cursor joined.Cursor "redo retains a valid boundary"
+
+                    let flags = (TextEditor "🇨X🇳").SetCursor 2
+                    let removed = flags.DeleteForward()
+                    Expect.equal removed.Text "🇨🇳" "removing a separator can join two flags"
+                    Expect.equal removed.Cursor removed.Length "deletion also respects the new boundary"
+                    Expect.equal (removed.DeleteBackward()).Text "" "joined flags delete as one character"
+
                 testCase "bounded history keeps local changes and restores cursor and selection"
                 <| fun () ->
                     let initial = String.replicate 16_384 "x"

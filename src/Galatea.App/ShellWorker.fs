@@ -458,7 +458,11 @@ module internal ShellWorker =
                                 task {
                                     if not (input.IsSome || eof) then
                                         return Ok()
-                                    elif state.status <> "running" || state.inputClosed then
+                                    elif
+                                        operationState directory operationId = ShellOperationState.Absent
+                                        && ((state.status <> "running" && state.status <> "starting")
+                                            || state.inputClosed)
+                                    then
                                         return Error(ShellBackendFailure.Refused "shell session input is closed")
                                     else
                                         enqueue directory operationId "interact" input eof
@@ -467,8 +471,9 @@ module internal ShellWorker =
                                             waitUntil
                                                 cancellation
                                                 (ShellWorkerLimits.maximumWaitMilliseconds limits)
-                                                (fun _ ->
-                                                    operationState directory operationId <> ShellOperationState.Queued)
+                                                (fun current ->
+                                                    operationState directory operationId <> ShellOperationState.Queued
+                                                    || (current.status <> "running" && current.status <> "starting"))
                                                 directory
 
                                         return

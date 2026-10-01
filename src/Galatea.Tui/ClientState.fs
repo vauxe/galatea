@@ -245,7 +245,6 @@ type Conversation =
       shareShell: bool
       shellRunning: string option
       shellPending: bool
-      cancelPending: bool
       references: CapturedReference list
       reader: ClientReader option
       readerVisible: bool }
@@ -960,6 +959,14 @@ module ClientState =
         state.pending
         |> Map.exists (fun _ pending -> pending.target = target && pending.operation = "capture")
 
+    let hasPendingCancel target (state: ClientState) =
+        state.pending
+        |> Map.exists (fun _ pending ->
+            pending.target = target
+            && match pending.request with
+               | Request.Control(_, body) -> ClientJson.text "control" body = "cancel"
+               | _ -> false)
+
     let isRestored id (state: ClientState) =
         state.submittedDrafts.TryFind id |> Option.exists _.recoveryPresented
 
@@ -1107,7 +1114,6 @@ module ClientState =
           shareShell = true
           shellRunning = None
           shellPending = false
-          cancelPending = false
           references = []
           reader = None
           readerVisible = false }
@@ -3163,11 +3169,10 @@ module ClientState =
                         change state.selected (fun v -> { v with shellPending = true }) state,
                         [ ClientEffect.InterruptShell id ]
                     | _ -> state, []
-                elif view.cancelPending then
+                elif hasPendingCancel state.selected state then
                     state, []
                 else
-                    let next, effects = update (ClientEvent.Act(control "cancel" [] state)) state
-                    change state.selected (fun v -> { v with cancelPending = true }) next, effects
+                    update (ClientEvent.Act(control "cancel" [] state)) state
             | ClientAction.RemoveReference token ->
                 change
                     state.selected
@@ -3583,12 +3588,7 @@ module ClientState =
                                         v.desiredHistoryTarget
                                     else
                                         None
-                                reveal = if v.session = Some snapshot.session then v.reveal else None
-                                cancelPending =
-                                    if snapshot.running_calls = 0 then
-                                        false
-                                    else
-                                        v.cancelPending })
+                                reveal = if v.session = Some snapshot.session then v.reveal else None })
                         next
 
                 let attention =
@@ -3864,7 +3864,6 @@ module ClientState =
                                     && currentDefaults request.target problem.id.Value request.request state
 
                                 { v with
-                                    cancelPending = false
                                     modelChoice =
                                         if failedDefaults then
                                             v.modelChoice.withDefault None

@@ -189,23 +189,38 @@ module internal ChatCodec =
             | "length" -> StopReason.OutputLimit
             | _ -> raise (InvalidResponse "Unsupported Chat stop reason.")
 
+        let reasoningValue name =
+            try
+                optionalString message name
+            with InvalidResponse detail ->
+                result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
+                None
+
+        let replay =
+            configuration.capabilities.reasoningField
+            |> Option.bind (fun name -> reasoningValue name |> Option.map (fun value -> name, value))
+
+        let summary =
+            match configuration.capabilities.reasoningSummary with
+            | Some name when configuration.capabilities.reasoningField = Some name -> replay |> Option.map snd
+            | Some name -> reasoningValue name
+            | None -> None
+
         let response =
             { items = Seq.toList result
               envelope = None
-              visibleReasoning = None
+              visibleReasoning = summary |> Option.toList |> visibleReasoning
               stopReason = stop
               usage = usage root }
 
-        configuration.capabilities.reasoningField
-        |> Option.bind (fun name ->
-            optionalString message name
-            |> Option.map (fun value ->
-                withEnvelope
-                    limits
-                    configuration
-                    request
-                    ((node [ "field", text name; "value", text value ]).ToJsonString())
-                    response))
+        replay
+        |> Option.map (fun (name, value) ->
+            withEnvelope
+                limits
+                configuration
+                request
+                ((node [ "field", text name; "value", text value ]).ToJsonString())
+                response)
         |> Option.defaultValue response
 
     type private ToolParts =
@@ -216,6 +231,7 @@ module internal ChatCodec =
     type Stream(limits, configuration, request, context: AttemptContext) =
         let visible = StringBuilder()
         let reasoning = StringBuilder()
+        let summary = StringBuilder()
         let calls = Collections.Generic.SortedDictionary<int, ToolParts>()
         let mutable stop = None
         let mutable observed = ModelUsage.unknown
@@ -258,7 +274,9 @@ module internal ChatCodec =
 
                             configuration.capabilities.reasoningSummary
                             |> Option.bind (optionalString delta)
-                            |> Option.iter (fun value -> emit true value)
+                            |> Option.iter (fun value ->
+                                summary.Append value |> ignore
+                                emit true value)
 
                             configuration.capabilities.reasoningField
                             |> Option.bind (optionalString delta)
@@ -322,6 +340,9 @@ module internal ChatCodec =
 
             configuration.capabilities.reasoningField
             |> Option.iter (fun field -> message[field] <- text (reasoning.ToString()))
+
+            configuration.capabilities.reasoningSummary
+            |> Option.iter (fun field -> message[field] <- text (summary.ToString()))
 
             let root =
                 node

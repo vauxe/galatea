@@ -45,6 +45,10 @@ The adapter maps provider responses to a common outcome:
 | invalid response with a successful status | `Failed` |
 | uncertain transport result | `Indeterminate` |
 
+Stream error events use their explicit native error type, code, or status for
+the same classification. Temporary overload, rate-limit, and server errors
+retry with the default delay when the event supplies no HTTP retry header.
+
 Decoding never infers retryability from exception text. Caller cancellation
 propagates through the token. Runtime records the observed outcome separately
 from the [cancellation decision](../ARCHITECTURE.md#session-state); an already
@@ -60,6 +64,8 @@ The adapter exposes provider-supplied, displayable reasoning separately from
 opaque replay data. Return the completed summary with the response; when the
 provider supplies it only as deltas, assemble those deltas for the same Attempt.
 Encrypted content, signatures, and redacted blocks are never display text.
+Malformed reasoning metadata produces an item diagnostic without discarding
+valid text or tool calls in the same response.
 
 Runtime retains this response metadata with the committed model Attempt, using
 the existing content bounds and retention rules. It is not an extra reply,
@@ -239,9 +245,12 @@ endpoints: `parallel_tool_calls`, `strict_schema`, `reasoning_replay` with
 the field name and one of `none`, `same_model`, or `always`, and
 `reasoning_summary` with a field name or `none`. Defaults are conservative.
 
+The host shares one Codex credential source for each selected authentication
+file across response and compaction adapters. Refresh changes that shared
+credential; it does not change the Session identity.
+
 Codex requests use the durable Session identity for their `session-id` and
-`thread-id` headers and WebSocket metadata. Credential refresh is shared;
-conversation identity is not. Responses Lite also carries its WebSocket marker
+`thread-id` headers and WebSocket metadata. Responses Lite also carries its WebSocket marker
 and puts tool declarations and instructions in developer input items, with
 stable identities, instead of top-level tools and instructions.
 

@@ -190,6 +190,50 @@ let tests =
                         |> ignore
 
                         Expect.isFalse execution.HasPendingWork "paused retry cannot advance")
+                testCase "complete reasoning takes precedence over streamed reasoning"
+                <| fun () ->
+                    for complete in [ None; Some "complete summary" ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+
+                            let receipt =
+                                store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                            let model =
+                                { adapter = "model-v1"
+                                  turn =
+                                    fun context _ _ ->
+                                        context.stream
+                                            { session = context.session
+                                              turn = context.callId
+                                              attempt = context.attemptId
+                                              reasoning = true
+                                              text = "partial summary" }
+
+                                        Task.FromResult(
+                                            CallOutcome.Returned
+                                                { response [] with
+                                                    visibleReasoning = complete }
+                                        ) }
+
+                            Execution(store, settings [] model)
+                                .RunUntilIdle(receipt.session, CancellationToken.None)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            let recorded =
+                                store.Attempts()
+                                |> ok
+                                |> List.choose (fun attempt ->
+                                    match attempt.outcome with
+                                    | Some(CallOutcome.Returned(AttemptOutput.Model response)) ->
+                                        response.visibleReasoning
+                                    | _ -> None)
+
+                            Expect.equal
+                                recorded
+                                [ complete |> Option.defaultValue "partial summary" ]
+                                "streamed reasoning fills only a missing complete summary")
                 testCase "independent work overlaps while work sharing an exclusion key waits"
                 <| fun () ->
                     for key in [ None; Some "resource" ] do
@@ -489,6 +533,71 @@ let tests =
                         Expect.isError
                             (store.ClaimReconciliation(calls.Head.id, "work-v1", now ()))
                             "an actual unknown result requires new evidence")
+                testCase "reconciliation waiting for evidence does not keep the host alive"
+                <| fun () ->
+                    for exhausted in [ false; true ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+
+                            let session, calls =
+                                prepare store directory [ toolCall "effect" ] ReplayPolicy.AtMostOnce None
+
+                            let mutable reconciliations = 0
+
+                            let adapter =
+                                { tool ReplayPolicy.AtMostOnce (fun _ _ -> Ok None) (fun _ _ _ ->
+                                      failtest "External action must not run again") with
+                                    reconcile =
+                                        Some(fun _ _ _ ->
+                                            reconciliations <- reconciliations + 1
+
+                                            Task.FromResult(
+                                                CallOutcome.Indeterminate(
+                                                    Problem.create (body "Evidence is unknown.")
+                                                )
+                                            )) }
+
+                            let configuration =
+                                { settings [ adapter ] emptyModel with
+                                    limits =
+                                        { ExecutionLimits.defaults with
+                                            maxAttempts = 2 } }
+
+                            let execution = Execution(store, configuration)
+                            store.ClaimCall(contentLimits, calls.Head.id, now ()) |> ok |> ignore
+                            execution.Recover()
+
+                            if exhausted then
+                                for _ in 1 .. configuration.limits.maxAttempts do
+                                    store.ClaimReconciliation(calls.Head.id, "work-v1", now ()) |> ok |> ignore
+                                    store.AbandonRunning(contentLimits, now ()) |> ok
+                            else
+                                Expect.isTrue execution.HasPendingWork "the first observation can still progress"
+
+                            execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                reconciliations
+                                (if exhausted then 0 else 1)
+                                "only observations with remaining evidence work reach the adapter"
+
+                            Expect.isEmpty (store.ReconciliationCalls() |> ok) "new evidence is required"
+                            Expect.isFalse execution.IsBusy "ordinary result delivery has finished"
+                            Expect.isFalse execution.HasPendingWork "waiting for evidence allows idle exit"
+
+                            let attempts = store.Attempts() |> ok
+                            execution.Recover()
+
+                            for _ in 1..3 do
+                                execution.Step(session, CancellationToken.None).GetAwaiter().GetResult()
+                                |> ignore
+
+                            Expect.equal (store.Attempts() |> ok) attempts "scans and recovery cannot retry the action"
+                            Expect.isFalse execution.HasPendingWork "recovery does not revive exhausted observations"
+
+                            Expect.isError
+                                (store.ClaimReconciliation(calls.Head.id, "work-v1", now ()))
+                                "direct claims enforce the same evidence boundary")
                 testCase "cancelled reads do not reopen into an undispatchable queue on restart"
                 <| fun () ->
                     temporary (fun directory ->

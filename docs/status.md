@@ -95,6 +95,23 @@ Reconnect appears only while disconnected, and mode switches omit
 the current mode. Ended-Session controls and Resume without a paused or blocked
 snapshot explain why they are unavailable.
 
+The implementation now shares reconciliation eligibility between scheduling
+and work detection, terminal child outcomes between reporting and work detection,
+Codex credential refresh between response and compaction, and path-link checks
+between authority creation and file operations. The client derives pending
+cancellation from its request state. Regression coverage also includes message
+redelivery after closure, explicit model selections, shell startup and stdin
+backpressure, worker loss, provider stream errors, complete reasoning summaries,
+and grapheme editing. Unicode output rewrites that cannot be reconstructed are
+marked partial. Malformed reasoning metadata stays within the provider's item
+error boundary, preserving valid text and tool calls. Child-report scans advance
+through bounded batches and revisit earlier work even while new children arrive;
+the scan cursor is an in-memory hint, not persistent execution state.
+
+Explicit model selections now participate in message request identity. Old
+receipts that omitted these selections are not migrated; new strict redelivery
+checks cannot recover the missing original selections.
+
 ## Verification
 
 Ordinary checks use the tracked test projects: `unit` runs their unit lists,
@@ -104,11 +121,12 @@ under `eval/` are optional local material, excluded from version control, the
 solution, and CI. A fresh checkout does not include them. Earlier evaluation
 results below describe completed runs under the checks available at that time.
 
-On 2026-09-29, the solution graph build passed with no warnings or errors.
-All **736 regression cases passed: Core 13, Runtime 117, App 510, Terminal 96**.
-Formatting, evaluation-runner checks, and the configured TUI analyzer error
-rules passed; advisory type-annotation warnings remain. Commands and CI gates
-are in [AGENTS.md](../AGENTS.md).
+On 2026-10-02, the full `check` target passed. The solution graph build had no
+warnings or errors, and all **794 regression cases passed: Core 16, Runtime 137,
+App 541, Terminal 100**. Formatting, locked restore, dependency audit, and the
+configured analyzer error rules passed; advisory analyzer warnings remain.
+These checks used local fixtures, without real-provider or Docker qualification.
+Commands and CI gates are in [AGENTS.md](../AGENTS.md).
 
 The App suite includes two real Linux PTY workflows. The local Responses
 simulator verifies reasoning, a preamble, a real file-tool round, a final

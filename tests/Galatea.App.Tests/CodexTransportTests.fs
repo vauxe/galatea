@@ -180,7 +180,104 @@ let tests =
         "codex transport"
         [ testList
               "unit"
-              [ testCase "credential binding stays pinned when the selected file changes"
+              [ testCase "host provider scope shares credential rotation across response and compaction adapters"
+                <| fun () ->
+                    let mutable creations = 0
+                    let mutable captured = None
+                    let mutable refreshes = 0
+
+                    let refresh (current: CodexAuth.Tokens) _ =
+                        refreshes <- refreshes + 1
+
+                        Task.FromResult(
+                            CodexAuth.Refreshed
+                                { current with
+                                    accessToken = "shared-replacement"
+                                    refreshToken = "shared-refresh"
+                                    refreshAfter = Some(DateTimeOffset.UtcNow.AddHours 1.0) }
+                        )
+
+                    let path =
+                        Path.Combine(
+                            Path.GetTempPath(),
+                            "galatea-shared-auth-" + Guid.NewGuid().ToString("N") + ".json"
+                        )
+
+                    File.WriteAllText(path, auth "fixture-user")
+
+                    try
+                        let scope =
+                            ProviderFactory.Scope(fun _ selected originator ->
+                                creations <- creations + 1
+                                let source = CodexAuth.createSourceWith refresh selected originator
+                                captured <- source
+                                source)
+
+                        let config =
+                            Config.parse """{"model":{"kind":"openai-chatgpt","model":"fixture"}}"""
+                            |> ok
+                            |> _.model
+
+                        let config = { config with authFile = Some path }
+
+                        let limits =
+                            { maxParts = 32
+                              maxInlineUtf8Bytes = 16384L
+                              maxReferencedBytes = 65536L
+                              maxPreviewUtf8Bytes = 1024L }
+
+                        let noMedia (_: SessionId) (_: ExactContentRef) : Result<byte[], string> = Error "No media"
+
+                        scope.Family limits noMedia config |> ignore
+
+                        scope.Create
+                            limits
+                            noMedia
+                            { config with
+                                model = "compaction-model"
+                                kind = "openai-chatgpt-lite" }
+                        |> ignore
+
+                        Expect.equal creations 1 "both adapters hold the same source and refresh lock"
+
+                        let shared = captured |> Option.get
+
+                        let authorization =
+                            shared.authorize "response" CancellationToken.None
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                        let recovered =
+                            authorization.onUnauthorized.Value ProviderHttp.RecoverRejection CancellationToken.None
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                        Expect.isTrue recovered "the rejected response credential refreshes"
+
+                        let authorization =
+                            captured.Value.authorize "compaction" CancellationToken.None
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                        Expect.contains
+                            authorization.headers
+                            ("Authorization", "Bearer shared-replacement")
+                            "compaction uses the rotated bearer"
+
+                        Expect.contains
+                            authorization.headers
+                            ("session-id", "compaction")
+                            "sharing credentials preserves conversation identity"
+
+                        Expect.equal refreshes 1 "compaction does not refresh the old credential again"
+
+                        let independent =
+                            ProviderFactory.Scope(fun _ selected originator ->
+                                creations <- creations + 1
+                                CodexAuth.createSourceWith refresh selected originator)
+
+                        independent.Create limits noMedia config |> ignore
+                        Expect.equal creations 2 "a new host owns its own credential source"
+                    finally
+                        File.Delete path
+                testCase "credential binding stays pinned when the selected file changes"
                 <| fun () ->
                     let path =
                         Path.Combine(Path.GetTempPath(), "galatea-auth-" + Guid.NewGuid().ToString("N") + ".json")

@@ -721,7 +721,7 @@ module Config =
                     (Path.TrimEndingDirectorySeparator projectDirectory)
             then
                 Ok fallback
-            elif LocalFilePath.detectedLink workingDirectory path then
+            elif LocalAuthority.containsLink path then
                 Error "Project configuration must not use links."
             else
                 let attributes =

@@ -245,6 +245,9 @@ let tests =
                       run
                           home
                           [ first
+                            explicit
+                            explicit.Replace("medium", "high")
+                            explicit.Replace("explicit", "new-selection")
                             message "followup" "a" a None
                             message "invalid" "new" a None
                             """{"kind":"sessions","id":"resumed"}""" ]
@@ -256,6 +259,24 @@ let tests =
                            && item.GetProperty("id").GetString() = "first"))
                       "redelivery does not reread configuration"
 
+                  let explicitEvents =
+                      resumed
+                      |> List.filter (fun item ->
+                          let hasId, id = item.TryGetProperty "id"
+                          hasId && id.GetString() = "explicit")
+
+                  Expect.equal
+                      (explicitEvents |> List.map (fun item -> item.GetProperty("kind").GetString()))
+                      [ "accepted"; "problem" ]
+                      "identical explicit selection is redelivered; changed selection conflicts"
+
+                  Expect.isTrue
+                      (resumed
+                       |> List.exists (fun item ->
+                           item.GetProperty("kind").GetString() = "problem"
+                           && item.GetProperty("id").GetString() = "new-selection"))
+                      "new requests cannot select a model on an existing Session"
+
                   let current = sessions resumed
 
                   Expect.equal
@@ -263,4 +284,42 @@ let tests =
                       "high"
                       "saved binding survives changes and restart"
 
-                  Expect.isFalse (current.ContainsKey "new") "invalid configuration cannot create a Session") ]
+                  Expect.isFalse (current.ContainsKey "new") "invalid configuration cannot create a Session")
+          testCase "accepted session-id messages retain their receipts after close"
+          <| fun () ->
+              temporary (fun root ->
+                  let home = Path.Combine(root, "home")
+                  AgentDirectory.initialize home
+                  run home [ message "create" "main" root None ] |> ignore
+
+                  let session =
+                      SessionId.derive [ "operator"; "local"; "main" ] |> ok |> SessionId.toText
+
+                  let admitted =
+                      JsonSerializer.Serialize
+                          {| kind = "message"
+                             id = "saved"
+                             session_id = session
+                             text = "saved context"
+                             context_only = true |}
+
+                  let close =
+                      JsonSerializer.Serialize
+                          {| kind = "control"
+                             id = "close"
+                             session = session
+                             control = "close" |}
+
+                  run home [ admitted; close ] |> ignore
+                  let events = run home [ admitted; admitted.Replace("saved", "new") ]
+
+                  let responses =
+                      events
+                      |> List.filter (fun item ->
+                          let kind = item.GetProperty("kind").GetString()
+                          kind = "accepted" || kind = "problem")
+
+                  Expect.equal
+                      (responses |> List.map (fun item -> item.GetProperty("kind").GetString()))
+                      [ "accepted"; "problem" ]
+                      "receipts survive close while new input remains refused") ]

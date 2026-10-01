@@ -255,7 +255,7 @@ module TerminalClient =
                 if conversation.shellMode then
                     conversation.shellRunning.IsSome || conversation.shellPending
                 else
-                    conversation.cancelPending
+                    ClientState.hasPendingCancel state.selected state
                     || ClientState.selectedSession state
                        |> Option.exists (fun s -> s.running_calls > 0)
 

@@ -189,7 +189,14 @@ type private EditorBuffer(snapshot: EditorSnapshot) =
     let commit next position =
         text <- next
         boundaries <- EditorBoundaries.create next
-        cursor <- position
+
+        cursor <-
+            if position = next.Length then
+                position
+            else
+                let found = Array.BinarySearch(boundaries.Value, position)
+                boundaries.Value[if found >= 0 then found else ~~~found]
+
         anchor <- None
         preferredColumn <- None
         version <- version + 1L

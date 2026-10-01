@@ -45,12 +45,19 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
     let contentGate = obj ()
     let mutable executionLimits = ExecutionLimits.defaults
     let mutable checks = Set.empty
+    let mutable childReportCursor = 0L, 0L
 
     let mutable contentFiles: System.Collections.Generic.IEnumerator<string> option =
         None
 
     member internal _.WithContentLock(action) = lock contentGate action
     member internal _.WithConnection(action) = lock gate (fun () -> action connection)
+
+    // A scan hint, not ledger state. Reopening starts at the beginning, and
+    // wrapping revisits any batch whose transaction did not commit.
+    member internal _.ChildReportCursor
+        with get () = lock gate (fun () -> childReportCursor)
+        and set value = lock gate (fun () -> childReportCursor <- value)
 
     member internal _.Directory =
         Path.GetDirectoryName(connection.DataSource)
