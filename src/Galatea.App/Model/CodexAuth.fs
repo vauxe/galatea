@@ -727,8 +727,14 @@ module CodexAuth =
                       onUnauthorized =
                         Some(fun action cancellation ->
                             task {
-                                // Mark the bearer actually rejected, even if another request already refreshed it.
-                                forceRefreshFor <- Some tokens.accessToken
+                                do! gate.WaitAsync cancellation
+
+                                try
+                                    // A delayed rejection cannot replace a newer authorization's fence.
+                                    if not (modelAuthorizationChanged tokens current) then
+                                        forceRefreshFor <- Some tokens.accessToken
+                                finally
+                                    gate.Release() |> ignore
 
                                 match action with
                                 | ProviderHttp.RecordRejection -> return false

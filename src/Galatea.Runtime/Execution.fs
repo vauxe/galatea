@@ -614,6 +614,24 @@ type Execution(store: Store, settings: ExecutionSettings) =
             || (other.id <> call.id
                 && (call.exclusionKey.IsNone || call.exclusionKey <> other.exclusionKey)))
 
+    let hasCapacity target =
+        let occupied =
+            seq {
+                yield! running.Values |> Seq.map (fun (call, _, _) -> call)
+
+                yield!
+                    physical.Values
+                    |> Seq.choose (fun (call, work) -> if work.IsCompleted then None else Some call)
+            }
+            |> Seq.distinctBy _.id
+            |> Seq.toArray
+
+        occupied.Length < settings.limits.maxRunningCalls
+        && (target <> CallTarget.Model
+            || (occupied
+                |> Array.filter (fun call -> call.target = CallTarget.Model)
+                |> Array.length) < settings.limits.maxProviderTurns)
+
     let reconciliationCalls () =
         store.ReconciliationCalls()
         |> require
@@ -695,12 +713,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     let mutable started = false
 
                     for call in reconciliationCalls () do
-                        if
-                            call.session = sessionId
-                            && running.Count < settings.limits.maxRunningCalls
-                            && physical.Count < settings.limits.maxRunningCalls
-                            && physicallyEligible call
-                        then
+                        if call.session = sessionId && hasCapacity call.target && physicallyEligible call then
                             match store.ClaimReconciliation(call.id, call.adapterFingerprint, settings.clock ()) with
                             | Ok(call, attempt) ->
                                 start call attempt cancellation
@@ -710,8 +723,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     for call in store.EligibleCalls(sessionId, settings.clock ()) |> require do
                         if
                             StoreRecords.isGoalNotice call
-                            && running.Count < settings.limits.maxRunningCalls
-                            && physical.Count < settings.limits.maxRunningCalls
+                            && hasCapacity call.target
                             && physicallyEligible call
                             && (store.CanDeliverReply call.session |> require)
                         then
@@ -735,8 +747,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                     )
                                 )
                             elif
-                                running.Count < settings.limits.maxRunningCalls
-                                && physical.Count < settings.limits.maxRunningCalls
+                                hasCapacity call.target
                                 && physicallyEligible call
                                 && (match call.target with
                                     | CallTarget.Reply _ -> store.CanDeliverReply call.session |> require
@@ -817,8 +828,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                             && (physical.Values
                                 |> Seq.forall (fun (call, work) ->
                                     call.session <> sessionId || call.target <> CallTarget.Model || work.IsCompleted))
-                            && running.Count < settings.limits.maxRunningCalls
-                            && physical.Count < settings.limits.maxRunningCalls
+                            && hasCapacity CallTarget.Model
                         then
                             let useful = store.HasUsefulInput sessionId |> require
 

@@ -108,7 +108,9 @@ slice, one call's wait, and active sessions. Current host values are:
 
 When the unread buffer is full, the worker stops draining the pipe. Normal pipe
 backpressure then pauses further command output until committed slices release
-space.
+space. Termination does not wait for that consumption: the worker preserves
+captured segments and marks capture incomplete if the full buffer prevents it
+from observing the end of the pipe.
 
 ## Termination and recovery
 

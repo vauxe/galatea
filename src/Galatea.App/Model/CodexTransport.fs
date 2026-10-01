@@ -3,6 +3,7 @@ namespace Galatea.App
 open System
 open System.IO
 open System.Net
+open System.Net.Http
 open System.Net.WebSockets
 open System.Text
 open System.Text.Json.Nodes
@@ -26,10 +27,16 @@ module internal CodexTransport =
             try
                 do! socket.ConnectAsync(builder.Uri, ProviderHttp.http, cancellation)
             with :? WebSocketException as failure ->
-                if socket.HttpStatusCode = HttpStatusCode.Unauthorized then
-                    return raise (ProviderHttp.ProviderUnauthorized "Codex WebSocket authorization was rejected.")
-                elif socket.HttpStatusCode = HttpStatusCode.UpgradeRequired then
+                if socket.HttpStatusCode = HttpStatusCode.UpgradeRequired then
                     unsupported <- true
+                elif int socket.HttpStatusCode >= 300 then
+                    use response = new HttpResponseMessage(socket.HttpStatusCode)
+
+                    for headers in socket.HttpResponseHeaders |> Option.ofObj |> Option.toList do
+                        for header in headers do
+                            response.Headers.TryAddWithoutValidation(header.Key, header.Value) |> ignore
+
+                    return raise (ProviderHttp.statusFailure response "")
                 else
                     return raise failure
 

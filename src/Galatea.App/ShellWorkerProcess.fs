@@ -361,23 +361,29 @@ module internal ShellWorkerProcess =
                         let buffer = Array.zeroCreate<byte> 8192
                         let mutable reading = true
                         let mutable reservation = 0
+                        let mutable stoppedForTermination = false
 
                         try
                             try
                                 while reading do
-                                    while reservation = 0 do
+                                    while reading && reservation = 0 do
                                         reservation <- reserveOutput buffer.Length
 
                                         if reservation = 0 then
-                                            do! Task.Delay 20
+                                            if terminationRequested then
+                                                stoppedForTermination <- true
+                                                reading <- false
+                                            else
+                                                do! Task.Delay 20
 
-                                    let held = reservation
-                                    let! count = stream.ReadAsync(buffer.AsMemory(0, held))
-                                    reservation <- 0
-                                    completeOutputReservation held buffer count
+                                    if reading then
+                                        let held = reservation
+                                        let! count = stream.ReadAsync(buffer.AsMemory(0, held))
+                                        reservation <- 0
+                                        completeOutputReservation held buffer count
 
-                                    if count = 0 then
-                                        reading <- false
+                                        if count = 0 then
+                                            reading <- false
                             with
                             | :? ObjectDisposedException when terminationRequested -> ()
                             | :? IOException when terminationRequested -> ()
@@ -385,12 +391,14 @@ module internal ShellWorkerProcess =
                         finally
                             if reservation > 0 then
                                 lock gate (fun () -> reservedOutputBytes <- reservedOutputBytes - int64 reservation)
+
+                        return stoppedForTermination
                     }
 
                 let pumps =
                     Task.WhenAll(
-                        [| pump command.StandardOutput.BaseStream :> Task
-                           pump command.StandardError.BaseStream :> Task |]
+                        [| pump command.StandardOutput.BaseStream
+                           pump command.StandardError.BaseStream |]
                     )
 
                 let mutable rootExitCode = None
@@ -479,7 +487,13 @@ module internal ShellWorkerProcess =
                         && pumps.IsCompleted
                         && pendingInput.IsNone
                     then
-                        do! pumps
+                        let! stoppedCapture = pumps
+
+                        if Array.exists id stoppedCapture then
+                            markCaptureLoss "termination stopped output capture at the unread buffer limit"
+
+                        command.StandardOutput.BaseStream.Dispose()
+                        command.StandardError.BaseStream.Dispose()
 
                         let ownershipComplete = not terminationRequested || launch.terminationIsConclusive
 

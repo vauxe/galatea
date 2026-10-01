@@ -222,8 +222,18 @@ type TerminalOutputCapture(?maximumBytes: int) =
                 if not alternateScreen then
                     cursor <- max 0 (cursor - 1)
             | 0x09uy ->
-                for _ = 1 to 4 do
-                    writeText " "
+                if not alternateScreen && not omitMain then
+                    if plainLine then
+                        let target = cursor + 8 - cursor % 8
+                        let padding = max 0 (target - line.Count)
+                        cursor <- line.Count
+
+                        for _ = 1 to padding do
+                            writeText " "
+
+                        cursor <- min maximumBytes target
+                    else
+                        omitAmbiguousScreen ()
             | control when control < 0x20uy || control = 0x7fuy -> partial <- true
             | printable -> writeText (string (char printable))
 

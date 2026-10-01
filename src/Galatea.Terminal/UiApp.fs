@@ -403,6 +403,11 @@ type UiApp
             target.Wheel <- Some(fun delta _ -> go (current () + delta))
         | Edit spec ->
             let editor = spec.Editor
+
+            let pointerEditor () =
+                currentEditor key (view ())
+                |> Option.filter (fun current -> current.Editor.Text = editor.Text)
+
             let bind (press: KeyPress) (action: unit -> unit) = target.Bind(press, action)
             let shift = Modifiers.Shift
             let ctrl = Modifiers.Ctrl
@@ -460,7 +465,10 @@ type UiApp
                     | _ -> ())
 
             target.DoubleClick <-
-                Some(fun args -> spec.OnChange(editor.SelectWordAt(editorOffset (inputView ()) spec key args)))
+                Some(fun args ->
+                    pointerEditor ()
+                    |> Option.iter (fun current ->
+                        current.OnChange(current.Editor.SelectWordAt(editorOffset (inputView ()) spec key args))))
 
             target.Wheel <-
                 Some(fun delta _ ->
@@ -480,10 +488,13 @@ type UiApp
 
             target.Drag <-
                 Some(fun args ->
-                    let mutable selected = editor.SetCursor(editorOffset (inputView ()) spec key args)
-                    spec.OnChange selected
+                    pointerEditor ()
+                    |> Option.map (fun current ->
+                        let mutable selected =
+                            current.Editor.SetCursor(editorOffset (inputView ()) spec key args)
 
-                    Some
+                        current.OnChange selected
+
                         { Move =
                             fun moved ->
                                 match currentEditor key (view ()) with
@@ -521,7 +532,7 @@ type UiApp
 
                                     current.OnChange selected
                                 | _ -> ()
-                          Finish = ignore })
+                          Finish = ignore }))
         | _ -> ()
 
     let bindingsFor (node: Arranged) =
