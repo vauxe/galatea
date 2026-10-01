@@ -6,6 +6,34 @@ open StoreRecords
 
 [<AutoOpen>]
 module RecoveryStore =
+    let private reconciliationAttempts transaction id =
+        query
+            transaction
+            "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC;"
+            [ "@id", box (CallId.toText id) ]
+            (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+        |> fun prior ->
+            if
+                prior
+                |> List.tryHead
+                |> Option.exists (fun attempt ->
+                    attempt.kind = AttemptKind.Reconcile
+                    && attempt.completedAt.IsSome
+                    && (match attempt.outcome with
+                        | Some(CallOutcome.Indeterminate problem) when problem.kind = ProblemKind.Interrupted -> false
+                        | _ -> true))
+            then
+                Error "Reconciliation already returned an unknown result; new evidence is required."
+            elif
+                prior
+                |> List.takeWhile (fun attempt -> attempt.kind = AttemptKind.Reconcile)
+                |> List.length
+                >= transaction.limits.maxAttempts
+            then
+                Error "Reconciliation was repeatedly interrupted; new evidence is required."
+            else
+                Ok prior
+
     type Store with
         member this.AbandonRunning(contentLimits, now) =
             this.Transact(fun transaction ->
@@ -39,6 +67,15 @@ module RecoveryStore =
                         now
                     |> ignore)
 
+        member this.ReconciliationCalls() =
+            this.Transact(fun transaction ->
+                query
+                    transaction
+                    "SELECT payload FROM calls WHERE state = 'blocked' AND kind = 'tool' ORDER BY position;"
+                    []
+                    (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0))
+                |> List.filter (fun call -> reconciliationAttempts transaction call.id |> Result.isOk))
+
         member this.ClaimReconciliation(id, fingerprint, now) =
             this.Transact(fun transaction ->
                 let call, state = callIn transaction id
@@ -46,33 +83,7 @@ module RecoveryStore =
                 if state <> "blocked" || call.adapterFingerprint <> fingerprint then
                     invalidOp "Call cannot be reconciled with this binding."
 
-                let prior =
-                    query
-                        transaction
-                        "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC;"
-                        [ "@id", box (CallId.toText id) ]
-                        (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
-
-                if
-                    prior
-                    |> List.tryHead
-                    |> Option.exists (fun attempt ->
-                        attempt.kind = AttemptKind.Reconcile
-                        && attempt.completedAt.IsSome
-                        && (match attempt.outcome with
-                            | Some(CallOutcome.Indeterminate problem) when problem.kind = ProblemKind.Interrupted ->
-                                false
-                            | _ -> true))
-                then
-                    invalidOp "Reconciliation already returned an unknown result; new evidence is required."
-
-                let interruptedChecks =
-                    prior
-                    |> List.takeWhile (fun attempt -> attempt.kind = AttemptKind.Reconcile)
-                    |> List.length
-
-                if interruptedChecks >= transaction.limits.maxAttempts then
-                    invalidOp "Reconciliation was repeatedly interrupted; new evidence is required."
+                let prior = reconciliationAttempts transaction id |> Result.defaultWith invalidOp
 
                 let number =
                     prior

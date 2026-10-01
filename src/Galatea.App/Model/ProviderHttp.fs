@@ -73,6 +73,21 @@ module ProviderHttp =
 
             if contextError error then
                 raise (ProviderTooLarge detail)
+            elif
+                List.contains
+                    (ProviderJson.optionalString error "type" |> Option.defaultValue "")
+                    [ "overloaded_error"; "api_error"; "rate_limit_error"; "server_error" ]
+                || List.contains
+                    (ProviderJson.optionalString error "code" |> Option.defaultValue "")
+                    [ "rate_limit_exceeded"; "server_error"; "slow_down" ]
+                || (ProviderJson.count root "status"
+                    |> Option.exists (fun status ->
+                        status = 408L
+                        || status = 425L
+                        || status = 429L
+                        || (status >= 500L && status <= 599L)))
+            then
+                raise (ProviderHttpRetryAfter(TimeSpan.FromSeconds 1.0, detail))
             else
                 raise (ProviderJson.InvalidResponse detail))
 

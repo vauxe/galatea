@@ -20,6 +20,7 @@ type TerminalOutputCapture(?maximumBytes: int) =
     let mutable outputBytes = 0
     let mutable lineBytes = 0
     let mutable cursor = 0
+    let mutable plainLine = true
     let mutable expectedUtf8 = 0
     let mutable state = 0 // normal, ESC, CSI, OSC, OSC-ESC, string, string-ESC, ESC-parameter
     let mutable alternateScreen = false
@@ -35,6 +36,7 @@ type TerminalOutputCapture(?maximumBytes: int) =
         line.Clear()
         lineBytes <- 0
         cursor <- 0
+        plainLine <- true
 
     let flushLine newline =
         if not omitMain then
@@ -62,8 +64,13 @@ type TerminalOutputCapture(?maximumBytes: int) =
     let writeText (value: string) =
         if not alternateScreen && not omitMain then
             let valueBytes = size value
+            let plain = value.Length = 1 && value[0] >= ' ' && value[0] <= '~'
 
-            if cursor < line.Count then
+            if cursor < line.Count && (not plainLine || not plain) then
+                // Rune indexes match terminal columns only for plain progress text.
+                // Preserve the partial-capture contract instead of guessing Unicode rewrites.
+                omitAmbiguousScreen ()
+            elif cursor < line.Count then
                 let oldBytes = size line[cursor]
 
                 if outputBytes + lineBytes - oldBytes + valueBytes <= maximumBytes then
@@ -76,6 +83,8 @@ type TerminalOutputCapture(?maximumBytes: int) =
                 lineBytes <- lineBytes + valueBytes
             else
                 truncated <- true
+
+            plainLine <- plainLine && plain
 
             // Keep state bounded even when a command emits an unlimited line.
             if cursor < maximumBytes then
@@ -116,6 +125,7 @@ type TerminalOutputCapture(?maximumBytes: int) =
     let eraseLine parameters =
         if not alternateScreen && not omitMain then
             match parameters with
+            | _ when not plainLine -> omitAmbiguousScreen ()
             | ""
             | "0" ->
                 while line.Count > cursor do
@@ -126,7 +136,13 @@ type TerminalOutputCapture(?maximumBytes: int) =
                 for index = 0 to min cursor (line.Count - 1) do
                     lineBytes <- lineBytes - size line[index] + 1
                     line[index] <- " "
-            | "2" -> clearLine ()
+            | "2" ->
+                // EL erases cells without moving the terminal cursor.
+                let column = cursor
+                clearLine ()
+
+                for _ = 1 to column do
+                    writeText " "
             | _ -> omitAmbiguousScreen ()
 
     let csi (parameters: string) (finalByte: char) =

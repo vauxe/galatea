@@ -1770,7 +1770,9 @@ Read standard output and error through separate pipes. Sanitize each stream
 before showing or sharing it: remove terminal styling, queries, and control
 bytes; apply carriage return, backspace, and erase-line to the current progress
 line. Omit alternate-screen content and label the omission. Mark non-linear
-screen rewrites as partial rather than fabricating a transcript. Keep at most
+screen rewrites as partial rather than fabricating a transcript. When Unicode
+progress text cannot be mapped reliably to terminal columns, omit the ambiguous
+capture and mark it partial. Keep at most
 131,072 UTF-8 bytes per stream (262,144 total) for the result and optional
 sharing; continue draining after that limit, and mark truncation explicitly.
 The live preview updates at most ten times per second and once on completion.

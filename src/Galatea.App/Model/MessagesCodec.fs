@@ -132,6 +132,7 @@ module internal MessagesCodec =
     let decode limits configuration request (root: JsonElement) =
         ProviderHttp.checkResponseError root
         let result = ResizeArray<ModelItem>()
+        let summaries = ResizeArray<string>()
         let continuity = JsonArray()
 
         for item in root.GetProperty("content") |> items do
@@ -149,7 +150,10 @@ module internal MessagesCodec =
                               arguments = ExactText.tryCreate limits.maxInlineUtf8Bytes arguments |> require }
                     )
                 | "thinking"
-                | "redacted_thinking" ->
+                | "redacted_thinking" as kind ->
+                    if kind = "thinking" then
+                        summaries.Add(stringField item "thinking")
+
                     continuity.Add(
                         node
                             [ "offset", number (int64 result.Count)
@@ -175,7 +179,7 @@ module internal MessagesCodec =
         let response =
             { items = Seq.toList result
               envelope = None
-              visibleReasoning = None
+              visibleReasoning = visibleReasoning summaries
               stopReason = stop
               usage = usage root }
 

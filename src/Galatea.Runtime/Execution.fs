@@ -349,7 +349,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
                     return
                         match outcome with
-                        | CallOutcome.Returned response when summary.Length > 0 ->
+                        | CallOutcome.Returned response when response.visibleReasoning.IsNone && summary.Length > 0 ->
                             CallOutcome.Returned
                                 { response with
                                     visibleReasoning = Some summary }
@@ -614,6 +614,17 @@ type Execution(store: Store, settings: ExecutionSettings) =
             || (other.id <> call.id
                 && (call.exclusionKey.IsNone || call.exclusionKey <> other.exclusionKey)))
 
+    let reconciliationCalls () =
+        store.ReconciliationCalls()
+        |> require
+        |> List.filter (fun call ->
+            match call.target with
+            | CallTarget.Tool(tool, _) ->
+                tools
+                |> Map.tryFind tool.name
+                |> Option.exists (fun adapter -> adapter.reconcile.IsSome && ToolAdapter.matches call tool adapter)
+            | _ -> false)
+
     let reportDispatch session error =
         if error = "Token budget cannot cover the next Attempt." then
             store.PauseBudget session |> require
@@ -683,27 +694,18 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
                     let mutable started = false
 
-                    for call, state in store.ActiveCalls() |> require do
+                    for call in reconciliationCalls () do
                         if
                             call.session = sessionId
-                            && state = "blocked"
                             && running.Count < settings.limits.maxRunningCalls
                             && physical.Count < settings.limits.maxRunningCalls
                             && physicallyEligible call
                         then
-                            match call.target with
-                            | CallTarget.Tool(tool, _) ->
-                                match Map.tryFind tool.name tools with
-                                | Some adapter when adapter.reconcile.IsSome && ToolAdapter.matches call tool adapter ->
-                                    match
-                                        store.ClaimReconciliation(call.id, call.adapterFingerprint, settings.clock ())
-                                    with
-                                    | Ok(call, attempt) ->
-                                        start call attempt cancellation
-                                        started <- true
-                                    | Error _ -> ()
-                                | _ -> ()
-                            | _ -> ()
+                            match store.ClaimReconciliation(call.id, call.adapterFingerprint, settings.clock ()) with
+                            | Ok(call, attempt) ->
+                                start call attempt cancellation
+                                started <- true
+                            | Error _ -> ()
 
                     for call in store.EligibleCalls(sessionId, settings.clock ()) |> require do
                         if
@@ -1051,19 +1053,12 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     store.Goal session.id
                     |> require
                     |> Option.exists (fun goal -> Goals.isOpen goal && goal.definition.deadline.IsSome)))
+            || not (reconciliationCalls ()).IsEmpty
             || (store.ActiveCalls()
                 |> require
                 |> List.exists (fun (call, state) ->
                     if state = "running" then
                         true
-                    elif state = "blocked" then
-                        match call.target with
-                        | CallTarget.Tool(tool, _) ->
-                            tools
-                            |> Map.tryFind tool.name
-                            |> Option.exists (fun adapter ->
-                                adapter.reconcile.IsSome && ToolAdapter.matches call tool adapter)
-                        | _ -> false
                     elif state = "admitted" && not (store.CallCancelled call.id |> require) then
                         let controls = store.Controls call.session |> require
 

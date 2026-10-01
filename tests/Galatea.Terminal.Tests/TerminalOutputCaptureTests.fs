@@ -31,6 +31,38 @@ let tests =
               Expect.equal (capture.Complete()) "short\naC\n" "progress rewrites are resolved"
               Expect.isFalse capture.Partial "linear progress is safe to capture"
 
+          testCase "Unicode progress rewrites are explicitly partial instead of guessing terminal columns"
+          <| fun () ->
+              for input in [ "中AB\rxy"; "éAB\rxy"; "中AB\bx"; "éAB\u001b[K"; "abc\r中" ] do
+                  let capture = TerminalOutputCapture()
+
+                  for value in bytes input do
+                      capture.Feed([| value |])
+
+                  Expect.equal (capture.Complete()) "" "ambiguous screen content is not fabricated"
+                  Expect.isTrue capture.Partial "sharing and display must disclose the incomplete capture"
+
+          testCase "Unicode CRLF output does not become an ambiguous rewrite"
+          <| fun () ->
+              let capture = TerminalOutputCapture()
+
+              for value in bytes "中文\r\né🙂\r\n" do
+                  capture.Feed([| value |])
+
+              Expect.equal (capture.Complete()) "中文\né🙂\n" "carriage return alone does not change visible text"
+              Expect.isFalse capture.Partial "ordinary CRLF output remains complete"
+
+          testCase "erase-line preserves the column and remains within the capture limit"
+          <| fun () ->
+              let capture = TerminalOutputCapture()
+              capture.Feed(bytes "abc\u001b[2Kd")
+              Expect.equal (capture.Complete()) "   d" "erasing cells does not move the cursor"
+              Expect.isFalse capture.Partial "plain progress text has known columns"
+              let bounded = TerminalOutputCapture(maximumBytes = 5)
+              bounded.Feed(bytes "a\nbcdef\u001b[2Kx")
+              Expect.isLessThanOrEqual (Encoding.UTF8.GetByteCount(bounded.Complete())) 5 "erasure padding is bounded"
+              Expect.isTrue bounded.Truncated "the output limit remains explicit"
+
           testCase "alternate-screen content is omitted across chunk boundaries"
           <| fun () ->
               let capture = TerminalOutputCapture()

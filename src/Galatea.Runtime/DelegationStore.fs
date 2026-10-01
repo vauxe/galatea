@@ -103,6 +103,7 @@ module internal Delegation =
           pending: int64
           owed: int64
           latest: Attempt option
+          failure: (CallId * Problem) option
           goal: Goal option
           final: bool
           canCheck: bool }
@@ -151,6 +152,20 @@ module internal Delegation =
 
         let goal = GoalRecords.read transaction child.id
 
+        let failure =
+            query
+                transaction
+                "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.kind = 'model' AND c.state = 'blocked' AND a.number = (SELECT MAX(number) FROM attempts WHERE call_id = c.id) ORDER BY a.position DESC LIMIT 1;"
+                [ "@session", box (SessionId.toText child.id) ]
+                (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+            |> List.tryHead
+            |> Option.bind (fun attempt ->
+                match attempt.outcome with
+                | Some(CallOutcome.Failed problem) -> Some(attempt.call, problem)
+                | Some(CallOutcome.Refused problem) when problem.kind = ProblemKind.General ->
+                    Some(attempt.call, problem)
+                | _ -> None)
+
         let final =
             match latest with
             | Some { request = Some { purpose = ModelPurpose.Respond }
@@ -177,9 +192,64 @@ module internal Delegation =
           pending = pending
           owed = owed
           latest = latest
+          failure = failure
           goal = goal
           final = final
           canCheck = canCheck }
+
+    let ordinaryFinished state =
+        state.goal.IsNone
+        && state.failure.IsNone
+        && state.final
+        && state.pending = 0L
+        && state.owed = 0L
+
+    let checkIdentity state attempt =
+        [ "child-check"
+          CallId.toText state.assignment.call
+          string (state.assignment.revision: int64)
+          AttemptId.toText attempt.id ]
+
+    let workSettled state checkIds =
+        state.active
+        |> List.forall (fun (id, _, callState) -> callState = "blocked" && Set.contains id checkIds)
+
+    let reportOutcome state ordinaryReady =
+        if
+            state.cancelled
+            || (state.goal |> Option.exists (fun goal -> goal.state = GoalState.Cancelled))
+        then
+            Some(
+                "cancelled",
+                if state.expired && not state.cancelled then
+                    Some "Assignment deadline expired."
+                else
+                    None
+            )
+        elif state.expired then
+            Some("failed", Some "Assignment deadline expired.")
+        else
+            match state.goal, state.failure with
+            | Some goal, _ when not (Goals.isOpen goal) ->
+                Some(
+                    (if goal.state = GoalState.Failed then
+                         "failed"
+                     else
+                         "returned"),
+                    None
+                )
+            | None, Some(call, problem) ->
+                let details =
+                    AgentContent.parts problem.detail
+                    |> List.choose (function
+                        | ContentPart.Text text -> Some(ExactText.value text)
+                        | _ -> None)
+                    |> String.concat "\n"
+                    |> ContentPreview.text 4096L
+
+                Some("failed", Some($"Model Call %s{CallId.toText call} failed.\n%s{details}"))
+            | None, None when ordinaryFinished state && ordinaryReady -> Some("returned", None)
+            | _ -> None
 
 [<AutoOpen>]
 module DelegationStore =
@@ -210,55 +280,38 @@ module DelegationStore =
                         reader.GetString 1,
                         reader.GetInt64 2)
                 |> List.exists (fun (child, sourceState, initial) ->
-                    if
-                        sourceState = "settled"
+                    let state = Delegation.reportState transaction child now
+
+                    let checkIds =
+                        state.latest
+                        |> Option.map (fun attempt ->
+                            state.assignment.brief.requiredChecks
+                            |> Set.map (fun name ->
+                                CallId.derive (Delegation.checkIdentity state attempt @ [ name ])
+                                |> Database.require
+                                |> CallId.toText))
+                        |> Option.defaultValue Set.empty
+
+                    let canPrepareChecks =
+                        not state.canCheck
+                        || (not state.controls.paused && not state.controls.budgetPaused)
+                        || (checkIds
+                            |> Set.forall (fun id ->
+                                scalar
+                                    transaction
+                                    "SELECT EXISTS(SELECT 1 FROM calls WHERE id = @call);"
+                                    [ "@call", box id ]
+                                |> unbox<int64>
+                                <> 0L))
+
+                    let ready =
+                        Delegation.reportOutcome state (canPrepareChecks && Delegation.workSettled state checkIds)
+                        |> Option.isSome
+
+                    state.cancelled
+                    || (sourceState = "settled"
                         && initial = 1L
-                        && child.assignment.Value.brief.deadline.IsSome
-                    then
-                        true
-                    else
-                        let state = Delegation.reportState transaction child now
-
-                        if state.cancelled then
-                            true
-                        elif sourceState <> "settled" || initial <> 1L then
-                            false
-                        else
-                            match state.goal with
-                            | Some goal -> not (Goals.isOpen goal)
-                            | None when not state.final || state.pending <> 0L || state.owed <> 0L -> false
-                            | None ->
-                                let checkIds =
-                                    state.latest
-                                    |> Option.map (fun attempt ->
-                                        state.assignment.brief.requiredChecks
-                                        |> Set.map (fun name ->
-                                            CallId.derive
-                                                [ "child-check"
-                                                  CallId.toText state.assignment.call
-                                                  string state.assignment.revision
-                                                  AttemptId.toText attempt.id
-                                                  name ]
-                                            |> Database.require
-                                            |> CallId.toText))
-                                    |> Option.defaultValue Set.empty
-
-                                let canPrepareChecks =
-                                    not state.canCheck
-                                    || (not state.controls.paused && not state.controls.budgetPaused)
-                                    || (checkIds
-                                        |> Set.forall (fun id ->
-                                            scalar
-                                                transaction
-                                                "SELECT EXISTS(SELECT 1 FROM calls WHERE id = @call);"
-                                                [ "@call", box id ]
-                                            |> unbox<int64>
-                                            <> 0L))
-
-                                canPrepareChecks
-                                && (state.active
-                                    |> List.forall (fun (id, _, callState) ->
-                                        callState = "blocked" && Set.contains id checkIds))))
+                        && (state.assignment.brief.deadline.IsSome || ready))))
 
         member this.CompleteChildReply(limits, attemptId, body: AgentContent, now) =
             this.Transact(fun transaction ->
@@ -354,19 +407,45 @@ module DelegationStore =
 
         member this.AdvanceChildren(limits, instant, bind) =
             this.TransactWithContent(fun transaction ->
-                let children =
+                let upperPosition () =
+                    scalar
+                        transaction
+                        "SELECT COALESCE(MAX(c.position), 0) FROM calls c JOIN deferred_results d ON d.call_id = c.id WHERE d.kind = 'child' AND d.completion_id IS NULL;"
+                        []
+                    |> unbox<int64>
+
+                let batch after through =
                     query
                         transaction
-                        "SELECT s.payload, c.state, c.initial_result FROM sessions s JOIN deferred_results d ON d.call_id = s.assignment_call JOIN calls c ON c.id = d.call_id WHERE d.kind = 'child' AND d.completion_id IS NULL ORDER BY c.position LIMIT 128;"
-                        []
+                        "SELECT s.payload, c.state, c.initial_result, c.position FROM sessions s JOIN deferred_results d ON d.call_id = s.assignment_call JOIN calls c ON c.id = d.call_id WHERE d.kind = 'child' AND d.completion_id IS NULL AND c.position > @after AND c.position <= @through ORDER BY c.position LIMIT 128;"
+                        [ "@after", box after; "@through", box through ]
                         (fun reader ->
                             Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0),
                             reader.GetString 1,
-                            reader.GetInt64 2)
+                            reader.GetInt64 2,
+                            reader.GetInt64 3)
+
+                let after, through = this.ChildReportCursor
+                let through = if through = 0L then upperPosition () else through
+
+                let children, through =
+                    match batch after through with
+                    | [] ->
+                        let through = upperPosition ()
+                        batch 0L through, through
+                    | children -> children, through
+
+                let after =
+                    children
+                    |> List.tryLast
+                    |> Option.map (fun (_, _, _, position) -> position)
+                    |> Option.defaultValue 0L
+
+                this.ChildReportCursor <- after, through
 
                 let mutable count = 0
 
-                for child, sourceState, initial in children do
+                for child, sourceState, initial, _ in children do
                     let state = Delegation.reportState transaction child instant
                     let assignment = state.assignment
                     let own = state.own
@@ -375,22 +454,12 @@ module DelegationStore =
                     let cancelled = state.cancelled
                     let expired = state.expired
                     let active = state.active
-                    let pending = state.pending
-                    let owed = state.owed
                     let latest = state.latest
                     let goal = state.goal
-                    let final = state.final
                     let canCheck = state.canCheck
 
                     let checks =
-                        if
-                            goal.IsNone
-                            && final
-                            && not cancelled
-                            && not expired
-                            && pending = 0L
-                            && owed = 0L
-                        then
+                        if Delegation.ordinaryFinished state && not cancelled && not expired then
                             let stopped = latest.Value
                             let parent, _ = callIn transaction stopped.call
 
@@ -398,10 +467,7 @@ module DelegationStore =
                                 transaction
                                 child.id
                                 parent
-                                [ "child-check"
-                                  CallId.toText assignment.call
-                                  string assignment.revision
-                                  AttemptId.toText stopped.id ]
+                                (Delegation.checkIdentity state stopped)
                                 assignment.brief.requiredChecks
                                 (canCheck && not controls.paused && not controls.budgetPaused)
                                 bind
@@ -415,22 +481,11 @@ module DelegationStore =
                         || (checks.Length = assignment.brief.requiredChecks.Count
                             && (checks |> List.forall (CheckWork.pending transaction >> not)))
 
-                    let workSettled =
-                        active
-                        |> List.forall (fun (id, _, state) -> state = "blocked" && Set.contains id checkerIds)
+                    let outcome =
+                        Delegation.reportOutcome state (checksSettled && Delegation.workSettled state checkerIds)
 
-                    if
-                        (cancelled
-                         || expired
-                         || (goal |> Option.exists (Goals.isOpen >> not))
-                         || (goal.IsNone
-                             && final
-                             && workSettled
-                             && checksSettled
-                             && pending = 0L
-                             && owed = 0L))
-                        && (cancelled || (sourceState = "settled" && initial = 1L))
-                    then
+                    match outcome with
+                    | Some(status, reason) when cancelled || (sourceState = "settled" && initial = 1L) ->
                         if cancelled then
                             GoalRecords.cancel transaction limits child.id "Assignment was cancelled."
                         elif expired then
@@ -451,17 +506,6 @@ module DelegationStore =
                             | _ -> ()
 
                         let goal = GoalRecords.read transaction child.id
-
-                        let status =
-                            if
-                                cancelled
-                                || (goal |> Option.exists (fun goal -> goal.state = GoalState.Cancelled))
-                            then
-                                "cancelled"
-                            elif expired || (goal |> Option.exists (fun goal -> goal.state = GoalState.Failed)) then
-                                "failed"
-                            else
-                                "returned"
 
                         let replies =
                             match latest with
@@ -496,7 +540,7 @@ module DelegationStore =
                         let reviewResult =
                             assignment.review
                             |> Option.map (fun _ ->
-                                if cancelled || expired then
+                                if cancelled || expired || state.failure.IsSome then
                                     CheckVerdict.Unknown, "The review did not complete."
                                 else
                                     let response =
@@ -526,11 +570,7 @@ module DelegationStore =
                                            versions =
                                             goal.versions |> Map.map (fun _ digest -> ContentDigest.toText digest)
                                            evidence = goal.evidence |> List.map CallId.toText |})
-                                   reason =
-                                    if expired && not cancelled then
-                                        Some "Assignment deadline expired."
-                                    else
-                                        None
+                                   reason = reason
                                    unresolved =
                                     active
                                     |> List.choose (fun (id, kind, state) ->
@@ -640,6 +680,7 @@ module DelegationStore =
                         |> ignore
 
                         count <- count + 1
+                    | _ -> ()
 
                 count)
 

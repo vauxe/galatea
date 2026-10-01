@@ -1,6 +1,7 @@
 namespace Galatea.App
 
 open System
+open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Core
@@ -187,6 +188,7 @@ module internal ResponsesCodec =
             |> Option.defaultWith (fun () -> raise (InvalidResponse "Response has no output array."))
 
         let result = ResizeArray<ModelItem>()
+        let summaries = ResizeArray<string>()
         let continuity = JsonArray()
         let mutable hasTools = false
 
@@ -218,7 +220,17 @@ module internal ResponsesCodec =
 
                     result.Add(ModelItem.ToolCall call)
                     hasTools <- true
-                | "reasoning" -> ()
+                | "reasoning" ->
+                    let summary =
+                        field item "summary"
+                        |> Option.map items
+                        |> Option.defaultValue []
+                        |> List.choose (fun part ->
+                            match stringField part "type" with
+                            | "summary_text" -> Some(stringField part "text")
+                            | _ -> None)
+
+                    summaries.AddRange summary
                 | _ -> result.Add(ModelItem.Invalid "Unsupported provider output item.")
 
                 let saved =
@@ -261,7 +273,7 @@ module internal ResponsesCodec =
         let response =
             { items = result |> Seq.toList
               envelope = None
-              visibleReasoning = None
+              visibleReasoning = visibleReasoning summaries
               stopReason = stop
               usage = usage }
 
@@ -273,6 +285,7 @@ module internal ResponsesCodec =
     type Stream(limits, configuration, request, context: AttemptContext) =
         let mutable terminal = None
         let completed = Collections.Generic.SortedDictionary<int, JsonElement>()
+        let summary = StringBuilder()
 
         member _.Receive raw =
             let event = parse raw
@@ -281,12 +294,17 @@ module internal ResponsesCodec =
             match stringField event "type" with
             | "response.output_text.delta"
             | "response.reasoning_summary_text.delta" as kind ->
+                let delta = stringField event "delta"
+
+                if kind = "response.reasoning_summary_text.delta" then
+                    summary.Append delta |> ignore
+
                 context.stream
                     { session = context.session
                       turn = context.callId
                       attempt = context.attemptId
                       reasoning = kind = "response.reasoning_summary_text.delta"
-                      text = stringField event "delta" }
+                      text = delta }
             | "response.output_item.done" ->
                 let index =
                     field event "output_index"
@@ -339,5 +357,11 @@ module internal ResponsesCodec =
             terminal.IsNone
 
         member _.Finish() =
-            terminal
-            |> Option.defaultWith (fun () -> raise (InvalidResponse "Stream ended without a terminal response."))
+            let response =
+                terminal
+                |> Option.defaultWith (fun () -> raise (InvalidResponse "Stream ended without a terminal response."))
+
+            { response with
+                visibleReasoning =
+                    response.visibleReasoning
+                    |> Option.orElseWith (fun () -> visibleReasoning [ summary.ToString() ]) }

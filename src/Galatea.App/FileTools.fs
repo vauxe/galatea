@@ -49,11 +49,7 @@ module internal FileTools =
                 |> List.tryPick (fun scope ->
                     if LocalFilePath.within scope path then
                         existingDirectory scope
-                        |> Option.bind (fun root ->
-                            match Path.GetPathRoot root |> Option.ofObj with
-                            | Some volume when not (LocalFilePath.detectedLink volume root) ->
-                                LocalAuthority.tryCreate root excluded |> Result.toOption
-                            | _ -> None)
+                        |> Option.bind (fun root -> LocalAuthority.tryCreate root excluded |> Result.toOption)
                     else
                         None))
     // Bounded shared locks cover the entire read/precondition/write operation.

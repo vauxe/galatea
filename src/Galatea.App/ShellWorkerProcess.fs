@@ -311,10 +311,12 @@ module internal ShellWorkerProcess =
             let mutable terminationRequestedAt = None
             let mutable terminationReason = None
             let mutable inputClosed = false
+            use inputCancellation = new CancellationTokenSource()
 
             let closeInput () =
                 if not inputClosed then
                     inputClosed <- true
+                    inputCancellation.Cancel()
                     command.StandardInput.BaseStream.Dispose()
                     update (fun current -> { current with inputClosed = true })
 
@@ -394,7 +396,44 @@ module internal ShellWorkerProcess =
                 let mutable rootExitCode = None
                 let mutable finished = false
 
+                let mutable pendingInput: (ControlRequest * Task<Result<unit, string>>) option =
+                    None
+
+                let writeInput request =
+                    task {
+                        try
+                            match request.input with
+                            | Some bytes ->
+                                do!
+                                    command.StandardInput.BaseStream.WriteAsync(
+                                        bytes.AsMemory(),
+                                        inputCancellation.Token
+                                    )
+
+                                do! command.StandardInput.BaseStream.FlushAsync(inputCancellation.Token)
+                            | None -> ()
+
+                            return Ok()
+                        with failure ->
+                            return Error("session input may be partial: " + failure.Message)
+                    }
+
                 while not finished do
+                    match pendingInput with
+                    | Some(request, writing) when writing.IsCompleted ->
+                        let! result = writing
+
+                        match result with
+                        | Ok() ->
+                            if request.eof then
+                                closeInput ()
+
+                            acknowledge request.operationId "applied" None
+                        | Error reason -> acknowledge request.operationId "indeterminate" (Some reason)
+
+                        pendingInput <- None
+                    | _ -> ()
+
                     for path in
                         (Directory.EnumerateFiles(requestDirectory directory, "*.json")
                          |> Seq.filter (fun path ->
@@ -404,6 +443,7 @@ module internal ShellWorkerProcess =
                         let request = readRequest path
 
                         match request.operation with
+                        | "interact" when pendingInput.IsSome -> ()
                         | "interact" ->
                             if
                                 request.input
@@ -413,21 +453,7 @@ module internal ShellWorkerProcess =
                             elif inputClosed || rootExitCode.IsSome then
                                 acknowledge request.operationId "refused" (Some "session input is closed")
                             else
-                                try
-                                    request.input
-                                    |> Option.iter (fun value ->
-                                        command.StandardInput.BaseStream.Write(value, 0, value.Length)
-                                        command.StandardInput.BaseStream.Flush())
-
-                                    if request.eof then
-                                        closeInput ()
-
-                                    acknowledge request.operationId "applied" None
-                                with failure ->
-                                    acknowledge
-                                        request.operationId
-                                        "indeterminate"
-                                        (Some("session input may be partial: " + failure.Message))
+                                pendingInput <- Some(request, writeInput request)
                         | "terminate" ->
                             terminate (Some "termination requested")
                             acknowledge request.operationId "applied" None
@@ -447,7 +473,12 @@ module internal ShellWorkerProcess =
                         else
                             not command.HasExited
 
-                    if rootExitCode.IsSome && not ownedRunning && pumps.IsCompleted then
+                    if
+                        rootExitCode.IsSome
+                        && not ownedRunning
+                        && pumps.IsCompleted
+                        && pendingInput.IsNone
+                    then
                         do! pumps
 
                         let ownershipComplete = not terminationRequested || launch.terminationIsConclusive

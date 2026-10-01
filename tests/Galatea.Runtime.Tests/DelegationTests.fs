@@ -414,6 +414,165 @@ let tests =
                             "report carries structured outcome"
 
                         Expect.equal (store.SessionState child |> ok) "ended" "child cannot run again")
+                testCase "ordinary child model failures report once after restart and release capacity"
+                <| fun () ->
+                    for failure in [ CallOutcome.Failed; CallOutcome.Refused ] do
+                        temporary (fun root ->
+                            let parent, child, calls, brief =
+                                use store = Store.openDirectory root |> ok
+                                store.ConfigureChecks(set [ "tests" ])
+                                let parent, calls = prepare store root 2
+
+                                store.Configure
+                                    { ExecutionLimits.defaults with
+                                        maxOutputTokens = 128L
+                                        maxSubagents = 1 }
+
+                                let _, started = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
+
+                                let brief: DelegationBrief =
+                                    { objective = exact "Inspect the artifact"
+                                      inputs = body "Evidence"
+                                      binding = calls.Head.binding
+                                      requiredChecks = set [ "tests" ]
+                                      goal = false
+                                      deadline = None }
+
+                                let child = store.StartChild(limits, calls.Head.id, brief) |> ok
+
+                                store.CompleteCall(limits, started.id, CallOutcome.Returned None, Instant 4L)
+                                |> ok
+                                |> ignore
+
+                                let model, attempt = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
+
+                                store.FailTurn(
+                                    attempt.id,
+                                    failure (Problem.create (body "Provider rejected the model request.")),
+                                    Instant 6L
+                                )
+                                |> ok
+                                |> ignore
+
+                                Expect.equal (store.CallState model.id |> ok) "blocked" "failure is recorded"
+
+                                Expect.isTrue
+                                    (store.HasPendingChildReport(Instant 7L) |> ok)
+                                    "the scheduler wakes to deliver a failure without a deadline"
+
+                                store.ClaimCall(limits, calls[1].id, Instant 7L) |> ok |> ignore
+
+                                Expect.isError
+                                    (store.StartChild(limits, calls[1].id, brief))
+                                    "the unfinished child occupies the only child slot"
+
+                                parent, child, calls, brief
+
+                            use reopened = Store.openDirectory root |> ok
+                            reopened.ConfigureChecks(set [ "tests" ])
+
+                            reopened.Configure
+                                { ExecutionLimits.defaults with
+                                    maxOutputTokens = 128L
+                                    maxSubagents = 1 }
+
+                            Expect.equal
+                                (reopened.AdvanceChildren(
+                                    limits,
+                                    Instant 8L,
+                                    (fun _ _ -> failtest "failure reporting must not run missing checks")
+                                 )
+                                 |> ok)
+                                1
+                                "failure delivery survives restart"
+
+                            let report =
+                                reopened.PendingInputs parent
+                                |> ok
+                                |> List.find (fun input -> input.kind = InputKind.Completion)
+
+                            let text =
+                                AgentContent.parts report.content
+                                |> List.choose (function
+                                    | ContentPart.Text text -> Some(ExactText.value text)
+                                    | _ -> None)
+                                |> List.exactlyOne
+
+                            use json = System.Text.Json.JsonDocument.Parse text
+
+                            Expect.equal
+                                (json.RootElement.GetProperty("status").GetString())
+                                "failed"
+                                "failure is explicit"
+
+                            Expect.stringContains
+                                (json.RootElement.GetProperty("reason").GetString()
+                                 |> Option.ofObj
+                                 |> Option.defaultValue "")
+                                "Provider rejected the model request."
+                                "the parent receives the failure reason"
+
+                            let check =
+                                json.RootElement.GetProperty("checks").EnumerateArray() |> Seq.exactlyOne
+
+                            Expect.equal
+                                (check.GetProperty("verdict").GetString())
+                                "unknown"
+                                "missing evidence cannot prevent failure delivery"
+
+                            Expect.equal (reopened.SessionState child |> ok) "ended" "the failed child cannot restart"
+
+                            Expect.equal
+                                (reopened.AdvanceChildren(limits, Instant 9L, (fun _ _ -> Error "No checks"))
+                                 |> ok)
+                                0
+                                "failure is delivered once"
+
+                            Expect.isFalse
+                                (reopened.HasPendingChildReport(Instant 9L) |> ok)
+                                "the delivered failure does not keep the backend awake"
+
+                            reopened.StartChild(limits, calls[1].id, brief) |> ok |> ignore)
+                testCase "ordinary children preserve retryable and unknown model outcomes"
+                <| fun () ->
+                    for outcome in
+                        [ CallOutcome.RetryAt(Instant 100L, Problem.create (body "Retry later."))
+                          CallOutcome.Indeterminate(Problem.interrupted (body "The response is unknown."))
+                          CallOutcome.Refused(Problem.tooLarge (body "Context repair is needed.")) ] do
+                        temporary (fun root ->
+                            use store = Store.openDirectory root |> ok
+                            let parent, calls = prepare store root 1
+                            let child, _ = start store calls.Head
+
+                            store.Configure
+                                { ExecutionLimits.defaults with
+                                    maxOutputTokens = 128L
+                                    maxAttempts = 1 }
+
+                            let model, attempt = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
+                            store.FailTurn(attempt.id, outcome, Instant 6L) |> ok |> ignore
+
+                            Expect.equal
+                                (store.CallState model.id |> ok)
+                                "blocked"
+                                "the attempt limit stops automatic work"
+
+                            Expect.isFalse
+                                (store.HasPendingChildReport(Instant 7L) |> ok)
+                                "an exhausted retry or unknown outcome is not a definitive failure"
+
+                            Expect.equal
+                                (store.AdvanceChildren(limits, Instant 7L, (fun _ _ -> Error "No checks")) |> ok)
+                                0
+                                "the assignment remains available for recovery"
+
+                            Expect.isFalse (store.Controls child |> ok).ended "recovery can still resume the child"
+
+                            Expect.isEmpty
+                                (store.PendingInputs parent
+                                 |> ok
+                                 |> List.filter (fun input -> input.kind = InputKind.Completion))
+                                "no false failure reaches the parent")
                 testCase "ordinary child reports a failed required check without an assessment"
                 <| fun () ->
                     temporary (fun root ->
@@ -755,6 +914,57 @@ let tests =
                             (store.Session child |> ok |> Option.get).assignment.Value.revision
                             2L
                             "redelivery remains acknowledged after the child ends")
+                testCase "bounded child scans reach later reports and revisit earlier work"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, calls = prepare store root 130
+
+                        store.Configure
+                            { ExecutionLimits.defaults with
+                                maxSubagents = 129
+                                maxOutputTokens = 128L }
+
+                        let children = calls |> List.take 129 |> List.map (start store >> fst)
+
+                        let finish child =
+                            let _, attempt = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
+
+                            store.CommitTurn(
+                                limits,
+                                attempt.id,
+                                response [],
+                                (fun _ _ -> Error "No tools"),
+                                Instant 6L
+                            )
+                            |> ok
+                            |> ignore
+
+                        let advance () =
+                            store.AdvanceChildren(limits, Instant 10L, (fun _ _ -> Error "No checks")) |> ok
+
+                        finish (List.last children)
+                        Expect.isTrue (store.HasPendingChildReport(Instant 10L) |> ok) "later report is ready"
+                        Expect.equal (advance ()) 0 "the first batch inspects only the first 128 waiting children"
+                        Expect.equal (advance ()) 1 "the next batch reaches the ready child beyond the limit"
+
+                        let later, _ = start store (List.last calls)
+                        finish children.Head
+                        Expect.equal (advance ()) 1 "new children cannot postpone revisiting earlier work"
+                        Expect.equal (advance ()) 0 "completed reports are not delivered again"
+                        Expect.equal (store.SessionState later |> ok) "runnable" "newer work remains available"
+
+                        Expect.equal
+                            (store.PendingInputs parent
+                             |> ok
+                             |> List.filter (fun input -> input.kind = InputKind.Completion)
+                             |> List.length)
+                            2
+                            "each ready child reports once"
+
+                        Expect.isFalse
+                            (store.HasPendingChildReport(Instant 10L) |> ok)
+                            "waiting children owe no ready report")
                 testCase "child identity report and exact brief survive restart without finish"
                 <| fun () ->
                     temporary (fun root ->

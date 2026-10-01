@@ -52,7 +52,62 @@ let tests =
         "client architecture state"
         [ testList
               "unit"
-              [ testCase "disconnection before submission keeps the exact draft"
+              [ testCase "cancellation admission follows pending requests across receipts and reconnect"
+                <| fun _ ->
+                    let running =
+                        { session with
+                            state = "running"
+                            running_calls = 1 }
+
+                    let initial = ClientState.create "/project" "main"
+
+                    let online, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Session running)) initial
+
+                    let requested, effects = apply ClientAction.Interrupt online
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Control(id, _)) -> Some id
+                            | _ -> None)
+
+                    Expect.isTrue (ClientState.hasPendingCancel "main" requested) "one admission is outstanding"
+                    let _, repeated = apply ClientAction.Interrupt requested
+                    Expect.isEmpty repeated "repeated interruption does not duplicate pending admission"
+
+                    let accepted, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Accepted(id, "s", "cancel-input", 1L)))
+                            requested
+
+                    Expect.isFalse (ClientState.hasPendingCancel "main" accepted) "receipt retires admission tracking"
+
+                    let offline, _ =
+                        ClientState.update (ClientEvent.Disconnected "cancel send lost") requested
+
+                    let offlineAttempt, noSend = apply ClientAction.Interrupt offline
+                    Expect.isEmpty noSend "disconnected interruption sends nothing"
+
+                    Expect.isFalse
+                        (ClientState.hasPendingCancel "main" offlineAttempt)
+                        "a refused local send cannot latch cancellation"
+
+                    let reconnected, _ = ClientState.update ClientEvent.Reconnected offlineAttempt
+
+                    let refreshed, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Session running)) reconnected
+
+                    let _, retry = apply ClientAction.Interrupt refreshed
+
+                    Expect.exists
+                        retry
+                        (function
+                        | ClientEffect.Send(Request.Control _) -> true
+                        | _ -> false)
+                        "a still-running task can be interrupted again"
+
+                testCase "disconnection before submission keeps the exact draft"
                 <| fun _ ->
                     let editor = TextEditor("message")
 

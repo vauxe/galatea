@@ -384,7 +384,229 @@ let tests =
         "providers"
         [ testList
               "unit"
-              [ testCase "Responses cache keys fit the API limit and remain stable within a session"
+              [ testCase "completed responses retain displayable reasoning without exposing replay data"
+                <| fun () ->
+                    let responses =
+                        """{"status":"completed","output":[{"type":"reasoning","encrypted_content":"opaque-secret","summary":[{"type":"summary_text","text":"first"},{"type":"summary_text","text":"second"}]}]}"""
+
+                    let messages =
+                        """{"content":[{"type":"thinking","thinking":"first","signature":"opaque-secret"},{"type":"redacted_thinking","data":"redacted-secret"},{"type":"thinking","thinking":"second","signature":"signature-secret"}],"stop_reason":"end_turn"}"""
+
+                    let chat =
+                        """{"choices":[{"message":{"content":"answer","reasoning_content":"opaque-secret","display_reasoning":"firstsecond"},"finish_reason":"stop"}]}"""
+
+                    for kind, dialect, raw, decode in
+                        [ "openai-responses", "responses", responses, ResponsesCodec.decode
+                          "anthropic", "messages", messages, MessagesCodec.decode
+                          "openai-chat", "chat", chat, ChatCodec.decode ] do
+                        let config = configuration kind
+
+                        let config =
+                            { config with
+                                capabilities =
+                                    { config.capabilities with
+                                        reasoningField = Some "reasoning_content"
+                                        reasoningSummary = Some "display_reasoning" } }
+
+                        let response = decode limits config (request dialect) (json raw)
+                        Expect.equal response.visibleReasoning (Some "firstsecond") (kind + " visible summary")
+                        Expect.isSome response.envelope (kind + " replay data remains separate")
+
+                    let config = configuration "openai-chat"
+                    let response = ChatCodec.decode limits config (request "chat") (json chat)
+                    Expect.isNone response.visibleReasoning "an undeclared Chat reasoning field is not display text"
+                testCase "malformed reasoning metadata preserves valid text and tool siblings"
+                <| fun () ->
+                    let responses =
+                        """{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"progress"}]},{"type":7},{"type":"reasoning","summary":{}},{"type":"reasoning","summary":[{"type":"summary_text","text":7}]},{"type":"reasoning","summary":[{"type":"summary_text","text":"shown"}]},{"type":"function_call","call_id":"good","name":"sum","arguments":"{}","status":"completed"}]}"""
+
+                    let messages =
+                        """{"content":[{"type":"text","text":"progress"},{"type":7},{"type":"thinking","thinking":{}},{"type":"thinking","thinking":"shown","signature":"opaque"},{"type":"tool_use","id":"good","name":"sum","input":{}}],"stop_reason":"tool_use"}"""
+
+                    let chat =
+                        """{"choices":[{"message":{"content":"progress","reasoning_content":7,"tool_calls":[{"id":"good","type":"function","function":{"name":"sum","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"""
+
+                    for kind, dialect, raw, decode, diagnostics, summary in
+                        [ "openai-responses", "responses", responses, ResponsesCodec.decode, 3, Some "shown"
+                          "anthropic", "messages", messages, MessagesCodec.decode, 2, Some "shown"
+                          "openai-chat", "chat", chat, ChatCodec.decode, 1, None ] do
+                        let config = configuration kind
+
+                        let config =
+                            { config with
+                                capabilities =
+                                    { config.capabilities with
+                                        reasoningField = Some "reasoning_content"
+                                        reasoningSummary = Some "reasoning_content" } }
+
+                        let response = decode limits config (request dialect) (json raw)
+                        let admitted = Admission.items limits [ declaration ] response
+
+                        let calls =
+                            admitted
+                            |> List.choose (function
+                                | ItemAdmission.Tool(_, call) -> Some call.providerCallId
+                                | _ -> None)
+
+                        Expect.equal calls [ "good" ] (kind + " valid tool survives malformed metadata")
+
+                        let replies =
+                            admitted
+                            |> List.choose (function
+                                | ItemAdmission.Reply(_, content) -> Some(Content.preview content)
+                                | _ -> None)
+
+                        Expect.equal replies [ "progress" ] (kind + " valid text survives malformed metadata")
+
+                        Expect.equal
+                            (admitted
+                             |> List.filter (function
+                                 | ItemAdmission.Diagnostic _ -> true
+                                 | _ -> false)
+                             |> List.length)
+                            diagnostics
+                            (kind + " malformed metadata has isolated diagnostics")
+
+                        Expect.equal response.visibleReasoning summary (kind + " only valid summaries are displayable")
+                        Expect.isNone response.envelope (kind + " invalid native positions are not replayed")
+
+                    let config = configuration "openai-chat"
+
+                    let config =
+                        { config with
+                            capabilities =
+                                { config.capabilities with
+                                    reasoningSummary = Some "reasoning_content" } }
+
+                    let response = ChatCodec.decode limits config (request "chat") (json chat)
+                    Expect.equal response.items.Length 3 "a display-only Chat field also isolates malformed metadata"
+                testCase "streamed summaries match completed summaries and are not emitted twice"
+                <| fun () ->
+                    let deltas = ResizeArray<TextDelta>()
+
+                    let responseStream =
+                        ResponsesCodec.Stream(
+                            limits,
+                            configuration "openai-responses",
+                            request "responses",
+                            context deltas.Add ignore
+                        )
+
+                    responseStream.Receive """{"type":"response.reasoning_summary_text.delta","delta":"draft"}"""
+                    |> ignore
+
+                    responseStream.Receive
+                        """{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","summary":[{"type":"summary_text","text":"final"}],"encrypted_content":"secret"}}"""
+                    |> ignore
+
+                    responseStream.Receive """{"type":"response.completed","response":{"status":"completed"}}"""
+                    |> ignore
+
+                    Expect.equal (responseStream.Finish()).visibleReasoning (Some "final") "completed summary wins"
+
+                    Expect.equal
+                        (deltas |> Seq.map _.text |> Seq.toList)
+                        [ "draft" ]
+                        "completion does not repeat deltas"
+
+                    let responseStream =
+                        ResponsesCodec.Stream(
+                            limits,
+                            configuration "openai-responses",
+                            request "responses",
+                            context ignore ignore
+                        )
+
+                    responseStream.Receive """{"type":"response.reasoning_summary_text.delta","delta":"delta-only"}"""
+                    |> ignore
+
+                    responseStream.Receive """{"type":"response.completed","response":{"status":"completed"}}"""
+                    |> ignore
+
+                    Expect.equal
+                        (responseStream.Finish()).visibleReasoning
+                        (Some "delta-only")
+                        "missing terminal summary uses deltas"
+
+                    let messageStream =
+                        MessagesCodec.Stream(
+                            limits,
+                            configuration "anthropic",
+                            request "messages",
+                            context ignore ignore
+                        )
+
+                    [ """{"type":"message_start","message":{"content":[],"stop_reason":null}}"""
+                      """{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"first","signature":""}}"""
+                      """{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"second"}}"""
+                      """{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"secret"}}"""
+                      """{"type":"content_block_stop","index":0}"""
+                      """{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"""
+                      """{"type":"message_stop"}""" ]
+                    |> List.iter (fun raw -> messageStream.Receive raw |> ignore)
+
+                    Expect.equal
+                        (messageStream.Finish()).visibleReasoning
+                        (Some "firstsecond")
+                        "Messages assembles visible thinking"
+
+                    let config = configuration "openai-chat"
+
+                    let config =
+                        { config with
+                            capabilities =
+                                { config.capabilities with
+                                    reasoningSummary = Some "display_reasoning" } }
+
+                    let chatStream =
+                        ChatCodec.Stream(limits, config, request "chat", context ignore ignore)
+
+                    chatStream.Receive
+                        """{"choices":[{"index":0,"delta":{"display_reasoning":"first"},"finish_reason":null}]}"""
+                    |> ignore
+
+                    chatStream.Receive
+                        """{"choices":[{"index":0,"delta":{"display_reasoning":"second"},"finish_reason":"stop"}]}"""
+                    |> ignore
+
+                    Expect.equal
+                        (chatStream.Finish()).visibleReasoning
+                        (Some "firstsecond")
+                        "Chat display does not require replay"
+                testCase "native temporary errors retry while invalid responses remain failures"
+                <| fun () ->
+                    let outcome raw =
+                        ProviderHttp.captureOutcome limits CancellationToken.None (fun () ->
+                            ProviderHttp.checkResponseError (json raw)
+
+                            Task.FromResult
+                                { items = []
+                                  envelope = None
+                                  visibleReasoning = None
+                                  stopReason = StopReason.Natural
+                                  usage = ModelUsage.unknown })
+                        |> fun pending -> pending.GetAwaiter().GetResult()
+
+                    for raw in
+                        [ """{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"""
+                          """{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"""
+                          """{"type":"error","error":{"type":"api_error","message":"Internal failure"}}"""
+                          """{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"Rate limited"}}}"""
+                          """{"type":"error","status":503,"error":{"message":"Unavailable"}}""" ] do
+                        match outcome raw with
+                        | CallOutcome.RetryAt(Instant due, _) ->
+                            Expect.isGreaterThan
+                                due
+                                (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+                                "temporary native failure is delayed"
+                        | other -> failtestf "Expected retry, got %A" other
+
+                    match
+                        outcome """{"type":"error","error":{"type":"invalid_request_error","message":"invalid"}}"""
+                    with
+                    | CallOutcome.Failed _ -> ()
+                    | other -> failtestf "Unknown provider error must not become retryable: %A" other
+                testCase "Responses cache keys fit the API limit and remain stable within a session"
                 <| fun () ->
                     for kind in [ "openai-responses"; "openai-chatgpt"; "openai-chatgpt-lite" ] do
                         let cacheKey (input: TurnRequest) =

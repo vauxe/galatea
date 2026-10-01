@@ -125,11 +125,18 @@ module LocalAuthority =
         | :? FileNotFoundException
         | :? DirectoryNotFoundException -> false
 
+    let rec internal containsLink (path: string) =
+        isLink path
+        || (match Path.GetDirectoryName path with
+            | null
+            | "" -> false
+            | parent -> containsLink parent)
+
     let tryCreate root excluded =
         match fullPath root with
         | None -> Error LocalAuthorityFailure.InvalidRoot
         | Some normalized when not (Directory.Exists normalized) -> Error LocalAuthorityFailure.InvalidRoot
-        | Some normalized when isLink normalized -> Error LocalAuthorityFailure.RootIsLink
+        | Some normalized when containsLink normalized -> Error LocalAuthorityFailure.RootIsLink
         | Some normalized ->
             let exclusions = excluded |> List.map fullPath
 
