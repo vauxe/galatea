@@ -60,6 +60,8 @@ let main argv =
                   MaintenanceTests.tests
                   AgentContextTests.tests
                   NativeTests.tests
+                  AgentDirectoryTests.tests
+                  ProjectConfigurationTests.tests
                   LocalFileToolTests.tests
                   ProviderTests.tests
                   CodexTransportTests.tests

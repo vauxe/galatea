@@ -5,14 +5,13 @@ This reference describes the running application's paths and configuration.
 
 ## Application data
 
-Galatea creates its data directory automatically, independently of the working
-directory. It reads configuration only from that directory.
-
-| platform | directory |
-|---|---|
-| Linux | `$XDG_DATA_HOME/galatea` when absolute; otherwise `$HOME/.local/share/galatea` |
-| macOS | `$HOME/Library/Application Support/Galatea` |
-| Windows | the OS local application-data directory with `Galatea` appended |
+Galatea keeps user configuration and runtime state in `~/.galatea` on every
+platform. `~` means the operating system's user profile directory. Set
+`GALATEA_HOME` to an absolute path to use another directory; an empty value
+uses the default. Galatea creates missing initial files automatically.
+This directory is independent of the working directory. The backend reads its
+configuration only from `config.json` here. Previous platform-specific data
+directories are neither discovered nor migrated.
 
 ```text
 config.json
@@ -98,6 +97,44 @@ changing configuration.
 ```
 
 The stub echoes user input and does not choose tools.
+
+## Project configuration
+
+A local workspace can contain `.galatea/config.json` with defaults for new
+Sessions in that working directory:
+
+```json
+{"model":"your-model-id","reasoning_effort":"high"}
+```
+
+Both fields are optional nonempty strings of at most 256 UTF-8 bytes. Omitted
+fields inherit the active user configuration. The file is bounded to 64 KiB;
+duplicate or unknown fields, malformed JSON, and links are refused. Invalid
+project configuration prevents a new Session from being admitted rather than
+silently falling back. Explicit message or terminal draft choices override
+project defaults. Existing Sessions, including resumed Sessions and children,
+retain their saved bindings. HTTP does not load project configuration.
+
+Only the selected working directory's `.galatea/config.json` is read. Galatea
+does not search parents or merge several project layers. If this `.galatea`
+directory is the selected user application directory, it is not loaded again
+as project configuration. Local clients can query the combined model defaults
+through Settings with `workdir`; saved and effective user settings remain
+separate. Changes affect subsequent new Sessions without restarting the backend.
+
+Project defaults use the already activated user provider. They cannot select
+providers, redirect credentials, add tools or packages, change access scopes,
+or override backend limits. A local operator selects the workspace; this
+limited configuration does not run project code or establish new authority.
+The file may be committed with the project. Galatea's file tools can read
+project configuration. File patches refuse `.galatea` at a file authority root
+or beneath it; separately granted notes remain writable. Shell and external tools
+require their own filesystem policy; file-tool restrictions are not a process
+sandbox.
+
+Workspace `.galatea` contains project configuration, not generated artifacts.
+Workspace runtime copies use `artifacts/galatea`. User-level `~/.galatea` also
+contains the runtime state listed above.
 
 ## Model providers
 
@@ -315,7 +352,7 @@ Models use the configured provider endpoint, credentials, output cap, and contex
 window; choose a window supported by every selected model. Paths are absolute.
 Explicit brief fields override defaults, but cannot exceed parent authority.
 With `isolated: true`, delegation copies readable workspace files into
-`<workdir>/.galatea/delegates/<call-id>/work/` and maps the child's file scopes
+`<workdir>/artifacts/galatea/delegates/<call-id>/work/` and maps the child's file scopes
 there. It omits `.git`, delegation copies, and configured excluded paths;
 links are refused. A copy is limited to 1 GiB, 100,000 entries, and 64 directory
 levels, and stops on cancellation. The parent must have permission to read the
@@ -388,13 +425,11 @@ Direct Skills under `skills/` are discovered at startup. Each has a UTF-8
 `SKILL.md` with YAML `name` and `description`. The `skill` tool lists, loads,
 and reads confined resources. Changed instructions require reactivation.
 Invalid discovered Skills produce notices; duplicate names keep the first.
-Set `tools.skills.materialize` to `true` to copy packages into the workspace for
-shell use. This requires an explicit `tools.local.root`. Each package is limited
-to 1,024 entries, 32 directory levels,
-1 MiB per file, and 16 MiB total. Copies contain no links. Resource changes
-produce a new version; old copies remain until the operator removes them after
-related shell work ends. The default is `false`; loading instructions needs no
-workspace copy. See [Packages](tool-interface.md#packages).
+Skills stay in their installed directories. Loading instructions and reading
+resources requires no workspace copy or local workspace access. Shell execution
+requires the configured sandbox to expose the script and its dependencies;
+loading a Skill grants no filesystem or execution permissions. See
+[Packages](tool-interface.md#packages).
 
 `plugins: ["package-name"]` explicitly selects packages under `plugins/`.
 Selected manifests must satisfy the supported Agent Plugins format. Galatea

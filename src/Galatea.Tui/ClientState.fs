@@ -201,13 +201,37 @@ type ClientWorkView =
     | Conversation
     | Settings
 
+[<RequireQualifiedAccess>]
+type BindingChoice =
+    | Inherited of string option
+    | Explicit of string
+
+    member this.value =
+        match this with
+        | BindingChoice.Inherited value -> value
+        | BindingChoice.Explicit value -> Some value
+
+    member this.explicitValue =
+        match this with
+        | BindingChoice.Inherited _ -> None
+        | BindingChoice.Explicit value -> Some value
+
+    member this.withDefault value =
+        match this with
+        | BindingChoice.Inherited _ -> BindingChoice.Inherited value
+        | BindingChoice.Explicit _ -> this
+
+    member this.choose value =
+        value |> Option.map BindingChoice.Explicit |> Option.defaultValue this
+
 type Conversation =
     { session: string option
       workdir: string
       gitBranchCache: (string * string option * string option) option
       gitBranchRequest: (string * string * string option) option
-      model: string option
-      effort: string option
+      modelChoice: BindingChoice
+      effortChoice: BindingChoice
+      defaultsRequest: (string * string) option
       items: Map<string, ClientItem>
       displayOrder: string list
       toolDetails: Map<string, ClientItem list>
@@ -225,6 +249,9 @@ type Conversation =
       references: CapturedReference list
       reader: ClientReader option
       readerVisible: bool }
+
+    member this.model = this.modelChoice.value
+    member this.effort = this.effortChoice.value
 
 /// Record revisions determine freshness; first presentation determines live order.
 module ConversationItems =
@@ -1064,8 +1091,9 @@ module ClientState =
           workdir = workdir
           gitBranchCache = None
           gitBranchRequest = None
-          model = None
-          effort = None
+          modelChoice = BindingChoice.Inherited None
+          effortChoice = BindingChoice.Inherited None
+          defaultsRequest = None
           items = Map.empty
           displayOrder = []
           toolDetails = Map.empty
@@ -1122,14 +1150,19 @@ module ClientState =
           attention = Set.empty }
 
     let private draft state workdir =
-        let effective = state.configuration |> Option.bind (ClientJson.field "effective")
+        let effective =
+            state.configuration
+            |> Option.bind (fun configuration ->
+                match ClientJson.field "project" configuration with
+                | Some project when ClientJson.text "workdir" project = workdir -> Some project
+                | _ -> ClientJson.field "effective" configuration)
 
         let setting name =
             effective |> Option.map (ClientJson.text name) |> Option.filter ((<>) "")
 
         { fresh workdir with
-            model = setting "model"
-            effort = setting "reasoning_effort" }
+            modelChoice = BindingChoice.Inherited(setting "model")
+            effortChoice = BindingChoice.Inherited(setting "reasoning_effort") }
 
     let conversation state = state.conversations[state.selected]
 
@@ -1235,6 +1268,21 @@ module ClientState =
 
     let queryConfiguration () =
         ClientAction.CreateRequest("settings", "configuration", [ "operation", ClientJson.value "get" ])
+
+    let private currentDefaults target id request state =
+        match request with
+        | Request.Settings(_, payload) ->
+            match ClientJson.field "workdir" payload with
+            | Some _ ->
+                let workdir = ClientJson.text "workdir" payload
+
+                state.conversations.TryFind target
+                |> Option.exists (fun view ->
+                    view.session.IsNone
+                    && view.workdir = workdir
+                    && view.defaultsRequest = Some(id, workdir))
+            | None -> true
+        | _ -> false
 
     let sessionQueryFields (model: TerminalPanelModel) =
         [ "include_ended", ClientJson.boolean true
@@ -1796,8 +1844,16 @@ module ClientState =
                   workdir = if view.session.IsNone then Some view.workdir else None
                   attachments = []
                   captures = if contextOnly then [] else references |> List.map _.token
-                  model = if view.session.IsNone then view.model else None
-                  reasoning_effort = if view.session.IsNone then view.effort else None
+                  model =
+                    if view.session.IsNone then
+                        view.modelChoice.explicitValue
+                    else
+                        None
+                  reasoning_effort =
+                    if view.session.IsNone then
+                        view.effortChoice.explicitValue
+                    else
+                        None
                   context_only = contextOnly
                   capture = capture }
 
@@ -1936,6 +1992,8 @@ module ClientState =
                 let applies =
                     if pending.operation = "session_metadata" then
                         before.metadataRequests.TryFind pending.target = problem.id
+                    elif pending.operation = "configuration" then
+                        currentDefaults pending.target problem.id.Value pending.request before
                     elif pending.operation = "preview" || pending.operation = "git_diff" then
                         before.conversations.TryFind pending.target
                         |> Option.bind _.reader
@@ -2027,14 +2085,16 @@ module ClientState =
                     else
                         id, state
 
-                { state with
-                    selected = id
-                    pendingCopy = None
-                    conversations = state.conversations.Add(id, draft state state.workdir)
-                    workView = ClientWorkView.Conversation
-                    panel = None
-                    notice = None },
-                []
+                let next =
+                    { state with
+                        selected = id
+                        pendingCopy = None
+                        conversations = state.conversations.Add(id, draft state state.workdir)
+                        workView = ClientWorkView.Conversation
+                        panel = None
+                        notice = None }
+
+                update (ClientEvent.Act(queryConfiguration ())) next
             | ClientAction.SelectSession id ->
                 let key = keyFor id state
 
@@ -2755,6 +2815,13 @@ module ClientState =
                                 update (ClientEvent.Act(control "goal" fields state)) state
             | ClientAction.CreateRequest(kind, operation, fields) ->
                 let id, next = requestId state
+
+                let fields =
+                    if operation = "configuration" && (conversation state).session.IsNone then
+                        fields @ [ "workdir", ClientJson.value (conversation state).workdir ]
+                    else
+                        fields
+
                 let payload = body kind id fields
 
                 let request =
@@ -2768,6 +2835,20 @@ module ClientState =
                 update (ClientEvent.Act(ClientAction.SendRequest(operation, request))) next
             | ClientAction.SendRequest(operation, request) ->
                 let next, effects = send state.selected operation request state
+
+                let next =
+                    match request with
+                    | Request.Settings(id, payload) when operation = "configuration" && not effects.IsEmpty ->
+                        match ClientJson.field "workdir" payload with
+                        | Some _ ->
+                            change
+                                state.selected
+                                (fun view ->
+                                    { view with
+                                        defaultsRequest = Some(id, ClientJson.text "workdir" payload) })
+                                next
+                        | None -> next
+                    | _ -> next
 
                 let next =
                     if operation = "capabilities" && not effects.IsEmpty then
@@ -2844,7 +2925,7 @@ module ClientState =
                                               notice = None } })
                             next,
                         effects
-                    | Request.Settings _, ("get" | "set_default" | "set_defaults") when
+                    | Request.Settings _, ("get" | "set_defaults") when
                         next.workView = ClientWorkView.Settings && next.panel.IsNone
                         ->
                         { next with
@@ -2976,15 +3057,31 @@ module ClientState =
                 let view = conversation state
 
                 if view.session.IsNone then
-                    change
-                        state.selected
-                        (fun v ->
-                            { v with
-                                workdir = defaultArg workdir v.workdir
-                                model = model |> Option.orElse v.model
-                                effort = effort |> Option.orElse v.effort })
-                        state,
-                    []
+                    let directoryChanged = workdir |> Option.exists ((<>) view.workdir)
+
+                    let choose (current: BindingChoice) selection =
+                        let current =
+                            if directoryChanged then
+                                current.withDefault None
+                            else
+                                current
+
+                        current.choose selection
+
+                    let next =
+                        change
+                            state.selected
+                            (fun v ->
+                                { v with
+                                    workdir = defaultArg workdir v.workdir
+                                    modelChoice = choose v.modelChoice model
+                                    effortChoice = choose v.effortChoice effort })
+                            state
+
+                    if directoryChanged then
+                        update (ClientEvent.Act(queryConfiguration ())) next
+                    else
+                        next, []
                 else
                     let fields =
                         (workdir
@@ -3003,7 +3100,15 @@ module ClientState =
                         update (ClientEvent.Act(control "bind" fields state)) state
             | ClientAction.ClearEffort ->
                 if (conversation state).session.IsNone then
-                    change state.selected (fun v -> { v with effort = None }) state, []
+                    let next =
+                        change
+                            state.selected
+                            (fun v ->
+                                { v with
+                                    effortChoice = BindingChoice.Inherited((draft state v.workdir).effort) })
+                            state
+
+                    update (ClientEvent.Act(queryConfiguration ())) next
                 else
                     update
                         (ClientEvent.Act(
@@ -3472,8 +3577,9 @@ module ClientState =
                             { v with
                                 session = Some snapshot.session
                                 workdir = snapshot.binding.workdir
-                                model = Some snapshot.binding.model
-                                effort = snapshot.binding.reasoning_effort
+                                modelChoice = BindingChoice.Inherited(Some snapshot.binding.model)
+                                effortChoice = BindingChoice.Inherited snapshot.binding.reasoning_effort
+                                defaultsRequest = None
                                 historyRequest =
                                     if v.session = Some snapshot.session then
                                         v.historyRequest
@@ -3659,6 +3765,12 @@ module ClientState =
                         request.operation = "session_metadata"
                         && state.metadataRequests.TryFind request.target <> problem.id)
 
+                let staleDefaults =
+                    pending
+                    |> Option.exists (fun request ->
+                        request.operation = "configuration"
+                        && not (currentDefaults request.target problem.id.Value request.request state))
+
                 let copyFailed =
                     match pending, state.pendingCopy with
                     | Some pending, Some(target, entry, record, field) when pending.target = target ->
@@ -3707,7 +3819,7 @@ module ClientState =
                             |> Option.defaultValue state.messageOrder
                         notice =
                             match pending with
-                            | _ when staleMetadata -> state.notice
+                            | _ when staleMetadata || staleDefaults -> state.notice
                             | Some request when request.operation = "preview" || request.operation = "git_diff" ->
                                 let currentReader =
                                     state.conversations.TryFind request.target |> Option.bind _.reader
@@ -3754,8 +3866,29 @@ module ClientState =
                         change
                             request.target
                             (fun v ->
+                                let failedDefaults =
+                                    request.operation = "configuration"
+                                    && currentDefaults request.target problem.id.Value request.request state
+
                                 { v with
                                     cancelPending = false
+                                    modelChoice =
+                                        if failedDefaults then
+                                            v.modelChoice.withDefault None
+                                        else
+                                            v.modelChoice
+                                    effortChoice =
+                                        if failedDefaults then
+                                            v.effortChoice.withDefault None
+                                        else
+                                            v.effortChoice
+                                    defaultsRequest =
+                                        if
+                                            v.defaultsRequest |> Option.exists (fun (id, _) -> Some id = problem.id)
+                                        then
+                                            None
+                                        else
+                                            v.defaultsRequest
                                     reader =
                                         v.reader
                                         |> Option.map (fun reader ->
@@ -4132,42 +4265,52 @@ module ClientState =
 
                                 loadRecordText pending.target displayId record field finish continuing
                     elif pending.operation = "configuration" then
-                        let effective = ClientJson.field "effective" data
+                        let projectMatches =
+                            ClientJson.field "project" data
+                            |> Option.filter (fun project -> project.ValueKind = JsonValueKind.Object)
+                            |> Option.forall (fun project ->
+                                state.conversations.TryFind pending.target
+                                |> Option.exists (fun view -> view.workdir = ClientJson.text "workdir" project))
 
-                        let model =
-                            effective |> Option.map (ClientJson.text "model") |> Option.bind nonempty
+                        if
+                            not (currentDefaults pending.target id pending.request state)
+                            || not projectMatches
+                        then
+                            next, []
+                        else
+                            let configured =
+                                { next with
+                                    configuration = Some(data.Clone()) }
 
-                        let effort =
-                            effective
-                            |> Option.map (ClientJson.text "reasoning_effort")
-                            |> Option.bind nonempty
+                            let next =
+                                change
+                                    pending.target
+                                    (fun view ->
+                                        if view.session.IsSome then
+                                            view
+                                        else
+                                            let defaults = draft configured view.workdir
 
-                        let demo =
-                            effective
-                            |> Option.exists (fun value ->
-                                ClientJson.text "kind" value = "stub" || ClientJson.text "model" value = "echo")
+                                            { view with
+                                                modelChoice = view.modelChoice.withDefault defaults.model
+                                                effortChoice = view.effortChoice.withDefault defaults.effort
+                                                defaultsRequest = None })
+                                    configured
 
-                        { next with
-                            configuration = Some(data.Clone())
-                            conversations =
-                                next.conversations
-                                |> Map.map (fun _ view ->
-                                    if view.session.IsSome then
-                                        view
+                            let demo =
+                                ClientJson.field "effective" data
+                                |> Option.exists (fun value ->
+                                    ClientJson.text "kind" value = "stub" || ClientJson.text "model" value = "echo")
+
+                            { next with
+                                notice =
+                                    if demo && pending.target = next.selected then
+                                        Some "Demo echo · /settings for a real model."
                                     else
-                                        { view with
-                                            model = view.model |> Option.orElse model
-                                            effort = view.effort |> Option.orElse effort })
-                            notice =
-                                if demo then
-                                    Some "Demo echo · /settings for a real model."
-                                else
-                                    next.notice },
-                        []
+                                        next.notice },
+                            []
                     elif
-                        (pending.operation = "get"
-                         || pending.operation = "set_default"
-                         || pending.operation = "set_defaults")
+                        (pending.operation = "get" || pending.operation = "set_defaults")
                         && next.settings.request = Some id
                     then
                         { next with

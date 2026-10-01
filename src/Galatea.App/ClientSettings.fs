@@ -49,10 +49,16 @@ module internal ClientSettings =
            max_tokens = model.maxOutputTokens
            reasoning_effort = model.reasoningEffort |}
 
-    let private settingsView (effective: HostConfiguration) (saved: HostConfiguration) version =
+    let private settingsView
+        (effective: HostConfiguration)
+        (saved: HostConfiguration)
+        version
+        (project: (string * ProviderConfiguration) option)
+        =
         let choices =
             [ yield saved.model.model
               yield effective.model.model
+              yield! project |> Option.map (snd >> _.model) |> Option.toList
               for preset in saved.presets.Values do
                   match preset.model with
                   | Some model -> yield model
@@ -62,6 +68,7 @@ module internal ClientSettings =
         let reasoningChoices =
             [ yield! Option.toList saved.model.reasoningEffort
               yield! Option.toList effective.model.reasoningEffort
+              yield! project |> Option.bind (snd >> _.reasoningEffort) |> Option.toList
               for preset in saved.presets.Values do
                   yield! Option.toList preset.reasoningEffort ]
             |> List.distinct
@@ -70,6 +77,12 @@ module internal ClientSettings =
             {| version = version
                saved = modelView saved.model
                effective = modelView effective.model
+               project =
+                project
+                |> Option.map (fun (workdir, model) ->
+                    {| workdir = workdir
+                       model = model.model
+                       reasoning_effort = model.reasoningEffort |})
                model_choices = choices
                reasoning_choices = reasoningChoices
                reasoning_free_text = true
@@ -94,34 +107,38 @@ module internal ClientSettings =
                 let previous = version bytes
 
                 match text "operation" request with
-                | "get" -> Ok(settingsView effective saved previous)
-                | "set_default"
-                | "set_defaults" as operation ->
+                | "get" ->
+                    let project =
+                        optional "workdir" request
+                        |> Option.map (fun value ->
+                            let workdir = value.GetString() |> Option.ofObj |> Option.defaultValue ""
+
+                            let model =
+                                Config.projectModel directory workdir effective.model
+                                |> Result.defaultWith invalidOp
+
+                            Path.GetFullPath workdir, model)
+
+                    Ok(settingsView effective saved previous project)
+                | "set_defaults" ->
                     if text "expected_version" request <> previous then
                         invalidOp "Configuration changed; refresh settings before applying."
 
+                    let values = request.GetProperty "values"
+
+                    if values.ValueKind <> JsonValueKind.Object then
+                        invalidOp "Settings values must be an object."
+
                     let edits =
-                        if operation = "set_default" then
-                            let field = text "field" request
-                            let value = request.GetProperty "value"
-                            [ field, value ]
-                        else
-                            let values = request.GetProperty "values"
-
-                            if values.ValueKind <> JsonValueKind.Object then
-                                invalidOp "Settings values must be an object."
-
-                            values.EnumerateObject()
-                            |> Seq.map (fun item -> item.Name, item.Value)
-                            |> Seq.toList
+                        values.EnumerateObject()
+                        |> Seq.map (fun item -> item.Name, item.Value)
+                        |> Seq.toList
 
                     if edits.IsEmpty then
                         invalidOp "No settings were supplied."
 
-                    use document = JsonDocument.Parse raw
-
                     let tree =
-                        match JsonNode.Parse(document.RootElement.GetRawText()) with
+                        match JsonNode.Parse raw with
                         | :? JsonObject as value -> value
                         | _ -> invalidOp "Configuration must be an object."
 
@@ -207,7 +224,7 @@ module internal ClientSettings =
                         if File.Exists temporary then
                             File.Delete temporary
 
-                    Ok(settingsView effective parsed (version encoded))
+                    Ok(settingsView effective parsed (version encoded) None)
                 | _ -> invalidOp "Unknown settings operation.")
         with failure ->
             Error failure.Message

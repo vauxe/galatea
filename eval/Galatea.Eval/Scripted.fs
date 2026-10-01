@@ -759,12 +759,11 @@ module Scripted =
             let fixture = Fixture taskId
             let workspace = Environment.CurrentDirectory
 
-            let dataHome =
-                Environment.GetEnvironmentVariable "XDG_DATA_HOME"
+            let data =
+                Environment.GetEnvironmentVariable "GALATEA_HOME"
                 |> Option.ofObj
-                |> Option.defaultWith (fun () -> failwith "XDG_DATA_HOME is required")
+                |> Option.defaultWith (fun () -> failwith "GALATEA_HOME is required")
 
-            let data = Path.Combine(dataHome, "galatea")
             Directory.CreateDirectory data |> ignore
 
             let app =

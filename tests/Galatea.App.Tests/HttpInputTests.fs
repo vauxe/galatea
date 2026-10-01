@@ -60,6 +60,9 @@ let tests =
                                    principals = Map.ofList [ "alice", aliceEnv; "bob", bobEnv ] |} |}
 
                     File.WriteAllText(path, configuration.ToJsonString())
+                    let project = Path.Combine(directory, ".galatea")
+                    Directory.CreateDirectory project |> ignore
+                    File.WriteAllText(Path.Combine(project, "config.json"), "{invalid project configuration")
                     use stop = new CancellationTokenSource()
                     use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
                     let server = AgentHost.serve directory stop.Token

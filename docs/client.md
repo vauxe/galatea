@@ -89,6 +89,14 @@ An HTTP event stream ending does not cancel work.
 | `workspace` | `id`, `operation`, `session_id` or draft `workdir`, operation fields | browses or captures authorized workspace content, and explicitly creates a directory |
 | `settings` | `id`, `operation`, operation fields | discovers saved and effective settings or edits saved defaults |
 
+Settings `get` accepts an optional absolute `workdir` for a local operator.
+Its `project` result contains that directory and the combined model and
+reasoning defaults. `saved` and `effective` still describe user-level settings;
+editing defaults still writes user configuration. Terminal drafts refresh
+project defaults when their directory changes, preserve explicit choices, and
+ignore replies for obsolete directory queries. Only explicit draft choices
+enter the first message; the backend resolves other defaults at admission.
+
 A new selector creates a root Session in the explicit `message.workdir`, or
 otherwise the connection's initialized working directory. A raw socket client
 that skips initialization must provide `workdir` when creating a Session. When
@@ -213,11 +221,11 @@ process's 1 MiB capture ceiling reports an explicit error.
 
 `settings` `get` returns a configuration version, saved and effective provider
 values, model and reasoning choices, local-file settings, and whether restart is
-needed. `set_default` accepts `field`, `value`, and `expected_version`;
-`set_defaults` accepts `values` and `expected_version` to change related provider
-fields together. The version check prevents a blind retry from overwriting a
-newer edit. Refresh settings after an uncertain response; saved defaults take
-effect on backend restart. A Session's current binding still uses `bind`.
+needed. `set_defaults` accepts `values` and `expected_version` to change one or
+more saved fields together. The version check prevents a blind retry from
+overwriting a newer edit. Refresh settings after an uncertain response; saved
+defaults take effect on backend restart. A Session's current binding still uses
+`bind`.
 `capabilities` inspects the selected Session's activated tools and access through
 the local-only [capability inspection query](#capability-inspection-query).
 

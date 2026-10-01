@@ -2719,7 +2719,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     button "Apply" (fun () ->
                         if settingsScope = "Session" then
                             match selectedField with
-                            | "model" -> dispatch (ClientAction.SetBinding(None, Some(liveDraft ()), view.effort))
+                            | "model" -> dispatch (ClientAction.SetBinding(None, Some(liveDraft ()), None))
                             | "workdir" -> dispatch (ClientAction.SetBinding(Some(liveDraft ()), None, None))
                             | "reasoning_effort" when (liveDraft ()) = "" -> dispatch ClientAction.ClearEffort
                             | "reasoning_effort" -> dispatch (ClientAction.SetBinding(None, None, Some(liveDraft ())))
@@ -2745,9 +2745,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                             query
                                 "settings"
-                                "set_default"
-                                [ str "field" selectedField
-                                  "value", value
+                                "set_defaults"
+                                [ "values", ClientJson.objectValue [ selectedField, value ]
                                   str "expected_version" settingsVersion ])
                 )
 

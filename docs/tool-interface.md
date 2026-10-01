@@ -320,16 +320,18 @@ not a replacement read from the original file. Local-path behavior follows
 
 ## Skills
 
-Skill activation accepts roots from `skills/` and selected Agent Plugin
-`skills/` components. Each immediate package directory is processed in stable
-order. A valid package binds its directory, frontmatter name and description,
+Skill activation reads installed roots from `skills/` and selected Agent Plugin
+`skills/` components without creating workspace copies. Each immediate package
+directory is processed in stable order. A valid package binds its directory,
+frontmatter name and description,
 and exact `SKILL.md` digest. Invalid individual packages produce notices and do
 not invalidate other packages.
 
 The `skill` tool lists activated packages and loads instructions or resources.
-The activated adapter fingerprint binds each instruction digest. Instruction
-loads recheck that digest. Resource loads accept a package name and relative
-path; their result carries the resource digest observed by that call. The path
+The activated adapter fingerprint binds each package name, directory, and
+instruction digest. Instruction loads recheck that digest; changed instructions
+require reactivation. Resource loads accept a package name and relative path,
+read at most 1 MiB, and return the digest observed by that call. The path
 must remain inside the package through every segment and cannot traverse links.
 
 Strict UTF-8 files return inline when they fit. Binary or larger resource bytes
@@ -427,13 +429,10 @@ under [Skills](#skills). Loading reads instructions and resources; it does not
 execute code or grant authority. Workspace instructions enter the request
 under [Context and memory](memory.md#request).
 
-When `tools.skills.materialize` is set, activation copies selected Skills
-into `<tools.local.root>/.galatea/skills/<name>/<digest>/`. Files are read-only;
-executable scripts keep their execute permission. The digest covers every file
-and is part of the Skill fingerprint. New versions leave old copies in place,
-so an already running script keeps its resources. Links and oversized packages
-are refused with a notice. The model may run scripts through `shell` under the
-normal sandbox permissions; the copy is not a security boundary.
+The model may run bundled scripts through `shell` when the configured sandbox
+exposes those files. Galatea does not copy packages into the workspace or change
+sandbox mounts when loading a Skill. Script execution follows the sandbox's
+normal permissions.
 
 Tools and MCP mounts, named checks, and delegation presets use explicit
 configuration. Other plugin components produce an unsupported-component notice.

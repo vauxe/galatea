@@ -547,9 +547,10 @@ let private runSession app headless root output =
     // Keep the Unix socket path short even when artifacts live under a long output root.
     let runtimeData = Path.Combine(runtime.FullName, "data")
     Directory.CreateSymbolicLink(runtimeData, dataHome) |> ignore
+    let runtimeAgentDirectory = Path.Combine(runtimeData, "galatea")
 
     let environment =
-        [ "XDG_DATA_HOME", runtimeData; "GALATEA_SIMULATOR_KEY", "local-only" ]
+        [ "GALATEA_HOME", runtimeAgentDirectory; "GALATEA_SIMULATOR_KEY", "local-only" ]
 
     File.WriteAllText(
         Path.Combine(data, "config.json"),
@@ -576,7 +577,7 @@ let private runSession app headless root output =
     let stderr = backend.StandardError.ReadToEndAsync()
 
     try
-        waitReady (Path.Combine(runtimeData, "galatea")) backend
+        waitReady runtimeAgentDirectory backend
 
         if headless then
             verify app workspace environment output fixture

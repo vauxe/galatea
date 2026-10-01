@@ -6,5 +6,5 @@
   "capabilities": [],
   "platforms": ["linux"],
   "command": ["dotnet", "{repo}/src/Galatea.App/bin/Debug/net10.0/Galatea.App.dll", "open"],
-  "environment": { "XDG_DATA_HOME": "{run}/data" }
+  "environment": { "GALATEA_HOME": "{run}/data/galatea" }
 }

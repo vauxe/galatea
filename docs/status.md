@@ -18,6 +18,20 @@ Subsystem documents own the behavioral contracts.
 | tools | scoped files and version-checked patches, Docker Sandbox shell, Skills and supported plugin components, MCP, discovery, recall, and timers |
 | delegation and goals | concurrent child Sessions, independent file copies, briefs and steering, deferred reports, native goal decisions, bounded continuation, executable checks, and evidence-bound reviews |
 | clients | shared backend with automatic startup and idle exit, JSONL stdio, Unix sockets, authenticated HTTP input, and a terminal client built on Protocol and Galatea.Terminal |
+| configuration | user configuration and state under `~/.galatea` or absolute `GALATEA_HOME`; workspace model and reasoning defaults for new local Sessions, without changing shared provider authority |
+
+Project configuration currently supports only `model` and `reasoning_effort`
+in the selected working directory. Parent-directory discovery, trust registries,
+project hooks, and project-specific provider or tool activation are not
+implemented. File patches protect project `.galatea`; shell policy remains
+the deployment's responsibility. Isolated child workspace copies use
+`artifacts/`; Skills load from their installed directories without workspace
+copies. Script visibility depends on the configured sandbox. See
+[configuration](layout-and-config.md).
+
+Settings updates use one request shape for single and related field edits.
+The terminal keeps each draft choice's source and value together, so refreshed
+defaults preserve explicit selections. See the [client contract](client.md).
 
 The TUI, `open`, and `--request` connect to one backend per store. Disconnecting
 leaves admitted work running. Automatically started hosts exit when no clients

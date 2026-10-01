@@ -29,7 +29,7 @@ coordinates recovery, scheduling, client requests, and Runtime notifications.
 | [FileTools.fs](FileTools.fs), `LocalFile*.fs`, [WorkspaceCopy.fs](WorkspaceCopy.fs) | Scoped file tools, version-checked patches, and isolated workspace copies. |
 | [Shell.fs](Shell.fs), `Shell*.fs`, [DockerSandbox.fs](DockerSandbox.fs) | Shell adapter, durable worker evidence, command checks, and Docker Sandbox integration. |
 | [McpTools.fs](McpTools.fs) and the other `Mcp*.fs` files | MCP connections, discovery, and tool adapters. |
-| [Skills.fs](Skills.fs), [AgentPlugins.fs](AgentPlugins.fs), [SkillMaterialization.fs](SkillMaterialization.fs) | Load packages and Skills, verify resources, and prepare stable Skill copies. |
+| [Skills.fs](Skills.fs), [AgentPlugins.fs](AgentPlugins.fs) | Load packages and Skills from their installed directories and read confined resources. |
 | [DelegateTool.fs](DelegateTool.fs), [CheckTool.fs](CheckTool.fs), [ReviewCheck.fs](ReviewCheck.fs) | Delegation, configured checks, and snapshot reviews. |
 | [BuiltinTools.fs](BuiltinTools.fs), [RecallTool.fs](RecallTool.fs), [TimerTool.fs](TimerTool.fs), [ToolDiscovery.fs](ToolDiscovery.fs) | Shared tool declarations, status, recall, timers, and tool selection. |
 | [ClientTransport.fs](ClientTransport.fs), [HttpInput.fs](HttpInput.fs), the other `Client*.fs` files, [GoalPresentation.fs](GoalPresentation.fs), [Attachments.fs](Attachments.fs) | Client transport, binding and control validation, protocol notifications, and attachment admission. |
