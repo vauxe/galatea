@@ -80,59 +80,44 @@ type private EditorBuffer(snapshot: EditorSnapshot) =
             let found = Array.BinarySearch(positions, offset)
             positions[if found >= 0 then found + 1 else ~~~found]
 
-    let isWord (position: int) =
-        let value = text[position]
-        Char.IsLetterOrDigit value || value = '_' || Char.IsSurrogate value
-
-    let wordLeft offset =
+    let wordMove offset direction =
         let positions = boundaries.Value
         let found = Array.BinarySearch(positions, offset)
         let mutable boundary = if found >= 0 then found else ~~~found
 
-        let retreat () =
-            boundary <- boundary - 1
-            positions[boundary]
+        let hasNext () =
+            if direction < 0 then
+                boundary > 0
+            else
+                boundary < positions.Length - 1
 
-        let mutable position = offset
+        // Both directions classify a complete grapheme by its first scalar.
+        let kind () =
+            let index = if direction < 0 then boundary - 1 else boundary
+            let mutable rune = Unchecked.defaultof<Rune>
 
-        while position > 0 && Char.IsWhiteSpace text[position - 1] do
-            position <- retreat ()
+            if not (Rune.TryGetRuneAt(text, positions[index], &rune)) then
+                2
+            elif Rune.IsWhiteSpace rune then
+                0
+            elif Rune.IsLetterOrDigit rune || rune.Value = int '_' then
+                1
+            else
+                2
 
-        if position > 0 && isWord (position - 1) then
-            while position > 0 && isWord (position - 1) do
-                position <- retreat ()
-        else
-            while position > 0
-                  && not (Char.IsWhiteSpace text[position - 1])
-                  && not (isWord (position - 1)) do
-                position <- retreat ()
+        while hasNext () && kind () = 0 do
+            boundary <- boundary + direction
 
-        position
+        if hasNext () then
+            let group = kind ()
 
-    let wordRight offset =
-        let positions = boundaries.Value
-        let found = Array.BinarySearch(positions, offset)
-        let mutable boundary = if found >= 0 then found else (~~~found) - 1
+            while hasNext () && kind () = group do
+                boundary <- boundary + direction
 
-        let advance () =
-            boundary <- boundary + 1
-            positions[boundary]
+        positions[boundary]
 
-        let mutable position = offset
-
-        while position < text.Length && Char.IsWhiteSpace text[position] do
-            position <- advance ()
-
-        if position < text.Length && isWord position then
-            while position < text.Length && isWord position do
-                position <- advance ()
-        else
-            while position < text.Length
-                  && not (Char.IsWhiteSpace text[position])
-                  && not (isWord position) do
-                position <- advance ()
-
-        position
+    let wordLeft offset = wordMove offset -1
+    let wordRight offset = wordMove offset 1
 
     let selectionRange () =
         match anchor with

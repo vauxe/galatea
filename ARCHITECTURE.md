@@ -408,8 +408,11 @@ have an earlier deadline, never a later one than their parent's. Extending a
 root deadline requires a principal's `goal` control.
 
 Configuration limits concurrent turns per provider, running Calls and root
-Sessions per store, and pending Inputs per Session. Runtime counts work from
-its records and refuses or delays new work at the limit. These limits do not
+Sessions per store, and pending Inputs per Session. Runtime counts admitted
+and running work from its records. Within the executor, dispatched Calls keep
+their concurrency slots until the underlying work ends, even after an Attempt
+deadline ends the wait. Each Call occupies one slot across these states.
+Runtime refuses or delays new work at the limit. These limits do not
 restrict how many tasks the agent can complete over its lifetime.
 
 ## Local executor and clients

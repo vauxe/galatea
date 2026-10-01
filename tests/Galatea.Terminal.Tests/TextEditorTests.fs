@@ -148,6 +148,47 @@ let tests =
                     Expect.equal acrossLines.Cursor 7 "the second word starts after the empty line"
                     Expect.equal (acrossLines.MoveWordLeft()).Cursor 0 "word-left crosses prior line boundaries"
 
+                testCase "word operations classify combining and supplementary graphemes consistently"
+                <| fun () ->
+                    for word in [ "café"; "résumé"; "𐐀word" ] do
+                        let editor = TextEditor word
+                        Expect.equal (editor.MoveWordLeft()).Cursor 0 "left crosses the complete word"
+                        Expect.equal (editor.MoveWordLeft(true)).SelectedText word "selection includes every grapheme"
+
+                        Expect.equal
+                            ((editor.SetCursor 0).MoveWordRight()).Cursor
+                            word.Length
+                            "right has the same boundary"
+
+                        let removed = editor.DeleteWordBackward()
+                        Expect.equal removed.Text "" "backward deletion removes the complete word"
+                        Expect.equal (removed.Undo()).Text word "word deletion remains undoable"
+                        Expect.equal ((editor.SetCursor 0).DeleteWordForward()).Text "" "forward deletion agrees"
+
+                        Expect.equal
+                            (editor.SelectWordAt(word.Length - 1)).SelectedText
+                            word
+                            "double-click at the last grapheme selects the word"
+
+                    let emoji = TextEditor "abc🙂"
+
+                    Expect.equal
+                        (emoji.MoveWordLeft()).Cursor
+                        3
+                        "emoji are punctuation rather than supplementary letters"
+
+                    let malformed = TextEditor "word\uD800"
+
+                    Expect.equal
+                        (malformed.MoveWordLeft()).Cursor
+                        4
+                        "an unpaired surrogate is a separate non-word cluster"
+
+                    Expect.equal
+                        (malformed.DeleteWordBackward()).Text
+                        "word"
+                        "malformed UTF-16 remains editable without throwing"
+
                 testCase "grapheme movement uses the current text after edits and history travel"
                 <| fun () ->
                     let original = TextEditor "e👍"

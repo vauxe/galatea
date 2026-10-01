@@ -58,15 +58,25 @@ module internal ClientWorkspace =
         else
             invalidOp "Path is outside the current workspace scope."
 
-    let private gitWithInput accepted workdir arguments input =
+    let private runGit environment accepted workdir arguments input =
         let start = ProcessStartInfo("git", UseShellExecute = false)
         start.WorkingDirectory <- workdir
         start.RedirectStandardOutput <- true
         start.RedirectStandardError <- true
         start.RedirectStandardInput <- Option.isSome input
+
+        for name in
+            start.Environment.Keys
+            |> Seq.filter (fun name -> name.StartsWith("GIT_", StringComparison.Ordinal))
+            |> Seq.toArray do
+            start.Environment.Remove name |> ignore
+
         start.Environment["GIT_OPTIONAL_LOCKS"] <- "0"
         start.Environment["GIT_TERMINAL_PROMPT"] <- "0"
         start.Environment["LC_ALL"] <- "C"
+
+        for name, value in environment do
+            start.Environment[name] <- value
 
         for argument in arguments do
             start.ArgumentList.Add argument
@@ -125,6 +135,138 @@ module internal ClientWorkspace =
 
             raise failure
 
+    // Only metadata discovery reads repository configuration. Actual queries use a private Git directory with
+    // no executable configuration, while sharing the original immutable objects and read-only index.
+    let private gitMetadata accepted workdir arguments =
+        runGit [] accepted workdir arguments None
+
+    let private gitWithInput accepted workdir arguments input =
+        let locations =
+            gitMetadata
+                [ 0 ]
+                workdir
+                [ "rev-parse"
+                  "--path-format=absolute"
+                  "--git-dir"
+                  "--git-common-dir"
+                  "--show-toplevel"
+                  "--show-object-format" ]
+            |> _.TrimEnd('\n')
+            |> _.Split('\n')
+
+        if locations.Length <> 4 || not (List.contains locations[3] [ "sha1"; "sha256" ]) then
+            invalidOp "Unsupported Git repository layout or object format."
+
+        let gitDirectory, commonDirectory, root, objectFormat =
+            locations[0], locations[1], locations[2], locations[3]
+
+        let head =
+            gitMetadata [ 0; 1 ] workdir [ "rev-parse"; "--verify"; "--quiet"; "HEAD" ]
+            |> _.Trim()
+
+        if head = "" then
+            gitMetadata [ 0 ] workdir [ "symbolic-ref"; "--quiet"; "HEAD" ] |> ignore
+        elif
+            head.Length <> (if objectFormat = "sha1" then 40 else 64)
+            || not (head |> Seq.forall Uri.IsHexDigit)
+        then
+            invalidOp "Git returned an invalid HEAD object identity."
+
+        let view =
+            Path.Combine(Path.GetTempPath(), "galatea-git-view-" + Guid.NewGuid().ToString("N"))
+
+        Directory.CreateDirectory view |> ignore
+
+        try
+            Directory.CreateDirectory(Path.Combine(view, "refs")) |> ignore
+            Directory.CreateDirectory(Path.Combine(view, "objects")) |> ignore
+            Directory.CreateDirectory(Path.Combine(view, "info")) |> ignore
+            File.WriteAllText(Path.Combine(view, "HEAD"), (if head = "" then "ref: refs/heads/unborn" else head) + "\n")
+
+            let config =
+                StringBuilder(
+                    "[core]\nrepositoryformatversion = "
+                    + (if objectFormat = "sha1" then "0" else "1")
+                    + "\nbare = false\n"
+                )
+
+            let values =
+                gitMetadata
+                    [ 0; 1 ]
+                    workdir
+                    [ "config"
+                      "--null"
+                      "--get-regexp"
+                      "^core\\.(filemode|ignorecase|symlinks|precomposeunicode|autocrlf|eol)$" ]
+
+            for entry in values.Split('\000', StringSplitOptions.RemoveEmptyEntries) do
+                let fields = entry.Split('\n', 2)
+                let name = fields[0].Substring(5).ToLowerInvariant()
+
+                let value =
+                    if fields.Length = 1 then
+                        "true"
+                    else
+                        fields[1].ToLowerInvariant()
+
+                let allowed =
+                    match name with
+                    | "eol" -> [ "lf"; "crlf"; "native" ]
+                    | "autocrlf" -> [ "true"; "false"; "input" ]
+                    | _ -> [ "true"; "false"; "yes"; "no"; "on"; "off"; "0"; "1" ]
+
+                if not (List.contains value allowed) then
+                    invalidOp "Unsupported Git working-tree configuration value."
+
+                config.Append(name).Append(" = ").Append(value).Append('\n') |> ignore
+
+            if objectFormat = "sha256" then
+                config.Append("[extensions]\nobjectformat = sha256\n") |> ignore
+
+            File.WriteAllText(Path.Combine(view, "config"), config.ToString())
+
+            let globalExclude =
+                gitMetadata [ 0; 1 ] workdir [ "config"; "--path"; "--get"; "core.excludesFile" ]
+                |> _.TrimEnd('\n')
+
+            let defaultExclude =
+                match Environment.GetEnvironmentVariable "XDG_CONFIG_HOME" |> Option.ofObj with
+                | Some directory when directory <> "" -> Path.Combine(directory, "git", "ignore")
+                | _ ->
+                    Path.Combine(
+                        Environment.GetFolderPath Environment.SpecialFolder.UserProfile,
+                        ".config",
+                        "git",
+                        "ignore"
+                    )
+
+            let exclusions =
+                [ (if globalExclude = "" then
+                       defaultExclude
+                   else
+                       Path.GetFullPath(globalExclude, workdir))
+                  Path.Combine(commonDirectory, "info", "exclude") ]
+                |> List.filter File.Exists
+                |> List.map (fun path -> BoundedIO.readDirectFile 1_048_576 "Git ignore file" path |> Utf8.decode)
+
+            File.WriteAllText(Path.Combine(view, "info", "exclude"), String.concat "\n" exclusions)
+
+            runGit
+                [ "GIT_DIR", view
+                  "GIT_WORK_TREE", root
+                  "GIT_INDEX_FILE", Path.Combine(gitDirectory, "index")
+                  "GIT_OBJECT_DIRECTORY", Path.Combine(commonDirectory, "objects")
+                  "GIT_CONFIG_NOSYSTEM", "1"
+                  "GIT_CONFIG_GLOBAL", Path.Combine(view, "no-global-config")
+                  "GIT_ATTR_NOSYSTEM", "1"
+                  "GIT_NO_REPLACE_OBJECTS", "1" ]
+                accepted
+                workdir
+                arguments
+                input
+        finally
+            Directory.Delete(view, true)
+
     let private gitWithCodes accepted workdir arguments =
         gitWithInput accepted workdir arguments None
 
@@ -134,7 +276,7 @@ module internal ClientWorkspace =
         if relative = "." then "." else ":(literal)" + relative
 
     let private gitRoot authority workdir =
-        let root = git workdir [ "rev-parse"; "--show-toplevel" ] |> _.Trim()
+        let root = gitMetadata [ 0 ] workdir [ "rev-parse"; "--show-toplevel" ] |> _.Trim()
         let full = Path.GetFullPath root
 
         if not (LocalFilePath.within (LocalAuthority.root authority) full) then
@@ -159,6 +301,7 @@ module internal ClientWorkspace =
                   "status.relativePaths=false"
                   "status"
                   "--porcelain=v1"
+                  "--ignore-submodules=all"
                   "-z"
                   "--untracked-files=normal"
                   "--"
@@ -901,12 +1044,18 @@ module internal ClientWorkspace =
                                 if staged then
                                     [ "diff"
                                       "--cached"
+                                      "--ignore-submodules=all"
                                       "--no-ext-diff"
                                       "--no-textconv"
                                       "--"
                                       literalPathspec relative ]
                                 else
-                                    [ "diff"; "--no-ext-diff"; "--no-textconv"; "--"; literalPathspec relative ]
+                                    [ "diff"
+                                      "--ignore-submodules=all"
+                                      "--no-ext-diff"
+                                      "--no-textconv"
+                                      "--"
+                                      literalPathspec relative ]
 
                             git root args, (if staged then "HEAD to index" else "index to working tree")
 
@@ -935,6 +1084,13 @@ module internal ClientWorkspace =
                            complete = ending = bytes.LongLength |}
                 | "mkdir" ->
                     let full = resolve authority workdir writeScope path
+
+                    let mutable parent = Path.GetDirectoryName full |> Option.ofObj
+
+                    while parent |> Option.exists (Directory.Exists >> not) do
+                        let missing = parent.Value
+                        resolve authority workdir writeScope missing |> ignore
+                        parent <- Path.GetDirectoryName missing |> Option.ofObj
 
                     if File.Exists full then
                         invalidOp "A file already exists at that path."

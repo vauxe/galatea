@@ -267,6 +267,7 @@ module internal ResponsesCodec =
                     |> Option.bind (fun details -> optionalString details "reason")
                 with
                 | Some "max_output_tokens" -> StopReason.OutputLimit
+                | Some "content_filter" -> StopReason.Natural
                 | _ -> raise (InvalidResponse "Response ended without a supported stopping reason.")
             | _ -> raise (InvalidResponse "Response is not terminal.")
 

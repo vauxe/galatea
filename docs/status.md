@@ -108,6 +108,21 @@ error boundary, preserving valid text and tool calls. Child-report scans advance
 through bounded batches and revisit earlier work even while new children arrive;
 the scan cursor is an in-memory hint, not persistent execution state.
 
+Dispatch now counts each scheduled or physically unfinished Call once, including
+work that outlives an Attempt timeout. Budget settlement uses merged observed
+and final usage. Codex handshake failures share HTTP classification, delayed
+credential rejections preserve the current refresh fence, and Responses
+content-filter stops retain valid output and usage.
+
+Workspace Git queries use controlled temporary metadata and cannot activate
+repository-configured executables; submodule working-tree inspection is omitted.
+Directory creation validates every missing ancestor before writing. Shell
+termination can close full output capture without waiting for consumption,
+preserving captured bytes and recording an incomplete tail. Terminal pointer
+gestures preserve edits newer than the displayed frame; Tab capture preserves
+existing cells, and word navigation classifies graphemes consistently in both
+directions.
+
 Explicit model selections now participate in message request identity. Old
 receipts that omitted these selections are not migrated; new strict redelivery
 checks cannot recover the missing original selections.
@@ -122,8 +137,8 @@ solution, and CI. A fresh checkout does not include them. Earlier evaluation
 results below describe completed runs under the checks available at that time.
 
 On 2026-10-02, the full `check` target passed. The solution graph build had no
-warnings or errors, and all **794 regression cases passed: Core 16, Runtime 137,
-App 541, Terminal 100**. Formatting, locked restore, dependency audit, and the
+warnings or errors, and all **807 regression cases passed: Core 16, Runtime 140,
+App 548, Terminal 103**. Formatting, locked restore, dependency audit, and the
 configured analyzer error rules passed; advisory analyzer warnings remain.
 These checks used local fixtures, without real-provider or Docker qualification.
 Commands and CI gates are in [AGENTS.md](../AGENTS.md).

@@ -258,6 +258,32 @@ let tests =
                   Directory.CreateDirectory data |> ignore
                   use store = Store.openDirectory data |> ok
                   let authority = LocalAuthority.tryCreate root [ data ] |> ok
+                  let parent = Path.Combine(root, "ungranted")
+                  let child = Path.Combine(parent, "allowed")
+
+                  Expect.isError
+                      (invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          [ child ]
+                          """{"operation":"mkdir","path":"ungranted/allowed"}""")
+                      "creating an ungranted ancestor is refused"
+
+                  Expect.isFalse (Directory.Exists parent) "scope refusal happens before any directory is created"
+
+                  invoke
+                      store
+                      authority
+                      root
+                      [ root ]
+                      [ parent ]
+                      """{"operation":"mkdir","path":"ungranted/allowed"}"""
+                  |> ok
+                  |> ignore
+
+                  Expect.isTrue (Directory.Exists child) "recursive creation remains available inside write scope"
                   let path = Path.Combine(root, "note.txt")
                   File.WriteAllText(path, "original")
 
@@ -397,6 +423,138 @@ let tests =
                       "preview including marker stays bounded"
 
                   Expect.stringEnds preview "…" "truncation marker is visible")
+          testCase "Git workspace queries cannot execute repository filters or submodule monitors"
+          <| fun () ->
+              if OperatingSystem.IsWindows() then
+                  skiptest "Unix executable hook fixture"
+
+              temporary (fun root ->
+                  git root [ "init"; "-q" ]
+                  git root [ "config"; "user.email"; "test@example.invalid" ]
+                  git root [ "config"; "user.name"; "Test" ]
+                  File.WriteAllText(Path.Combine(root, "tracked.txt"), "before\n")
+                  git root [ "add"; "tracked.txt" ]
+                  git root [ "commit"; "-qm"; "base" ]
+
+                  let nested = Path.Combine(root, "nested")
+                  Directory.CreateDirectory nested |> ignore
+                  git nested [ "init"; "-q" ]
+                  git nested [ "config"; "user.email"; "test@example.invalid" ]
+                  git nested [ "config"; "user.name"; "Test" ]
+                  File.WriteAllText(Path.Combine(nested, "child.txt"), "child\n")
+                  git nested [ "add"; "child.txt" ]
+                  git nested [ "commit"; "-qm"; "child" ]
+                  git root [ "add"; "nested" ]
+
+                  File.WriteAllText(
+                      Path.Combine(root, ".gitmodules"),
+                      "[submodule \"nested\"]\npath = nested\nurl = ./nested\nignore = none\n"
+                  )
+
+                  let marker = Path.Combine(root, "executed")
+
+                  let script name output =
+                      let path = Path.Combine(root, name)
+                      File.WriteAllText(path, "#!/bin/sh\nprintf executed >> '" + marker + "'\n" + output + "\n")
+
+                      File.SetUnixFileMode(
+                          path,
+                          UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                      )
+
+                      path
+
+                  let monitor = script "monitor.sh" "printf 'token\\0'"
+                  let filter = script "filter.sh" "cat"
+                  git root [ "config"; "core.fsmonitor"; monitor ]
+                  git nested [ "config"; "core.fsmonitor"; monitor ]
+                  git root [ "config"; "filter.fixture.clean"; filter ]
+                  File.WriteAllText(Path.Combine(root, ".gitattributes"), "tracked.txt filter=fixture\n")
+                  File.WriteAllText(Path.Combine(root, "tracked.txt"), "after\n")
+
+                  use store = Store.openDirectory (Path.Combine(root, "data")) |> ok
+                  let authority = LocalAuthority.tryCreate root [ store.Directory ] |> ok
+
+                  invoke store authority root [ root ] [] """{"operation":"git_status"}"""
+                  |> ok
+                  |> ignore
+
+                  let diff =
+                      invoke store authority root [ root ] [] """{"operation":"git_diff","path":"tracked.txt"}"""
+                      |> ok
+
+                  Expect.stringContains
+                      (diff.GetProperty("diff") |> asText)
+                      "+after"
+                      "diff still compares working tree bytes"
+
+                  Expect.isFalse
+                      (File.Exists marker)
+                      "read-only queries never execute repository or submodule programs")
+          testCase "Git views preserve linked worktrees split indexes and object formats"
+          <| fun () ->
+              for layout in [ "worktree"; "split"; "sha256" ] do
+                  temporary (fun root ->
+                      let repository = Path.Combine(root, "repository")
+                      Directory.CreateDirectory repository |> ignore
+
+                      git
+                          repository
+                          [ "init"
+                            "-q"
+                            "--object-format=" + (if layout = "sha256" then "sha256" else "sha1") ]
+
+                      git repository [ "config"; "user.email"; "test@example.invalid" ]
+                      git repository [ "config"; "user.name"; "Test" ]
+                      File.WriteAllText(Path.Combine(repository, "tracked.txt"), "before\n")
+                      git repository [ "add"; "tracked.txt" ]
+                      git repository [ "commit"; "-qm"; "base" ]
+
+                      let working =
+                          if layout = "worktree" then
+                              let path = Path.Combine(root, "worktree")
+                              git repository [ "worktree"; "add"; "--quiet"; "--detach"; path ]
+                              path
+                          else
+                              repository
+
+                      if layout = "split" then
+                          git working [ "update-index"; "--split-index" ]
+
+                      File.WriteAllText(Path.Combine(repository, ".git", "info", "exclude"), "local-ignored\n")
+                      let globalIgnore = Path.Combine(root, "global-ignore")
+                      File.WriteAllText(globalIgnore, "global-ignored\n")
+                      git working [ "config"; "core.excludesFile"; globalIgnore ]
+                      File.WriteAllText(Path.Combine(working, "tracked.txt"), "after\n")
+                      File.WriteAllText(Path.Combine(working, "local-ignored"), "ignored")
+                      File.WriteAllText(Path.Combine(working, "global-ignored"), "ignored")
+
+                      use store = Store.openDirectory (Path.Combine(root, "data")) |> ok
+                      let authority = LocalAuthority.tryCreate root [ store.Directory ] |> ok
+
+                      let status =
+                          invoke store authority working [ working ] [] """{"operation":"git_status"}"""
+                          |> ok
+
+                      Expect.equal
+                          (status.GetProperty("total_entries").GetInt32())
+                          1
+                          "status retains common and global ignore rules"
+
+                      let diff =
+                          invoke
+                              store
+                              authority
+                              working
+                              [ working ]
+                              []
+                              """{"operation":"git_diff","path":"tracked.txt"}"""
+                          |> ok
+
+                      Expect.stringContains
+                          (diff.GetProperty("diff") |> asText)
+                          "+after"
+                          "index and HEAD are from the selected worktree")
           testCase "Git reports unstaged and staged changes with explicit comparison"
           <| fun () ->
               temporary (fun root ->

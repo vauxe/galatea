@@ -31,6 +31,33 @@ let tests =
               Expect.equal (capture.Complete()) "short\naC\n" "progress rewrites are resolved"
               Expect.isFalse capture.Partial "linear progress is safe to capture"
 
+          testCase "tabs follow the current column across progress rewrites and capture limits"
+          <| fun () ->
+              for input, expected in
+                  [ "a\tb", "a       b"
+                    "12345678\tx", "12345678        x"
+                    "a\tb\r12345678", "12345678b"
+                    "a\tb\bX", "a       X"
+                    "abcdef\r\tZ", "abcdef  Z"
+                    "abcdefghij\r\tX", "abcdefghXj"
+                    "abcdefghij\b\b\b\tX", "abcdefghXj" ] do
+                  let capture = TerminalOutputCapture()
+
+                  for value in bytes input do
+                      capture.Feed([| value |])
+
+                  Expect.equal (capture.Complete()) expected "tab expansion retains the correct terminal columns"
+                  Expect.isFalse capture.Partial "plain tabbed progress has known columns"
+
+              let bounded = TerminalOutputCapture(maximumBytes = 5)
+              bounded.Feed(bytes "a\tb")
+              Expect.equal (bounded.Complete()) "a    " "tab expansion obeys the UTF-8 capture cap"
+              Expect.isTrue bounded.Truncated "discarded padding is explicit"
+              let unknown = TerminalOutputCapture()
+              unknown.Feed(bytes "中\tb")
+              Expect.equal (unknown.Complete()) "" "Unicode tab columns are not guessed"
+              Expect.isTrue unknown.Partial "unknown tab geometry is explicit"
+
           testCase "Unicode progress rewrites are explicitly partial instead of guessing terminal columns"
           <| fun () ->
               for input in [ "中AB\rxy"; "éAB\rxy"; "中AB\bx"; "éAB\u001b[K"; "abc\r中" ] do

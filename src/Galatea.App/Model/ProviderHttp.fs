@@ -204,7 +204,7 @@ module ProviderHttp =
             | :? TaskCanceledException -> return ""
         }
 
-    let private statusFailure (response: HttpResponseMessage) details =
+    let internal statusFailure (response: HttpResponseMessage) details =
         let code = int response.StatusCode
 
         let message =

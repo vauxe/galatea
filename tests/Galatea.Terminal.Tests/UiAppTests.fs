@@ -856,6 +856,50 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
+                testCase "pointer presses and double clicks cannot replace text typed before its frame"
+                <| fun () ->
+                    let device = TestTerminalDevice(20, 3)
+                    let mutable editor = TextEditor("hello")
+                    let changes = ResizeArray<string>()
+
+                    let view () =
+                        Ui.editor
+                            { Editor = editor
+                              OnChange =
+                                fun next ->
+                                    editor <- next
+                                    changes.Add next.Text
+                              Prompt = ""
+                              PromptStyle = Style.Default
+                              Placeholder = ""
+                              Wrap = false
+                              Multiline = true
+                              MaximumRows = 1 }
+                        |> Ui.key "editor"
+                        |> Ui.fixedHeight 1
+
+                    let app = UiApp(device, view)
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                    let running = app.RunAsync cancellation.Token
+
+                    try
+                        waitScreen device "hello"
+                        device.Push "X\u001b[<0;1;1M\u001b[<0;1;1m\u001b[<0;1;1M\u001b[<0;1;1m"
+                        waitScreen device "helloX"
+
+                        Expect.equal
+                            editor.Text
+                            "helloX"
+                            "neither press nor double click restores an unpainted old draft"
+
+                        Expect.all changes (fun text -> text = "helloX") "pointer actions never publish stale text"
+                        device.Push "\u001b[<0;1;1M\u001b[<0;1;1m\u001b[<0;1;1M\u001b[<0;1;1m"
+                        waitUntil "current text selected" (fun () -> editor.SelectedText = "helloX")
+                        Expect.equal (editor.Undo()).Text "hello" "selection retains the current undo history"
+                    finally
+                        app.Stop()
+                        Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
+
                 testCase "a modal opened during pointer capture cancels the covered action"
                 <| fun () ->
                     let device = TestTerminalDevice(20, 3)

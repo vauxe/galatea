@@ -37,7 +37,7 @@ let private response items =
       stopReason = StopReason.Natural
       usage = ModelUsage.unknown }
 
-let private withWorker test =
+let private withWorkerOptions maximumOutput terminationIsConclusive test =
     if not (OperatingSystem.IsLinux()) then
         skiptest "Linux shell worker test"
 
@@ -51,9 +51,21 @@ let private withWorker test =
         let sessions = Path.Combine(root, "sessions")
 
         let bounds =
-            ShellWorkerLimits.tryCreate 65_536L 65_536L 1_048_576L 65_536 1000 8 |> ok
+            ShellWorkerLimits.tryCreate 65_536L 65_536L maximumOutput (int (min 65_536L maximumOutput)) 1000 8
+            |> ok
 
-        let backend = ShellWorker.Backend(sessions, "/bin/sh", [ "-c" ], bounds, store)
+        let backend =
+            ShellWorker.Backend(
+                sessions,
+                (fun workingDirectory command ->
+                    Ok
+                        { program = "/bin/sh"
+                          arguments = [ "-c"; command ]
+                          hostWorkingDirectory = workingDirectory
+                          terminationIsConclusive = terminationIsConclusive }),
+                bounds,
+                store
+            )
 
         try
             test root sessions backend
@@ -74,6 +86,8 @@ let private withWorker test =
                             worker.WaitForExit()
     finally
         Directory.Delete(root, true)
+
+let private withWorker test = withWorkerOptions 1_048_576L true test
 
 let private startWorker root (backend: ShellWorker.Backend) command =
     backend
@@ -110,7 +124,77 @@ let tests =
         "durable shell"
         [ testList
               "integration"
-              [ testCase "input and EOF queue while the worker is starting"
+              [ testCase "termination closes full output pipes and preserves captured bytes"
+                <| fun () ->
+                    for conclusive in [ true; false ] do
+                        withWorkerOptions 16L conclusive (fun root sessions backend ->
+                            let session = startWorker root backend "printf 1234567890123456more; exec sleep 60"
+                            let directory = Path.Combine(sessions, session)
+
+                            Expect.isTrue
+                                (SpinWait.SpinUntil(
+                                    (fun () -> (ShellWorkerStore.readState directory).capturedBytes = 16L),
+                                    2000
+                                ))
+                                "output reaches its configured buffer limit"
+
+                            Expect.equal
+                                (ShellWorkerStore.readState directory).status
+                                "running"
+                                "full output retains normal backpressure"
+
+                            let stopped =
+                                backend
+                                    .TerminateAsync(
+                                        CallId.derive [ "stop" ] |> ok,
+                                        session,
+                                        1000,
+                                        CancellationToken.None
+                                    )
+                                    .GetAwaiter()
+                                    .GetResult()
+
+                            if conclusive then
+                                stopped |> ok |> ignore
+                            else
+                                match stopped with
+                                | Error(ShellBackendFailure.Indeterminate _) -> ()
+                                | result -> failtestf "unconfirmed sandbox termination must stay unknown: %A" result
+
+                            let snapshot =
+                                backend
+                                    .SnapshotAsync(
+                                        CallId.derive [ "inspect" ] |> ok,
+                                        session,
+                                        0,
+                                        CancellationToken.None
+                                    )
+                                    .GetAwaiter()
+                                    .GetResult()
+                                |> ok
+
+                            Expect.equal
+                                (Utf8.decode (ShellSnapshot.output snapshot))
+                                "1234567890123456"
+                                "captured output remains available"
+
+                            Expect.equal
+                                (ShellSnapshot.ownershipComplete snapshot)
+                                conclusive
+                                "sandbox boundary still governs ownership"
+
+                            match ShellSnapshot.captureState snapshot with
+                            | ShellCaptureState.Incomplete(16L, _) -> ()
+                            | state -> failtestf "discarded pipe tail must be reported after captured bytes: %A" state
+
+                            Expect.isTrue
+                                (SpinWait.SpinUntil(
+                                    (fun () ->
+                                        not (ShellWorkerProcess.workerAlive (ShellWorkerStore.readState directory))),
+                                    2000
+                                ))
+                                "worker exits without waiting for output consumption")
+                testCase "input and EOF queue while the worker is starting"
                 <| fun () ->
                     withWorker (fun root sessions backend ->
                         let launchId = CallId.derive [ "start" ] |> ok
