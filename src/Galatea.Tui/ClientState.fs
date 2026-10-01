@@ -1343,6 +1343,118 @@ module ClientState =
                     ) },
             [ ClientEffect.Send request ]
 
+    let private sendRequest operation request state =
+        let next, effects = send state.selected operation request state
+
+        if effects.IsEmpty then
+            next, effects
+        else
+            let id = Request.id request
+
+            let next =
+                match request with
+                | Request.Settings(_, payload) when operation = "configuration" ->
+                    match ClientJson.field "workdir" payload with
+                    | Some _ ->
+                        change
+                            state.selected
+                            (fun view ->
+                                { view with
+                                    defaultsRequest = Some(id, ClientJson.text "workdir" payload) })
+                            next
+                    | None -> next
+                | _ -> next
+
+            let next =
+                if operation = "capabilities" then
+                    { next with
+                        capabilityRequests = next.capabilityRequests.Add(state.selected, id) }
+                else
+                    next
+
+            let next =
+                match request, next.panel with
+                | Request.Workspace(_, payload), Some panel when
+                    operation = "list" && (panel.name = "files" || panel.name = "reference")
+                    ->
+                    let owner = next.selected + "\u0000" + (conversation next).workdir
+
+                    let model =
+                        next.panelModels.TryFind next.selected
+                        |> Option.defaultValue TerminalPanelModel.empty
+                        |> TerminalPanelModel.reconcile owner None
+
+                    let path =
+                        ClientJson.text "path" payload |> directoryKey (conversation next).workdir
+
+                    { next with
+                        panelModels =
+                            next.panelModels.Add(
+                                next.selected,
+                                { model with
+                                    directoryRequests = model.directoryRequests.Add(path, id) }
+                            ) }
+                | _ -> next
+
+            let next =
+                match request, operation with
+                | Request.Workspace _, ("preview" | "git_diff") when
+                    next.panel |> Option.exists (fun panel -> panel.name = "reference")
+                    ->
+                    { next with
+                        panel =
+                            next.panel
+                            |> Option.map (fun panel ->
+                                { panel with
+                                    request = Some id
+                                    notice = None }) }
+                | Request.Workspace(_, payload), ("preview" | "git_diff") ->
+                    let kind = if operation = "preview" then "files" else "changes"
+                    let path = ClientJson.text "path" payload
+
+                    let next =
+                        { next with
+                            workView = ClientWorkView.Conversation
+                            panel = None }
+
+                    change
+                        next.selected
+                        (fun view ->
+                            let previous =
+                                view.reader
+                                |> Option.filter (fun reader -> reader.kind = kind && reader.path = path)
+
+                            { view with
+                                readerVisible = true
+                                reader =
+                                    Some
+                                        { kind = kind
+                                          path = path
+                                          request = Some id
+                                          data = previous |> Option.bind _.data
+                                          notice = None } })
+                        next
+                | Request.Settings _, ("get" | "set_defaults")
+                | Request.Control _, "control" when next.workView = ClientWorkView.Settings && next.panel.IsNone ->
+                    { next with
+                        settings =
+                            { next.settings with
+                                request = Some id
+                                notice = None } }
+                | _ ->
+                    { next with
+                        panel =
+                            if operation = "configuration" then
+                                next.panel
+                            else
+                                next.panel
+                                |> Option.map (fun panel ->
+                                    { panel with
+                                        request = Some id
+                                        notice = None }) }
+
+            next, effects
+
     let private rename title state =
         match (conversation state).session with
         | None ->
@@ -2833,126 +2945,7 @@ module ClientState =
                     | _ -> Request.Recall(id, payload)
 
                 update (ClientEvent.Act(ClientAction.SendRequest(operation, request))) next
-            | ClientAction.SendRequest(operation, request) ->
-                let next, effects = send state.selected operation request state
-
-                let next =
-                    match request with
-                    | Request.Settings(id, payload) when operation = "configuration" && not effects.IsEmpty ->
-                        match ClientJson.field "workdir" payload with
-                        | Some _ ->
-                            change
-                                state.selected
-                                (fun view ->
-                                    { view with
-                                        defaultsRequest = Some(id, ClientJson.text "workdir" payload) })
-                                next
-                        | None -> next
-                    | _ -> next
-
-                let next =
-                    if operation = "capabilities" && not effects.IsEmpty then
-                        { next with
-                            capabilityRequests = next.capabilityRequests.Add(state.selected, Request.id request) }
-                    else
-                        next
-
-                let next =
-                    match request, next.panel with
-                    | Request.Workspace(_, payload), Some panel when
-                        operation = "list"
-                        && not effects.IsEmpty
-                        && (panel.name = "files" || panel.name = "reference")
-                        ->
-                        let owner = next.selected + "\u0000" + (conversation next).workdir
-
-                        let model =
-                            next.panelModels.TryFind next.selected
-                            |> Option.defaultValue TerminalPanelModel.empty
-                            |> TerminalPanelModel.reconcile owner None
-
-                        let path =
-                            ClientJson.text "path" payload |> directoryKey (conversation next).workdir
-
-                        { next with
-                            panelModels =
-                                next.panelModels.Add(
-                                    next.selected,
-                                    { model with
-                                        directoryRequests = model.directoryRequests.Add(path, Request.id request) }
-                                ) }
-                    | _ -> next
-
-                if effects.IsEmpty then
-                    next, effects
-                else
-                    match request, operation with
-                    | Request.Workspace _, ("preview" | "git_diff") when
-                        next.panel |> Option.exists (fun panel -> panel.name = "reference")
-                        ->
-                        { next with
-                            panel =
-                                next.panel
-                                |> Option.map (fun panel ->
-                                    { panel with
-                                        request = Some(Request.id request)
-                                        notice = None }) },
-                        effects
-                    | Request.Workspace(_, payload), ("preview" | "git_diff") ->
-                        let kind = if operation = "preview" then "files" else "changes"
-                        let path = ClientJson.text "path" payload
-
-                        let next =
-                            { next with
-                                workView = ClientWorkView.Conversation
-                                panel = None }
-
-                        change
-                            next.selected
-                            (fun view ->
-                                let previous =
-                                    view.reader
-                                    |> Option.filter (fun reader -> reader.kind = kind && reader.path = path)
-
-                                { view with
-                                    readerVisible = true
-                                    reader =
-                                        Some
-                                            { kind = kind
-                                              path = path
-                                              request = Some(Request.id request)
-                                              data = previous |> Option.bind _.data
-                                              notice = None } })
-                            next,
-                        effects
-                    | Request.Settings _, ("get" | "set_defaults") when
-                        next.workView = ClientWorkView.Settings && next.panel.IsNone
-                        ->
-                        { next with
-                            settings =
-                                { next.settings with
-                                    request = Some(Request.id request)
-                                    notice = None } },
-                        effects
-                    | Request.Control _, "control" when next.workView = ClientWorkView.Settings && next.panel.IsNone ->
-                        { next with
-                            settings =
-                                { next.settings with
-                                    request = Some(Request.id request)
-                                    notice = None } },
-                        effects
-                    | _ ->
-                        { next with
-                            panel =
-                                if operation = "configuration" then
-                                    next.panel
-                                else
-                                    next.panel
-                                    |> Option.map (fun panel ->
-                                        { panel with
-                                            request = Some(Request.id request)
-                                            notice = None }) },
-                        effects
+            | ClientAction.SendRequest(operation, request) -> sendRequest operation request state
             | ClientAction.RenameSession title -> rename title state
             | ClientAction.LoadHistory(cursor, around) ->
                 let view = conversation state
