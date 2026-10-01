@@ -85,7 +85,9 @@ let private inspectSized columns lines state verify =
     let effects = ConcurrentQueue<ClientEffect>()
 
     let act action =
-        let next, emitted = ClientState.update (ClientEvent.Act action) current
+        let next, emitted =
+            ClientTransition.update columns lines (ClientEvent.Act action) current
+
         current <- next
         emitted |> List.iter effects.Enqueue
         invalidate ()
@@ -490,7 +492,7 @@ let tests =
                                         effects
                                         |> List.exists (function
                                             | ClientEffect.Send(Request.Sessions(_, body)) ->
-                                                ClientJson.text "session_id" body = "root"
+                                                body.session_id = Some "root"
                                             | _ -> false)),
                                     TimeSpan.FromSeconds 2.
                                 )
@@ -587,8 +589,7 @@ let tests =
                         Expect.isTrue
                             (effects
                              |> List.exists (function
-                                 | ClientEffect.Send(Request.Sessions(_, body)) ->
-                                     ClientJson.text "session_id" body = "root"
+                                 | ClientEffect.Send(Request.Sessions(_, body)) -> body.session_id = Some "root"
                                  | _ -> false))
                             "the retained Session metadata is loaded")
 

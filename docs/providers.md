@@ -7,6 +7,11 @@ the adapter and conversation formats. Configuration is in
 
 ## Adapter contract
 
+App parses each configured provider name into one `ProviderKind`. Configuration
+defaults, credential selection, dialect, and transport construction use that
+classification. Unknown names fail configuration loading. The kind stays in
+App; Runtime receives the provider-independent adapter below.
+
 Runtime depends on one provider-independent adapter:
 
 ```fsharp

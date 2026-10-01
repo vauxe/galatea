@@ -7,6 +7,15 @@ open Galatea.Core
 open Galatea.Runtime
 
 [<RequireQualifiedAccess>]
+type ProviderKind =
+    | Stub
+    | Responses
+    | Chat
+    | Anthropic
+    | ChatGpt
+    | ChatGptLite
+
+[<RequireQualifiedAccess>]
 type ReasoningReplay =
     | None
     | SameModel
@@ -19,8 +28,71 @@ type ProviderCapabilities =
       reasoningField: string option
       reasoningSummary: string option }
 
+module internal ProviderKind =
+    let name =
+        function
+        | ProviderKind.Stub -> "stub"
+        | ProviderKind.Responses -> "openai-responses"
+        | ProviderKind.Chat -> "openai-chat"
+        | ProviderKind.Anthropic -> "anthropic"
+        | ProviderKind.ChatGpt -> "openai-chatgpt"
+        | ProviderKind.ChatGptLite -> "openai-chatgpt-lite"
+
+    let parse value =
+        [ ProviderKind.Stub
+          ProviderKind.Responses
+          ProviderKind.Chat
+          ProviderKind.Anthropic
+          ProviderKind.ChatGpt
+          ProviderKind.ChatGptLite ]
+        |> List.tryFind (fun kind -> name kind = value)
+        |> function
+            | Some kind -> Ok kind
+            | None -> Error "Unknown model dialect."
+
+    let isCodex =
+        function
+        | ProviderKind.ChatGpt
+        | ProviderKind.ChatGptLite -> true
+        | ProviderKind.Stub
+        | ProviderKind.Responses
+        | ProviderKind.Chat
+        | ProviderKind.Anthropic -> false
+
+    let dialect =
+        function
+        | ProviderKind.Stub -> "stub"
+        | ProviderKind.Responses
+        | ProviderKind.ChatGpt
+        | ProviderKind.ChatGptLite -> "responses"
+        | ProviderKind.Anthropic -> "messages"
+        | ProviderKind.Chat -> "chat"
+
+    let defaultBaseUrl =
+        function
+        | ProviderKind.ChatGpt
+        | ProviderKind.ChatGptLite -> "https://chatgpt.com/backend-api/codex"
+        | ProviderKind.Anthropic -> "https://api.anthropic.com/v1"
+        | ProviderKind.Stub
+        | ProviderKind.Responses
+        | ProviderKind.Chat -> "https://api.openai.com/v1"
+
+    let defaultCapabilities kind =
+        let chat = kind = ProviderKind.Chat
+        let reasoning = not chat && kind <> ProviderKind.Stub
+
+        { parallelTools = not chat
+          strictSchema = not chat
+          reasoningReplay =
+            if reasoning then
+                ReasoningReplay.SameModel
+            else
+                ReasoningReplay.None
+          reasoningField = None
+          reasoningSummary = if reasoning then Some "summary" else None }
+
 type ProviderConfiguration =
-    { kind: string
+    { kind: ProviderKind
       model: string
       baseUrl: string
       keyEnvironment: string option
@@ -180,14 +252,7 @@ module internal ProviderJson =
                 | item -> supportsStrict item)
         | _ -> false
 
-    let dialect configuration =
-        match configuration.kind with
-        | "openai-responses"
-        | "openai-chatgpt"
-        | "openai-chatgpt-lite" -> "responses"
-        | "anthropic" -> "messages"
-        | "openai-chat" -> "chat"
-        | _ -> "stub"
+    let dialect configuration = ProviderKind.dialect configuration.kind
 
     let withEnvelope
         limits

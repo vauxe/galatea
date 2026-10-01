@@ -35,7 +35,7 @@ let private json value =
 
 let private configuration kind =
     let source =
-        if kind = "openai-chatgpt" || kind = "openai-chatgpt-lite" then
+        if kind |> ProviderKind.parse |> ok |> ProviderKind.isCodex then
             JsonSerializer.Serialize
                 {| model =
                     {| kind = kind
@@ -146,9 +146,6 @@ let private sharedMalformedCases =
     malformedCases
     @ [ "openai-chatgpt", "responses", payload
         "openai-chatgpt-lite", "responses", payload ]
-
-let private isCodex kind =
-    kind = "openai-chatgpt" || kind = "openai-chatgpt-lite"
 
 let private conformanceConfiguration kind =
     let config = configuration kind
@@ -317,8 +314,8 @@ let private serveCodex status (headers: (string * string) list) responseBody kin
         File.Delete authPath
 
 let private serveAdapter status headers payload (config: ProviderConfiguration) (turn: TurnRequest) observe =
-    if isCodex config.kind then
-        serveCodex status headers payload config.kind (fun endpoint authPath token ->
+    if ProviderKind.isCodex config.kind then
+        serveCodex status headers payload (ProviderKind.name config.kind) (fun endpoint authPath token ->
             let selected =
                 { config with
                     baseUrl = endpoint
@@ -387,7 +384,104 @@ let tests =
         "providers"
         [ testList
               "unit"
-              [ testCase "completed responses retain displayable reasoning without exposing replay data"
+              [ testCase "configured provider kinds preserve names, dialects, defaults, and credential sources"
+                <| fun () ->
+                    for name, expectedKind, dialect, endpoint, apiKey in
+                        [ "stub", ProviderKind.Stub, "stub", "https://api.openai.com/v1", false
+                          "openai-responses", ProviderKind.Responses, "responses", "https://api.openai.com/v1", true
+                          "openai-chat", ProviderKind.Chat, "chat", "https://api.openai.com/v1", true
+                          "anthropic", ProviderKind.Anthropic, "messages", "https://api.anthropic.com/v1", true
+                          "openai-chatgpt",
+                          ProviderKind.ChatGpt,
+                          "responses",
+                          "https://chatgpt.com/backend-api/codex",
+                          false
+                          "openai-chatgpt-lite",
+                          ProviderKind.ChatGptLite,
+                          "responses",
+                          "https://chatgpt.com/backend-api/codex",
+                          false ] do
+                        let source =
+                            if apiKey then
+                                JsonSerializer.Serialize
+                                    {| model =
+                                        {| kind = name
+                                           model = "fixture-model"
+                                           key_env = "GALATEA_PROVIDER_TEST_KEY" |} |}
+                            else
+                                JsonSerializer.Serialize
+                                    {| model =
+                                        {| kind = name
+                                           model = "fixture-model" |} |}
+
+                        let configured = (Config.parse source |> ok).model
+                        Expect.equal configured.kind expectedKind (name + " selects its provider")
+                        Expect.equal (ProviderKind.name configured.kind) name (name + " preserves its JSON name")
+                        Expect.equal (ProviderJson.dialect configured) dialect (name + " selects its native dialect")
+                        Expect.equal configured.baseUrl endpoint (name + " keeps its default endpoint")
+
+                        Expect.equal
+                            configured.keyEnvironment
+                            (if apiKey then Some "GALATEA_PROVIDER_TEST_KEY" else None)
+                            (name + " preserves the API credential source")
+
+                        Expect.equal
+                            configured.authFile
+                            (if name = "openai-chatgpt" || name = "openai-chatgpt-lite" then
+                                 Some(CodexAuth.defaultAuthPath ())
+                             else
+                                 None)
+                            (name + " preserves the Codex credential source")
+
+                        let chat = name = "openai-chat"
+                        let reasoning = name <> "stub" && not chat
+                        Expect.equal configured.capabilities.parallelTools (not chat) (name + " parallel tools")
+                        Expect.equal configured.capabilities.strictSchema (not chat) (name + " strict schema")
+
+                        Expect.equal
+                            configured.capabilities.reasoningReplay
+                            (if reasoning then
+                                 ReasoningReplay.SameModel
+                             else
+                                 ReasoningReplay.None)
+                            (name + " reasoning replay")
+
+                        Expect.equal
+                            configured.capabilities.reasoningSummary
+                            (if reasoning then Some "summary" else None)
+                            (name + " reasoning summary")
+
+                testCase "unknown provider names and incompatible credential bindings are rejected"
+                <| fun () ->
+                    for name in [ "unknown"; "OPENAI-RESPONSES"; "" ] do
+                        let source =
+                            JsonSerializer.Serialize
+                                {| model =
+                                    {| kind = name
+                                       model = "fixture-model"
+                                       key_env = "GALATEA_PROVIDER_TEST_KEY" |} |}
+
+                        Expect.isError (Config.parse source) (name + " cannot fall back to stub or Responses")
+
+                    for name in [ "openai-responses"; "openai-chat"; "anthropic" ] do
+                        let source =
+                            JsonSerializer.Serialize
+                                {| model =
+                                    {| kind = name
+                                       model = "fixture-model" |} |}
+
+                        Expect.isError (Config.parse source) (name + " requires an API credential source")
+
+                    for source in
+                        [ """{"model":{"kind":"stub","key_env":"UNUSED"}}"""
+                          """{"model":{"kind":"openai-chatgpt","model":"fixture","key_env":"UNUSED"}}"""
+                          """{"model":{"kind":"openai-chatgpt-lite","model":"fixture","key_env":"UNUSED"}}"""
+                          """{"model":{"kind":"openai-responses","model":"fixture","key_env":"UNUSED","auth_file":"/tmp/auth.json"}}"""
+                          """{"model":{"kind":"openai-chat","model":"fixture","key_env":"UNUSED","auth_file":"/tmp/auth.json"}}"""
+                          """{"model":{"kind":"anthropic","model":"fixture","key_env":"UNUSED","auth_file":"/tmp/auth.json"}}""" ] do
+                        Expect.isError (Config.parse source) "credential binding belongs to the selected kind"
+
+                testCase "completed responses retain displayable reasoning without exposing replay data"
                 <| fun () ->
                     let responses =
                         """{"status":"completed","output":[{"type":"reasoning","encrypted_content":"opaque-secret","summary":[{"type":"summary_text","text":"first"},{"type":"summary_text","text":"second"}]}]}"""

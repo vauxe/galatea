@@ -125,6 +125,7 @@ let private settings model =
       model = fun _ -> model
       compactionModel = None
       tools = []
+      toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
       presentation = fun _ -> None
       reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)

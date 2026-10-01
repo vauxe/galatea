@@ -828,6 +828,7 @@ type ClientState =
         requestPrefix: string
         requestSequence: int64
         workdir: string
+        machineName: string
         conversations: Map<string, Conversation>
         sessions: Map<string, SessionSnapshot>
         calls: Map<string, CallSnapshot>
@@ -895,6 +896,7 @@ type ClientAction =
     | BeginGoalEdit
     | ReviewGoalEdit
     | ApplyGoalEdit
+    | QuerySessions of SessionsQuery
     | CreateRequest of kind: string * operation: string * fields: (string * JsonElement) list
     | SendRequest of operation: string * request: Request
     | RenameSession of string
@@ -1123,6 +1125,7 @@ module ClientState =
           requestPrefix = Guid.NewGuid().ToString("N")
           requestSequence = 0L
           workdir = workdir
+          machineName = Environment.MachineName
           conversations = Map.ofList [ selector, fresh workdir ]
           sessions = Map.empty
           calls = Map.empty
@@ -1258,18 +1261,8 @@ module ClientState =
         ClientJson.objectValue ([ "kind", ClientJson.value kind; "id", ClientJson.value id ] @ fields)
 
     let query kind operation fields state =
-        let target =
-            if kind = "settings" || kind = "sessions" then
-                []
-            else
-                targetFields state
-
-        let fields =
-            if kind = "sessions" then
-                fields
-            else
-                ("operation", ClientJson.value operation) :: target @ fields
-
+        let target = if kind = "settings" then [] else targetFields state
+        let fields = ("operation", ClientJson.value operation) :: target @ fields
         ClientAction.CreateRequest(kind, operation, fields)
 
     let queryConfiguration () =
@@ -1290,15 +1283,13 @@ module ClientState =
             | None -> true
         | _ -> false
 
-    let sessionQueryFields (model: TerminalPanelModel) =
-        [ "include_ended", ClientJson.boolean true
-          if model.attentionOnly then
-              "attention_only", ClientJson.boolean true
-          "query", ClientJson.value model.sessionQuery
-          if model.directoryFilter <> "" then
-              "directory", ClientJson.value model.directoryFilter
-          if model.stateFilter <> "" then
-              "state", ClientJson.value model.stateFilter ]
+    let sessionQuery (model: TerminalPanelModel) =
+        { SessionsQuery.empty with
+            include_ended = true
+            attention_only = model.attentionOnly
+            query = Some model.sessionQuery
+            directory = nonempty model.directoryFilter
+            state = nonempty model.stateFilter }
 
     let control name fields state =
         let target = (conversation state).session |> Option.defaultValue state.selected
@@ -1744,25 +1735,25 @@ module ClientState =
             state
 
     let private decodeItem (value: JsonElement) =
-        { id = ClientJson.text "id" value
-          kind = ClientJson.text "kind" value
-          label = ClientJson.text "label" value
-          textContent = ClientJson.text "text" value |> ClientText.ofString
-          source = ClientItemSource.Record(ClientJson.number "sequence" value)
-          state = ClientJson.text "state" value
-          call = ClientJson.text "call" value |> nonempty
-          turn = ClientJson.text "turn" value |> nonempty
-          attempt = ClientJson.text "attempt" value |> nonempty
-          record = ClientJson.text "record" value |> nonempty
-          arguments = ClientJson.text "arguments" value |> nonempty
-          parts = ClientJson.array "parts" value
-          availability = ClientJson.text "availability" value |> nonempty
-          partCount =
-            ClientJson.field "part_count" value
-            |> Option.map (fun _ -> ClientJson.number "part_count" value)
+        let entry = HistoryItem.ofJson value
+
+        { id = entry.id
+          kind = entry.kind
+          label = entry.label
+          textContent = entry.text |> Option.defaultValue "" |> ClientText.ofString
+          source = ClientItemSource.Record entry.sequence
+          state = entry.state |> Option.defaultValue ""
+          call = entry.call |> Option.bind nonempty
+          turn = entry.turn |> Option.bind nonempty
+          attempt = entry.attempt |> Option.bind nonempty
+          record = entry.record |> nonempty
+          arguments = entry.arguments |> Option.bind nonempty
+          parts = entry.parts |> List.map JsonSerializer.SerializeToElement
+          availability = entry.availability |> nonempty
+          partCount = Some(int64 entry.part_count)
           fullText = Map.empty
           contentSlices = Map.empty
-          metadata = ClientJson.field "metadata" value |> Option.map _.Clone() }
+          metadata = entry.metadata }
 
     let private updateEditor (key: string) (change: TextEditor -> TextEditor) (state: ClientState) =
         let current =
@@ -2268,11 +2259,9 @@ module ClientState =
                     let request =
                         Request.Sessions(
                             id,
-                            body
-                                "sessions"
-                                id
-                                [ "session_id", ClientJson.value session
-                                  "include_ended", ClientJson.boolean true ]
+                            { SessionsQuery.empty with
+                                session_id = Some session
+                                include_ended = true }
                         )
 
                     let sent, effects = send state.selected "session_metadata" request next
@@ -2344,7 +2333,7 @@ module ClientState =
 
                 let requested =
                     match name with
-                    | "sessions" -> Some(query "sessions" "sessions" (sessionQueryFields model) next)
+                    | "sessions" -> Some(ClientAction.QuerySessions(sessionQuery model))
                     | "model" -> Some(query "settings" "get" [] next)
                     | "files" ->
                         let model = browser |> Option.defaultValue TerminalPanelModel.empty
@@ -2906,17 +2895,30 @@ module ClientState =
                                 if deadline = "" then
                                     Some None
                                 else
-                                    let explicitZone =
-                                        deadline.EndsWith("Z", StringComparison.OrdinalIgnoreCase)
-                                        || System.Text.RegularExpressions.Regex.IsMatch(deadline, @"[+-]\d{2}:\d{2}$")
-
-                                    if not explicitZone then
-                                        None
-                                    else
-                                        match DateTimeOffset.TryParse deadline with
-                                        | true, value ->
-                                            Some(Some(value.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")))
-                                        | _ -> None
+                                    match
+                                        DateTimeOffset.TryParseExact(
+                                            deadline,
+                                            [| "yyyy-MM-dd'T'HH:mm:ss'Z'"
+                                               "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"
+                                               "yyyy-MM-dd'T'HH:mm:sszzz"
+                                               "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz"
+                                               "yyyy-MM-dd'T'HH:mm'Z'"
+                                               "yyyy-MM-dd'T'HH:mmzzz" |],
+                                            Globalization.CultureInfo.InvariantCulture,
+                                            Globalization.DateTimeStyles.AssumeUniversal
+                                            ||| Globalization.DateTimeStyles.AdjustToUniversal
+                                        )
+                                    with
+                                    | true, value ->
+                                        Some(
+                                            Some(
+                                                value.ToString(
+                                                    "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'",
+                                                    Globalization.CultureInfo.InvariantCulture
+                                                )
+                                            )
+                                        )
+                                    | _ -> None
 
                             match parsedDeadline with
                             | None ->
@@ -2931,6 +2933,9 @@ module ClientState =
                                           "deadline", ClientJson.value utc.Value ]
 
                                 update (ClientEvent.Act(control "goal" fields state)) state
+            | ClientAction.QuerySessions query ->
+                let id, next = requestId state
+                sendRequest "sessions" (Request.Sessions(id, query)) next
             | ClientAction.CreateRequest(kind, operation, fields) ->
                 let id, next = requestId state
 
@@ -2946,7 +2951,6 @@ module ClientState =
                     match kind with
                     | "workspace" -> Request.Workspace(id, payload)
                     | "settings" -> Request.Settings(id, payload)
-                    | "sessions" -> Request.Sessions(id, payload)
                     | "control" -> Request.Control(id, payload)
                     | _ -> Request.Recall(id, payload)
 
@@ -3155,11 +3159,22 @@ module ClientState =
                                         JsonSerializer.SerializeToElement
                                             {| command = command
                                                directory = view.workdir
-                                               host = Environment.MachineName
+                                               host = state.machineName
                                                share = view.shareShell |}
                                     ) }
 
-                    next, [ ClientEffect.RunShell(state.selected, id, view.workdir, command, view.shareShell) ]
+                    let previous =
+                        next.interaction.shellHistory.TryFind state.selected |> Option.defaultValue []
+
+                    { next with
+                        interaction =
+                            { next.interaction with
+                                shellHistory =
+                                    next.interaction.shellHistory.Add(
+                                        state.selected,
+                                        command :: (previous |> List.filter ((<>) command))
+                                    ) } },
+                    [ ClientEffect.RunShell(state.selected, id, view.workdir, command, view.shareShell) ]
             | ClientAction.Interrupt ->
                 let view = conversation state
 
@@ -3484,7 +3499,7 @@ module ClientState =
                 JsonSerializer.SerializeToElement
                     {| command = result.command
                        directory = result.directory
-                       host = Environment.MachineName
+                       host = state.machineName
                        exit_code = result.exitCode
                        interrupted = result.interrupted
                        captured = result.captured
@@ -4006,7 +4021,7 @@ module ClientState =
                         else
                             let requestedSession =
                                 match pending.request with
-                                | Request.Sessions(_, payload) -> ClientJson.text "session_id" payload
+                                | Request.Sessions(_, query) -> query.session_id |> Option.defaultValue ""
                                 | _ -> ""
 
                             let currentSession =

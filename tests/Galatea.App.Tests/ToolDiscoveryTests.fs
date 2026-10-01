@@ -32,6 +32,69 @@ let tests =
     testList
         "tool discovery"
         [ testList
+              "unit"
+              [ testCase "publication policy supports renamed discovery without granting authority"
+                <| fun () ->
+                    let adapters =
+                        [ "catalog"; "inspect"; "status"; "tools" ]
+                        @ [ for index in 1..40 -> "operation_" + string index ]
+                        |> List.map (fun name ->
+                            { declaration = BuiltinTools.declaration name "Fixture" "{}"
+                              isAvailable = fun _ -> true
+                              bind = ToolAdapter.binding name ReplayPolicy.Repeatable (fun _ _ -> Ok None)
+                              reconcile = None
+                              execute = fun _ _ _ -> failtest "Publication must not execute tools." })
+
+                    let binding =
+                        { model = "fixture"
+                          dialect = "test"
+                          reasoningEffort = None
+                          workingDirectory = "/workspace"
+                          readScope = []
+                          writeScope = []
+                          tools = adapters |> List.map _.declaration.name |> Set.ofList }
+
+                    let policy =
+                        { alwaysOffered = set [ "inspect"; "ungranted" ]
+                          discoveryTool = Some "catalog" }
+
+                    let offered hasGoal selection binding =
+                        ToolAdapter.offered policy hasGoal selection binding adapters
+                        |> List.map _.name
+                        |> Set.ofList
+
+                    Expect.equal
+                        (offered false None binding)
+                        (set [ "catalog"; "inspect" ])
+                        "large catalogs retain App-selected discovery and mandatory tools"
+
+                    let selected =
+                        adapters |> List.find (fun tool -> tool.declaration.name = "operation_40")
+
+                    Expect.equal
+                        (offered true (Some [ selected.declaration.contractKey ]) binding)
+                        (set [ "catalog"; "inspect"; "operation_40"; "goal_decide" ])
+                        "selection preserves the native goal contract without special-casing App names"
+
+                    let restricted =
+                        { binding with
+                            tools = Set.remove "inspect" binding.tools }
+
+                    Expect.equal
+                        (offered false (Some []) restricted)
+                        (set [ "catalog" ])
+                        "mandatory publication cannot restore a revoked grant"
+
+                    Expect.throws
+                        (fun () ->
+                            offered
+                                false
+                                None
+                                { binding with
+                                    tools = Set.remove "catalog" binding.tools }
+                            |> ignore)
+                        "large catalogs require authorized discovery" ]
+          testList
               "e2e"
               [ testCase "status and model requests share the selected catalog with and without a goal"
                 <| fun () ->
@@ -191,6 +254,7 @@ let tests =
                                           model = fun _ -> model
                                           compactionModel = None
                                           tools = tools
+                                          toolPublication = BuiltinTools.publication
                                           prefix = (fun _ -> body "test")
                                           presentation = fun _ -> None
                                           reply = (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))

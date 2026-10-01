@@ -52,7 +52,244 @@ let tests =
         "client architecture state"
         [ testList
               "unit"
-              [ testCase "cancellation admission follows pending requests across receipts and reconnect"
+              [ testCase "typed Session filters round-trip with explicit wire defaults"
+                <| fun _ ->
+                    let decode raw =
+                        match Protocol.decode 4096 raw with
+                        | Ok(Request.Sessions(_, query)) -> query
+                        | result -> failtestf "Expected typed Sessions query: %A" result
+
+                    Expect.equal
+                        (decode """{"kind":"sessions","id":"defaults"}""")
+                        SessionsQuery.empty
+                        "omitted filters use documented defaults"
+
+                    Expect.equal
+                        (decode
+                            """{"kind":"sessions","id":"nulls","query":null,"directory":null,"state":null,"session_id":null,"cursor":null}""")
+                        SessionsQuery.empty
+                        "nullable optional text remains omitted"
+
+                    let filters =
+                        { SessionsQuery.empty with
+                            session_id = Some "session"
+                            query = Some "hello"
+                            directory = Some "/project"
+                            state = Some "idle"
+                            include_ended = true
+                            attention_only = true
+                            cursor = Some "next-page"
+                            page_size = Some 17 }
+
+                    let encoded = ClientProtocol.encode (Request.Sessions("filters", filters))
+                    Expect.equal (decode encoded) filters "every stable filter survives both codecs"
+
+                    Expect.equal
+                        (decode
+                            """{"kind":"sessions","id":"false","include_ended":false,"attention_only":false,"query":""}""")
+                        { SessionsQuery.empty with
+                            query = Some "" }
+                        "false flags and an explicit empty search remain valid"
+
+                    for fields in
+                        [ "\"query\":7"
+                          "\"directory\":true"
+                          "\"state\":[]"
+                          "\"session_id\":{}"
+                          "\"cursor\":false"
+                          "\"include_ended\":null"
+                          "\"attention_only\":\"true\""
+                          "\"page_size\":null"
+                          "\"page_size\":0"
+                          "\"page_size\":101"
+                          "\"page_size\":1.5"
+                          "\"unknown\":true" ] do
+                        Expect.isError
+                            (Protocol.decode 4096 ("{\"kind\":\"sessions\",\"id\":\"invalid\"," + fields + "}"))
+                            "malformed stable fields fail at the protocol boundary"
+
+                testCase "retained History DTOs preserve options parts and independent metadata"
+                <| fun _ ->
+                    use metadata = JsonDocument.Parse """{"future":{"value":42}}"""
+
+                    let source: HistoryItem =
+                        { id = "input:i"
+                          record = "i"
+                          session = "s"
+                          sequence = 7L
+                          recorded_at_ms = 1000L
+                          kind = "user"
+                          label = "Message"
+                          text = Some "hello"
+                          state = None
+                          call = Some "call"
+                          turn = None
+                          attempt = None
+                          source = Some "principal"
+                          principal = Some "operator"
+                          channel = Some "local"
+                          parts =
+                            [ { kind = "text"
+                                text = Some "hello"
+                                digest = None
+                                media_type = None
+                                byte_length = None
+                                preview = None }
+                              { kind = "reference"
+                                text = None
+                                digest = Some "digest"
+                                media_type = Some "text/plain"
+                                byte_length = Some 9L
+                                preview = Some "preview" } ]
+                          part_count = 2
+                          arguments = None
+                          metadata = Some metadata.RootElement
+                          availability = "exact" }
+
+                    let decoded =
+                        use wire = JsonDocument.Parse(JsonSerializer.Serialize source)
+                        HistoryItem.ofJson wire.RootElement
+
+                    metadata.Dispose()
+                    Expect.equal decoded.id source.id "identity survives"
+                    Expect.equal decoded.text (Some "hello") "Some text survives"
+                    Expect.isNone decoded.state "None state survives"
+                    Expect.equal decoded.parts source.parts "part options and order survive"
+
+                    Expect.equal
+                        (decoded.metadata.Value.GetProperty("future").GetProperty("value").GetInt32())
+                        42
+                        "metadata outlives both source documents"
+
+                    use compact =
+                        JsonDocument.Parse """{"id":"minimal","kind":"assistant","text":"preview","sequence":3}"""
+
+                    let minimal = HistoryItem.ofJson compact.RootElement
+                    Expect.equal minimal.parts [] "omitted parts remain an empty list"
+                    Expect.equal minimal.record "" "omitted optional display fields remain empty"
+                    Expect.equal minimal.part_count 0 "omitted counts use the decoded parts"
+
+                    use legacyParts =
+                        JsonDocument.Parse """{"id":"parts","parts":[{"kind":"text","text":"hello"}]}"""
+
+                    Expect.equal
+                        (HistoryItem.ofJson legacyParts.RootElement).part_count
+                        1
+                        "an omitted count preserves the client fallback"
+
+                    use explicitCount =
+                        JsonDocument.Parse """{"id":"parts","parts":[{"kind":"text","text":"hello"}],"part_count":0}"""
+
+                    Expect.equal
+                        (HistoryItem.ofJson explicitCount.RootElement).part_count
+                        0
+                        "an explicit count remains authoritative"
+
+                    use absent = JsonDocument.Parse "null"
+
+                    Expect.throwsT<JsonException>
+                        (fun () -> HistoryItem.ofJson absent.RootElement |> ignore)
+                        "a missing item fails as a wire problem"
+
+                testCase "the complete transition owns navigation shell history and Git refresh decisions"
+                <| fun _ ->
+                    let editor = TextEditor "draft"
+
+                    let created =
+                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+
+                    let initial =
+                        { created with
+                            machineName = "test-host"
+                            interaction =
+                                { created.interaction with
+                                    shellHistory = Map.ofList [ "main", [ "ls"; "pwd" ] ]
+                                    terminal =
+                                        { created.interaction.terminal with
+                                            FocusedKey = "main:message"
+                                            FocusedRegion = "composer" } } }
+
+                    let transition event state =
+                        ClientTransition.update 80 24 event state
+
+                    let opened, _ =
+                        transition (ClientEvent.Act(ClientAction.OpenPanel "status")) initial
+
+                    let returned, _ = transition (ClientEvent.Act ClientAction.ClosePanel) opened
+
+                    Expect.equal
+                        returned.interaction.terminal.FocusedKey
+                        "main:message"
+                        "focus returns through the shared entry"
+
+                    Expect.equal
+                        returned.interaction.editors["main:message"].Text
+                        "draft"
+                        "navigation preserves the editor"
+
+                    let running, effects =
+                        transition (ClientEvent.Act(ClientAction.RunShell("shell", "pwd"))) returned
+
+                    Expect.equal
+                        running.interaction.shellHistory["main"]
+                        [ "pwd"; "ls" ]
+                        "history commits before execution"
+
+                    Expect.equal initial.interaction.shellHistory["main"] [ "ls"; "pwd" ] "input snapshot is immutable"
+
+                    Expect.exists
+                        effects
+                        (function
+                        | ClientEffect.RunShell _ -> true
+                        | _ -> false)
+                        "execution remains an effect"
+
+                    let shellItem = (ClientState.conversation running).items["shell:shell"]
+
+                    Expect.equal
+                        (shellItem.metadata.Value.GetProperty("host").GetString())
+                        "test-host"
+                        "metadata uses the snapshot environment"
+
+                    let refused, effects =
+                        transition (ClientEvent.Act(ClientAction.RunShell("another", "echo"))) running
+
+                    Expect.isEmpty effects "a refused command has no execution"
+
+                    Expect.equal
+                        refused.interaction.shellHistory["main"]
+                        [ "pwd"; "ls" ]
+                        "refusal does not enter history"
+
+                    let bound, effects =
+                        transition (ClientEvent.Received(Notification.Session session)) initial
+
+                    let reads =
+                        effects
+                        |> List.choose (function
+                            | ClientEffect.ReadGitBranch(target, _, directory) -> Some(target, directory)
+                            | _ -> None)
+
+                    Expect.equal reads [ "main", "/project" ] "new selected binding requests Git metadata once"
+
+                    let _, sameEffects =
+                        transition (ClientEvent.Received(Notification.Session session)) bound
+
+                    Expect.isEmpty sameEffects "unchanged target does not repeat refresh"
+
+                    let _, backgroundEffects =
+                        transition
+                            (ClientEvent.Received(
+                                Notification.Session
+                                    { session with
+                                        session = "background"
+                                        selector = "background" }
+                            ))
+                            bound
+
+                    Expect.isEmpty backgroundEffects "background binding does not refresh the selected directory"
+
+                testCase "cancellation admission follows pending requests across receipts and reconnect"
                 <| fun _ ->
                     let running =
                         { session with
@@ -640,6 +877,63 @@ let tests =
                     Expect.isEmpty effects "ambiguous local-time deadline is refused"
                     Expect.stringContains rejected.notice.Value "time zone" "reason is actionable"
 
+                testCase "goal deadlines parse complete ISO instants independently of culture"
+                <| fun _ ->
+                    let originalCulture = Globalization.CultureInfo.CurrentCulture
+
+                    try
+                        Globalization.CultureInfo.CurrentCulture <- Globalization.CultureInfo "th-TH"
+
+                        let bound, _ =
+                            ClientState.update
+                                (ClientEvent.Received(Notification.Session session))
+                                (ClientState.create "/project" "main")
+
+                        let editing, _ = apply ClientAction.BeginGoalEdit bound
+
+                        let submit deadline =
+                            let model = ClientState.panelModel editing
+
+                            let changed =
+                                { model with
+                                    fieldDrafts =
+                                        model.fieldDrafts
+                                            .Add(("main", "goal", "", "Objective"), "task")
+                                            .Add(("main", "goal", "", "Deadline"), deadline) }
+
+                            apply
+                                ClientAction.ApplyGoalEdit
+                                { editing with
+                                    panelModels = editing.panelModels.Add("main", changed) }
+
+                        for deadline, expected in
+                            [ "2026-10-01T10:00:00Z", "2026-10-01T10:00:00Z"
+                              "2026-10-01T18:00:00.25+08:00", "2026-10-01T10:00:00.25Z"
+                              "2026-10-01T18:00+08:00", "2026-10-01T10:00:00Z" ] do
+                            let _, effects = submit deadline
+
+                            let payload =
+                                effects
+                                |> List.pick (function
+                                    | ClientEffect.Send(Request.Control(_, payload)) -> Some payload
+                                    | _ -> None)
+
+                            Expect.equal
+                                (ClientJson.text "deadline" payload)
+                                expected
+                                "explicit date and zone normalize to UTC"
+
+                        for deadline in [ "10:00:00Z"; "10:00+08:00"; "2026-10-01"; "2026-10-01T10:00:00" ] do
+                            let rejected, effects = submit deadline
+
+                            Expect.isEmpty
+                                effects
+                                "missing dates or zones are refused without completing them from the environment"
+
+                            Expect.stringContains rejected.notice.Value "time zone" "reason is actionable"
+                    finally
+                        Globalization.CultureInfo.CurrentCulture <- originalCulture
+
                 testCase "attention opens a server-filtered Sessions view and restores prior filters"
                 <| fun _ ->
                     let initial = ClientState.create "/project" "main"
@@ -662,8 +956,8 @@ let tests =
                             | ClientEffect.Send(Request.Sessions(_, body)) -> Some body
                             | _ -> None)
 
-                    Expect.isTrue (ClientJson.flag "attention_only" payload) "server filters before paging"
-                    Expect.equal (ClientJson.text "query" payload) "" "attention shows the full set"
+                    Expect.isTrue payload.attention_only "server filters before paging"
+                    Expect.equal payload.query (Some "") "attention shows the full set"
                     let closed, _ = apply ClientAction.ClosePanel opened
                     let restored = ClientState.panelModel closed
                     Expect.equal restored.sessionQuery "keep" "prior search is restored"
@@ -681,8 +975,8 @@ let tests =
                             | ClientEffect.Send(Request.Sessions(id, body)) -> Some(id, body)
                             | _ -> None)
 
-                    Expect.equal (ClientJson.text "session_id" payload) "archived" "exact Session identity is queried"
-                    Expect.isTrue (ClientJson.flag "include_ended" payload) "ended Session is included"
+                    Expect.equal payload.session_id (Some "archived") "exact Session identity is queried"
+                    Expect.isTrue payload.include_ended "ended Session is included"
 
                     Expect.equal
                         (ClientState.conversation selected).workdir

@@ -354,6 +354,13 @@ Independent tools and other Sessions can run concurrently within the
 `position` order. The [provider contract](docs/providers.md#turn) defines turn
 retries, and [Compaction](docs/memory.md#compaction) defines its fallback.
 
+Each scheduler round performs global child reporting and completed-task cleanup
+once, then dispatches work within each Session. A standalone Session step also
+performs that maintenance. Reconciliation queries are scoped to the Session
+being dispatched. A stale request snapshot causes recomposition; insufficient
+budget pauses dispatch. These decisions use typed failures, independently of
+their diagnostic wording.
+
 ## Attempts and recovery
 
 Recovery checks the recorded evidence. An interrupted attempt may already have
@@ -464,6 +471,7 @@ Dependencies point inward:
 Galatea.App -> Galatea.Runtime -> Galatea.Core
 Galatea.App ------------------> Galatea.Core
 Galatea.App -> Galatea.Protocol <- Galatea.Tui -> Galatea.Terminal
+Galatea.App -> Galatea.Tui (CLI composition)
 ```
 
 This split keeps meaning independent of transport:

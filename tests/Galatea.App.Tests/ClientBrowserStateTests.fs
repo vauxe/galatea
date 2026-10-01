@@ -9,8 +9,7 @@ open Galatea.Tui
 let private json value = JsonSerializer.SerializeToElement value
 
 let private transition event state =
-    let next, effects = ClientState.update event state
-    ClientNavigation.afterUpdate state event next, effects
+    ClientTransition.update 100 40 event state
 
 let private act action state =
     transition (ClientEvent.Act action) state
@@ -164,8 +163,8 @@ let tests =
 
                     let opened, effects = act (ClientAction.OpenPanel "sessions") initial
                     let first = payload effects
-                    Expect.isNone (ClientJson.field "state" first) "all states means no state filter"
-                    Expect.isNone (ClientJson.field "directory" first) "all directories means no exact path filter"
+                    Expect.isNone (first.state) "all states means no state filter"
+                    Expect.isNone (first.directory) "all directories means no exact path filter"
 
                     let filtered =
                         opened
@@ -180,9 +179,9 @@ let tests =
 
                     let _, effects = act (ClientAction.OpenPanel "sessions") filtered
                     let reopened = payload effects
-                    Expect.equal (ClientJson.text "query" reopened) "hello" "retains the Session query"
-                    Expect.equal (ClientJson.text "directory" reopened) "/project" "retains exact directory"
-                    Expect.equal (ClientJson.text "state" reopened) "idle" "retains active state filter"
+                    Expect.equal reopened.query (Some "hello") "retains the Session query"
+                    Expect.equal reopened.directory (Some "/project") "retains exact directory"
+                    Expect.equal reopened.state (Some "idle") "retains active state filter"
                 testCase "duplicate display labels keep the selected reference identity through refresh"
                 <| fun _ ->
                     let first =

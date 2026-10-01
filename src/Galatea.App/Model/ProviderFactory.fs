@@ -14,7 +14,7 @@ module internal ProviderFactory =
 
         Canonical.encodeFields
             [ "native-provider-v3-codex-session"
-              configuration.kind
+              ProviderKind.name configuration.kind
               configuration.model
               configuration.baseUrl
               Canonical.encodeOptionalString configuration.keyEnvironment
@@ -34,10 +34,7 @@ module internal ProviderFactory =
         sourceFor
         (configuration: ProviderConfiguration)
         : SessionId -> ProviderHttp.RequestAuthorizer =
-        if
-            configuration.kind = "openai-chatgpt"
-            || configuration.kind = "openai-chatgpt-lite"
-        then
+        if ProviderKind.isCodex configuration.kind then
             let source: CodexAuth.Source = sourceFor configuration
 
             fun session cancellation ->
@@ -45,7 +42,7 @@ module internal ProviderFactory =
                     let! authorization = source.authorize (SessionId.toText session) cancellation
 
                     return
-                        if configuration.kind = "openai-chatgpt-lite" then
+                        if configuration.kind = ProviderKind.ChatGptLite then
                             { authorization with
                                 headers = ("x-openai-internal-codex-responses-lite", "true") :: authorization.headers }
                         else
@@ -70,7 +67,7 @@ module internal ProviderFactory =
                             ))
 
                     let headers =
-                        if configuration.kind = "anthropic" then
+                        if configuration.kind = ProviderKind.Anthropic then
                             [ "x-api-key", key; "anthropic-version", "2023-06-01" ]
                         else
                             [ "Authorization", "Bearer " + key ]
@@ -81,7 +78,7 @@ module internal ProviderFactory =
                 }
 
     let private createAdapter limits resolve (configuration: ProviderConfiguration) authorize =
-        if configuration.kind = "stub" then
+        if configuration.kind = ProviderKind.Stub then
             { adapter = fingerprint configuration
               turn =
                 fun context request _ ->
@@ -112,9 +109,7 @@ module internal ProviderFactory =
                                     outputTokens = Some 0L } }
                     ) }
         else
-            let subscription =
-                configuration.kind = "openai-chatgpt"
-                || configuration.kind = "openai-chatgpt-lite"
+            let subscription = ProviderKind.isCodex configuration.kind
 
 
             { adapter = fingerprint configuration
@@ -127,7 +122,7 @@ module internal ProviderFactory =
 
                             let body, endpoint, receive, finish, decode =
                                 match configuration.kind with
-                                | "anthropic" ->
+                                | ProviderKind.Anthropic ->
                                     let stream = MessagesCodec.Stream(limits, configuration, request, context)
 
                                     MessagesCodec.render configuration media request,
@@ -135,7 +130,7 @@ module internal ProviderFactory =
                                     stream.Receive,
                                     stream.Finish,
                                     MessagesCodec.decode limits configuration request
-                                | "openai-chat" ->
+                                | ProviderKind.Chat ->
                                     let stream = ChatCodec.Stream(limits, configuration, request, context)
 
                                     ChatCodec.render configuration media request,
@@ -143,7 +138,9 @@ module internal ProviderFactory =
                                     stream.Receive,
                                     stream.Finish,
                                     ChatCodec.decode limits configuration request
-                                | _ ->
+                                | ProviderKind.Responses
+                                | ProviderKind.ChatGpt
+                                | ProviderKind.ChatGptLite ->
                                     let stream = ResponsesCodec.Stream(limits, configuration, request, context)
 
                                     ResponsesCodec.render configuration media request,
@@ -151,6 +148,7 @@ module internal ProviderFactory =
                                     stream.Receive,
                                     stream.Finish,
                                     ResponsesCodec.decode limits configuration request
+                                | ProviderKind.Stub -> invalidOp "The stub provider does not use a native codec."
 
                             let mutable complete = None
 

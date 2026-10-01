@@ -29,7 +29,7 @@ type Request =
     | Message of Message
     | Initialize of id: string * workdir: string
     | Control of id: string * body: JsonElement
-    | Sessions of id: string * body: JsonElement
+    | Sessions of id: string * query: SessionsQuery
     | Recall of id: string * body: JsonElement
     | Workspace of id: string * body: JsonElement
     | Settings of id: string * body: JsonElement
@@ -266,24 +266,7 @@ module Protocol =
                           capture = capture }
                 )
             | "control" -> Ok(Request.Control(id, root.Clone()))
-            | "sessions" ->
-                let allowed =
-                    set
-                        [ "kind"
-                          "id"
-                          "query"
-                          "session_id"
-                          "directory"
-                          "state"
-                          "include_ended"
-                          "attention_only"
-                          "cursor"
-                          "page_size" ]
-
-                if names |> List.exists (fun name -> not (Set.contains name allowed)) then
-                    invalidOp "Unknown sessions field."
-
-                Ok(Request.Sessions(id, root.Clone()))
+            | "sessions" -> Ok(Request.Sessions(id, SessionsQuery.ofJson root))
             | "recall" -> Ok(Request.Recall(id, root.Clone()))
             | "workspace" -> Ok(Request.Workspace(id, root.Clone()))
             | "settings" -> Ok(Request.Settings(id, root.Clone()))

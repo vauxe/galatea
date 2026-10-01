@@ -11,10 +11,10 @@ module ClientProtocol =
         match request with
         | Request.Control(_, body)
         | Request.Recall(_, body)
-        | Request.Sessions(_, body)
         | Request.Workspace(_, body)
         | Request.Settings(_, body) -> body.GetRawText()
         | Request.Rename(_, body) -> body.GetRawText()
+        | Request.Sessions(id, query) -> (SessionsQuery.toJson id query).GetRawText()
         | Request.Initialize(id, workdir) ->
             JsonSerializer.Serialize
                 {| kind = "initialize"

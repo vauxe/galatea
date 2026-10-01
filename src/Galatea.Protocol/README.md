@@ -9,6 +9,7 @@ clients need without exposing database records.
 
 | file | responsibility |
 |---|---|
+| [ClientContracts.fs](ClientContracts.fs) | Shared Session-query filters and retained conversation item types and codecs. |
 | [Protocol.fs](Protocol.fs) | Request, notification, and snapshot types; server-side request decoding and notification encoding; bounded UTF-8 line reading. |
 | [ClientProtocol.fs](ClientProtocol.fs) | Client-side request encoding and notification decoding. |
 

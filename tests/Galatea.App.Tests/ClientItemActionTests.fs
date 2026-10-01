@@ -85,7 +85,7 @@ let private withItemMenu source selected contextText code check =
         seen.Enqueue action
 
         lock gate (fun () ->
-            let next, emitted = ClientState.update (ClientEvent.Act action) state
+            let next, emitted = ClientTransition.update 100 24 (ClientEvent.Act action) state
             state <- next
 
             for effect in emitted do

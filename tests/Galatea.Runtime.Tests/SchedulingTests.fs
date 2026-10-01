@@ -113,6 +113,7 @@ let private settings tools model =
       model = fun _ -> model
       compactionModel = None
       tools = tools
+      toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
       presentation = fun _ -> None
       reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
@@ -198,6 +199,195 @@ let tests =
                         |> ignore
 
                         Expect.isFalse execution.HasPendingWork "paused retry cannot advance")
+                testCase "ordinary failures cannot imitate typed dispatch decisions"
+                <| fun () ->
+                    for detail in
+                        [ "Request context changed before dispatch."
+                          "Token budget cannot cover the next Attempt." ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+
+                            let receipt =
+                                store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                            let configuration =
+                                { settings [] emptyModel with
+                                    prefix = fun _ -> invalidOp detail }
+
+                            let execution = Execution(store, configuration)
+
+                            let started =
+                                execution.Step(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+
+                            let controls = store.Controls receipt.session |> ok
+                            Expect.isFalse started "an ordinary failure does not request stale-context recomposition"
+                            Expect.isTrue controls.paused "a composition failure pauses the context"
+                            Expect.isFalse controls.budgetPaused "only an actual budget precondition pauses the budget"
+                            Expect.isEmpty (store.Attempts() |> ok) "no provider IO is claimed")
+                testCase "one host round scans child reports once and standalone steps continue the scan"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let configuredLimits =
+                            { ExecutionLimits.defaults with
+                                maxSubagents = 129
+                                maxPendingInputs = 256
+                                maxOutputTokens = 128L }
+
+                        store.Configure configuredLimits
+
+                        let delegateDeclaration =
+                            { declaration with
+                                name = "delegate"
+                                contractKey = "delegate-v1" }
+
+                        let admission =
+                            { message directory "parent" "divide work" with
+                                binding =
+                                    { binding directory with
+                                        tools = set [ "delegate" ] } }
+
+                        let parent = store.AdmitMessage(contentLimits, admission) |> ok
+
+                        let _, turn =
+                            store.ClaimTurn(
+                                { request store directory parent with
+                                    binding = admission.binding
+                                    tools = [ delegateDeclaration ] },
+                                "model-v1",
+                                now ()
+                            )
+                            |> ok
+
+                        let items =
+                            [ for index in 1..129 ->
+                                  ModelItem.ToolCall
+                                      { providerCallId = string index
+                                        name = "delegate"
+                                        arguments = exact "{}" } ]
+
+                        let _, calls =
+                            store.CommitTurn(
+                                contentLimits,
+                                turn.id,
+                                response items,
+                                (fun _ _ -> Ok("delegate-v1", ReplayPolicy.Repeatable, None)),
+                                now ()
+                            )
+                            |> ok
+
+                        let children =
+                            calls
+                            |> List.map (fun call ->
+                                let _, attempt = store.ClaimCall(contentLimits, call.id, now ()) |> ok
+
+                                let child =
+                                    store.StartChild(
+                                        contentLimits,
+                                        call.id,
+                                        { objective = exact "Produce a useful result."
+                                          inputs = body "Selected context."
+                                          binding = call.binding
+                                          requiredChecks = Set.empty
+                                          goal = false
+                                          deadline = None }
+                                    )
+                                    |> ok
+
+                                store.CompleteCall(
+                                    contentLimits,
+                                    attempt.id,
+                                    CallOutcome.Returned(Some(body "pending child")),
+                                    now ()
+                                )
+                                |> ok
+                                |> ignore
+
+                                child)
+
+                        let last = List.last children
+                        let epoch = store.PresentationEpoch last |> ok |> Option.get
+                        store.RecordPresentation(contentLimits, last, epoch, None) |> ok
+                        let inputs = store.PendingInputs last |> ok
+
+                        let _, finished =
+                            store.ClaimTurn(
+                                { request store directory parent with
+                                    session = last
+                                    binding = admission.binding
+                                    tools = []
+                                    conversation = Transcript.appendInputs [] inputs
+                                    inputs = inputs |> List.map _.id },
+                                "model-v1",
+                                now ()
+                            )
+                            |> ok
+
+                        store.CommitTurn(
+                            contentLimits,
+                            finished.id,
+                            response [],
+                            (fun _ _ -> Error "No tools"),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let sessions = store.Sessions() |> ok
+
+                        for session in sessions do
+                            store.ApplyControl(
+                                contentLimits,
+                                session.id,
+                                "pause:" + SessionId.toText session.id,
+                                source,
+                                SessionControl.Pause,
+                                now ()
+                            )
+                            |> ok
+                            |> ignore
+
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 3.0)
+                        let mutable visited = 0
+
+                        let configuration =
+                            { settings [] emptyModel with
+                                limits = configuredLimits
+                                notify =
+                                    function
+                                    | RuntimeEvent.SessionChanged _ ->
+                                        visited <- visited + 1
+
+                                        if visited = sessions.Length then
+                                            stop.Cancel()
+                                    | _ -> () }
+
+                        let execution = Execution(store, configuration)
+
+                        try
+                            execution.Run(stop.Token).GetAwaiter().GetResult()
+                        with :? OperationCanceledException ->
+                            ()
+
+                        let reports () =
+                            store.PendingInputs parent.session
+                            |> ok
+                            |> List.filter (fun input -> input.kind = InputKind.Completion)
+
+                        Expect.equal visited sessions.Length "the test stops after one complete host round"
+                        Expect.isEmpty (reports ()) "one round inspects the first 128 waiting children only"
+
+                        Expect.isTrue
+                            execution.HasPendingWork
+                            "the ready report beyond that batch keeps the host alive"
+
+                        execution.Step(parent.session, CancellationToken.None).GetAwaiter().GetResult()
+                        |> ignore
+
+                        Expect.equal (reports ()).Length 1 "a standalone step advances the next global batch"
+                        execution.RunUntilIdle(parent.session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.equal (reports ()).Length 1 "standalone idle driving does not duplicate a report")
                 testCase "complete reasoning takes precedence over streamed reasoning"
                 <| fun () ->
                     for complete in [ None; Some "complete summary" ] do
@@ -1127,7 +1317,23 @@ let tests =
                             (store.ClaimTurn(request store directory receipt, "model-v1", now ()))
                             "insufficient budget prevents provider IO"
 
+                        Expect.equal
+                            (store.ClaimTurnForDispatch(request store directory receipt, "model-v1", now ()))
+                            (Error DispatchError.BudgetInsufficient)
+                            "the scheduler receives the budget precondition without parsing its message"
+
                         Expect.isEmpty (store.Attempts() |> ok) "failed reservation leaves no running attempt"
+
+                        Execution(store, settings [] emptyModel)
+                            .Step(receipt.session, CancellationToken.None)
+                            .GetAwaiter()
+                            .GetResult()
+                        |> ignore
+
+                        let paused = store.Controls receipt.session |> ok
+                        Expect.isTrue paused.budgetPaused "the typed budget precondition pauses provider scheduling"
+                        Expect.isFalse paused.paused "budget exhaustion does not pause context composition"
+                        Expect.isEmpty (store.Attempts() |> ok) "a scheduler reservation failure also rolls back"
 
                         store.ApplyControl(
                             contentLimits,

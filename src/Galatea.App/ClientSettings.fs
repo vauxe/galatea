@@ -40,7 +40,7 @@ module internal ClientSettings =
             raw
 
     let private modelView (model: ProviderConfiguration) =
-        {| kind = model.kind
+        {| kind = ProviderKind.name model.kind
            model = model.model
            base_url = safeUrl model.baseUrl
            key_env = model.keyEnvironment

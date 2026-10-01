@@ -106,6 +106,7 @@ let tests =
                                   model = fun _ -> model
                                   compactionModel = None
                                   tools = [ timer ]
+                                  toolPublication = BuiltinTools.publication
                                   prefix = fun _ -> body "instructions"
                                   presentation = fun _ -> None
                                   reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)

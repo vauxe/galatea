@@ -112,6 +112,7 @@ let private settings model reply clock =
       model = fun _ -> { adapter = "model"; turn = model }
       compactionModel = None
       tools = []
+      toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
       presentation = fun _ -> None
       reply = reply

@@ -2983,10 +2983,7 @@ let tests =
 
                             match sessionList with
                             | Request.Sessions(_, body) ->
-                                Expect.equal
-                                    (ClientJson.text "query" body)
-                                    ""
-                                    "Sessions starts unfiltered after conversation search"
+                                Expect.equal body.query (Some "") "Sessions starts unfiltered after conversation search"
                             | _ -> failtest "Expected Sessions query."
 
                             let sessionsBody =

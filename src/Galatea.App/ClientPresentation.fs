@@ -7,36 +7,6 @@ open Galatea.Runtime
 open Galatea.Protocol
 
 module ClientPresentation =
-    type HistoryPart =
-        { kind: string
-          text: string option
-          digest: string option
-          media_type: string option
-          byte_length: int64 option
-          preview: string option }
-
-    type HistoryItem =
-        { id: string
-          record: string
-          session: string
-          sequence: int64
-          recorded_at_ms: int64
-          kind: string
-          label: string
-          text: string option
-          state: string option
-          call: string option
-          turn: string option
-          attempt: string option
-          source: string option
-          principal: string option
-          channel: string option
-          parts: HistoryPart list
-          part_count: int
-          arguments: string option
-          metadata: JsonElement option
-          availability: string }
-
     let private parts body =
         AgentContent.parts body
         |> List.map (function
