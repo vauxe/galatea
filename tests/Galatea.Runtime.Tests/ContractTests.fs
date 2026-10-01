@@ -57,6 +57,7 @@ let private settings adapter tools =
       model = fun _ -> adapter
       compactionModel = None
       tools = tools
+      toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "Stable instruction."
       presentation = fun _ -> None
       reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
@@ -588,7 +589,12 @@ let tests =
                                     | 3 -> response []
                                     | _ -> failtest "Tool publication caused an extra model request")
 
-                            let configuration = settings adapter tools
+                            let configuration =
+                                { settings adapter tools with
+                                    toolPublication =
+                                        { ToolPublicationPolicy.empty with
+                                            discoveryTool = Some "tools" } }
+
                             run store configuration receipt.session
                             Expect.equal turns 2 "discovery and the main model decision need two requests"
                             Expect.equal discoveries 1 "catalog selection executes once"

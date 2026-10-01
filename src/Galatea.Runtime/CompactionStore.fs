@@ -103,8 +103,10 @@ module CompactionStore =
                     else
                         None))
 
-        member this.ClaimCompaction(request: TurnRequest, fingerprint, now, ?expectedBinding: SessionBinding) =
-            this.Transact(fun transaction ->
+        member internal this.ClaimCompactionForDispatch
+            (request: TurnRequest, fingerprint, now, ?expectedBinding: SessionBinding)
+            =
+            this.TransactDispatch(fun transaction ->
                 validateBinding transaction request.session (defaultArg expectedBinding request.binding)
 
                 match request.purpose with
@@ -148,6 +150,10 @@ module CompactionStore =
 
                 appendCall transaction call
                 call, claimIn transaction call (Some request) now)
+
+        member this.ClaimCompaction(request: TurnRequest, fingerprint, now, ?expectedBinding: SessionBinding) =
+            this.ClaimCompactionForDispatch(request, fingerprint, now, ?expectedBinding = expectedBinding)
+            |> Result.mapError DispatchError.message
 
         member this.LatestRequest(call) =
             this.Transact(fun transaction ->

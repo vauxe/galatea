@@ -118,6 +118,7 @@ let private executionSettings =
               turn = fun _ _ _ -> failtest "No model work expected" }
       compactionModel = None
       tools = []
+      toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
       presentation = fun _ -> None
       reply = fun _ _ _ _ -> failtest "No reply expected"

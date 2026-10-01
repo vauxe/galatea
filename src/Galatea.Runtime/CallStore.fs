@@ -7,8 +7,8 @@ open StoreRecords
 [<AutoOpen>]
 module CallStore =
     type Store with
-        member this.ClaimTurn(request: TurnRequest, fingerprint, now) =
-            this.Transact(fun transaction ->
+        member internal this.ClaimTurnForDispatch(request: TurnRequest, fingerprint, now) =
+            this.TransactDispatch(fun transaction ->
                 if request.purpose <> ModelPurpose.Respond then
                     invalidOp "A normal turn requires a response request."
 
@@ -66,6 +66,10 @@ module CallStore =
                 | _ -> ()
 
                 call, attempt)
+
+        member this.ClaimTurn(request: TurnRequest, fingerprint, now) =
+            this.ClaimTurnForDispatch(request, fingerprint, now)
+            |> Result.mapError DispatchError.message
 
         member this.CommitTurn(limits, attemptId, response: TurnResponse, toolBinding, now) =
             this.Transact(fun transaction ->
@@ -259,8 +263,10 @@ module CallStore =
                     [ "@session", box (SessionId.toText session); "@now", box now ]
                     (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)))
 
-        member this.ClaimCall(_contentLimits, id, now, ?retryRequest: TurnRequest, ?expectedBinding: SessionBinding) =
-            this.Transact(fun transaction ->
+        member internal this.ClaimCallForDispatch
+            (_contentLimits, id, now, ?retryRequest: TurnRequest, ?expectedBinding: SessionBinding)
+            =
+            this.TransactDispatch(fun transaction ->
                 let call, _ = callIn transaction id
 
                 let request =
@@ -296,6 +302,16 @@ module CallStore =
                     | _ -> None
 
                 call, claimIn transaction call request now)
+
+        member this.ClaimCall(contentLimits, id, now, ?retryRequest: TurnRequest, ?expectedBinding: SessionBinding) =
+            this.ClaimCallForDispatch(
+                contentLimits,
+                id,
+                now,
+                ?retryRequest = retryRequest,
+                ?expectedBinding = expectedBinding
+            )
+            |> Result.mapError DispatchError.message
 
         member this.PendingResults(contentLimits, session) =
             this.Transact(fun transaction ->

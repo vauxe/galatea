@@ -10,6 +10,11 @@ A **client** is a local program that speaks the protocol, such as the terminal
 interface, `open`, or a script. It acts on behalf of the operator; see
 [Principal](#principal). A person may also type plain text into `open` stdin.
 
+Protocol owns the shared `SessionsQuery`, `HistoryItem`, and `HistoryPart`
+wire contracts. App projects retained records into these types; Tui converts
+them into presentation state. Operation-specific workspace payloads and history
+metadata remain JSON values.
+
 The protocol is one JSON object per line, UTF-8, in both directions. An inbound
 line is bounded by `max_input_bytes`; every outbound object keeps its text
 within `max_inline_bytes`. `open` accepts protocol objects on stdin and writes
@@ -413,6 +418,12 @@ User action / backend notification
 client executes them outside `update` and returns results as events. Independent
 effects may run concurrently while state updates are processed serially. Rendering
 does not start requests or repeat user actions.
+
+`ClientTransition.update` is the complete entry point shared by the terminal
+host and interaction scenarios. It combines event handling, navigation, Git
+refresh decisions, and reconciliation of affected presentation state. Terminal
+dimensions are explicit inputs. Accepting a shell command records its history
+in the transition that returns the process effect.
 
 | state | owner |
 |---|---|
@@ -1927,8 +1938,9 @@ completion follows recorded state, never the wording of the latest reply.
 Keep the current definition above an explicit Edit goal action. Editing creates
 a local draft prefilled with the complete objective, requirements, and optional
 deadline. Apply sends the complete definition: omitted requirements or deadline
-would clear them under the control contract. Display deadlines with their time
-zone and convert to UTC for the protocol. Name check requirements without
+would clear them under the control contract. Accept a complete ISO 8601 date
+and time with an explicit time zone, independently of the machine's locale or
+current date. Display the time zone and convert to UTC for the protocol. Name check requirements without
 inventing results or choices unavailable from configuration. A live revision
 change preserves the edit and asks the user to review the newer definition
 before applying; do not overwrite the edit automatically. The current control

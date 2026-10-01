@@ -127,6 +127,16 @@ Explicit model selections now participate in message request identity. Old
 receipts that omitted these selections are not migrated; new strict redelivery
 checks cannot recover the missing original selections.
 
+Runtime dispatch distinguishes stale requests and insufficient budgets with
+typed failures. Global scheduler maintenance runs once per round, and Session
+dispatch queries only its own active and reconcilable Calls. App owns one tool
+publication policy and one provider-kind classification. Protocol owns stable
+Session-query and history-item contracts; the terminal host and interaction
+scenarios share a complete pure transition. Goal continuation instructions and
+no-progress rules share one policy helper without moving transaction boundaries.
+These changes consolidate existing behavior; they do not establish improved
+task outcomes for goal continuation or model review.
+
 ## Verification
 
 Ordinary checks use the tracked test projects: `unit` runs their unit lists,
@@ -137,8 +147,8 @@ solution, and CI. A fresh checkout does not include them. Earlier evaluation
 results below describe completed runs under the checks available at that time.
 
 On 2026-10-02, the full `check` target passed. The solution graph build had no
-warnings or errors, and all **807 regression cases passed: Core 16, Runtime 140,
-App 548, Terminal 103**. Formatting, locked restore, dependency audit, and the
+warnings or errors, and all **816 regression cases passed: Core 16, Runtime 142,
+App 555, Terminal 103**. Formatting, locked restore, dependency audit, and the
 configured analyzer error rules passed; advisory analyzer warnings remain.
 These checks used local fixtures, without real-provider or Docker qualification.
 Commands and CI gates are in [AGENTS.md](../AGENTS.md).
@@ -296,8 +306,9 @@ and prices remain null.
 ## Client architecture
 
 The [client architecture](client.md#state-and-module-responsibilities) is split
-between pure state transitions, `ClientNavigation`, `ClientPresentation`, and
-`ClientEffects`. Navigation transitions depend only on the before/after snapshots and event;
+between `ClientState`, `ClientNavigation`, `ClientPresentation`, and
+`ClientEffects`. `ClientTransition` composes the complete pure update used by
+the host and interaction scenarios. Navigation transitions depend only on the before/after snapshots and event;
 the terminal resolves their focus intent against rendered controls. Terminal
 input and backend notifications commit through one serialized host entry point. The host reads the next notification only after
 applying the previous one; it no longer accumulates an unbounded client-event

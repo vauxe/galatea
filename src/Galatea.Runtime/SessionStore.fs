@@ -912,7 +912,11 @@ module SessionStore =
                         GoalRecords.read transaction sessionId
                         |> Option.filter Goals.isOpen
                         |> Option.iter (fun goal ->
-                            GoalRecords.save transaction sessionId { goal with noProgress = 0 })
+                            GoalRecords.save
+                                transaction
+                                sessionId
+                                { goal with
+                                    noProgress = GoalPolicy.resetNoProgress })
                     | _ -> ()
 
                     { input = id

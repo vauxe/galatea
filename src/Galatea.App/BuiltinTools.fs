@@ -7,6 +7,10 @@ open Galatea.Core
 open Galatea.Runtime
 
 module internal BuiltinTools =
+    let publication =
+        { alwaysOffered = set [ "status"; "recall"; "open" ]
+          discoveryTool = Some "tools" }
+
     let private require =
         function
         | Ok value -> value
@@ -59,6 +63,7 @@ module internal BuiltinTools =
 
                           let offered =
                               ToolAdapter.offered
+                                  publication
                                   (goal |> Option.exists Goals.isOpen)
                                   (store.ToolSelection context.session |> require)
                                   session.binding
@@ -76,10 +81,7 @@ module internal BuiltinTools =
                               else
                                   [], []
 
-                          let calls =
-                              store.ActiveCalls()
-                              |> require
-                              |> List.filter (fun (call, _) -> call.session = context.session)
+                          let calls = store.ActiveCalls(session = context.session) |> require
 
                           let value =
                               {| state = store.SessionState context.session |> require

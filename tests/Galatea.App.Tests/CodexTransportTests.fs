@@ -284,7 +284,7 @@ let tests =
                             noMedia
                             { config with
                                 model = "compaction-model"
-                                kind = "openai-chatgpt-lite" }
+                                kind = ProviderKind.ChatGptLite }
                         |> ignore
 
                         Expect.equal creations 1 "both adapters hold the same source and refresh lock"

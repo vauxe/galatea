@@ -85,7 +85,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
 
             List.ofSeq result)
 
-    member internal _.Transact(body) =
+    member internal _.TransactDispatch(body) =
         lock gate (fun () ->
             try
                 use transaction = connection.BeginTransaction()
@@ -100,9 +100,16 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
                 transaction.Commit()
                 Ok result
             with
-            | :? SqliteException as failure -> Error failure.Message
-            | :? InvalidOperationException as failure -> Error failure.Message
-            | :? System.Text.Json.JsonException as failure -> Error failure.Message)
+            | :? DispatchException as failure -> Error failure.Error
+            | :? SqliteException as failure -> Error(DispatchError.Rejected failure.Message)
+            | :? InvalidOperationException as failure -> Error(DispatchError.Rejected failure.Message)
+            | :? System.Text.Json.JsonException as failure -> Error(DispatchError.Rejected failure.Message))
+
+    member internal this.Transact(body) =
+        this.TransactDispatch(body) |> Result.mapError DispatchError.message
+
+    member internal this.TransactDispatchWithContent(body) =
+        this.WithContentLock(fun () -> this.TransactDispatch body)
 
     member internal this.TransactWithContent(body) =
         this.WithContentLock(fun () -> this.Transact body)

@@ -197,6 +197,12 @@ discovery tool remains offered. Selection records exact contract keys and cannot
 add authority. A model may call a tool only after its declaration appeared in
 that turn's request. Adapter fingerprints protect recovery; selection controls what the model sees.
 
+App supplies one publication policy for model requests and `status`. It names
+the discovery adapter and the authorized tools that remain visible after
+selection: `status`, `recall`, and `open`. Runtime applies availability checks
+before this policy and always retains its own `goal_decide` contract for an
+open goal. Publication never grants permission to a tool.
+
 ## Replies
 
 Assistant text becomes a reply Call: progress, a question, a result, or a

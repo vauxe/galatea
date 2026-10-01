@@ -128,7 +128,7 @@ module internal GoalRecords =
                   evidence = []
                   lastDecision = None
                   waitingFor = []
-                  noProgress = 0
+                  noProgress = GoalPolicy.resetNoProgress
                   progressThrough = source.position }
 
             save transaction source.session goal
@@ -142,12 +142,7 @@ module internal GoalRecords =
                           channel = "goal"
                           origin = InputOrigin.Runtime "goal" }
                     kind = InputKind.Continuation
-                    content =
-                        content
-                            limits
-                            ("Pursue the authorized objective:\n"
-                             + ExactText.value definition.objective
-                             + "\nUse goal_decide to continue, wait, complete, or fail. Run configured checks with check before requesting completion; cite their exact versions and Call IDs. The objective and required checks remain fixed.") }
+                    content = content limits (GoalPolicy.initialContinuation definition.objective) }
 
             appendInput transaction continuation "goal"
 

@@ -60,14 +60,14 @@ module PresentationStore =
 
                 if presented = box epoch then None else Some epoch)
 
-        member this.RecordPresentation
+        member internal this.RecordPresentationForDispatch
             (limits, session, epoch, presentation: AgentContent option, ?expectedBinding: SessionBinding)
             =
-            this.TransactWithContent(fun transaction ->
+            this.TransactDispatchWithContent(fun transaction ->
                 expectedBinding |> Option.iter (validateBinding transaction session)
 
                 if presentationEpochIn transaction session <> epoch then
-                    invalidOp staleRequest
+                    raise (DispatchException DispatchError.StaleRequest)
 
                 let presented =
                     scalar
@@ -145,3 +145,9 @@ module PresentationStore =
                         "UPDATE sessions SET presentation_epoch = @epoch WHERE id = @session;"
                         [ "@session", box (SessionId.toText session); "@epoch", box epoch ]
                     |> ignore)
+
+        member this.RecordPresentation
+            (limits, session, epoch, presentation: AgentContent option, ?expectedBinding: SessionBinding)
+            =
+            this.RecordPresentationForDispatch(limits, session, epoch, presentation, ?expectedBinding = expectedBinding)
+            |> Result.mapError DispatchError.message

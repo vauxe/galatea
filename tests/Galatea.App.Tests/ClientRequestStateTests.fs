@@ -30,7 +30,7 @@ let tests =
                         requests effects
                         |> List.map (fun request ->
                             match request with
-                            | Request.Sessions(id, body) -> id, body.GetRawText()
+                            | Request.Sessions(id, _) -> id, ClientProtocol.encode request
                             | _ -> failtest "Expected session query")
 
                     Expect.equal (signature firstEffects) (signature secondEffects) "wire request can be replayed"
