@@ -97,12 +97,15 @@ let private fixture action =
         if Directory.Exists root then
             Directory.Delete(root, true)
 
-let private result tool context =
-    let (CallOutcome.Returned(Some content)) =
-        tool.execute context call CancellationToken.None
-        |> fun task -> task.GetAwaiter().GetResult()
+let private decodeResult =
+    function
+    | CallOutcome.Returned(Some content) -> CheckResults.decode limits content
+    | outcome -> failtestf "Expected returned check content, got %A" outcome
 
-    CheckResults.decode limits content
+let private result tool context =
+    tool.execute context call CancellationToken.None
+    |> fun task -> task.GetAwaiter().GetResult()
+    |> decodeResult
 
 let tests =
     testList
@@ -337,15 +340,16 @@ let tests =
                         let tool = CheckTool.create None None limits store [ adapter ] configuration
                         let reconcile = tool.reconcile |> Option.get
 
-                        let (CallOutcome.Returned(Some content)) =
+                        let result =
                             reconcile
                                 { context with
                                     kind = AttemptKind.Reconcile }
                                 call
                                 CancellationToken.None
                             |> fun task -> task.GetAwaiter().GetResult()
+                            |> decodeResult
 
-                        Expect.equal (CheckResults.decode limits content).verdict CheckVerdict.Pass "confirmed result") ]
+                        Expect.equal result.verdict CheckVerdict.Pass "confirmed result") ]
           testList
               "e2e"
               [ testCase "a native check commits its exact evidence and returns to the model"

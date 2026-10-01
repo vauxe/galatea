@@ -566,7 +566,10 @@ let tests =
                                       stream = ignore
                                       observeUsage = ignore }
 
-                                let (CallTarget.Tool(tool, _)) = call.target
+                                let tool =
+                                    match call.target with
+                                    | CallTarget.Tool(tool, _) -> tool
+                                    | target -> failtestf "Expected a tool Call, got %A" target
 
                                 let first =
                                     checker.execute context tool CancellationToken.None
