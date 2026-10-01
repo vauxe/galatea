@@ -37,8 +37,8 @@ let main argv =
 
     Target.create "restore" (fun _ -> dotnet [ "restore"; solution; "--locked-mode" ])
     Target.create "tools" (fun _ -> dotnet [ "tool"; "restore" ])
-    Target.create "format" (fun _ -> dotnet [ "fantomas"; "src"; "tests"; "eval"; "tools" ])
-    Target.create "format-check" (fun _ -> dotnet [ "fantomas"; "--check"; "src"; "tests"; "eval"; "tools" ])
+    Target.create "format" (fun _ -> dotnet [ "fantomas"; "src"; "tests"; "tools" ])
+    Target.create "format-check" (fun _ -> dotnet [ "fantomas"; "--check"; "src"; "tests"; "tools" ])
 
     Target.create "audit" (fun _ ->
         dotnet
@@ -63,29 +63,8 @@ let main argv =
 
     Target.create "build" (fun _ -> dotnet [ "build"; solution; "--no-restore"; "-v"; "quiet"; "-graphBuild"; "-m:1" ])
 
-    Target.create "unit" (fun _ ->
-        tests [ "unit" ]
-        dotnet [ "fsi"; "--warnaserror+"; "eval/tests.fsx" ])
-
-    Target.create "linux" (fun _ ->
-        if not (OperatingSystem.IsLinux()) then
-            invalidOp "full and check require Linux for the native scripted executor.")
-
-    Target.create "full" (fun _ ->
-        tests [ "integration"; "e2e" ]
-        dotnet [ "fsi"; "--warnaserror+"; "eval/usage-tests.fsx" ]
-        let output = Path.Combine(Path.GetTempPath(), "ge-" + Guid.NewGuid().ToString("N"))
-
-        dotnet
-            [ "fsi"
-              "eval/run.fsx"
-              "--"
-              "--executor"
-              "eval/executors/scripted.json"
-              "--output"
-              output
-              "--trials"
-              "1" ])
+    Target.create "unit" (fun _ -> tests [ "unit" ])
+    Target.create "full" (fun _ -> tests [ "integration"; "e2e" ])
 
     Target.create "check" ignore
 
@@ -96,9 +75,6 @@ let main argv =
     "restore" ==> "analyze" |> ignore
     "restore" ==> "build" ==> "unit" ==> "check" |> ignore
     "build" ==> "full" ==> "check" |> ignore
-    "linux" ==> "full" |> ignore
-    "linux" ?=> "restore" |> ignore
-    "linux" ?=> "tools" |> ignore
     "lint" ==> "check" |> ignore
     "lint" ?=> "build" |> ignore
     "unit" ?=> "full" |> ignore

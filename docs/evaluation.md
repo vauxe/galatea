@@ -6,9 +6,15 @@ permissions, recovery, cancellation, and protocols. Better task scores do not
 excuse failures in those tests. [Implementation status](status.md) records
 the evaluation work that remains.
 
+The repository's ordinary checks run the versioned unit, integration, and e2e
+tests. Task runners, usage-summary checks, terminal probes, simulators, and live
+scenario drivers under `eval/` are optional local tools. They are not tracked
+or included in a fresh checkout, the solution, or CI. When those tools are
+available, their local `eval/README.md` describes commands and result files.
+
 ## Task set
 
-Maintain a small versioned regression set drawn from actual failures, plus
+Maintain a small regression set drawn from actual failures, plus
 harder tasks that measure capability. Each task states its objective, budget,
 environment, and grading method. Grade the resulting work, not the number of
 messages, commits, tool calls, or agents.
@@ -28,25 +34,13 @@ Use executable graders where they establish the result. Open-ended quality
 uses a rubric with human review or a model grader calibrated against human
 judgment. A resolvable citation does not prove that a source supports a claim.
 
-A task directory under `eval/` contains `task.json`, any workspace fixtures,
-and its executable checks or grading rubric. Record source snapshots and
+Local task directories may contain `task.json`, workspace fixtures, and
+executable checks or a grading rubric. Record source snapshots and
 rubric versions so changes in the task are distinguishable from changes in
-the agent. Live-provider runs stay outside the ordinary test suite.
-
-Commands and result files for the runner are in [Run task evaluations](../eval/README.md).
-That guide also has a manual local Responses stream simulator for inspecting
-reasoning summaries, tool calls, result replay, and final text in the terminal.
-The simulator retains its workspace and conversations across launches, while
-keeping each launch's wire artifacts separate. This permits testing Session
-recovery as well as one uninterrupted conversation.
-The application produces the requests and executes the local tool; the simulator
-supplies authored Responses SSE output under the `gpt-6-luna` identifier. The
-fixture checks `reasoning.effort = medium` and `reasoning.summary = auto`, then
-streams correlated item, part, text, and function-argument events with sequence
-numbers and a consistent completed response. Its event shapes follow the
-[official Responses streaming reference](https://developers.openai.com/api/reference/resources/responses/streaming-events).
-The text and usage counts are synthetic. This checks the wire and UI path;
-it does not measure model capability, provider latency, or real token usage.
+the agent. Local scripted fixtures and simulators verify the exercised runtime,
+wire, and UI paths with authored responses; they do not measure model capability,
+provider latency, or real token usage. Live-provider runs require separate
+authorization and stay outside the ordinary test suite.
 
 ## Runs
 
@@ -79,9 +73,11 @@ show it will never help.
 ## Gate
 
 Changes to model-facing tools, instructions, context, completion, or scheduling
-run the relevant regression tasks and the capability cases that motivated the
-change. Run the full regression set when the shared loop or context contract
-changes. Review unexplained regressions in success, time, or cost before merge;
+run the relevant repository tests. Use task evaluations and the capability cases
+that motivated a change to assess its effect on task results. Compare the full
+task set when the shared loop or context contract changes. These evaluations
+are separately arranged runs, not dependencies of the repository's build or CI.
+Review unexplained regressions in success, time, or cost before merge;
 when sampling variation remains material, run more trials on both versions.
 Changing expected behavior also changes the task and baseline with a reason.
 

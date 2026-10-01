@@ -75,7 +75,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="../../galatea.config.example.json" LogicalName="Galatea.default-config.json" />
-    <EmbeddedResource Include="../../seed/seed.md" LogicalName="Galatea.seed.md" />
+    <EmbeddedResource Include="Instructions.md" LogicalName="Galatea.instructions.md" />
   </ItemGroup>
 
   <ItemGroup>
