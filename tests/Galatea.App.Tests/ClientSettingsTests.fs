@@ -52,10 +52,9 @@ let tests =
 
                   let edit =
                       JsonSerializer.Serialize
-                          {| operation = "set_default"
+                          {| operation = "set_defaults"
                              expected_version = previous
-                             field = "model"
-                             value = "second" |}
+                             values = {| model = "second" |} |}
 
                   let updated = ClientSettings.handle root effective (request edit) |> ok
 
@@ -90,13 +89,13 @@ let tests =
                   let version = shown.GetProperty("version").GetString()
 
                   let edit field valueJson =
-                      "{\"operation\":\"set_default\",\"expected_version\":\""
+                      "{\"operation\":\"set_defaults\",\"expected_version\":\""
                       + version
-                      + "\",\"field\":\""
+                      + "\",\"values\":{\""
                       + field
-                      + "\",\"value\":"
+                      + "\":"
                       + valueJson
-                      + "}"
+                      + "}}"
                       |> request
                       |> ClientSettings.handle root effective
 

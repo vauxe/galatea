@@ -160,6 +160,10 @@ API keys come only from environment variables named by `key_env`.
 See [Layout and configuration](docs/layout-and-config.md#model-providers).
 
 Configuration and data locations follow [Layout and configuration](docs/layout-and-config.md).
-Do not discover runtime configuration from workspace files or parent directories.
+Backend configuration comes only from the selected user application directory.
+The selected workspace's `.galatea/config.json` supplies only the documented
+defaults for new local Sessions; do not search parent directories or treat
+project files as provider or authority configuration. Keep development caches
+and generated workspace copies under `artifacts/`, outside project `.galatea`.
 `config.json` contains credential names or paths, never raw secrets. Do not
 commit application data, authentication files, or a generated store.

@@ -636,7 +636,7 @@ let tests =
                                 initial.conversations.Add(
                                     "draft",
                                     { initial.conversations["draft"] with
-                                        model = Some "current" }
+                                        modelChoice = BindingChoice.Inherited(Some "current") }
                                 )
                             panel =
                                 Some

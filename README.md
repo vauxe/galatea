@@ -40,6 +40,8 @@ are gone.
 New local Sessions use the client's current directory for file tools by default.
 See the operations guide for [a real model](docs/operations.md#use-a-real-model-provider) and
 [tool configuration](docs/operations.md#give-the-agent-local-file-access).
+Use [project configuration](docs/layout-and-config.md#project-configuration)
+for workspace-specific model defaults on new conversations.
 
 To test streaming reasoning summaries and a complete tool round without a model
 account, use the [local Responses simulator](eval/README.md#manual-responses-stream-simulator).

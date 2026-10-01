@@ -4,32 +4,25 @@ open System
 open System.IO
 
 module AgentDirectory =
-    let internal resolveDefaultPath (isWindows: bool) (isMacOS: bool) home localData (xdgData: string option) =
+    let internal resolvePath home (galateaHome: string option) =
         let resolved =
-            if isWindows then
-                Path.Combine(localData, "Galatea")
-            elif isMacOS then
-                Path.Combine(home, "Library", "Application Support", "Galatea")
-            else
-                let root =
-                    match xdgData with
-                    | Some value when Path.IsPathFullyQualified value -> value
-                    | _ -> Path.Combine(home, ".local", "share")
+            match galateaHome with
+            | Some value when value <> "" ->
+                if not (Path.IsPathFullyQualified value) then
+                    invalidArg "galateaHome" "GALATEA_HOME must be an absolute path when set."
 
-                Path.Combine(root, "galatea")
+                value
+            | _ -> Path.Combine(home, ".galatea")
 
         if not (Path.IsPathFullyQualified resolved) then
-            invalidOp "The operating system did not provide an absolute application data directory."
+            invalidOp "The operating system did not provide an absolute user home directory for Galatea data."
 
         resolved
 
     let defaultPath () =
-        resolveDefaultPath
-            (OperatingSystem.IsWindows())
-            (OperatingSystem.IsMacOS())
+        resolvePath
             (Environment.GetFolderPath Environment.SpecialFolder.UserProfile)
-            (Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData)
-            (Environment.GetEnvironmentVariable "XDG_DATA_HOME" |> Option.ofObj)
+            (Environment.GetEnvironmentVariable "GALATEA_HOME" |> Option.ofObj)
 
     let internal installDefaults path =
         if OperatingSystem.IsWindows() then

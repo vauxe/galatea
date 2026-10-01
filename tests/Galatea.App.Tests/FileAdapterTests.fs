@@ -229,6 +229,29 @@ let tests =
                         | value -> failtestf "Expected narrowed-scope refusal: %A" value
 
                         Expect.isFalse (File.Exists(Path.Combine(work, "new.txt"))) "narrowing prevents writes")
+                testCase "apply_patch protects project configuration through the model tool entry"
+                <| fun () ->
+                    temporary (fun work _ _ _ invoke ->
+                        let directory = Path.Combine(work, ".galatea")
+                        Directory.CreateDirectory directory |> ignore
+                        let path = Path.Combine(directory, "config.json")
+                        File.WriteAllText(path, "{}")
+
+                        let result =
+                            invoke
+                                "apply_patch"
+                                (box
+                                    {| changes =
+                                        [ {| kind = "delete"
+                                             path = ".galatea/config.json"
+                                             expected_digest =
+                                              ContentDigest.compute (Utf8.encode "{}") |> ContentDigest.toText |} ] |})
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                        match result with
+                        | CallOutcome.Refused _ ->
+                            Expect.equal (File.ReadAllText path) "{}" "project configuration is unchanged"
+                        | value -> failtestf "Expected project configuration refusal: %A" value)
                 testCase "root directory scope includes its descendants"
                 <| fun () ->
                     Expect.isTrue

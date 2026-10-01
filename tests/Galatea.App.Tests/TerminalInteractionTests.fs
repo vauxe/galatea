@@ -451,7 +451,154 @@ let tests =
         [ completionTests
           testList
               "integration"
-              [ testCase "panel dismissal restores the exact control through resize and late replies"
+              [ testCase "editing a draft model in Settings keeps project reasoning inherited"
+                <| fun _ ->
+                    if not (OperatingSystem.IsWindows()) then
+                        let path =
+                            Path.Combine(
+                                Path.GetTempPath(),
+                                "galatea-settings-model-" + Guid.NewGuid().ToString("N") + ".socket"
+                            )
+
+                        let directory =
+                            Path.GetFullPath(
+                                Path.Combine(
+                                    Path.GetTempPath(),
+                                    "galatea-settings-work-" + Guid.NewGuid().ToString("N")
+                                )
+                            )
+
+                        Directory.CreateDirectory directory |> ignore
+
+                        use listener =
+                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                        listener.Bind(UnixDomainSocketEndPoint path)
+                        listener.Listen 1
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
+
+                        try
+                            let connecting =
+                                Connection.Connect(
+                                    path,
+                                    directory,
+                                    (fun () -> failtest "Unexpected launch."),
+                                    cancellation.Token
+                                )
+
+                            use peer = listener.Accept()
+                            use stream = new NetworkStream(peer, false)
+                            use reader = new StreamReader(stream, Encoding.UTF8, false, 4096, true)
+                            use writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, true)
+                            writer.AutoFlush <- true
+
+                            let initialize =
+                                readRequest reader cancellation.Token
+                                |> fun work -> work.GetAwaiter().GetResult()
+
+                            send
+                                writer
+                                (Notification.Query("ready", Request.id initialize, ClientJson.empty))
+                                cancellation.Token
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                            let presentation = TestPresentation()
+
+                            let running =
+                                TerminalClient.runWith
+                                    presentation.Device
+                                    presentation.Attach
+                                    (fun _ -> Error "No graphical clipboard session is available.")
+                                    directory
+                                    "main"
+                                    (connecting.GetAwaiter().GetResult())
+                                    cancellation.Token
+
+                            let projectSettings =
+                                JsonSerializer.Serialize
+                                    {| version = "project-v1"
+                                       effective = {| kind = "stub"; model = "echo" |}
+                                       saved = {| kind = "stub"; model = "echo" |}
+                                       project =
+                                        {| workdir = directory
+                                           model = "inherited-model"
+                                           reasoning_effort = "high" |}
+                                       model_choices = [| "echo"; "selected-model" |]
+                                       reasoning_choices = [| "high" |]
+                                       local = {| saved_enabled = true |} |}
+
+                            let initial =
+                                expectRequest reader writer presentation cancellation.Token "initial settings" (function
+                                    | Request.Settings _ -> true
+                                    | _ -> false)
+
+                            sendQuery writer "settings" (Request.id initial) projectSettings cancellation.Token
+
+                            presentation
+                                .WaitFor("Describe what you want to do.", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            presentation.Push("/settings\r")
+
+                            let settings =
+                                expectRequest reader writer presentation cancellation.Token "Settings" (function
+                                    | Request.Settings(_, body) when ClientJson.text "operation" body = "get" -> true
+                                    | _ -> false)
+
+                            sendQuery writer "settings" (Request.id settings) projectSettings cancellation.Token
+                            presentation.WaitFor("reasoning_effort · high", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.TabToMetric("settings:list:settings-fields", cancellation.Token)
+                            presentation.Push("\r")
+                            presentation.WaitFor("Model choices", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.TabToMetric("settings:entry:model", cancellation.Token)
+                            presentation.Push("\u001b[F")
+                            presentation.WaitForEditorCursor("inherited-model".Length, cancellation.Token)
+
+                            for _ in "inherited-model" do
+                                presentation.Push("\u007f")
+                                Task.Delay(20, cancellation.Token).GetAwaiter().GetResult()
+
+                            presentation.Push("selected-model")
+                            presentation.WaitFor("selected-model", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.TabToMetric("settings:button:Apply", cancellation.Token)
+                            presentation.Push("\r")
+                            presentation.WaitFor("reasoning_effort · high", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b")
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("first message\r")
+
+                            let submitted =
+                                expectRequest reader writer presentation cancellation.Token "first message" (function
+                                    | Request.Message value when not value.context_only -> true
+                                    | _ -> false)
+
+                            match submitted with
+                            | Request.Message value ->
+                                Expect.equal value.model (Some "selected-model") "the edited draft model is sent"
+
+                                Expect.isNone
+                                    value.reasoning_effort
+                                    "the inherited project effort is not sent as an explicit draft choice"
+                            | _ -> failtest "Expected the first message."
+
+                            cancellation.Cancel()
+
+                            try
+                                running.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+                            with
+                            | :? OperationCanceledException -> ()
+                            | :? TimeoutException -> failtest "Settings regression test client did not stop."
+                        finally
+                            cancellation.Cancel()
+
+                            if File.Exists path then
+                                File.Delete path
+
+                            if Directory.Exists directory then
+                                Directory.Delete(directory, true)
+
+                testCase "panel dismissal restores the exact control through resize and late replies"
                 <| fun _ ->
                     if not (OperatingSystem.IsWindows()) then
                         let path =
@@ -2321,7 +2468,11 @@ let tests =
 
                             let modelRequest =
                                 expectRequest reader writer presentation cancellation.Token "model settings" (function
-                                    | Request.Settings _ -> true
+                                    | Request.Settings(_, body) when
+                                        ClientJson.text "operation" body = "get"
+                                        && (ClientJson.field "workdir" body |> Option.isNone)
+                                        ->
+                                        true
                                     | _ -> false)
 
                             sendQuery writer "settings" (Request.id modelRequest) testSettings cancellation.Token
@@ -2767,7 +2918,11 @@ let tests =
                                     cancellation.Token
                                     "reopened model settings"
                                     (function
-                                     | Request.Settings _ -> true
+                                     | Request.Settings(_, body) when
+                                         ClientJson.text "operation" body = "get"
+                                         && (ClientJson.field "workdir" body |> Option.isNone)
+                                         ->
+                                         true
                                      | _ -> false)
 
                             sendQuery writer "settings" (Request.id reopenedModel) testSettings cancellation.Token

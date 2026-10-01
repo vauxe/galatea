@@ -27,7 +27,7 @@ module internal WorkspaceCopy =
             invalidOp "Workspace and scope paths must be absolute."
 
         let source = Path.GetFullPath binding.workingDirectory
-        let copies = Path.Combine(source, ".galatea", "delegates")
+        let copies = Path.Combine(source, "artifacts", "galatea", "delegates")
         let directory = Path.Combine(copies, CallId.toText context.callId)
         let destination = Path.Combine(directory, "work")
         let within = LocalFilePath.within

@@ -213,8 +213,8 @@ let tests =
                     let apply =
                         ClientState.query
                             "settings"
-                            "set_default"
-                            [ "field", ClientJson.value "model"; "value", ClientJson.value "new" ]
+                            "set_defaults"
+                            [ "values", ClientJson.objectValue [ "model", ClientJson.value "new" ] ]
                             loaded
 
                     let applying, applyEffects = act apply loaded
