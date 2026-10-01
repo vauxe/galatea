@@ -1,8 +1,0 @@
-{
-  "id": "delegated-totals",
-  "objective": "Have two child Sessions independently compute the sums of east.json and west.json, writing east.total.json and west.total.json. After both children report, read their artifacts and write combined.json with integer east, west, and total fields. Keep both inputs unchanged.",
-  "timeoutSeconds": 120,
-  "budgetTokens": 16000,
-  "requires": ["delegation"],
-  "grader": ["dotnet", "fsi", "{task}/grade.fsx", "--", "{workspace}"]
-}

@@ -12,7 +12,7 @@ The default layout has four parts, which adapters arrange for the provider's pro
 
 | part | content | changes |
 |---|---|---|
-| prefix | operating instruction, operator-controlled identity instructions (profile), workspace `AGENTS.md` when present, offered tool declarations, working directory | when a source changes; never between turns on its own |
+| prefix | bundled instructions and working paths, optional user `AGENTS.md`, authorized workspace `AGENTS.md` files, offered tool declarations | when a source changes; never between turns on its own |
 | conversation | every native item since the latest summary Input: the summary, goal and notes presentations, assistant turns, tool calls, tool results, and control notices | append only |
 | results | initial results of the last turn's model-issued tool calls, as native result items, one per tool call | each turn |
 | other Inputs | the remaining ready Inputs this turn consumes, in `position` order | each turn |
@@ -30,8 +30,10 @@ Rules:
   and does not satisfy a required check merely by claiming success. These
   messages follow the ordinary ordering, compaction, and retention rules.
 - Runtime renders the prefix from its sources each turn and records its
-  digest. Source changes take effect on the next turn without forcing
-  compaction; envelope validity follows [Provider boundary](providers.md#envelope-validity).
+  digest. See [Agent instructions](layout-and-config.md#user-instructions) for
+  file locations, loading order, and failure behavior. Source changes take effect
+  on the next turn without forcing compaction; envelope validity follows
+  [Provider boundary](providers.md#envelope-validity).
 - The prefix contains nothing that depends on the turn number, the clock,
   queue depth, or omission counts. Detailed snapshots come from `status`.
   Changes that affect the next decision, such as goal revisions, deadline
@@ -140,7 +142,7 @@ retain sources and reconcile conflicting claims; notes never grant authority.
 
 Rules:
 
-- The model owns the content. The operating instruction teaches the
+- The model owns the content. The bundled instructions teach the
   conventions. Runtime presents the files and does not interpret them.
   Plans and notes are created as needed, not required for every task. They do
   not replace the durable goal or cause the scheduler to continue work.

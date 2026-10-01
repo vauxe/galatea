@@ -7,8 +7,8 @@ from a model, tool, or package cannot expand that authority.
 ## Agent activation
 
 Application data belongs to the process account. It includes configuration,
-identity instructions, history, provider envelopes, content objects, and shell
-records. `agent.lock` allows one scheduler to own the store.
+optional user instructions, history, provider envelopes, content objects, and
+shell records. `agent.lock` allows one scheduler to own the store.
 
 App initializes missing data and validates configuration, opens the exact store
 schema, then records abandoned running Attempts as indeterminate. The backend

@@ -1,5 +1,7 @@
 # Galatea — local analysis artifacts (not part of the project)
 research/
+# Optional local evaluation tools and records are not part of the checkout.
+/eval/
 .DS_Store
 
 # Local runtime config holding provider key env-var names. Only the example is tracked.

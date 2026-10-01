@@ -33,6 +33,12 @@ Settings updates use one request shape for single and related field edits.
 The terminal keeps each draft choice's source and value together, so refreshed
 defaults preserve explicit selections. See the [client contract](client.md).
 
+Default instructions are bundled with App. The optional user-level `AGENTS.md`
+adds preferences and fictional role-play without replacing those instructions.
+Existing workspace instructions keep their authorized scope. The backend
+rereads user instructions for each model request; it neither installs nor
+loads `seed.md`. See [user instructions](layout-and-config.md#user-instructions).
+
 The TUI, `open`, and `--request` connect to one backend per store. Disconnecting
 leaves admitted work running. Automatically started hosts exit when no clients
 or work requiring execution remain; foreground `serve` and configured HTTP
@@ -91,6 +97,13 @@ snapshot explain why they are unavailable.
 
 ## Verification
 
+Ordinary checks use the tracked test projects: `unit` runs their unit lists,
+including Core properties, and `full` runs integration and e2e lists. `check`
+combines those suites with lint and the solution build. The tools and records
+under `eval/` are optional local material, excluded from version control, the
+solution, and CI. A fresh checkout does not include them. Earlier evaluation
+results below describe completed runs under the checks available at that time.
+
 On 2026-09-29, the solution graph build passed with no warnings or errors.
 All **736 regression cases passed: Core 13, Runtime 117, App 510, Terminal 96**.
 Formatting, evaluation-runner checks, and the configured TUI analyzer error
@@ -104,7 +117,7 @@ in the same Session, and a different Session. A separate Linux PTY run connects
 the actual terminal client, backend, and simulator through one complete file
 read and exits cleanly. These checks use local fixtures, not a real model.
 
-The [terminal acceptance probe](../eval/README.md#terminal-host-acceptance-probe)
+The optional local terminal acceptance probe (`eval/tui-acceptance.fsx`)
 checks 1,000 loaded replies, concurrent streaming and editing, reasoning
 previews and explicit expansion, Settings return, and Color Off. It retains a
 Chinese, combining-character, and emoji draft across 120×40, 80×24, 60×40,
@@ -140,7 +153,7 @@ qualify on supported workloads and real terminals.
 | Terminal primitives | [Galatea.Terminal tests](../tests/Galatea.Terminal.Tests) exercise grapheme widths, text editing, input decoding, UI events, and incremental frame output against an in-memory terminal model. |
 | Layout and multiple clients | [Layout tests](../tests/Galatea.App.Tests/TerminalLayoutInteractionTests.fs) cover split, stacked, fullscreen and small-screen behavior. [Multi-client tests](../tests/Galatea.App.Tests/MultiClientInteractionTests.fs) cover independent drafts, peer exit and uncertain admission without automatic replay. |
 | Real terminal process | [Linux PTY tests](../tests/Galatea.App.Tests/TerminalPtyTests.fs) drive a real TUI against a fake backend: streaming, resize, cancellation, model/directory selection, references, history, copy, file/diff review, child history, Settings, local command execution, and exit. |
-| Artifact tasks | [The evaluation runner](evaluation.md) verifies repository repair, CSV conversion, independent totals, interruption/restart, and delegated totals using actual tools and independent artifact graders. |
+| Local artifact tasks | The optional local evaluation runner has verified repository repair, CSV conversion, independent totals, interruption/restart, and delegated totals using actual tools and independent artifact graders. These runs are separate from ordinary checks; see [Evaluation](evaluation.md). |
 
 A separately recorded 2026-09-26 PTY check connected the prior TUI build to an
 automatically started backend with a fresh store and the local echo model. It
@@ -170,8 +183,8 @@ Responses adapter. Basic authentication, text replies, usage, multi-round file
 edits, restart, and recall were exercised. These runs qualify those bounded
 paths, not broad task reliability or every provider.
 
-The [live scenario results](../eval/baselines/2026-09-23-live-luna.json) and
-[provider-fix regression](../eval/baselines/2026-09-23-provider-fixes.json) preserve
+The local records `eval/baselines/2026-09-23-live-luna.json` and
+`eval/baselines/2026-09-23-provider-fixes.json` preserve
 initial failures: incorrect order totals, a budget pause, and an F# repair that
 did not compile. Continued sessions passed later checks after additional budget
 or explicit compiler feedback. Those continuations do not turn initial failures
@@ -225,8 +238,9 @@ Deterministic tests cover model-driven checks, exact and superseded evidence,
 native caller and revision validation, new guidance, waiting, restart, missing
 decision bounds, and ordinary child reports. This establishes runtime behavior;
 real-model success, cost, and latency compared with the earlier policy remain
-unqualified. The live evaluation summary now records request/compaction/check
-counts and known usage; missing original reservations and prices remain null.
+unqualified. The optional local live evaluation summary records
+request/compaction/check counts and known usage; missing original reservations
+and prices remain null.
 
 ## Outstanding acceptance
 
@@ -360,8 +374,8 @@ The [waiting feedback](client.md#waiting-and-immediate-feedback),
 [content completeness](client.md#content-provenance-and-completeness) rules also
 need cross-surface qualification. Pending operations, retained reference preview
 labels, and full-content copy checks already exist; they do not establish that
-every view follows the shared presentation and timing rules. The
-[host probe](../eval/README.md#terminal-host-acceptance-probe) measures the selected
+every view follows the shared presentation and timing rules. The optional local
+host probe (`eval/tui-acceptance.fsx`) measures the selected
 build and workload. Regression budgets and real-terminal
 [responsiveness acceptance](client.md#responsiveness-and-terminal-acceptance)
 remain open; measurements do not qualify a different environment.
@@ -829,7 +843,7 @@ and queued history jumps. A Linux PTY check against the
 local simulator passes dragging the final Reasoning header, expanding its text,
 and exiting cleanly. This does not replace the human terminal acceptance above.
 
-The [local Responses simulator](../eval/README.md#manual-responses-stream-simulator)
+The optional local Responses simulator (`eval/Galatea.Eval`)
 exercises the real adapter, Runtime, and file tool with authored reasoning
 summaries, native function calls, tool-result replay, and a final response. It
 saves actual request bodies and synthetic SSE responses for inspection. Any

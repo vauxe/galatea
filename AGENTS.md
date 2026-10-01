@@ -35,7 +35,6 @@ specification.
 | `src/Galatea.Protocol` | client wire types, codecs, and bounded framing |
 | `src/Galatea.Terminal` | terminal input, text editing, layout, cell grid, and frame output; no Galatea dependencies |
 | `src/Galatea.Tui` | terminal rendering, interaction, and client-side state |
-| `seed/` | agent seed material; not developer documentation |
 | `docs/` | detailed subsystem contracts |
 
 Dependencies point inward:
@@ -71,8 +70,8 @@ Galatea.App -> Galatea.Protocol <- Galatea.Tui -> Galatea.Terminal
   translations stay local and are not required or checked by CI.
 - Keep entry points and policy at the repository root. Put detailed subsystem
   material under `docs/` or beside the subsystem.
-- `seed/seed.md` may use first-person agent text. It is runtime seed material,
-  not a contributor instruction.
+- `src/Galatea.App/Instructions.md` contains bundled runtime instructions,
+  not contributor documentation.
 - Do not invent retrospective ADRs. Record a new ADR only when an actual,
   expensive-to-reverse decision is made and after matching an established
   repository convention.
@@ -93,14 +92,10 @@ CI. Its dependencies use central package versions and a committed lock file;
 implicit restore runs in locked mode. Use `-- --list` to list targets.
 `check` runs lint, one solution build, and CI's unit, integration, and e2e
 suites. Shared target dependencies run once. `unit` and `full` each restore
-locked packages and build before running their suites. `full` covers
-integration, e2e, usage regressions, and one trial of every scripted task;
-it excludes unit tests because CI runs them separately. Scripted artifacts
-use a new `ge-*` directory under the system temporary directory on each run.
-The build prints its path and retains the results there. A short temporary
-path keeps the native executor's Unix socket within the platform path limit.
-`full` and `check` require Linux for the native scripted executor; `unit`,
-`lint`, `build`, and `format` also run on macOS and Windows.
+locked packages and build before running their suites. `full` covers integration
+and e2e; it excludes unit tests because CI runs them separately. Unix-specific
+tests are skipped on other platforms. Optional local evaluation tools under
+ignored `eval/` are not part of the solution, build targets, or CI.
 
 The build derives test projects from `galatea.slnx`; the analyzer target runs
 on projects with the analyzer package reference. Keep test projects in the
@@ -142,7 +137,7 @@ rerun those tests outside that sandbox.
   restores locked packages, audits application and build dependencies, and
   runs analyzers.
 - Fantomas is pinned in `.config/dotnet-tools.json`. Use
-  `dotnet run --project tools/Build -- --target format` to format `src`, `tests`, `eval`,
+  `dotnet run --project tools/Build -- --target format` to format `src`, `tests`,
   and `tools`.
 - G-Research F# analyzers run through the pinned `fsharp-analyzers` CLI.
   Production projects include analyzers-only package references with
