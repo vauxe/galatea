@@ -81,6 +81,11 @@ user-waiting Sessions alone do not keep it alive. A configured HTTP listener or
 explicit persistent hosting keeps the executor alive without local clients.
 An HTTP event stream ending does not cancel work.
 
+If execution exits unexpectedly, the host stops accepting requests and waits
+for active connections to end. Scheduler failure is reported as a host failure;
+the listener does not remain available without a running executor. The host
+waits for execution cleanup before closing the store and adapters.
+
 ## Inbound objects
 
 | kind | fields | effect |
@@ -301,9 +306,12 @@ For `call`, `sequence` identifies the Attempt or control that changed its
 state. Running adds an `arguments` preview; settling adds a `result` preview
 or `problem`; waiting to retry adds `retry_at`. Previews stay within the content
 preview limit. A Session's `context` contains `estimated_tokens` and `window_tokens`.
-The estimate is null until pending context presentations have been recorded,
-or when the current request cannot be composed. Reading a snapshot never starts
-a request or records a presentation. `binding` exposes the current model,
+The estimate describes the latest prepared request, including while the Session
+is idle; it is not a fresh estimate of all pending input. It is null before
+preparation or after the preparation's binding, presentation, or cancellation
+boundary becomes stale. Reading a snapshot never reads instruction or notes
+files, starts a request, or records a presentation. Changes to the estimate
+also publish a Session snapshot. `binding` exposes the current model,
 reasoning effort, working directory, tools, and read/write scopes.
 `budget_owner` names the root Session whose budget applies. `budget_limit` is
 its configured total token limit, or null without a limit; `balance` is also

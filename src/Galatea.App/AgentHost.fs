@@ -24,6 +24,139 @@ module internal AgentHost =
         | Ok value -> value
         | Error error -> invalidOp error
 
+    // Sample and enqueue under one lock so concurrent metadata changes cannot
+    // publish an older snapshot last. The projection is read-only and its
+    // context estimate comes from the prepared cache.
+    let sessionPublisher
+        (gate: obj)
+        (snapshot: SessionId -> SessionSnapshot option)
+        (publish: SessionSnapshot -> unit)
+        =
+        let presented = Dictionary<SessionId, SessionSnapshot>()
+
+        fun id ->
+            lock gate (fun () ->
+                match snapshot id with
+                | None -> ()
+                | Some current ->
+                    match presented.TryGetValue id with
+                    | true, prior when prior = current -> ()
+                    | _ ->
+                        if current.state = "ended" then
+                            presented.Remove id |> ignore
+                        else
+                            presented[id] <- current
+
+                        publish current)
+
+    // Run owns recovery and draining. Join it on every exit path before Store
+    // can be disposed, and stop accepting clients if scheduling fails.
+    let runLifecycle
+        (startScheduler: CancellationToken -> Task<unit>)
+        (startTransport: CancellationToken -> Task<unit>)
+        (isBusy: unit -> bool)
+        (cleanHistory: unit -> unit)
+        (cancellation: CancellationToken)
+        =
+        task {
+            use schedulerStop = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            use transportStop = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            let mutable scheduler: Task<unit> option = None
+            let mutable transport: Task<unit> option = None
+            let mutable result = Ok()
+
+            let recordFailure (failure: exn) =
+                match result with
+                | Ok() -> result <- Error failure.Message
+                | Error _ -> ()
+
+            try
+                cleanHistory ()
+                let scheduled = startScheduler schedulerStop.Token
+                scheduler <- Some scheduled
+
+                if scheduled.IsCompleted then
+                    do! scheduled
+
+                    if not cancellation.IsCancellationRequested then
+                        invalidOp "Execution stopped before accepting clients."
+                elif not cancellation.IsCancellationRequested then
+                    let serving = startTransport transportStop.Token
+                    transport <- Some serving
+                    let! completed = Task.WhenAny(scheduled, serving)
+
+                    if obj.ReferenceEquals(completed, scheduled) then
+                        do! scheduled
+
+                        if not cancellation.IsCancellationRequested then
+                            invalidOp "Execution stopped while accepting clients."
+                    else
+                        try
+                            do! serving
+                        with :? OperationCanceledException as failure when
+                            transportStop.IsCancellationRequested
+                            && failure.CancellationToken = transportStop.Token ->
+                            ()
+
+                        // EOF waits for immediately executable work, not future timers.
+                        // Bounded polling needs no cancellable delay that could turn
+                        // a normal external stop into a synthetic host failure.
+                        while not cancellation.IsCancellationRequested
+                              && not scheduled.IsCompleted
+                              && isBusy () do
+                            do! Task.Delay 20
+
+                        if scheduled.IsCompleted then
+                            do! scheduled
+
+                            if not cancellation.IsCancellationRequested then
+                                invalidOp "Execution stopped before client work finished."
+
+            with failure ->
+                recordFailure failure
+
+            // Cancel can invoke throwing adapter callbacks. Still join both owners.
+            try
+                transportStop.Cancel()
+            with failure ->
+                recordFailure failure
+
+            try
+                schedulerStop.Cancel()
+            with failure ->
+                recordFailure failure
+
+            match transport with
+            | Some serving ->
+                try
+                    do! serving
+                with
+                | :? OperationCanceledException as failure when
+                    transportStop.IsCancellationRequested
+                    && failure.CancellationToken = transportStop.Token
+                    ->
+                    ()
+                | failure -> recordFailure failure
+            | None -> ()
+
+            match scheduler with
+            | Some scheduled ->
+                try
+                    // Runtime handles expected loop cancellation itself. Any error
+                    // here, including cancellation from Drain, remains observable.
+                    do! scheduled
+                with failure ->
+                    recordFailure failure
+            | None -> ()
+
+            try
+                cleanHistory ()
+            with failure ->
+                recordFailure failure
+
+            return result
+        }
+
     let private runCore
         directory
         (config: HostConfiguration)
@@ -311,8 +444,6 @@ module internal AgentHost =
                           limits = config.limits }
                     )
 
-                let presented = Dictionary<SessionId, SessionSnapshot * InputId list>()
-
                 let captureGate = obj ()
 
                 let captureGrants =
@@ -360,39 +491,13 @@ module internal AgentHost =
                             { basic.context with
                                 estimated_tokens = execution.EstimateContext session.id } }
 
+                let publicationGate = obj ()
+
                 publishSession <-
-                    fun id ->
-                        // Runtime can notify while holding its transition lock. Estimate
-                        // before taking the presentation lock to keep that lock order.
-                        let estimate = execution.EstimateContext id
-                        // Read and enqueue snapshots in the same order so concurrent
-                        // renames cannot publish an older name last.
-                        lock presented (fun () ->
-                            match store.Session id |> require with
-                            | None -> ()
-                            | Some session ->
-                                let basic = ClientPresentation.session store config.context.windowTokens session
-
-                                let inputs =
-                                    store.PendingInputs id |> require |> List.map (fun (input: Input) -> input.id)
-
-                                let key = basic, inputs
-
-                                match presented.TryGetValue id with
-                                | true, prior when prior = key -> ()
-                                | _ ->
-                                    if basic.state = "ended" then
-                                        presented.Remove id |> ignore
-                                    else
-                                        presented[id] <- key
-
-                                    publish (
-                                        Notification.Session
-                                            { basic with
-                                                context =
-                                                    { basic.context with
-                                                        estimated_tokens = estimate } }
-                                    ))
+                    sessionPublisher
+                        publicationGate
+                        (fun id -> store.Session id |> require |> Option.map snapshot)
+                        (Notification.Session >> publish)
 
                 let cleanHistory () =
                     config.historyBytes
@@ -405,11 +510,6 @@ module internal AgentHost =
                                     { id = None
                                       text = "History cleanup: " + detail }
                             ))
-
-                execution.Recover()
-                cleanHistory ()
-                use schedulerStop = CancellationTokenSource.CreateLinkedTokenSource(cancellation)
-                let scheduler = execution.Run schedulerStop.Token
 
                 let processInput (connection: ClientConnection) =
                     task {
@@ -435,21 +535,10 @@ module internal AgentHost =
                             || (session.principal = source.principal && session.channel = source.channel)
 
                         for session in store.Sessions() |> require |> List.filter visible do
-                            let estimate = execution.EstimateContext session.id
-
-                            lock presented (fun () ->
-                                match store.Session session.id |> require with
-                                | Some current ->
-                                    let basic = ClientPresentation.session store config.context.windowTokens current
-
-                                    connection.send (
-                                        Notification.Session
-                                            { basic with
-                                                context =
-                                                    { basic.context with
-                                                        estimated_tokens = estimate } }
-                                    )
-                                | None -> ())
+                            lock publicationGate (fun () ->
+                                store.Session session.id
+                                |> require
+                                |> Option.iter (snapshot >> Notification.Session >> connection.send))
 
                         let reader = LineReader(connection.input, 1_048_576)
                         let mutable reading = true
@@ -1194,39 +1283,21 @@ module internal AgentHost =
 
                     }
 
-                let! outcome =
-                    task {
-                        try
-                            do!
-                                transport.Run(
-                                    processInput,
-                                    (if idleExit then
-                                         Some(fun () -> not execution.HasPendingWork)
-                                     else
-                                         None),
-                                    cancellation
-                                )
-
-                            while execution.IsBusy
-                                  && not cancellation.IsCancellationRequested
-                                  && not scheduler.IsCompleted do
-                                do! Task.Delay(20, cancellation)
-
-                            return Ok()
-                        with failure ->
-                            return Error failure.Message
-                    }
-
-                schedulerStop.Cancel()
-
-                try
-                    do! scheduler
-                with :? OperationCanceledException ->
-                    ()
-
-                do! execution.Drain()
-                cleanHistory ()
-                return outcome
+                return!
+                    runLifecycle
+                        (fun token -> execution.Run token)
+                        (fun token ->
+                            transport.Run(
+                                processInput,
+                                (if idleExit then
+                                     Some(fun () -> not execution.HasPendingWork)
+                                 else
+                                     None),
+                                token
+                            ))
+                        (fun () -> execution.IsBusy)
+                        cleanHistory
+                        cancellation
             with failure ->
                 return Error failure.Message
         }
@@ -1242,8 +1313,16 @@ module internal AgentHost =
                 | Some owned ->
                     use store = owned
                     use transport: ClientTransport = create config
-                    let! result = runCore directory config store transport idleExit cancellation
-                    do! transport.Complete()
+                    let! outcome = runCore directory config store transport idleExit cancellation
+                    let mutable result = outcome
+
+                    try
+                        do! transport.Complete()
+                    with failure ->
+                        match result with
+                        | Ok() -> result <- Error failure.Message
+                        | Error _ -> ()
+
                     return result |> Result.map (fun () -> true)
             with failure ->
                 return Error failure.Message

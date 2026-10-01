@@ -5,6 +5,7 @@ open System.IO
 open System.Text
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Expecto
 open Galatea.Protocol
 open Galatea.Core
@@ -66,7 +67,282 @@ let tests =
         "native"
         [ testList
               "unit"
-              [ testCase "inline result configuration has a working default and positive override"
+              [ testCase "failed or prematurely stopped startup never accepts clients"
+                <| fun () ->
+                    for start in
+                        [ (fun (_: CancellationToken) ->
+                              Task.FromException<unit>(InvalidOperationException "recovery failed"))
+                          (fun _ -> raise (InvalidOperationException "synchronous recovery failed"))
+                          (fun _ -> Task.FromResult()) ] do
+                        let mutable accepting = false
+
+                        let result =
+                            AgentHost.runLifecycle
+                                start
+                                (fun _ ->
+                                    accepting <- true
+                                    Task.FromResult())
+                                (fun () -> false)
+                                ignore
+                                CancellationToken.None
+                            |> fun work -> work.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
+
+                        Expect.isError result "startup failure is reported"
+                        Expect.isFalse accepting "transport cannot announce readiness after failed recovery"
+
+                testCase "scheduler failure stops and joins its transport before final cleanup"
+                <| fun () ->
+                    let scheduler =
+                        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let cancelled =
+                        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let release =
+                        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let mutable joined = false
+                    let mutable cleanups = 0
+                    let mutable cleanedAfterJoin = false
+
+                    let host =
+                        AgentHost.runLifecycle
+                            (fun _ -> scheduler.Task)
+                            (fun token ->
+                                task {
+                                    scheduler.SetException(InvalidOperationException "scheduler failed")
+
+                                    try
+                                        do! Task.Delay(Timeout.Infinite, token)
+                                    with :? OperationCanceledException as failure ->
+                                        cancelled.SetResult()
+                                        do! release.Task
+                                        joined <- true
+                                        raise failure
+                                })
+                            (fun () -> false)
+                            (fun () ->
+                                cleanups <- cleanups + 1
+
+                                if cleanups = 2 then
+                                    cleanedAfterJoin <- joined)
+                            CancellationToken.None
+
+                    cancelled.Task.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
+                    Expect.isFalse host.IsCompleted "stopping waits for transport cleanup"
+                    release.SetResult()
+                    let result = host.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
+                    Expect.equal result (Error "scheduler failed") "the scheduler failure remains the primary error"
+                    Expect.equal cleanups 2 "history cleanup runs before startup and after joined shutdown"
+                    Expect.isTrue cleanedAfterJoin "transport cleanup completed before host cleanup"
+
+                testCase "transport startup failure still joins the started scheduler"
+                <| fun () ->
+                    let mutable joined = false
+
+                    let result =
+                        AgentHost.runLifecycle
+                            (fun token ->
+                                task {
+                                    try
+                                        do! Task.Delay(Timeout.Infinite, token)
+                                    with :? OperationCanceledException ->
+                                        ()
+
+                                    joined <- true
+                                })
+                            (fun _ -> raise (InvalidOperationException "transport startup failed"))
+                            (fun () -> false)
+                            ignore
+                            CancellationToken.None
+                        |> fun work -> work.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
+
+                    Expect.equal result (Error "transport startup failed") "synchronous transport failure is preserved"
+                    Expect.isTrue joined "scheduler drainage finishes before the host returns"
+
+                testCase "stdio EOF waits for busy work and cancellation failures cannot skip scheduler join"
+                <| fun () ->
+                    for throwingCancellation, cancelledDrain in [ false, false; true, false; false, true ] do
+                        let mutable busy = 1
+                        let mutable joined = false
+
+                        let host =
+                            AgentHost.runLifecycle
+                                (fun token ->
+                                    task {
+                                        use _callback =
+                                            token.Register(fun () ->
+                                                if throwingCancellation then
+                                                    raise (InvalidOperationException "cancel callback failed"))
+
+                                        try
+                                            do! Task.Delay(Timeout.Infinite, token)
+                                        with :? OperationCanceledException ->
+                                            ()
+
+                                        joined <- true
+
+                                        if cancelledDrain then
+                                            raise (OperationCanceledException("Drain cancellation failed", token))
+                                    })
+                                (fun _ -> Task.FromResult())
+                                (fun () -> Volatile.Read(&busy) = 1)
+                                ignore
+                                CancellationToken.None
+
+                        Expect.isFalse host.IsCompleted "EOF does not discard immediately executable work"
+                        Interlocked.Exchange(&busy, 0) |> ignore
+                        let result = host.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
+
+                        if throwingCancellation || cancelledDrain then
+                            Expect.isError result "cancellation callback or Drain failure remains visible"
+                        else
+                            Expect.equal result (Ok()) "EOF ends once immediate work finishes"
+
+                        Expect.isTrue joined "Run drainage is joined even after cancellation throws"
+
+                testCase "external host stop succeeds without hiding scheduler failures"
+                <| fun () ->
+                    for schedulerFailure in [ None; Some "fault"; Some "cancellation" ] do
+                        use stop = new CancellationTokenSource()
+                        let mutable schedulerJoined = false
+                        let mutable transportJoined = false
+
+                        let host =
+                            AgentHost.runLifecycle
+                                (fun token ->
+                                    task {
+                                        try
+                                            do! Task.Delay(Timeout.Infinite, token)
+                                        with :? OperationCanceledException ->
+                                            ()
+
+                                        schedulerJoined <- true
+
+                                        match schedulerFailure with
+                                        | Some "fault" -> raise (InvalidOperationException "scheduler stop failed")
+                                        | Some "cancellation" ->
+                                            raise (OperationCanceledException("Drain cancellation failed", token))
+                                        | _ -> ()
+                                    })
+                                (fun token ->
+                                    task {
+                                        try
+                                            do! Task.Delay(Timeout.Infinite, token)
+                                        finally
+                                            transportJoined <- true
+                                    })
+                                (fun () -> false)
+                                ignore
+                                stop.Token
+
+                        stop.Cancel()
+                        let result = host.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
+
+                        match schedulerFailure with
+                        | None -> Expect.equal result (Ok()) "orderly external stop is successful"
+                        | Some "fault" ->
+                            Expect.equal
+                                result
+                                (Error "scheduler stop failed")
+                                "real Run failure survives concurrent external stop"
+                        | _ ->
+                            Expect.isError
+                                result
+                                "Run cancellation from recovery or Drain is not normalized by the host"
+
+                        Expect.isTrue schedulerJoined "scheduler drainage finishes before return"
+                        Expect.isTrue transportJoined "transport shutdown finishes before return"
+
+                testCase "a pre-cancelled host never starts accepting clients"
+                <| fun () ->
+                    use stop = new CancellationTokenSource()
+                    stop.Cancel()
+                    let mutable accepting = false
+
+                    let result =
+                        AgentHost.runLifecycle
+                            (fun _ -> Task.FromResult())
+                            (fun _ ->
+                                accepting <- true
+                                Task.FromResult())
+                            (fun () -> false)
+                            ignore
+                            stop.Token
+                        |> fun work -> work.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
+
+                    Expect.equal result (Ok()) "already requested shutdown is not an unexpected scheduler exit"
+                    Expect.isFalse accepting "pre-cancellation cannot report readiness"
+
+                testCase "Session publication includes estimate changes and suppresses unchanged projections"
+                <| fun () ->
+                    let id = SessionId.derive [ "publication" ] |> ok
+
+                    let initial: SessionSnapshot =
+                        { session = SessionId.toText id
+                          selector = "main"
+                          title = None
+                          preview = ""
+                          parent = None
+                          state = "idle"
+                          goal = None
+                          binding =
+                            { model = "stub"
+                              reasoning_effort = None
+                              workdir = "/project"
+                              tools = []
+                              read_scope = []
+                              write_scope = [] }
+                          budget_owner = SessionId.toText id
+                          budget_limit = None
+                          balance = None
+                          tokens_charged = 0L
+                          blocked_calls = []
+                          running_calls = 0
+                          context =
+                            { estimated_tokens = None
+                              window_tokens = 1000L } }
+
+                    let mutable current = initial
+                    let published = ResizeArray<SessionSnapshot>()
+
+                    let publish =
+                        AgentHost.sessionPublisher (obj ()) (fun _ -> Some current) published.Add
+
+                    publish id
+                    publish id
+                    Expect.equal published.Count 1 "identical visible state is not broadcast again"
+
+                    current <-
+                        { current with
+                            context =
+                                { current.context with
+                                    estimated_tokens = Some 42L } }
+
+                    publish id
+                    publish id
+                    Expect.equal published.Count 2 "a prepared estimate alone publishes once"
+
+                    Expect.equal
+                        published[1].context.estimated_tokens
+                        (Some 42L)
+                        "the wire projection contains the new estimate"
+
+                    current <-
+                        { current with
+                            context =
+                                { current.context with
+                                    estimated_tokens = None } }
+
+                    publish id
+                    Expect.equal published.Count 3 "invalidated estimates are explicitly withdrawn"
+                    current <- { current with title = Some "Renamed" }
+                    publish id
+                    Expect.equal published[3].title (Some "Renamed") "metadata changes still publish"
+                    publish id
+                    Expect.equal published.Count 4 "unchanged metadata is suppressed"
+
+                testCase "inline result configuration has a working default and positive override"
                 <| fun () ->
                     Expect.equal (Config.parse """{"model":{"kind":"stub"}}""" |> ok).inlineResultBytes 16384L "default"
 
@@ -327,7 +603,7 @@ let tests =
 
                         Expect.isTrue
                             (settled.GetProperty("context").GetProperty("estimated_tokens").GetInt64() > 0L)
-                            "next-request estimate is available"
+                            "the latest prepared request estimate remains available while idle"
 
                         let budget =
                             """{"kind":"control","id":"budget","session":"main","control":"budget","tokens":1000}"""

@@ -141,13 +141,28 @@ module internal ClientTransports =
         { new ClientTransport with
             member _.Publish(_, notification) = writer.Send notification
 
-            member _.Run(handleClient, _, _) =
-                handleClient
-                    { source = operatorSource
-                      isOperator = true
-                      input = input
-                      send = writer.Send
-                      cancellation = writer.Cancellation }
+            member _.Run(handleClient, _, cancellation) =
+                task {
+                    use reading =
+                        CancellationTokenSource.CreateLinkedTokenSource(cancellation, writer.Cancellation)
+                    // stdin implementations need not honor ReadAsync cancellation.
+                    // Stop only the input here; Complete still drains final output.
+                    use _closeInput = reading.Token.Register(fun () -> input.Close())
+
+                    try
+                        do!
+                            handleClient
+                                { source = operatorSource
+                                  isOperator = true
+                                  input = input
+                                  send = writer.Send
+                                  cancellation = reading.Token }
+                    with
+                    | :? OperationCanceledException
+                    | :? ObjectDisposedException
+                    | :? IOException when cancellation.IsCancellationRequested ->
+                        cancellation.ThrowIfCancellationRequested()
+                }
 
             member _.Complete() = writer.Complete()
             member _.Dispose() = (writer :> IDisposable).Dispose() }
