@@ -120,7 +120,7 @@ let tests =
                                                                         arguments =
                                                                           ExactText.tryCreate
                                                                               4096L
-                                                                              """{"action":"complete","reason":"The child supplied its artifact; no checks were configured.","versions":{},"evidence":[],"progress":[],"relevant":[]}"""
+                                                                              """{"action":"complete","reason":"The child supplied its artifact; no checks were configured.","versions":{},"evidence":[]}"""
                                                                           |> ok } ]
                                                 | None when not parentStarted ->
                                                     parentStarted <- true

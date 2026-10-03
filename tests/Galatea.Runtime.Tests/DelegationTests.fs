@@ -352,8 +352,7 @@ let tests =
                             0
                             "natural stop cannot end a goal child"
 
-                        nativeDecision
-                            """{"action":"wait","reason":"Need a parent decision.","next":"Select an output format.","progress":[],"relevant":[]}"""
+                        nativeDecision """{"action":"wait","reason":"Select an output format.","calls":[]}"""
 
                         Expect.equal
                             (store.AdvanceChildren(limits, Instant 8L, bind) |> ok)
@@ -388,11 +387,10 @@ let tests =
                         store.ClaimCall(limits, calls[1].id, Instant 8L) |> ok |> ignore
                         store.SteerChild(limits, calls[1].id, call.id, body "Use JSON.", None) |> ok
 
-                        nativeDecision
-                            """{"action":"continue","reason":"One task remains.","next":"Finish it.","progress":[],"relevant":[]}"""
+                        turn ()
 
                         nativeDecision
-                            """{"action":"complete","reason":"Finished, without configured verification.","versions":{},"evidence":[],"progress":[],"relevant":[]}"""
+                            """{"action":"complete","reason":"Finished, without configured verification.","versions":{},"evidence":[]}"""
 
                         Expect.equal
                             (store.AdvanceChildren(limits, Instant 9L, bind) |> ok)

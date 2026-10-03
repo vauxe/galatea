@@ -4,6 +4,9 @@ open Galatea.Core
 open StoreRecords
 
 module internal GoalRecords =
+    let continuation =
+        "Continue the authorized goal. Use ordinary tools, or call goal_decide to wait, complete with valid check evidence, or fail."
+
     let read transaction session =
         query
             transaction
@@ -128,8 +131,7 @@ module internal GoalRecords =
                   evidence = []
                   lastDecision = None
                   waitingFor = []
-                  noProgress = GoalPolicy.resetNoProgress
-                  progressThrough = source.position }
+                  continuations = 0 }
 
             save transaction source.session goal
 
@@ -142,7 +144,7 @@ module internal GoalRecords =
                           channel = "goal"
                           origin = InputOrigin.Runtime "goal" }
                     kind = InputKind.Continuation
-                    content = content limits (GoalPolicy.initialContinuation definition.objective) }
+                    content = content limits continuation }
 
             appendInput transaction continuation "goal"
 

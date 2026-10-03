@@ -93,6 +93,107 @@ let tests =
                                 4096
                             ))
                             "cursor cannot silently change its filters")
+                testCase "text queries match decoded values rather than JSON escape sequences"
+                <| fun () ->
+                    temporary (fun store admit ->
+                        let first =
+                            admit "main" "text" (body "你好 日本語 𠮷 😀 \"quoted\" C:\\notes /path line1\nline2 MiXeD")
+
+                        let search text =
+                            store.Recall(first.session, { filter with query = Some text }, None, 8, 0L, 4096)
+                            |> ok
+
+                        let exact =
+                            store.Recall(first.session, filter, None, 8, 0L, 4096) |> ok |> _.entries.Head
+
+                        for text in
+                            [ "你好"
+                              "日本語"
+                              "𠮷"
+                              "😀"
+                              "\"quoted\""
+                              "C:\\notes"
+                              "/path"
+                              "line1\nline2"
+                              "MiXeD" ] do
+                            let page = search text
+                            Expect.equal page.entries.Length 1 ("decoded match for " + text)
+                            Expect.equal page.entries.Head.bytes exact.bytes "search preserves the exact stored bytes"
+
+                        for text in [ "mixed"; "\\u4F60\\u597D"; "line1\\nline2"; "principal" ] do
+                            Expect.isEmpty (search text).entries "case, escapes and property names do not match text"
+
+                        Expect.isEmpty
+                            (search "testowner").entries
+                            "a query cannot bridge independently stored text values")
+                testCase "native tool JSON is searched as its original argument text"
+                <| fun () ->
+                    temporary (fun store admit ->
+                        let first = admit "main" "tool-input" (body "Inspect the arguments.")
+                        let session = store.Session first.session |> ok |> Option.get
+                        let inputs = store.PendingInputs first.session |> ok
+
+                        let exact text =
+                            ExactText.tryCreate limits.maxInlineUtf8Bytes text |> ok
+
+                        let request =
+                            { session = first.session
+                              binding = session.binding
+                              purpose = ModelPurpose.Respond
+                              prefix = body "instructions"
+                              prefixDigest = "prefix"
+                              tools =
+                                [ { name = "inspect"
+                                    description = "Inspect argument text."
+                                    inputSchema = exact "{}"
+                                    contractKey = "inspect" } ]
+                              conversation = Transcript.appendInputs [] inputs
+                              envelopes = []
+                              inputs = inputs |> List.map _.id }
+
+                        let _, attempt = store.ClaimTurn(request, "model", Instant 1L) |> ok
+
+                        let response =
+                            { items =
+                                [ ModelItem.ToolCall
+                                      { providerCallId = "inspect-text"
+                                        name = "inspect"
+                                        arguments = exact """{"literal":"新しい𠮷","escaped":"\u8A18\u61B6"}""" } ]
+                              envelope = None
+                              visibleReasoning = None
+                              stopReason = StopReason.ToolUse
+                              usage =
+                                { ModelUsage.unknown with
+                                    inputTokens = Some 10L
+                                    outputTokens = Some 10L } }
+
+                        store.CommitTurn(
+                            limits,
+                            attempt.id,
+                            response,
+                            (fun _ _ -> Ok("inspect", ReplayPolicy.Repeatable, None)),
+                            Instant 2L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let search query =
+                            store.Recall(
+                                first.session,
+                                { filter with
+                                    identity = Some(AttemptId.toText attempt.id)
+                                    query = Some query },
+                                None,
+                                1,
+                                0L,
+                                4096
+                            )
+                            |> ok
+                            |> _.entries
+
+                        Expect.equal (search "新しい𠮷").Length 1 "literal tool text survives persistence escaping"
+                        Expect.equal (search "\\u8A18\\u61B6").Length 1 "intentional inner JSON escapes remain text"
+                        Expect.isEmpty (search "記憶") "recall does not recursively reinterpret embedded JSON strings")
                 testCase "content granted after a search starts does not enter its frozen snapshot"
                 <| fun () ->
                     temporary (fun store admit ->
@@ -133,7 +234,8 @@ let tests =
                         let first = admit "main" "first" (body (String.replicate 5000 "你好"))
 
                         for index in 1..129 do
-                            admit "main" (string index) (body "no match") |> ignore
+                            let text = if index = 129 then "迟到𠮷" else "no match"
+                            admit "main" (string index) (body text) |> ignore
 
                         let page =
                             store.Recall(first.session, { filter with query = Some "absent" }, None, 8, 0L, 1024)
@@ -141,6 +243,17 @@ let tests =
 
                         Expect.isEmpty page.entries "no invented matches"
                         Expect.isSome page.continuation "bounded scan exposes the remaining range"
+
+                        let lateFilter = { filter with query = Some "迟到𠮷" }
+                        let early = store.Recall(first.session, lateFilter, None, 8, 0L, 1024) |> ok
+                        Expect.isEmpty early.entries "text matching does not bypass the scan bound"
+                        Expect.isSome early.continuation "the later match remains searchable"
+
+                        let late =
+                            store.Recall(first.session, lateFilter, early.continuation, 8, 0L, 1024) |> ok
+
+                        Expect.equal late.entries.Length 1 "the next scan finds decoded text"
+                        Expect.isNone late.continuation "the scan ends at its frozen boundary"
 
                         let rangeFilter =
                             { filter with
@@ -165,6 +278,111 @@ let tests =
                             (Array.append firstRange.bytes secondRange.bytes)
                             full.bytes[..2047]
                             "record slices preserve exact stored bytes")
+                testCase "queries search decoded surviving metadata after payload retention"
+                <| fun () ->
+                    temporary (fun store admit ->
+                        let bootstrap = admit "bootstrap" "binding" (body "initial binding")
+                        let binding = store.Session bootstrap.session |> ok |> Option.get |> _.binding
+                        let principal = "审阅者𠮷\"\\"
+
+                        let admitHistory id text =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = id
+                                  selector = "retained"
+                                  requestedWorkdir = None
+                                  source =
+                                    { principal = principal
+                                      channel = "test"
+                                      origin = InputOrigin.Principal }
+                                  binding = binding
+                                  content = body text }
+                            )
+                            |> ok
+
+                        let first = admitHistory "old" (String.replicate 1000 "payload-only-你好")
+
+                        let request () =
+                            let history, envelopes = store.Conversation(first.session, limits) |> ok
+                            let inputs = store.PendingInputs first.session |> ok
+
+                            { session = first.session
+                              binding = binding
+                              purpose = ModelPurpose.Respond
+                              prefix = body "instructions"
+                              prefixDigest = "prefix"
+                              tools = []
+                              conversation = Transcript.appendInputs history inputs
+                              envelopes = envelopes
+                              inputs = inputs |> List.map _.id }
+
+                        let response items =
+                            { items = items
+                              envelope = None
+                              visibleReasoning = None
+                              stopReason = StopReason.Natural
+                              usage =
+                                { ModelUsage.unknown with
+                                    inputTokens = Some 10L
+                                    outputTokens = Some 10L } }
+
+                        // Advance compaction twice so the first payload is no longer
+                        // protected by the latest summary's own request.
+                        for round in 1..2 do
+                            if round = 2 then
+                                admitHistory "new" (String.replicate 1000 "new work") |> ignore
+
+                            let _, turn = store.ClaimTurn(request (), "model", Instant 1L) |> ok
+
+                            store.CommitTurn(limits, turn.id, response [], (fun _ _ -> Error "no tools"), Instant 2L)
+                            |> ok
+                            |> ignore
+
+                            let request = request ()
+
+                            let compact =
+                                store.CompactionRequest(
+                                    request,
+                                    request.conversation.Length - request.inputs.Length,
+                                    128_000L,
+                                    0,
+                                    limits
+                                )
+                                |> ok
+                                |> Option.get
+
+                            let _, attempt = store.ClaimCompaction(compact, "model", Instant 3L) |> ok
+
+                            store.CompleteCompaction(
+                                limits,
+                                4096L,
+                                attempt.id,
+                                CallOutcome.Returned(response [ ModelItem.Text(body "Current task facts.") ]),
+                                Instant 4L
+                            )
+                            |> ok
+                            |> ignore
+
+                        store.CleanHistory(0L, 1024) |> ok |> ignore
+
+                        let search query =
+                            store.Recall(
+                                first.session,
+                                { filter with
+                                    identity = Some(InputId.toText first.input)
+                                    query = Some query },
+                                None,
+                                1,
+                                0L,
+                                4096
+                            )
+                            |> ok
+
+                        let old = search principal |> _.entries |> List.exactlyOne
+                        Expect.isFalse old.available "retention leaves searchable metadata without payload"
+                        Expect.isEmpty old.bytes "search does not reconstruct deleted evidence"
+                        Expect.equal old.principal principal "the surviving source remains exact"
+                        Expect.isEmpty (search "payload-only-你好").entries "deleted text is not searchable")
                 testCase "content references grant access only to receiving Sessions"
                 <| fun () ->
                     temporary (fun store admit ->

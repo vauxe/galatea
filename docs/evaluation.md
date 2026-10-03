@@ -1,23 +1,28 @@
 # Evaluation
 
-Evaluate the model and runtime together: does the agent complete the task,
-how long does it take, and what does it cost? Use ordinary tests to verify
-permissions, recovery, cancellation, and protocols. Better task scores do not
-excuse failures in those tests. [Implementation status](status.md) records
-the evaluation work that remains.
+Evaluate the model and runtime together. Measure task completion, elapsed time,
+and cost. Use ordinary tests to verify permissions, recovery, cancellation, and
+protocols. Better task scores do not excuse failures in those tests.
+[Implementation status](status.md) records the evaluation work that remains.
 
 The repository's ordinary checks run the versioned unit, integration, and e2e
-tests. Task runners, usage-summary checks, terminal probes, simulators, and live
-scenario drivers under `eval/` are optional local tools. They are not tracked
-or included in a fresh checkout, the solution, or CI. When those tools are
-available, their local `eval/README.md` describes commands and result files.
+tests. See the [build and test workflow](../AGENTS.md#build-test-and-run).
+[Client testing and acceptance](client-acceptance.md) defines the required
+interaction cases. It distinguishes automated measurements from checks in a
+real terminal.
+
+Tools under `eval/` are optional local tools. These include task runners,
+usage-summary checks, terminal probes, simulators, and live scenario drivers.
+The repository does not track them or include them in the solution or CI.
+A fresh checkout does not contain them. If these tools are available, read the
+local `eval/README.md` for commands and result files.
 
 ## Task set
 
-Maintain a small regression set drawn from actual failures, plus
-harder tasks that measure capability. Each task states its objective, budget,
-environment, and grading method. Grade the resulting work, not the number of
-messages, commits, tool calls, or agents.
+Maintain a small regression set from actual failures. Add harder tasks to
+measure capability. For each task, specify its objective, budget, environment,
+and grading method. Grade the resulting work. Do not use counts of messages,
+commits, tool calls, or agents as quality scores.
 
 | kind | example | evidence |
 |---|---|---|
@@ -25,81 +30,99 @@ messages, commits, tool calls, or agents.
 | research | answer a question with cited sources | source support, factual correctness, and coverage of the question |
 | file transformation | convert a data set to a schema | schema and semantic checks |
 | multi-step operation | configure and start a service | observed service behavior and recorded external outcomes |
-| long horizon | continue through compaction, interruption, and restart | the original objective remains intact and the final outcome meets it |
+| long horizon | continue through compaction, interruption, and restart | preservation of the original objective and a final outcome that meets it |
 | collaboration | delegate changes across source and tests | integrated result, conflict cost, useful feedback, and cancellation behavior |
 
-Local regression fixtures use fake external services for repeatability.
-Separately authorized live runs test behavior that fixtures cannot represent.
-Use executable graders where they establish the result. Open-ended quality
-uses a rubric with human review or a model grader calibrated against human
-judgment. A resolvable citation does not prove that a source supports a claim.
+Use fake external services in local regression fixtures to make runs
+repeatable. Use separately authorized live runs for behavior that fixtures
+cannot represent. When executable graders can establish the result, use them.
+For open-ended quality, use a rubric with human review. Alternatively, use a
+model grader calibrated against human judgment. A resolvable citation does not
+prove that its source supports a claim.
 
-Local task directories may contain `task.json`, workspace fixtures, and
-executable checks or a grading rubric. Record source snapshots and
-rubric versions so changes in the task are distinguishable from changes in
-the agent. Local scripted fixtures and simulators verify the exercised runtime,
-wire, and UI paths with authored responses; they do not measure model capability,
-provider latency, or real token usage. Live-provider runs require separate
-authorization and stay outside the ordinary test suite.
+Local task directories can contain `task.json`, workspace fixtures, and
+executable checks or a grading rubric. Record source snapshots and rubric
+versions. These records distinguish task changes from agent changes.
+
+Local scripted fixtures and simulators use authored responses. They verify
+only the runtime, wire, and UI paths that they exercise. They do not measure
+model capability, provider latency, or real token usage. Obtain separate
+authorization for live-provider runs. Keep those runs outside the ordinary
+test suite.
 
 ## Runs
 
-Compare candidate and baseline on the same tasks, model, and budget. Record:
+Compare the candidate and baseline on the same tasks, model, and budget.
+Record the following information for each run:
 
-- runtime revision, model and reasoning settings, configuration and prompt digests;
-- task, fixture, grader, and strategy versions;
-- outcomes and evidence, including partial results and unresolved effects;
-- input, cached input, and output tokens, wall time, and known external costs;
-- turns, tool calls, compactions, delegations, and human interventions as diagnostics.
+- Record the runtime revision, model, and reasoning settings.
+- Record hashes of the configuration and prompt.
+- Record the task, fixture, grader, and strategy versions.
+- Record outcomes and evidence, including partial results and unresolved
+  external effects.
+- Record input, cached input, and output tokens.
+- Record elapsed time and known external costs.
+- Record turns, tool calls, compactions, delegations, and human interventions
+  for diagnosis.
 
-Use repeated trials and report counts alongside rates. Five trials per task
-is a screening default, not a statistical guarantee. Report missing costs as
-unknown. Compare parallelism under equal budgets or the cost to reach the
-same quality; more workers and more activity are not evidence of efficiency.
+Use repeated trials. Report counts with rates. Five trials per task is a
+screening default, not a statistical guarantee. Report missing costs as
+unknown.
+
+Compare parallel strategies under equal budgets. Alternatively, compare their
+costs to reach the same quality. More workers and more activity do not prove
+efficiency.
 
 ## Strategy comparisons
 
-Compare alternatives for choices that affect results: completion policy,
-context selection, tool presentation, delegation, and review. Hold unrelated
-variables fixed where possible and report bundled changes as such. A changed
-model may justify removing a strategy that previously helped.
+Compare alternatives for completion policy, context selection, tool
+presentation, delegation, and review. Where possible, keep unrelated variables
+fixed. If an experiment changes multiple variables, report them together.
+A model change can make a previously useful strategy unnecessary.
 
-An experiment can use alternate configurations or temporary switches to test
-whether a prompt or strategy helps. Remove unused switches after the decision
-instead of keeping a permanent setting for every variation. If a strategy does
-not improve the measured results, reconsider it; that experiment alone cannot
-show it will never help.
+An experiment can use alternative configurations or temporary switches to test
+a prompt or strategy. After the decision, remove unused switches. Do not keep
+a permanent setting for every experimental variation.
+
+If a strategy does not improve the measured results, reconsider it. That
+experiment alone cannot show that the strategy will never help.
 
 ## Gate
 
-Changes to model-facing tools, instructions, context, completion, or scheduling
-run the relevant repository tests. Use task evaluations and the capability cases
-that motivated a change to assess its effect on task results. Compare the full
-task set when the shared loop or context contract changes. These evaluations
-are separately arranged runs, not dependencies of the repository's build or CI.
-Review unexplained regressions in success, time, or cost before merge;
-when sampling variation remains material, run more trials on both versions.
-Changing expected behavior also changes the task and baseline with a reason.
+For changes to model-facing tools, instructions, context, completion, or
+scheduling, run the relevant repository tests. Use task evaluations to assess
+the effect on task results. Include the capability cases that motivated the
+change. When the shared loop or context contract changes, compare the full
+task set. These evaluations require separate arrangements. They are not
+dependencies of the repository build or CI.
 
-Runtime tests also verify the following behavior with deterministic adapters,
-without calling a real provider:
+Before merge, investigate unexplained regressions in success, time, or cost.
+If sampling variation can change the conclusion, run more trials on both
+versions. When expected behavior changes, update the task and baseline.
+Record the reason for that change.
 
-- Goals continue after restart, and revisions preserve work that still applies.
-- Cancellation suppresses new work without falsifying execution outcomes or
-  usage. A restart does not retry cancelled model Calls.
-- Concurrent children cannot reserve the same remaining tokens; retries keep
-  separate charges and unknown usage retains its reservation.
-- Content-reference reads work without workspace access, and overlapping
-  patches cannot both pass a stale version check and overwrite each other.
-- Changes to cited evidence invalidate a goal decision; unrelated settled results do
-  not force it to start over. Evidence for an older output cannot verify a new one.
-- Undelivered timer notices and child reports survive compaction, retention,
-  backup, and restart, and are delivered once or explicitly cancelled.
-- Ordinary children report without a goal decision, and failed checks
-  do not prevent truthful reports.
-- Child feedback and results are delivered without duplicates, writes stay
-  within their authorized scope, and uncertain actions are not blindly repeated.
+Repository tests also check the following behavior without a real provider:
 
-Evaluation results apply to the tested tasks and model/runtime versions. They
-do not rank models generally, certify safety, or replace the repository's
-unit, integration, and e2e tests.
+- Goals continue after restart. Goal revisions retain work that still applies.
+- Cancellation suppresses new work and retains execution outcomes and usage.
+  Restart does not retry cancelled model Calls.
+- Concurrent children cannot reserve the same remaining tokens. Retries have
+  separate charges. Unknown usage retains its reservation.
+- Content-reference reads work without workspace access. Concurrent patches
+  cannot both pass a stale version check and overwrite each other.
+- Changes to cited evidence invalidate a goal decision. Unrelated settled
+  results do not invalidate it. Evidence for an older output cannot verify a
+  new output.
+- Pending timer notices survive compaction, retention, backup, and restart in
+  the tested cases. Delivery occurs once, unless cancellation removes the
+  obligation.
+- Child reports survive restart without duplicate delivery. Ordinary children
+  report without a goal decision. Failed checks do not prevent truthful
+  reports.
+- Child feedback and results do not produce duplicate deliveries. Writes stay
+  within their authorized scope. Recovery does not repeat uncertain actions
+  without an adapter contract that permits repetition.
+
+Evaluation results apply to the tested tasks and model/runtime versions.
+They do not rank models generally or certify safety. They do not replace the
+repository's unit, integration, and e2e tests.

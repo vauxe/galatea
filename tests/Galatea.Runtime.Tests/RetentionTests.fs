@@ -225,7 +225,10 @@ let tests =
                         let parent, children =
                             turn store binding first.session [ declaration ] [ ModelItem.ToolCall tool ]
 
-                        store.PendingResults(limits, first.session) |> ok |> ignore
+                        store.PendingResults(limits, first.session, Instant Int64.MaxValue, TimeSpan.Zero)
+                        |> ok
+                        |> ignore
+
                         let second = admit "second" (body (String.replicate 4000 "other"))
                         turn store binding first.session [] [] |> ignore
                         admit "third" (body (String.replicate 4000 "recent")) |> ignore

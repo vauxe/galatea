@@ -402,7 +402,7 @@ let tests =
                                             if not (File.Exists totalPath) then
                                                 [ native "merge" "merge" ]
                                             else
-                                                match store.CheckEvidence(parent, "check-total", version ()) |> ok with
+                                                match store.GoalDecisionContext(parent, check.bind) |> ok with
                                                 | [] ->
                                                     [ ModelItem.ToolCall
                                                           { name = "check"
@@ -415,6 +415,11 @@ let tests =
                                                         evidence.verdict
                                                         CheckVerdict.Pass
                                                         "the model reads passing evidence"
+
+                                                    Expect.equal
+                                                        evidence.version
+                                                        (Some(version ()))
+                                                        "the check covers the artifact being completed"
 
                                                     [ ModelItem.ToolCall
                                                           { name = "goal_decide"
@@ -429,9 +434,7 @@ let tests =
                                                                           Map.ofList
                                                                               [ "total",
                                                                                 ContentDigest.toText (version ()) ]
-                                                                         evidence = [ CallId.toText evidence.call ]
-                                                                         progress = [ CallId.toText evidence.call ]
-                                                                         relevant = ([]: string list) |}
+                                                                         evidence = [ CallId.toText evidence.call ] |}
                                                               ) } ]
 
                                     Task.FromResult(CallOutcome.Returned(response items)) }

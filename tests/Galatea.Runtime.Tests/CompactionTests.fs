@@ -84,7 +84,7 @@ let private request (store: Store) root session =
       envelopes = envelopes
       inputs = inputs |> List.map _.id }
 
-let private seed (store: Store) root =
+let private seedHistory nativeContent (store: Store) root =
     let mutable session = None
 
     for number in 1..3 do
@@ -93,20 +93,37 @@ let private seed (store: Store) root =
 
         session <- Some receipt.session
 
-        let _, attempt =
-            store.ClaimTurn(request store root receipt.session, "model", now ()) |> ok
+        let turn = request store root receipt.session
+        let _, attempt = store.ClaimTurn(turn, "model", now ()) |> ok
 
-        store.CommitTurn(
-            limits,
-            attempt.id,
-            response (String.replicate 1000 (string number)),
-            (fun _ _ -> Error "no tools"),
-            now ()
-        )
+        let result = response (String.replicate 1000 (string number))
+
+        let result =
+            match nativeContent with
+            | Some native ->
+                { result with
+                    envelope =
+                        Some
+                            { startIndex = turn.conversation.Length
+                              itemCount = 1
+                              outputTokens = result.usage.outputTokens
+                              dialect = turn.binding.dialect
+                              model = turn.binding.model
+                              prefixDigest = turn.prefixDigest
+                              predecessorsRemoved = false
+                              content = ExactText.tryCreate limits.maxInlineUtf8Bytes (native number) |> ok } }
+            | None -> result
+
+        store.CommitTurn(limits, attempt.id, result, (fun _ _ -> Error "no tools"), now ())
         |> ok
         |> ignore
 
     session.Value
+
+let private seedWithEnvelopes store root =
+    seedHistory (Some(fun number -> "native-" + string number)) store root
+
+let private seed store root = seedHistory None store root
 
 let private compact (store: Store) root session =
     let request = request store root session
@@ -202,20 +219,32 @@ let tests =
                         Expect.isFalse
                             (store.Controls first.session |> ok).compactRequested
                             "compaction request was fulfilled")
-                testCase "summary and exact retained tail survive reopening without replaying envelopes"
+                testCase "summary and exact retained tail retain rebased envelopes after reopening"
                 <| fun () ->
                     temporary (fun root ->
                         let session, expected =
                             use store = Store.openDirectory root |> ok
-                            let session = seed store root
+                            let session = seedWithEnvelopes store root
                             let compact = compact store root session
                             Expect.isEmpty compact.tools "summary cannot invoke tools"
                             Expect.isEmpty compact.envelopes "portable compaction drops envelopes"
 
-                            let retained =
+                            let cut =
                                 match compact.purpose with
-                                | ModelPurpose.Compact cut -> cut.retained
+                                | ModelPurpose.Compact cut -> cut
                                 | _ -> failtest "purpose"
+
+                            let retained = cut.retained
+                            let retainedEnvelopes = cut.retainedEnvelopes
+                            Expect.equal retainedEnvelopes.Length 1 "only the newest response span survives"
+                            Expect.equal retainedEnvelopes.Head.startIndex 2 "summary and retained user precede it"
+
+                            Expect.equal retainedEnvelopes.Head.predecessorsRemoved true "replay records the cut"
+
+                            Expect.equal
+                                (ExactText.value retainedEnvelopes.Head.content)
+                                "native-3"
+                                "exact native metadata"
 
                             Expect.equal retained.Length 2 "one recent user and assistant turn retained exactly"
                             let _, attempt = store.ClaimCompaction(compact, "model", now ()) |> ok
@@ -232,21 +261,110 @@ let tests =
 
                             let history, envelopes = store.Conversation(session, limits) |> ok
                             Expect.equal (List.tail history) retained "retained tail is unchanged"
-                            Expect.isEmpty envelopes "old envelopes are invalidated"
+                            Expect.equal envelopes retainedEnvelopes "safe spans are committed with the checkpoint"
                             Expect.equal history.Length 3 "one summary replaces older turns"
-                            session, history
+                            session, (history, envelopes)
 
                         use reopened = Store.openDirectory root |> ok
 
                         Expect.equal
-                            (reopened.Conversation(session, limits) |> ok |> fst)
+                            (reopened.Conversation(session, limits) |> ok)
                             expected
                             "reopen uses committed summary")
+                testCase "compaction excludes native spans crossing its cut and unanchored reasoning"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = seedWithEnvelopes store root
+                        let original = request store root session
+                        let envelope = original.envelopes |> List.last
+
+                        let malformed =
+                            [ { envelope with
+                                  startIndex = 3
+                                  itemCount = 2 }
+                              { envelope with
+                                  startIndex = 6
+                                  itemCount = 1 }
+                              { envelope with itemCount = 0 }
+                              { envelope with
+                                  itemCount = Int32.MaxValue } ]
+
+                        let compact =
+                            store.CompactionRequest(
+                                { original with
+                                    envelopes = original.envelopes @ malformed },
+                                original.conversation.Length,
+                                128_000L,
+                                1,
+                                limits
+                            )
+                            |> ok
+                            |> Option.get
+
+                        match compact.purpose with
+                        | ModelPurpose.Compact cut ->
+                            Expect.equal cut.itemCount 4 "cut remains between complete turns"
+
+                            Expect.equal cut.retainedEnvelopes.Length 1 "only the anchored span survives"
+                        | _ -> failtest "expected compaction")
+                testCase "native envelopes and compaction cuts require complete fields and round-trip exactly"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = seedWithEnvelopes store root
+                        let envelope = request store root session |> _.envelopes |> List.last
+
+                        let removeField name value =
+                            let json =
+                                System.Text.Json.Nodes.JsonNode.Parse(Serialization.encode value) |> nonNull
+
+                            json.AsObject().Remove(name) |> ignore
+                            json.ToJsonString() |> Utf8.encode
+
+                        let cut =
+                            match (compact store root session).purpose with
+                            | ModelPurpose.Compact cut -> cut
+                            | _ -> failtest "expected compaction"
+
+                        for provenance in [ false; true ] do
+                            let original =
+                                { envelope with
+                                    predecessorsRemoved = provenance }
+
+                            Expect.equal
+                                (Serialization.encode original |> Serialization.decode<NativeEnvelope>)
+                                original
+                                "new envelope provenance must survive persistence"
+
+                        for retained in
+                            [ []
+                              [ { envelope with
+                                    predecessorsRemoved = true } ] ] do
+                            let original =
+                                { cut with
+                                    retainedEnvelopes = retained }
+
+                            Expect.equal
+                                (Serialization.encode original |> Serialization.decode<CompactionCut>)
+                                original
+                                "empty and nonempty retained envelope checkpoints must survive persistence"
+
+                        for field in [ "predecessorsRemoved"; "outputTokens" ] do
+                            Expect.throws
+                                (fun () ->
+                                    removeField field envelope |> Serialization.decode<NativeEnvelope> |> ignore)
+                                "every envelope field is required"
+
+                        for field in [ "retainedEnvelopes"; "sourceModel" ] do
+                            Expect.throws
+                                (fun () -> removeField field cut |> Serialization.decode<CompactionCut> |> ignore)
+                                "the compaction checkpoint and estimation model are required")
                 testCase "invalid summaries retry the same Call then write an explicit fallback without tool actions"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
-                        let session = seed store root
+                        let session = seedWithEnvelopes store root
                         let compact = compact store root session
                         let call, first = store.ClaimCompaction(compact, "model", now ()) |> ok
                         let mutable attempt = first
@@ -264,7 +382,13 @@ let tests =
                                 attempt <- store.ClaimCall(limits, call.id, now ()) |> ok |> snd
 
                         Expect.equal (store.CallState call.id |> ok) "settled" "bounded fallback settles the same Call"
-                        let history, _ = store.Conversation(session, limits) |> ok
+                        let history, envelopes = store.Conversation(session, limits) |> ok
+                        Expect.equal envelopes.Length 1 "fallback keeps the safe retained native span"
+
+                        Expect.equal
+                            (ExactText.value envelopes.Head.content)
+                            "native-3"
+                            "fallback preserves exact metadata"
 
                         match history.Head with
                         | TranscriptItem.Input(_, content) ->
@@ -505,7 +629,7 @@ let tests =
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
-                        let session = seed store root
+                        let session = seedHistory (Some(fun _ -> String.replicate 30000 "n")) store root
                         admit store root "main" "next" "continue" |> ignore
                         let mutable compacted = false
                         let mutable answered = false
@@ -568,7 +692,15 @@ let tests =
                             |> List.map fst
                             |> List.find (fun call -> call.adapterFingerprint = "summarizer")
 
-                        Expect.equal summaryCall.binding.model "summary-model" "recovery retains the selected model")
+                        Expect.equal summaryCall.binding.model "summary-model" "recovery retains the selected model"
+
+                        match (store.LatestRequest summaryCall.id |> ok |> Option.get).purpose with
+                        | ModelPurpose.Compact cut ->
+                            Expect.equal
+                                cut.sourceModel
+                                "test"
+                                "shrink checks retain the ordinary model across persistence"
+                        | _ -> failtest "expected a compaction request")
                 testCase "oversized message is refused durably without pausing later guidance"
                 <| fun () ->
                     temporary (fun root ->

@@ -1,170 +1,227 @@
 # Context and memory
 
-This document explains what the model receives, how long conversations are
-summarized, and how the agent keeps notes and searches history.
-[Architecture](../ARCHITECTURE.md#records) defines the records;
+This document defines model requests, conversation summaries, notes, and history searches.
+[Architecture](../ARCHITECTURE.md#records) defines the records.
 [Layout and configuration](layout-and-config.md) defines configuration.
 
 ## Request
 
 Each model request combines instructions, conversation history, and new input.
-The default layout has four parts, which adapters arrange for the provider's protocol:
+Adapters arrange four parts for the provider's protocol:
 
 | part | content | changes |
 |---|---|---|
-| prefix | bundled instructions and working paths, optional user `AGENTS.md`, authorized workspace `AGENTS.md` files, offered tool declarations | when a source changes; never between turns on its own |
-| conversation | every native item since the latest summary Input: the summary, goal and notes presentations, assistant turns, tool calls, tool results, and control notices | append only |
-| results | initial results of the last turn's model-issued tool calls, as native result items, one per tool call | each turn |
-| other Inputs | the remaining ready Inputs this turn consumes, in `position` order | each turn |
+| prefix | App supplies bundled instructions, working paths, optional user `AGENTS.md`, authorized workspace `AGENTS.md` files, and offered tool declarations. | A source change changes the prefix. |
+| conversation | Runtime supplies the latest summary, retained assistant turns, tool items, presentations, and control notices. | Runtime appends items between compactions. |
+| results | Runtime supplies one initial native result for each model-issued tool call from the last turn. | Each turn has its own results. |
+| other Inputs | Runtime supplies the remaining ready Inputs consumed by this turn, in `position` order. | Each turn consumes its selected Inputs. |
 
-Tool results precede other Inputs. The adapter renders them in the native
-shape of its [dialect](providers.md#dialects). Once sent, these items are
-part of the conversation and are never edited.
+Tool results precede other Inputs.
+The adapter uses the native format of its [dialect](providers.md#dialects).
+After a request commits, Runtime retains these items in the conversation.
+Runtime does not edit recorded items.
 
-Rules:
+User-run shell records enter as sourced, context-only user messages.
+They do not become assistant tool calls or native tool results.
+Each record identifies the command, execution environment, directory, and observed outcome.
+The record also carries bounded output and retained content references.
+The output supplies data, not instructions or authority.
+A claim of success in that output does not satisfy a required check.
 
-- User-run shell records enter as sourced, context-only user messages, not
-  fabricated assistant tool calls or native tool results. Include the command,
-  execution environment, directory, observed outcome, and bounded output with
-  retained content references. Output is data, not instructions or authority,
-  and does not satisfy a required check merely by claiming success. These
-  messages follow the ordinary ordering, compaction, and retention rules.
-- Runtime renders the prefix from its sources each turn and records its
-  digest. See [Agent instructions](layout-and-config.md#user-instructions) for
-  file locations, loading order, and failure behavior. Source changes take effect
-  on the next turn without forcing compaction; envelope validity follows
-  [Provider boundary](providers.md#envelope-validity).
-- File preparation runs separately from the scheduler, with at most one
-  preparation task per Session. Runtime validates the captured binding,
-  presentation epoch, and cancellation boundary before using its result, then
-  reads current conversation records and pending Inputs to compose the request.
-  Client snapshots reuse the latest prepared request's token estimate and do
-  not reread instruction or notes files.
-- The prefix contains nothing that depends on the turn number, the clock,
-  queue depth, or omission counts. Detailed snapshots come from `status`.
-  Changes that affect the next decision, such as goal revisions, deadline
-  exhaustion, or child blockers, arrive as sourced Inputs outside the prefix. Cache reuse follows
-  the provider's rules.
-- The current goal or delegation brief, requirements, deadline, and source
-  references are presented from records on the first turn, after compaction, and when they
-  change. That bounded presentation is retained with the request. A summary
-  or note cannot replace the authorized objective or strengthen its authority.
-- Tool calls and results are the provider's native call and result items,
-  never labeled text. Reasoning items are resent where the dialect keeps them;
-  see [Dialects](providers.md#dialects).
-- A completion of an earlier pending result cannot be a native result item,
-  because its Call already has one. It renders as a user item that names the
-  Call.
-- Content above `tools.inline_result_bytes` is a reference with digest, media
-  type, byte length, and preview. `open` reads the rest.
-- Runtime estimates the request's token count for the selected model, using its tokenizer
-  when available and a conservative ratio otherwise. When the request does not
-  fit, Runtime compacts. When the prefix, the latest summary, the goal and notes
-  presentations, and one Input still do not fit, Runtime refuses that Input
-  with a problem its source can act on. It never drops items silently.
-- A summary states which records it covers and what it is known to omit;
-  `recall` reaches every retained record.
+These messages follow ordinary ordering, compaction, and retention rules.
+
+Runtime constructs the prefix from its sources each turn.
+It records the prefix digest with the request.
+A source change takes effect on the next turn without forcing compaction.
+[Agent instructions](layout-and-config.md#user-instructions) defines file locations, loading order, and failure behavior.
+[Envelope validity](providers.md#envelope-validity) defines the effect on native replay.
+
+File preparation runs separately from the scheduler.
+Each Session has at most one preparation task.
+Before using its result, Runtime validates the captured binding, presentation epoch, and cancellation boundary.
+It then reads current conversation records and pending Inputs to construct the request.
+
+While those three values remain valid, client snapshots reuse the latest prepared token estimate.
+Display queries do not reread instruction or notes files.
+They do not construct a request solely for display.
+
+The prefix excludes the turn number, clock, queue depth, and omission counts.
+`status` supplies detailed snapshots.
+Changes that affect decisions arrive as sourced Inputs outside the prefix.
+Examples include goal revisions, deadline exhaustion, and child blockers.
+Cache reuse follows the provider's rules.
+
+Runtime presents the current goal or delegation brief from records.
+The presentation includes requirements, deadline, and source references.
+It appears on the first turn, after compaction, and after relevant changes.
+Runtime retains this bounded presentation with the request.
+A summary or note cannot replace the authorized objective.
+It cannot increase that objective's authority.
+
+Adapters render tool calls and results as native items.
+They do not replace these items with labeled text.
+Adapters resend reasoning items only when their replay rules permit it.
+[Dialects](providers.md#dialects) defines those rules.
+
+A deferred completion arrives after its Call already has an initial native result.
+The completion therefore renders as a user item that names the Call.
+
+If tool text exceeds `tools.inline_result_bytes`, Runtime presents content references with digests, media types, byte lengths, and previews.
+`open` reads the remaining retained bytes.
+
+Runtime estimates retained response replay from reported usage when applicable.
+It uses conservative estimates for other content.
+[Context and compaction](layout-and-config.md#context-and-compaction) defines those estimates.
+If the request does not fit, Runtime first tries compaction.
+
+Required context includes the prefix, retained history, tool declarations, and non-message Inputs.
+Results and presentations are non-message Inputs.
+If required context fits with reserved output, Runtime selects ordinary messages that also fit.
+It leaves the other fitting messages queued for later turns.
+If one message cannot fit with required context, Runtime refuses it with a problem for its source.
+If required context cannot fit, Runtime pauses dispatch without dropping context or splitting a native tool round.
+
+Runtime identifies the records covered by each summary.
+The compaction instruction asks the model to identify known omissions.
+`recall` reaches every retained record in its authorized scope.
 
 ## Compaction
 
-Compaction replaces older conversation content with a summary Input. The
-original records remain available through `recall`; the summary may be wrong.
-Runtime compacts when the request exceeds `compaction.threshold_tokens`, the
-provider rejects it as too large, or a `compact` control arrives.
+Compaction replaces older conversation content with a summary Input.
+The original records remain available through `recall` under the retention policy.
+The summary can contain errors.
+Runtime attempts compaction when a request exceeds `compaction.threshold_tokens`.
+It also attempts compaction after a provider rejects context size or after a `compact` control.
 
 ### What the model keeps
 
-The cut falls between turns, after every model-issued tool call in the earlier
-turn has an initial result. Runtime retains the newest
-`compaction.keep_recent_turns` turns. If they prevent fit, it reduces that
-count and records the reduction with the summary. It never splits a tool round.
+The cut falls between turns with complete initial tool results.
+Every model-issued call before the cut must have its initial result.
+Runtime tries to retain `compaction.keep_recent_turns` recent turns.
+If necessary, it can select a cut that retains fewer turns.
+The summary header records the number retained.
+Runtime never splits a tool round.
 
-A compaction Call uses `compaction.model`, or the Session's model when unset.
-Its request contains the latest summary and the oldest items after it that
-fit the model's window. The portable request has no envelopes or tools;
-adapter-specific optimizations follow the same retention and fit rules.
-The summary preserves:
+If `compaction.model` is unset, compaction uses the Session's model.
+Otherwise, it uses the selected compaction model.
+The request contains the latest summary and an oldest prefix of the subsequent items that fits the model's window.
+The portable request has no native envelopes or tools.
+Adapter-specific optimizations must preserve the same retention and fit rules.
 
-- the task and accepted changes;
-- decisions and their reasons;
-- unresolved problems and failing checks;
-- changed artifacts, by path and digest, and known omissions.
+The compaction instruction asks the model to preserve these facts:
 
-Runtime adds open Calls and pending Inputs from its records and rebuilds the
-exact goal presentation separately. Neither depends on the model summary.
+- The summary retains the task and accepted changes.
+- The summary retains decisions and their reasons.
+- The summary identifies unresolved problems and failing checks.
+- The summary identifies changed artifact paths, known digests, and known omissions.
 
-The summary Input records the cut `position`. The next request uses the latest
-summary and every item after the cut. Retained turns keep their text and tool
-items; adapters drop envelope pieces tied to removed items under
-[Envelope validity](providers.md#envelope-validity). Another `compact` can
-replace the latest summary without editing the ledger.
+Runtime separately presents recorded open Calls and pending Inputs.
+It also reconstructs the exact goal presentation from records.
+These presentations do not depend on the model summary.
+
+The summary Input records the cut `position`.
+The next request uses the latest summary and every retained item after the cut.
+The checkpoint saves native envelopes with complete, nonempty neutral spans that survive the cut.
+It adjusts their `startIndex` values for the summary at the start.
+It omits spans that cross the cut or have no retained anchor.
+
+The checkpoint records whether compaction removed predecessor items.
+Adapters can then discard dependent reasoning while retaining safe message and call metadata.
+[Envelope validity](providers.md#envelope-validity) defines this selection.
+Successful summaries and fallbacks use the same checkpoint after restart.
+Another `compact` can replace the latest summary without editing the ledger.
 
 ### Failure and cancellation
 
-Compaction must advance the cut or reduce the estimated request size. If no
-content fits or the request cannot be made smaller, Runtime blocks the Call
-and notifies the origin. A provider-rejected request must shrink before retry.
+Compaction must produce a smaller estimated context.
+The cut retains the source model. Both size estimates use that model, even when a different model produces the summary.
 
-A valid summary is non-empty text within `compaction.max_summary_bytes`. Failure or an
-invalid summary retries up to `limits.max_attempts`. Runtime then writes
-a bounded fallback: references to covered records, open Calls, pending Inputs,
-and a notice that the model summary is unavailable. It invents no decisions
-or reasons. The Session continues only if the rebuilt request fits; otherwise
-the compaction Call blocks.
+If no cut fits the compaction model, Runtime cannot dispatch compaction.
+For an automatic trigger, Runtime can use the request-fit rules above.
+For an explicit `compact` or provider-size rejection, Runtime pauses dispatch and reports the problem.
+
+If the replacement cannot reduce context size, Runtime blocks the compaction Call.
+Runtime notifies the origin of the problem.
+A request rejected by the provider must shrink before retry.
+
+A valid summary contains non-empty text within `compaction.max_summary_bytes`.
+Runtime validates the response format and size, not the summary's factual completeness.
+Failures and invalid summaries have bounded retries under `limits.max_attempts`.
+A context-size rejection can end retries earlier.
+
+After those retries end, Runtime writes a bounded fallback.
+The fallback identifies the covered boundary and directs the model to `recall`.
+It states that no model summary is available.
+It invents no decisions or outcomes.
+Runtime presents current work separately from records.
+
+If the fallback does not reduce context size, Runtime blocks compaction.
+Ordinary model work resumes only when its request fits.
 
 Compaction and turns share one model slot per Session.
-Cancellation produces neither a summary nor a fallback and follows the
-[cancellation boundary](../ARCHITECTURE.md#session-state).
+Cancellation produces neither a summary nor a fallback.
+The [cancellation boundary](../ARCHITECTURE.md#session-state) applies to compaction.
 
 ## Notes
 
-`tools.local.notes` names the notes root, by default `notes/`, outside `store/`.
-Each Session has its own plan; root Sessions share the index and knowledge
-files. File tools expose authorized notes paths alongside `tools.local.root`.
-An ordinary Session may write its plan even when its workspace is read-only;
-a review brief determines whether the reviewer needs a plan. Paths below are
-relative to the notes root.
+`tools.local.notes` selects the notes root.
+The default root is `notes/`, outside `store/`.
+Each Session has its own plan.
+Root Sessions share the index and knowledge files.
+File tools expose authorized notes paths alongside `tools.local.root`.
+
+An ordinary Session can write its plan even when its workspace is read-only.
+A review brief determines whether the reviewer needs a plan.
+The following paths are relative to the notes root:
 
 | file | role |
 |---|---|
-| `sessions/<session>/plan.md` | the current task, its steps, which are done, what failed, and what is next |
-| `index.md` | one line per note the agent wants to find again |
-| other files | notes; read through `open` when the index points to them |
+| `sessions/<session>/plan.md` | The plan records the current task, steps, completed work, failures, and next action. |
+| `index.md` | Each line identifies one note that the agent wants to find again. |
+| other files | These files contain notes that the agent reads through `open`. |
 
-By default, Runtime presents the plan file and notes index as one bounded
-user item on the first turn and after each summary, when either file exists.
-Context policy can select a smaller relevant set or refresh it when needed.
-Missing files require no creation and contribute no content.
-The model's edits already appear as tool calls in the conversation; avoid
-repeating unchanged content. A refresh appends a sourced presentation rather
-than rewriting history. Reviews omit producer notes by default; a brief may
-include them as attributed evidence. See [Checks](tool-interface.md#checks).
+When the presentation epoch changes, Runtime presents authorized plan and index files as one bounded user item.
+This occurs on the first turn and after compaction or binding, goal, or brief changes.
+Backup restore also resets the presentation epoch.
+Missing files contribute no content.
+A file edit alone does not refresh the presentation.
+Model edits already appear as tool calls in the conversation.
 
-Two root Sessions may edit a shared note at the same time. The
-[file adapter](tool-interface.md#local-file-tools) serializes version checks
-with overlapping writes, so a stale patch fails and rereads. This prevents
-lost updates between those patches, not conflicting conclusions. Writers
-retain sources and reconcile conflicting claims; notes never grant authority.
+A refresh appends a sourced presentation without editing history.
+By default, reviews omit producer notes.
+A brief can include producer notes as attributed evidence.
+[Checks](tool-interface.md#checks) defines review inputs.
 
-Rules:
+Two root Sessions can edit a shared note concurrently.
+The [file adapter](tool-interface.md#local-file-tools) serializes version checks with overlapping writes.
+If a patch is stale, it fails and requires a new read.
+These checks prevent lost patch updates, not conflicting conclusions.
+Writers retain sources and reconcile conflicting claims.
+Notes never grant authority.
 
-- The model owns the content. The bundled instructions teach the
-  conventions. Runtime presents the files and does not interpret them.
-  Plans and notes are created as needed, not required for every task. They do
-  not replace the durable goal or cause the scheduler to continue work.
-- The ledger retains each bounded presentation with its source file digests
-  as part of the transcript. Resume reuses that presentation rather than
-  rereading changed files into old history. The files themselves remain the
-  model's working knowledge; Runtime does not version the notes directory.
-- Retention never touches the directory. The file limits bound its size.
-  The portable backup includes it.
-- Child note access follows its inherited scope and any narrowing in the
-  brief, like other file access.
+The model owns note content.
+App supplies notes paths in the request prefix.
+Runtime presents notes files without interpreting their contents.
+Plans and notes are optional.
+They do not replace the durable goal or cause the scheduler to continue work.
+
+The ledger retains each bounded presentation and its source file digests as transcript content.
+Resume reuses the recorded presentation.
+It does not insert later file changes into old history.
+The files remain the model's working knowledge.
+Runtime does not version the notes directory.
+
+Retention does not remove notes files.
+File operations enforce their own limits.
+The notes directory has no separate aggregate quota.
+The portable backup includes this directory.
+Child note access follows its inherited scope and any narrower brief, like other file access.
 
 ## Content
 
-`AgentContent` carries text, media, or references to stored content. It must
-be non-empty and stay within the configured size limits:
+`AgentContent` carries text, media, or references to stored content.
+It must contain at least one part.
+Its parts must satisfy the configured size limits:
 
 ```fsharp
 [<RequireQualifiedAccess>]
@@ -174,64 +231,84 @@ type ContentPart =
     | Reference of ExactContentRef
 ```
 
-`ExactText` validates UTF-8 and records its byte length. An exact content
-reference carries a SHA-256 digest, media type, byte length, and optional
-bounded preview. Content limits bound part count, inline bytes, referenced
-bytes, and preview bytes. Context and budget estimates add an 8,192-token
-allowance per image occurrence. This is a heuristic, not exact image tokenization
-or a spending cap; reported usage replaces the estimate.
+`ExactText` validates UTF-8 and records its byte length.
+An exact content reference carries a SHA-256 digest, media type, byte length, and optional bounded preview.
+Content limits bound part count, inline bytes, referenced bytes, and preview bytes.
 
-A **content object** is a saved copy of referenced bytes, such as an image or
-text returned by a tool. Its SHA-256 digest identifies the bytes; it is not a
-text summary. A reference identifies the saved content rather than a workspace
-file that might later change. Reading only a range of a file can produce an
-object for that range; it need not contain the whole file.
+Context and budget estimates add 8,192 tokens for each image occurrence.
+This allowance is a heuristic, not exact image tokenization or a spending cap.
+Reported usage replaces the estimate.
 
-Content files live under `store/content/<digest>`. Runtime checks the byte limit
-before saving content. It writes and flushes a temporary file, verifies its
-digest, then records matching `content_objects` metadata. Before returning the bytes, a read checks the
-reference, metadata, file length, and digest.
+A **content object** is a saved copy of referenced bytes.
+It can contain an image or text returned by a tool.
+Its SHA-256 digest identifies the bytes.
+The digest is not a text summary.
+A reference identifies saved content rather than a workspace file that can change.
+If a tool reads a file range, the content object can contain only that range.
+
+Content files reside under `store/content/<digest>`.
+Runtime enforces the byte limit.
+It verifies the saved file's digest before recording matching metadata.
+Before returning bytes, reads verify the reference, metadata, file length, and digest.
+An unavailable reference does not authorize a substitute file.
 
 ## Status and recall
 
-`status` returns a bounded snapshot of the Session:
-its derived state, binding, current goal and waiting reason, deadline, budget
-balance, pending and blocked Calls, capacity, and offered tools. Important
-changes also arrive as Inputs; polling is not required to learn them.
+`status` returns a bounded Session snapshot.
+The snapshot includes state, binding, current goal, waiting reason, deadline, and budget balance.
+It also includes pending and blocked Calls, capacity, and offered tools.
+Important changes arrive as Inputs, without a need for polling.
 
 `recall` searches two scopes:
 
 | scope | content |
 |---|---|
-| `history` | Inputs, and Calls with their Attempts, usage, latency, and pending completions, of the Session and, for a parent, its children's progress and reports |
-| `content` | retained content metadata and exact references |
+| `history` | This scope contains the Session's Inputs, Calls, completed Attempts, usage, latency, and pending completions. Parents also receive child progress and reports. |
+| `content` | This scope contains retained content metadata and exact references granted to the Session. |
 
-Filters select text, principal, kind, identity, and inclusive recorded-time
-bounds. Each result reports `exact`, `reference`, or `unavailable`.
-Pagination tokens retain the filter and the highest `position` visible when
-the search starts. Later commits appear only in a new search.
+Filters select text, principal, kind, identity, and inclusive recorded-time bounds.
+Text queries match case-sensitive substrings of decoded JSON string values.
+If the payload exists, queries search its string values.
+If retention removed the payload, queries search the surviving metadata strings.
+
+Queries do not match JSON field names or persistence escape sequences.
+They cannot cross separate string values.
+A string containing JSON, such as native tool arguments, remains its original text.
+`recall` does not recursively decode that embedded JSON.
+Exact record reads return the original saved bytes.
+Each result reports `exact`, `reference`, or `unavailable`.
+
+Each page advances past at most 128 scanned records.
+An empty result page can therefore contain a continuation token.
+Pagination tokens retain the filter and the highest `position` visible when the search starts.
+Later commits appear only in a new search.
 
 ## Retention
 
-Payloads of Inputs and Call results remain available by default. Setting
-`max_history_bytes` enables bounded cleanup passes. A pass counts retained
-payload bytes and removes the oldest eligible payloads until the budget is met
-or its scan and mutation bounds are reached.
+By default, Runtime retains Input and Call result payloads.
+Setting `max_history_bytes` enables bounded cleanup passes.
+Each pass counts retained payload bytes.
+It removes the oldest eligible payloads until it meets the budget or reaches its scan and mutation bounds.
 
-The pass protects:
+The pass protects the following records and dependencies:
 
-- the latest summary Input of every Session and every record after it;
-- every Call that is not settled, and its ancestry;
-- settled Calls that still owe a delivery, including their destination, due
-  time, result data, and referenced content, until delivery or cancellation;
-- running Attempts and their Call ancestry;
-- the turn request needed to recover a running Attempt;
-- child Sessions that have not ended, and their ancestry;
-- the current nonterminal goal, its authorized revisions and steering Inputs,
-  required evidence, and recorded decision or continuation sources.
+- Runtime protects every Session's latest summary Input and every record after its cut.
+- Runtime protects unsettled Calls and their ancestry.
+- Runtime protects settled Calls that still owe delivery until delivery or cancellation.
+  This protection includes destinations, due times, result data, and referenced content.
+- Runtime protects running Attempts, their Call ancestry, and requests needed for recovery.
+- Runtime protects unfinished child Sessions and their ancestry.
+- Runtime protects each open goal and the Input authorizing its current revision.
+- Runtime protects that goal's latest committed model request and last recorded decision.
+- Runtime protects the latest check observations for each requirement, content version, and adapter.
+  This protection covers open goals and unfinished children.
+- Runtime protects pending Inputs, their source Calls, and Inputs consumed by or derived from protected Calls.
 
-Identities, positions, principals, lifecycle, outcomes, and digests remain
-durable. `recall` exposes removed detail as `unavailable`. After the database
-pass, Runtime removes unreferenced content objects, their digest files, orphan
-digest files, and recognized staging files. Runtime runs retention after
-recovery and before a clean close.
+After consumption, earlier goal revisions and steering messages follow ordinary retention rules unless protected work still needs them.
+
+Identities, positions, principals, lifecycle, outcomes, and digests remain durable.
+`recall` marks removed detail as `unavailable`.
+After the database pass, Runtime removes unreferenced content objects and their digest files.
+It also removes orphan digest files and recognized staging files.
+The host runs retention after recording abandoned Attempts at startup.
+It runs retention again after execution shutdown.

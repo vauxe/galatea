@@ -1,15 +1,14 @@
 # Galatea
 
-Galatea is a self-hosted AI agent that uses tools to complete tasks. It saves
-conversations and action history so it can resume work after a restart.
-
-Native model tool calls run through a durable execution loop. See
-[implementation status](docs/status.md) for verified capabilities and deployment
-limitations.
+Galatea is a self-hosted AI agent that uses tools to complete tasks.
+It saves conversations and action history so it can recover work after a restart.
+The execution loop records native model tool calls and their results.
+[Implementation status](docs/status.md) lists verified capabilities and deployment limits.
 
 ## Quick start
 
-Install the .NET SDK pinned by `global.json`, then run from the repository root:
+1. Install the .NET SDK version specified in `global.json`.
+2. Run these commands from the repository root:
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
@@ -17,34 +16,48 @@ dotnet build galatea.slnx --no-restore -v quiet -graphBuild -m:1
 dotnet run --project src/Galatea.App --no-build
 ```
 
-First launch initializes the [application data directory](docs/layout-and-config.md#application-data)
-with a local echo model that needs no credentials. Type in the terminal client
-and press Enter to send; Alt+Enter inserts a newline. Ctrl+C closes an open picker
-or Settings. In the conversation it interrupts execution, clears idle input, or
-exits from an empty composer. Unsent references
-prevent keyboard exit; `/quit` explicitly leaves the client. Use
-`/sessions` to open an existing conversation, or `/` to find other actions.
-Use `!ls` for a [local, noninteractive command](docs/client.md#user-shell-commands).
-The client stays usable while it runs; Ctrl+C cancels the command in Shell mode.
-Use Esc or Backspace on an empty command to return to message mode. The displayed
-sharing choice controls whether the captured result enters the model context.
-The client connects to the shared backend or starts it automatically. Closing
-the client does not cancel admitted work. For scripts, use `open` for a JSONL
-connection or `--request '<json>'` for one admission receipt or query response; see the
-[client protocol](docs/client.md).
+The first launch creates configuration in the [application data directory](docs/layout-and-config.md#application-data).
+The default echo model needs no credentials.
 
-Use `dotnet run --project src/Galatea.App -- serve` to keep the backend running
-in the foreground, or `serve --idle-exit` to stop after clients and pending work
-are gone.
+3. Type `Hello`.
+4. Press Enter.
 
+The model replies with the same text. This checks communication between the client and backend.
+The echo model does not use tools.
+[Use a real model provider](docs/operations.md#use-a-real-model-provider) explains how to configure a model for tasks.
+
+In the terminal client, Enter sends a message. Alt+Enter inserts a newline.
+Ctrl+C closes an open picker or Settings.
+In the conversation, Ctrl+C interrupts execution, clears idle input, or exits from an empty composer.
+Unsent references prevent keyboard exit. The `/quit` command leaves the client.
+
+Use `/sessions` to open an existing conversation.
+Use `/clear` to start a new conversation.
+Enter `/` to find other actions.
+
+Use `!ls` for a [local, noninteractive command](docs/terminal-client.md#user-shell-commands).
+The client stays usable while the command runs.
+In Shell mode, Ctrl+C cancels the command.
+To return to message mode, press Esc or press Backspace on an empty command.
+The displayed sharing choice controls whether the captured result enters the model context.
+
+The client connects to the shared backend or starts it automatically.
+Closing the client does not cancel work that the backend has accepted.
+For scripts, use `open` for a JSONL connection.
+Use `--request '<json>'` for one admission receipt or query response.
+The [client protocol](docs/client.md) defines these interfaces.
+
+Use `dotnet run --project src/Galatea.App -- serve` to run the backend in the foreground.
+With `serve --idle-exit`, the backend can stop when idle.
+The [client protocol](docs/client.md#local-connection-handshake) defines the idle-exit conditions.
+
+A Session is a conversation with its own history and permissions.
 New local Sessions use the client's current directory for file tools by default.
-See the operations guide for [a real model](docs/operations.md#use-a-real-model-provider) and
-[tool configuration](docs/operations.md#give-the-agent-local-file-access).
-Use [project configuration](docs/layout-and-config.md#project-configuration)
-for workspace-specific model defaults on new conversations.
+The operations guide explains [model setup](docs/operations.md#use-a-real-model-provider) and [tool setup](docs/operations.md#give-the-agent-local-file-access).
+[Project configuration](docs/layout-and-config.md#project-configuration) defines workspace model defaults for new conversations.
 
-Add preferences or a fictional role to the optional user-level `AGENTS.md`
-described under [user instructions](docs/layout-and-config.md#user-instructions).
+Add preferences or a fictional role to the optional user-level `AGENTS.md`.
+[User instructions](docs/layout-and-config.md#user-instructions) explains this file.
 
 ## Documentation
 
@@ -56,6 +69,13 @@ described under [user instructions](docs/layout-and-config.md#user-instructions)
   [providers](docs/providers.md), [tools](docs/tool-interface.md).
 - Execution: [delegation](docs/subagents.md), [shell](docs/shell.md),
   [process and network boundary](docs/sandbox.md).
-- Interface: [client protocol and terminal](docs/client.md).
+- Interface: [client protocol](docs/client.md),
+  [terminal interactions](docs/terminal-client.md),
+  [client architecture](docs/client-architecture.md),
+  [client testing and acceptance](docs/client-acceptance.md).
+- Source navigation: [Core](src/Galatea.Core/README.md),
+  [Runtime](src/Galatea.Runtime/README.md), [App](src/Galatea.App/README.md),
+  [Protocol](src/Galatea.Protocol/README.md), [Terminal](src/Galatea.Terminal/README.md),
+  [Tui](src/Galatea.Tui/README.md).
 
 Contributing: [workflow and checks](AGENTS.md), [contribution guide](CONTRIBUTING.md).

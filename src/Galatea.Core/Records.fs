@@ -135,12 +135,15 @@ type NativeEnvelope =
       dialect: string
       model: string
       prefixDigest: string
+      predecessorsRemoved: bool
       content: ExactText }
 
 type CompactionCut =
     { position: int64
       itemCount: int
       retained: TranscriptItem list
+      retainedEnvelopes: NativeEnvelope list
+      sourceModel: string
       originalTokens: int64
       retainedTurns: int }
 

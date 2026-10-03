@@ -27,14 +27,11 @@ let private goal =
       evidence = []
       lastDecision = None
       waitingFor = []
-      noProgress = 0
-      progressThrough = 0L }
+      continuations = 0 }
 
 let private decision action =
     { action = action
-      reason = text "The requested work is ready."
-      progress = []
-      relevant = [] }
+      reason = text "The requested work is ready." }
 
 let tests =
     testList
@@ -60,7 +57,7 @@ let tests =
                         decision (GoalAction.Complete(Map.ofList [ "tests", output ], [ pass.call ]))
 
                     let validate evidence decision =
-                        Goals.validateDecision goal evidence Set.empty Set.empty decision
+                        Goals.validateDecision goal evidence Set.empty decision
 
                     Expect.isOk (validate [ pass ] complete) "matching evidence passes"
                     Expect.isError (validate [] complete) "missing evidence"
@@ -98,7 +95,6 @@ let tests =
                             combined
                             [ pass; other ]
                             Set.empty
-                            Set.empty
                             (decision (
                                 GoalAction.Complete(
                                     Map.ofList [ "tests", output; "review", other.version.Value ],
@@ -128,7 +124,7 @@ let tests =
                                       verdict = verdict } ]
                                 complete)
                             "an earlier pass cannot hide a later result"
-                testCase "unfinished relevant work blocks completion but permits reporting failure"
+                testCase "completion and failure may report a goal with recorded pending work"
                 <| fun () ->
                     let pending = call "pending"
 
@@ -138,54 +134,38 @@ let tests =
                                 { goal.definition with
                                     requiredChecks = Set.empty } }
 
-                    let complete =
-                        { decision (GoalAction.Complete(Map.empty, [])) with
-                            relevant = [ pending ] }
-
-                    Expect.isError
-                        (Goals.validateDecision ordinary [] Set.empty (set [ pending ]) complete)
-                        "unfinished work"
+                    let complete = decision (GoalAction.Complete(Map.empty, []))
 
                     Expect.isOk
-                        (Goals.validateDecision
-                            ordinary
-                            []
-                            Set.empty
-                            (set [ pending ])
-                            { complete with
-                                action = GoalAction.Fail })
-                        "failure reports remain possible"
+                        (Goals.validateDecision ordinary [] (set [ pending ]) complete)
+                        "the working model determines whether observed pending work belongs to its completed goal"
 
                     Expect.isOk
-                        (Goals.validateDecision
-                            ordinary
-                            []
-                            Set.empty
-                            Set.empty
-                            (decision (GoalAction.Complete(Map.empty, []))))
+                        (Goals.validateDecision ordinary [] (set [ pending ]) (decision GoalAction.Fail))
+                        "failure can report unfinished work"
+
+                    Expect.isOk
+                        (Goals.validateDecision ordinary [] Set.empty complete)
                         "completion without required checks is allowed but unverified"
-                testCase "continuation and progress require an action and recorded support"
+                testCase "waiting names pending Calls and retains a required reason"
                 <| fun () ->
-                    Expect.isError
-                        (Goals.validateDecision goal [] Set.empty Set.empty (decision (GoalAction.Continue(text ""))))
-                        "empty continuation"
+                    let pending = call "pending"
+                    let validate = Goals.validateDecision goal [] (set [ pending ])
+
+                    Expect.isOk (validate (decision (GoalAction.Wait [ pending ]))) "wait for recorded work"
+                    Expect.isOk (validate (decision (GoalAction.Wait []))) "empty calls wait for new guidance"
 
                     Expect.isError
-                        (Goals.validateDecision
-                            goal
-                            []
-                            Set.empty
-                            Set.empty
-                            { decision (GoalAction.Wait(text "User decision")) with
-                                progress = [ call "invented" ] })
-                        "invented progress"
+                        (validate (decision (GoalAction.Wait [ call "unknown" ])))
+                        "unknown or settled work cannot be a wake dependency"
 
                     Expect.isError
-                        (Goals.validateDecision
-                            { goal with
-                                state = GoalState.Cancelled }
-                            []
-                            Set.empty
-                            Set.empty
-                            (decision GoalAction.Fail))
-                        "ended goals stay ended" ] ]
+                        (validate
+                            { decision (GoalAction.Wait []) with
+                                reason = text "" })
+                        "waiting requires an explanation"
+
+                    for state in [ GoalState.Completed; GoalState.Failed; GoalState.Cancelled ] do
+                        Expect.isError
+                            (Goals.validateDecision { goal with state = state } [] Set.empty (decision GoalAction.Fail))
+                            "ended goals stay ended" ] ]

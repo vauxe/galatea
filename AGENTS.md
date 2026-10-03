@@ -7,9 +7,8 @@ specification.
 
 1. Read [README.md](README.md) for the product, current capabilities, and
    documentation map.
-2. Read [ARCHITECTURE.md](ARCHITECTURE.md) when a change affects semantics,
-   persistence, scheduling, recovery, or a layer boundary. It describes the
-   design; [docs/status.md](docs/status.md) says what the code implements.
+2. If a change affects semantics, persistence, scheduling, recovery, or a layer boundary, read [ARCHITECTURE.md](ARCHITECTURE.md).
+   It describes the design. [Implementation status](docs/status.md) describes the code and its gaps.
 3. Read only the subsystem document that owns the contract you will change.
 
 | change area | owning document |
@@ -20,7 +19,10 @@ specification.
 | Call lifecycle, authority, tools, checks, packages, MCP client | [Tool interface](docs/tool-interface.md) |
 | Docker Sandbox shell | [Durable shell](docs/shell.md) |
 | child Sessions and briefs | [Delegation](docs/subagents.md) |
-| client protocol, terminal client | [Client protocol and terminal client](docs/client.md) |
+| client wire messages and transports | [Client protocol](docs/client.md) |
+| client state, effects, and rendering | [Client architecture](docs/client-architecture.md) |
+| terminal interaction | [Terminal client](docs/terminal-client.md) |
+| client regression tests and terminal acceptance | [Client testing and acceptance](docs/client-acceptance.md) |
 | the gap between design and code | [Implementation status](docs/status.md) |
 | task evaluation and strategy comparisons | [Evaluation](docs/evaluation.md) |
 | process, network, and deployment authority | [Process and network boundary](docs/sandbox.md) |
@@ -47,25 +49,34 @@ Galatea.App -> Galatea.Protocol <- Galatea.Tui -> Galatea.Terminal
 
 ## Documentation rules
 
-- Give each document one primary job. README onboards, Architecture explains
-  why, subsystem documents define exact contracts, and Security defines trust
-  and reporting policy.
-- State what happens before explaining why. Use complete sentences, active
-  voice, and familiar words. Explain technical details where readers need them;
-  avoid compressed lists of jargon. Use sentence-case English headings.
-- Define a project-specific term when it first appears. Keep real type and
-  field names in code style, then explain them in ordinary language. In Chinese
-  translations, retain English terms when they are clearer than a literal
-  translation; distinguish hashes from text summaries.
+- Give each document one primary job.
+  README explains how to start. Architecture explains design choices.
+  Subsystem documents define exact contracts. Security defines trust and vulnerability reporting policy.
+- Apply the writing rules in [ASD-STE100 Issue 9](https://www.asd-ste100.org/assets/files/ASD-STE100_ISSUE9.pdf).
+  Limit procedural sentences to 20 words and descriptive sentences to 25 words.
+  Give one instruction per sentence. Put a necessary condition before the instruction.
+  Use active voice and complete sentences.
+  Keep each paragraph on one topic, with no more than six sentences.
+- Preserve technical detail when you divide long sentences.
+- Use consistent technical nouns and verbs.
+  Before claiming full STE compliance, check general words for their approved meaning and part of speech.
+  Sentence-length checks alone do not establish compliance.
+  Chinese translations use the same clarity principles, with natural Chinese grammar.
+- State what happens before explaining why.
+  Explain technical details where readers need them. Use sentence-case English headings.
+- Define a project-specific term when it first appears.
+  Keep real type and field names in code style. Explain their meaning in ordinary language.
+  In Chinese translations, retain English terms when they are clearer than a literal translation.
+  Distinguish hashes from text summaries.
 - Put each fact in its owning document. Link to it instead of copying detailed
   configuration, limits, or lifecycle rules into several files.
-- Design documents describe the design: Architecture, Context and memory,
-  Provider boundary, Tool interface, Delegation, Client protocol and terminal
-  client, and Evaluation. Operational documents describe the running code:
-  the README quick start, Layout and configuration, Common operations,
-  Durable shell, Process and network boundary, and Security. `docs/status.md`
-  is the only document that records the gap; update it in the same change
-  that moves the code or the design.
+- Architecture and the subsystem design documents define intended behavior.
+  These include Context and memory, Provider boundary, Tool interface, Delegation, and Evaluation.
+  Client protocol, Client architecture, Terminal client, and Client testing and acceptance also define intended behavior.
+- Operational documents describe the running code.
+  These include the README quick start, Layout and configuration, Common operations, Durable shell, Process and network boundary, and Security.
+  Only `docs/status.md` records gaps between design and implementation.
+  When code or design changes a gap, update that page in the same change.
 - English documents are the committed source. Optional `*.zh-CN.md`
   translations stay local and are not required or checked by CI.
 - Keep entry points and policy at the repository root. Put detailed subsystem
@@ -87,21 +98,26 @@ dotnet run --project src/Galatea.App -- serve
 dotnet run --project src/Galatea.App -- open
 ```
 
-`tools/Build` is a dedicated FAKE build project shared by local development and
-CI. Its dependencies use central package versions and a committed lock file;
-implicit restore runs in locked mode. Use `-- --list` to list targets.
-`check` runs lint, one solution build, and CI's unit, integration, and e2e
-suites. Shared target dependencies run once. `unit` and `full` each restore
-locked packages and build before running their suites. `full` covers integration
-and e2e; it excludes unit tests because CI runs them separately. Unix-specific
-tests are skipped on other platforms. Optional local evaluation tools under
-ignored `eval/` are not part of the solution, build targets, or CI.
+Local development and CI use the FAKE build project in `tools/Build`.
+Its dependencies use central package versions and a committed lock file.
+Implicit restore runs in locked mode. Use `-- --list` to list targets.
 
-The build derives test projects from `galatea.slnx`; the analyzer target runs
-on projects with the analyzer package reference. Keep test projects in the
-solution's `tests/` folder so new projects join the checks.
-Use `build` for locked restore and the solution graph build alone. During an
-edit loop, build the owning project; its referenced projects are still included:
+`check` runs lint, one solution build, and the unit, integration, and e2e suites used by CI.
+Shared target dependencies run once.
+`unit` and `full` each restore locked packages and build before running their suites.
+`full` covers integration and e2e. CI runs unit tests separately.
+
+Tests for Unix behavior do not run on other platforms.
+Optional tools under ignored `eval/` are outside the solution, build targets, and CI.
+
+The build reads test projects from `galatea.slnx`.
+The analyzer target runs on projects with the analyzer package reference.
+Keep test projects in the solution's `tests/` folder.
+This includes new projects in the checks.
+
+Use `build` for locked restore and the solution graph build.
+During an edit loop, build the owning project.
+The build includes its referenced projects:
 
 ```sh
 dotnet build src/Galatea.App/Galatea.App.fsproj --no-restore -v quiet -m:1
@@ -117,11 +133,11 @@ dotnet build tests/Galatea.App.Tests/Galatea.App.Tests.fsproj --no-restore -v qu
 
 Every test must belong to a list whose name includes its test kind so CI
 filters select it.
-Core properties use FsCheck within the existing Expecto runner. Keep case
-counts and generated input sizes bounded, preserve shrinking and failure
-replay diagnostics, and add properties for contracts rather than restating
-implementation steps. Specific interruption and recovery cases remain example
-tests.
+Core properties use FsCheck within the existing Expecto runner.
+Bound case counts and generated input sizes.
+Preserve shrinking and failure replay diagnostics.
+Add properties for contracts, not implementation steps.
+Keep specific interruption and recovery cases as example tests.
 
 Shell tests use Unix commands and are skipped elsewhere. Shell resolution
 remains platform-aware. Full App tests bind loopback fake servers. If a
@@ -140,9 +156,9 @@ rerun those tests outside that sandbox.
   `dotnet run --project tools/Build -- --target format` to format `src`, `tests`,
   and `tools`.
 - G-Research F# analyzers run through the pinned `fsharp-analyzers` CLI.
-  Production projects include analyzers-only package references with
-  `GeneratePathProperty`. `Directory.Build.targets` uses the NuGet-generated
-  package path; it never searches the cache or reads `project.assets.json`.
+  Production projects include analyzers-only package references with `GeneratePathProperty`.
+  `Directory.Build.targets` uses the package path generated by NuGet.
+  It never searches the cache or reads `project.assets.json`.
   After restoring tools and locked packages, run the analyzer alone with
   `dotnet msbuild galatea.slnx -t:AnalyzeFSharpProject -v:quiet -m:1`.
 - CI promotes `GRA-STRING-001` and `GRA-STRING-002` to errors. Other analyzer
@@ -156,9 +172,10 @@ See [Layout and configuration](docs/layout-and-config.md#model-providers).
 
 Configuration and data locations follow [Layout and configuration](docs/layout-and-config.md).
 Backend configuration comes only from the selected user application directory.
-The selected workspace's `.galatea/config.json` supplies only the documented
-defaults for new local Sessions; do not search parent directories or treat
-project files as provider or authority configuration. Keep development caches
-and generated workspace copies under `artifacts/`, outside project `.galatea`.
-`config.json` contains credential names or paths, never raw secrets. Do not
-commit application data, authentication files, or a generated store.
+The selected workspace's `.galatea/config.json` supplies only documented defaults for new local Sessions.
+Do not search parent directories for this file.
+Do not use project files as provider or authority configuration.
+
+Keep development caches and generated workspace copies under `artifacts/`, outside project `.galatea`.
+`config.json` contains credential names or paths, never raw secrets.
+Do not commit application data, authentication files, or a generated store.

@@ -161,7 +161,215 @@ let tests =
         "scheduling"
         [ testList
               "e2e"
-              [ testCase "host liveness includes queued work and future retries but excludes paused work"
+              [ testCase "scheduler candidates omit idle history and retain new and cancelled running work"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        for index in 1..8 do
+                            prepareSession store directory (string index) [] ReplayPolicy.Repeatable None
+                            |> ignore
+
+                        Expect.isEmpty (store.SchedulingSessions() |> ok) "idle open Sessions need no dispatch scan"
+
+                        let receipt =
+                            store.AdmitMessage(
+                                contentLimits,
+                                { message directory "new" "new work" with
+                                    selector = "1" }
+                            )
+                            |> ok
+
+                        Expect.equal
+                            (store.SchedulingSessions() |> ok)
+                            [ receipt.session ]
+                            "new input is visible immediately"
+
+                        let _, attempt =
+                            store.ClaimTurn(request store directory receipt, "model-v1", now ()) |> ok
+
+                        store.ApplyControl(
+                            contentLimits,
+                            receipt.session,
+                            "close",
+                            source,
+                            SessionControl.Close,
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.equal
+                            (store.SchedulingSessions() |> ok)
+                            [ receipt.session ]
+                            "an ended Session remains eligible for cancellation of its running model"
+
+                        store.CommitTurn(contentLimits, attempt.id, response [], (fun _ _ -> Error "No tools"), now ())
+                        |> ok
+                        |> ignore
+
+                        Expect.isEmpty
+                            (store.SchedulingSessions() |> ok)
+                            "settled cancelled work needs no further scan")
+                testCase "scheduler candidates retain future timers after their receipt is consumed"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let timerBinding =
+                            { binding directory with
+                                tools = set [ "timer" ] }
+
+                        let timerDeclaration = { declaration with name = "timer" }
+
+                        let receipt =
+                            store.AdmitMessage(
+                                contentLimits,
+                                { message directory "timer" "remind me" with
+                                    binding = timerBinding }
+                            )
+                            |> ok
+
+                        let turnRequest =
+                            { request store directory receipt with
+                                binding = timerBinding
+                                tools = [ timerDeclaration ] }
+
+                        let _, turn = store.ClaimTurn(turnRequest, "model-v1", now ()) |> ok
+
+                        let _, calls =
+                            store.CommitTurn(
+                                contentLimits,
+                                turn.id,
+                                response
+                                    [ ModelItem.ToolCall
+                                          { providerCallId = "timer"
+                                            name = "timer"
+                                            arguments = exact "{}" } ],
+                                (fun _ _ -> Ok("work-v1", ReplayPolicy.Repeatable, None)),
+                                now ()
+                            )
+                            |> ok
+
+                        let _, timer = store.ClaimCall(contentLimits, calls.Head.id, now ()) |> ok
+                        let (Instant current) = now ()
+                        let due = Instant(current + 60000L)
+                        store.ScheduleTimer(contentLimits, calls.Head.id, due, body "wake later") |> ok
+
+                        store.CompleteCall(contentLimits, timer.id, CallOutcome.Returned None, now ())
+                        |> ok
+                        |> ignore
+
+                        store.AdmitMessage(
+                            contentLimits,
+                            { message directory "timer-acknowledgement" "Keep the reminder scheduled." with
+                                binding = timerBinding }
+                        )
+                        |> ok
+                        |> ignore
+
+                        let inputs = store.PendingInputs receipt.session |> ok
+                        let history, envelopes = store.Conversation(receipt.session, contentLimits) |> ok
+
+                        let _, acknowledgement =
+                            store.ClaimTurn(
+                                { turnRequest with
+                                    inputs = inputs |> List.map _.id
+                                    conversation = Transcript.appendInputs history inputs
+                                    envelopes = envelopes },
+                                "model-v1",
+                                now ()
+                            )
+                            |> ok
+
+                        store.CommitTurn(
+                            contentLimits,
+                            acknowledgement.id,
+                            response [],
+                            (fun _ _ -> Error "No tools"),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.isFalse (store.HasUsefulInput receipt.session |> ok) "the timer receipt was consumed"
+
+                        Expect.isEmpty
+                            (store.PendingInputs receipt.session |> ok)
+                            "the acknowledgement consumed the receipt and new message"
+
+                        Expect.isEmpty (store.ActiveCalls() |> ok) "the timer has no active Call"
+
+                        Expect.equal
+                            (store.SchedulingSessions() |> ok)
+                            [ receipt.session ]
+                            "a future timer must still be scanned"
+
+                        Expect.equal
+                            (store.DeliverDueTimers(receipt.session, Instant current) |> ok)
+                            0
+                            "the timer is not early"
+
+                        Expect.equal (store.DeliverDueTimers(receipt.session, due) |> ok) 1 "the timer becomes due"
+
+                        Expect.equal
+                            (store.SchedulingSessions() |> ok)
+                            [ receipt.session ]
+                            "delivery replaces deferred work with useful input")
+                testCase "scheduler candidates retain natural goal stops without pending input"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let receipt =
+                            store.AdmitMessage(contentLimits, message directory "goal" "work") |> ok
+
+                        let (Instant current) = now ()
+
+                        store.ApplyControl(
+                            contentLimits,
+                            receipt.session,
+                            "set-goal",
+                            source,
+                            SessionControl.Goal(
+                                Some
+                                    { objective = exact "Finish work"
+                                      requiredChecks = Set.empty
+                                      deadline = Some(Instant(current + 60000L)) }
+                            ),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let inputs = store.PendingInputs receipt.session |> ok
+
+                        let _, attempt =
+                            store.ClaimTurn(
+                                { request store directory receipt with
+                                    inputs = inputs |> List.map _.id
+                                    conversation = Transcript.appendInputs [] inputs },
+                                "model-v1",
+                                now ()
+                            )
+                            |> ok
+
+                        store.CommitTurn(contentLimits, attempt.id, response [], (fun _ _ -> Error "No tools"), now ())
+                        |> ok
+                        |> ignore
+
+                        Expect.isFalse (store.HasUsefulInput receipt.session |> ok) "the model consumed all guidance"
+                        Expect.isEmpty (store.ActiveCalls() |> ok) "the model stopped"
+
+                        Expect.equal
+                            (store.SchedulingSessions() |> ok)
+                            [ receipt.session ]
+                            "the goal still needs continuation and deadline checks"
+
+                        Expect.isSome
+                            (store.PrepareGoalWork(receipt.session, contentLimits) |> ok)
+                            "the candidate produces its bounded continuation")
+                testCase "host liveness includes queued work and future retries but excludes paused work"
                 <| fun () ->
                     temporary (fun directory ->
                         use store = Store.openDirectory directory |> ok
@@ -194,11 +402,21 @@ let tests =
 
                         Expect.isTrue execution.HasPendingWork "a future retry still requires the host"
 
+                        Expect.equal
+                            (store.SchedulingSessions() |> ok)
+                            [ session ]
+                            "future retries stay in the candidate set"
+
                         store.ApplyControl(contentLimits, session, "pause", source, SessionControl.Pause, now ())
                         |> ok
                         |> ignore
 
-                        Expect.isFalse execution.HasPendingWork "paused retry cannot advance")
+                        Expect.isFalse execution.HasPendingWork "paused retry cannot advance"
+
+                        Expect.equal
+                            (store.SchedulingSessions() |> ok)
+                            [ session ]
+                            "dispatch retains authority over paused candidates")
                 testCase "a running scheduler rejects another driver and permits live state queries"
                 <| fun () ->
                     temporary (fun directory ->
@@ -948,8 +1166,15 @@ let tests =
                             |> ok
                             |> ignore
 
+                        let candidates = store.SchedulingSessions() |> ok
+
+                        Expect.isFalse
+                            (List.contains last candidates)
+                            "the idle child needs only global report maintenance"
+
                         use stop = new CancellationTokenSource(TimeSpan.FromSeconds 3.0)
                         let mutable visited = 0
+                        let mutable visitedSessions = Set.empty
                         let mutable reportsBeforeCleanup = -1
                         let mutable pendingBeforeCleanup = false
                         let mutable current: Execution option = None
@@ -959,10 +1184,11 @@ let tests =
                                 limits = configuredLimits
                                 notify =
                                     function
-                                    | RuntimeEvent.SessionChanged _ ->
+                                    | RuntimeEvent.SessionChanged session when not stop.IsCancellationRequested ->
                                         visited <- visited + 1
+                                        visitedSessions <- Set.add session visitedSessions
 
-                                        if visited = sessions.Length then
+                                        if visited = candidates.Length then
                                             pendingBeforeCleanup <- current.Value.HasPendingWork
 
                                             reportsBeforeCleanup <-
@@ -987,7 +1213,8 @@ let tests =
                             |> ok
                             |> List.filter (fun input -> input.kind = InputKind.Completion)
 
-                        Expect.equal visited sessions.Length "the test stops after one complete host round"
+                        Expect.equal visited candidates.Length "the test stops after one complete host round"
+                        Expect.equal visitedSessions (Set.ofList candidates) "the round visits each candidate once"
                         Expect.equal reportsBeforeCleanup 0 "one round inspects the first 128 waiting children only"
                         Expect.equal (reports ()).Length 1 "Run cleanup advances the next bounded report batch"
 
@@ -1001,6 +1228,103 @@ let tests =
                         Expect.equal (reports ()).Length 1 "a standalone step does not duplicate the drained report"
                         execution.RunUntilIdle(parent.session, CancellationToken.None).GetAwaiter().GetResult()
                         Expect.equal (reports ()).Length 1 "standalone idle driving does not duplicate a report")
+                testCase "result windows survive reopening and end at the deadline or new guidance"
+                <| fun () ->
+                    for newGuidance in [ false; true ] do
+                        temporary (fun directory ->
+                            let session =
+                                use original = Store.openDirectory directory |> ok
+
+                                let receipt =
+                                    original.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                                let _, attempt =
+                                    original.ClaimTurn(request original directory receipt, "model-v1", Instant 50L)
+                                    |> ok
+
+                                original.CommitTurn(
+                                    contentLimits,
+                                    attempt.id,
+                                    response [ toolCall "waiting" ],
+                                    (fun _ _ -> Ok("work-v1", ReplayPolicy.Repeatable, None)),
+                                    Instant 100L
+                                )
+                                |> ok
+                                |> ignore
+
+                                receipt.session
+
+                            use store = Store.openDirectory directory |> ok
+                            let entered = gates ()
+
+                            let pending =
+                                TaskCompletionSource<CallOutcome<AgentContent option>>(
+                                    TaskCreationOptions.RunContinuationsAsynchronously
+                                )
+
+                            let mutable elapsed = 1099L
+
+                            let work =
+                                tool ReplayPolicy.Repeatable (fun _ _ -> Ok None) (fun _ _ _ ->
+                                    entered.TrySetResult() |> ignore
+                                    pending.Task)
+
+                            let configuration =
+                                { settings [ work ] emptyModel with
+                                    clock = fun () -> Instant elapsed }
+
+                            let execution = Execution(store, configuration)
+
+                            let pendingResults () =
+                                store.PendingInputs session
+                                |> ok
+                                |> List.filter (fun input ->
+                                    match input.kind with
+                                    | InputKind.PendingResult _ -> true
+                                    | _ -> false)
+
+                            try
+                                (pump execution session (fun () -> entered.Task.IsCompleted)).GetAwaiter().GetResult()
+                                Expect.isEmpty (pendingResults ()) "reopening preserves the remaining result window"
+
+                                if newGuidance then
+                                    store.AdmitMessage(contentLimits, message directory "guidance" "Inspect this now")
+                                    |> ok
+                                    |> ignore
+                                else
+                                    elapsed <- 1100L
+
+                                execution.Step(session, CancellationToken.None).GetAwaiter().GetResult()
+                                |> ignore
+
+                                Expect.equal
+                                    (pendingResults ()).Length
+                                    1
+                                    "deadline or useful input releases the native pending result"
+
+                                store.PendingResults(
+                                    contentLimits,
+                                    session,
+                                    Instant elapsed,
+                                    configuration.resultWindow
+                                )
+                                |> ok
+
+                                Expect.equal
+                                    (pendingResults ()).Length
+                                    1
+                                    "repeated scheduling does not duplicate the result"
+
+                                let history, _ = store.Conversation(session, contentLimits) |> ok
+
+                                Expect.isTrue
+                                    (Context.closed (
+                                        Transcript.appendInputs history (store.PendingInputs session |> ok)
+                                    ))
+                                    "new input retains complete native tool pairing"
+                            finally
+                                pending.TrySetResult(CallOutcome.Returned None) |> ignore
+                                execution.Drain().GetAwaiter().GetResult())
                 testCase "result window expires from durable model completion rather than later preparation"
                 <| fun () ->
                     temporary (fun directory ->
