@@ -30,29 +30,12 @@ module internal GoalSnapshots =
                         | _ -> [])
         |> List.collect id
 
-    let guidance transaction session =
+    let hasUnseenGuidance transaction session position =
         let owner = sessionIn transaction session |> Option.get
 
         query
             transaction
-            "SELECT payload FROM inputs WHERE session_id = @session AND kind = 'message' AND consumed_by IS NULL AND retired = 0 ORDER BY position;"
-            [ "@session", box (SessionId.toText session) ]
-            (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
-        |> List.choose (fun input ->
-            match input.source.origin with
-            | InputOrigin.Principal -> Some input.id
-            | InputOrigin.Session source when
-                owner.assignment |> Option.exists (fun assignment -> assignment.parent = source)
-                ->
-                Some input.id
-            | _ -> None)
-
-    let guidanceAfter transaction session position =
-        let owner = sessionIn transaction session |> Option.get
-
-        query
-            transaction
-            "SELECT payload FROM inputs WHERE session_id = @session AND kind = 'message' AND position > @position AND retired = 0 ORDER BY position;"
+            "SELECT payload FROM inputs WHERE session_id = @session AND kind = 'message' AND retired = 0 AND (consumed_by IS NULL OR position > @position);"
             [ "@session", box (SessionId.toText session); "@position", box position ]
             (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
         |> List.exists (fun input ->
@@ -69,8 +52,17 @@ module internal GoalSnapshots =
             [ "@session", box (SessionId.toText session) ]
             (fun reader -> CallId.tryParse (reader.GetString 0) |> Database.require)
 
-    let evidenceAt transaction session bind before =
-        query transaction """
+    let evidenceAt transaction session bind before (selection: (Map<string, ContentDigest> * CallId list) option) =
+        let versions, selected =
+            match selection with
+            | None -> box DBNull.Value, box DBNull.Value
+            | Some(versions, calls) ->
+                box (JsonSerializer.Serialize(versions |> Map.map (fun _ version -> ContentDigest.toText version))),
+                box (JsonSerializer.Serialize(calls |> List.map CallId.toText))
+
+        query
+            transaction
+            """
             WITH latest AS (
                 SELECT r.call_id, r.position, r.requirement, r.version, r.verdict, c.payload,
                     row_number() OVER (PARTITION BY r.requirement, r.version, r.adapter ORDER BY r.position DESC) AS recent,
@@ -80,22 +72,37 @@ module internal GoalSnapshots =
                 WHERE c.session_id = @session AND c.payload IS NOT NULL
                 AND r.position <= @before
                 AND NOT EXISTS (SELECT 1 FROM check_observations newer WHERE newer.call_id = r.call_id AND newer.position > r.position AND newer.position <= @before)
-            ) SELECT call_id, position, requirement, version, verdict, payload FROM latest WHERE recent = 1 AND (required_recent = 1 OR version IS NULL OR global_recent <= 128) ORDER BY position DESC;
-            """ [ "@session", box (SessionId.toText session); "@before", box before ] (fun reader ->
-            let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 5)
+            ) SELECT call_id, position, requirement, version, verdict, payload FROM latest
+            WHERE recent = 1 AND (
+                (@versions IS NULL AND (required_recent = 1 OR version IS NULL OR global_recent <= 128))
+                OR (@versions IS NOT NULL AND (
+                    call_id IN (SELECT value FROM json_each(@selected))
+                    OR EXISTS (
+                        SELECT 1 FROM json_each(@versions) v
+                        WHERE v.key = requirement AND (version IS NULL OR v.value = version)
+                    )
+                ))
+            ) ORDER BY position DESC;
+            """
+            [ "@session", box (SessionId.toText session)
+              "@before", box before
+              "@versions", versions
+              "@selected", selected ]
+            (fun reader ->
+                let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 5)
 
-            let evidence: CheckEvidence =
-                { call = call.id
-                  position = reader.GetInt64 1
-                  requirement = reader.GetString 2
-                  version =
-                    if reader.IsDBNull 3 then
-                        None
-                    else
-                        Some(ContentDigest.tryParse (reader.GetString 3) |> Database.require)
-                  verdict = CheckResults.parseVerdict (reader.GetString 4) }
+                let evidence: CheckEvidence =
+                    { call = call.id
+                      position = reader.GetInt64 1
+                      requirement = reader.GetString 2
+                      version =
+                        if reader.IsDBNull 3 then
+                            None
+                        else
+                            Some(ContentDigest.tryParse (reader.GetString 3) |> Database.require)
+                      verdict = CheckResults.parseVerdict (reader.GetString 4) }
 
-            call, evidence)
+                call, evidence)
         |> List.choose (fun (call, evidence) ->
             match call.target with
             | CallTarget.Tool(tool, _) when
@@ -105,25 +112,7 @@ module internal GoalSnapshots =
             | _ -> None)
 
     let evidence transaction session bind =
-        evidenceAt transaction session bind Int64.MaxValue
-
-    let resultPositionsAt transaction session before =
-        query
-            transaction
-            "WITH results AS (SELECT a.call_id, a.position FROM attempts a WHERE a.completed = 1 AND a.position <= @before AND (a.purpose IS NULL OR a.purpose = 'respond') AND json_extract(a.metadata, '$.outcome') = 'returned' UNION ALL SELECT call_id, position FROM check_observations WHERE input_id IS NOT NULL AND position <= @before) SELECT r.call_id, MAX(r.position) FROM results r JOIN calls c ON c.id = r.call_id WHERE c.session_id = @session AND c.payload IS NOT NULL AND c.kind <> 'reply' GROUP BY r.call_id ORDER BY MAX(r.position) DESC LIMIT 32;"
-            [ "@session", box (SessionId.toText session); "@before", box before ]
-            (fun reader -> CallId.tryParse (reader.GetString 0) |> Database.require, reader.GetInt64 1)
-
-    let resultPosition transaction session call =
-        query
-            transaction
-            "WITH results AS (SELECT call_id, position FROM attempts WHERE call_id = @call AND completed = 1 AND (purpose IS NULL OR purpose = 'respond') AND json_extract(metadata, '$.outcome') = 'returned' UNION ALL SELECT call_id, position FROM check_observations WHERE call_id = @call AND input_id IS NOT NULL) SELECT MAX(r.position) FROM results r JOIN calls c ON c.id = r.call_id WHERE c.session_id = @session AND c.payload IS NOT NULL AND c.kind <> 'reply';"
-            [ "@session", box (SessionId.toText session)
-              "@call", box (CallId.toText call) ]
-            (fun reader -> if reader.IsDBNull 0 then None else Some(reader.GetInt64 0))
-        |> List.tryHead
-        |> Option.flatten
-
+        evidenceAt transaction session bind Int64.MaxValue None
 
     let stoppingAttempt transaction session (goal: Goal) =
         query
@@ -144,15 +133,15 @@ module internal GoalSnapshots =
                 )
             | _ -> false)
 
-    let reminderId (attempt: Attempt) =
-        InputId.derive [ CallId.toText attempt.call; "goal-reminder:" + AttemptId.toText attempt.id ]
-        |> Database.require
+    let continuationKey (attempt: Attempt) =
+        "goal-continue:" + AttemptId.toText attempt.id
 
-    let hasReminder transaction attempt =
-        scalar
-            transaction
-            "SELECT COUNT(*) FROM inputs WHERE id = @id;"
-            [ "@id", box (InputId.toText (reminderId attempt)) ]
+    let hasContinuation transaction (attempt: Attempt) =
+        let id =
+            InputId.derive [ CallId.toText attempt.call; continuationKey attempt ]
+            |> Database.require
+
+        scalar transaction "SELECT COUNT(*) FROM inputs WHERE id = @id;" [ "@id", box (InputId.toText id) ]
         |> unbox<int64>
         <> 0L
 
@@ -162,7 +151,7 @@ module internal GoalSnapshots =
 
 module internal GoalTransitions =
     let pauseIfNeeded transaction session (goal: Goal) =
-        if GoalPolicy.shouldPause transaction.limits.maxGoalContinuations goal.noProgress then
+        if goal.continuations >= transaction.limits.maxGoalContinuations then
             let controls = controlsIn transaction session
             saveControls transaction session { controls with paused = true }
 
@@ -251,10 +240,7 @@ module internal GoalTransitions =
         if goal.definition.deadline |> Option.exists (fun due -> now >= due) then
             invalidOp "The goal deadline has expired."
 
-        if
-            not (GoalSnapshots.guidance transaction call.session).IsEmpty
-            || GoalSnapshots.guidanceAfter transaction call.session requestPosition
-        then
+        if GoalSnapshots.hasUnseenGuidance transaction call.session requestPosition then
             invalidOp "New guidance must be read before deciding the goal."
 
         let newerModel =
@@ -288,27 +274,33 @@ module internal GoalTransitions =
             invalidOp "goal_decide must be the only tool in a complete model response."
 
         let decision = GoalTool.decodeArguments limits tool.arguments |> Database.require
-        let seen = GoalSnapshots.evidenceAt transaction call.session bind requestPosition
-        let evidence = GoalSnapshots.evidence transaction call.session bind
 
-        let results =
-            GoalSnapshots.resultPositionsAt transaction call.session requestPosition
+        let seen, evidence =
+            match decision.action with
+            | GoalAction.Complete(versions, calls) ->
+                let selection = Some(versions, calls)
+
+                GoalSnapshots.evidenceAt transaction call.session bind requestPosition selection,
+                GoalSnapshots.evidenceAt transaction call.session bind Int64.MaxValue selection
+            | _ -> [], []
 
         let pending =
             GoalSnapshots.pending transaction call.session
             |> List.filter ((<>) call.id)
             |> Set.ofList
 
-        let seenPending =
-            pending
-            |> Set.filter (fun id ->
-                let pendingCall, _ = callIn transaction id in pendingCall.position < requestPosition)
+        match decision.action with
+        | GoalAction.Wait calls ->
+            let seenPending =
+                pending
+                |> Set.filter (fun id ->
+                    let pendingCall, _ = callIn transaction id in pendingCall.position < requestPosition)
 
-        if not (Set.isSubset (Set.ofList decision.relevant) seenPending) then
-            invalidOp "Relevant work must have been visible in the parent request."
+            if not (Set.isSubset (Set.ofList calls) seenPending) then
+                invalidOp "Waiting Calls must have been visible in the parent request."
+        | _ -> ()
 
-        Goals.validateDecision goal evidence (results |> List.map fst |> Set.ofList) pending decision
-        |> Database.require
+        Goals.validateDecision goal evidence pending decision |> Database.require
 
         let selected =
             match decision.action with
@@ -325,14 +317,6 @@ module internal GoalTransitions =
         then
             invalidOp "Completion evidence changed or was not visible to the model."
 
-        if
-            decision.progress
-            |> List.exists (fun id ->
-                (List.tryFind (fst >> (=) id) results |> Option.map snd)
-                <> GoalSnapshots.resultPosition transaction call.session id)
-        then
-            invalidOp "A cited progress result changed after the parent request."
-
         match decision.action with
         | GoalAction.Complete _ when
             pending
@@ -341,53 +325,23 @@ module internal GoalTransitions =
             invalidOp "New unfinished work must be inspected before completion."
         | _ -> ()
 
-        goal, decision, results
+        goal, decision
 
-    let apply transaction limits (call: Call) (completed: Attempt) (goal: Goal, decision: GoalDecision, results) now =
+    let apply transaction limits (call: Call) (completed: Attempt) (goal: Goal, decision: GoalDecision) now =
         GoalRecords.retireContinuation transaction call.session
-
-        let progress =
-            results
-            |> List.filter (fun (id, position) -> List.contains id decision.progress && position > goal.progressThrough)
 
         let goal =
             { goal with
                 reason = decision.reason
                 lastDecision = Some completed.id
-                waitingFor = []
-                progressThrough = progress |> List.map snd |> List.fold max goal.progressThrough }
+                waitingFor = [] }
 
         let ended =
             match decision.action with
-            | GoalAction.Continue next ->
-                let active =
-                    { goal with
-                        state = GoalState.Active
-                        noProgress = GoalPolicy.afterContinuation (not progress.IsEmpty) goal.noProgress }
-
-                let input =
-                    derivedInput
-                        transaction
-                        call.session
-                        call.id
-                        "goal-continue"
-                        InputKind.Continuation
-                        (content limits (ExactText.value next))
-
-                execute
-                    transaction
-                    "UPDATE goals SET continuation_id = @input WHERE session_id = @session;"
-                    [ "@input", box (InputId.toText input.id)
-                      "@session", box (SessionId.toText call.session) ]
-                |> ignore
-
-                pauseIfNeeded transaction call.session active
-                active
-            | GoalAction.Wait needs ->
+            | GoalAction.Wait calls ->
                 { goal with
                     state = GoalState.Waiting
-                    waitingFor = decision.relevant
-                    reason = needs }
+                    waitingFor = calls }
             | GoalAction.Complete(versions, evidence) ->
                 { goal with
                     state = GoalState.Completed
@@ -423,7 +377,7 @@ module internal GoalTransitions =
         | Some goal ->
             let goal =
                 { goal with
-                    noProgress = GoalPolicy.withoutProgress goal.noProgress }
+                    continuations = goal.continuations + 1 }
 
             GoalRecords.save transaction call.session goal
             pauseIfNeeded transaction call.session goal
@@ -433,9 +387,7 @@ module internal GoalTransitions =
 module GoalStore =
     type Store with
         member this.GoalDecisionContext(session, bind) =
-            this.Transact(fun transaction ->
-                GoalSnapshots.evidence transaction session bind,
-                GoalSnapshots.resultPositionsAt transaction session Int64.MaxValue)
+            this.Transact(fun transaction -> GoalSnapshots.evidence transaction session bind)
 
         member this.GoalDeadline(callId) =
             this.Transact(fun transaction ->
@@ -489,7 +441,7 @@ module GoalStore =
                         GoalSnapshots.waitingReady transaction session goal
                     | Some goal when goal.state = GoalState.Active ->
                         GoalSnapshots.stoppingAttempt transaction session goal
-                        |> Option.exists (fun attempt -> not (GoalSnapshots.hasReminder transaction attempt))
+                        |> Option.exists (fun attempt -> not (GoalSnapshots.hasContinuation transaction attempt))
                     | _ -> false)
 
         member this.PrepareGoalWork(session, limits) =
@@ -502,6 +454,29 @@ module GoalStore =
                         "SELECT (SELECT COUNT(*) FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1) + (SELECT COUNT(*) FROM calls WHERE session_id = @session AND kind = 'model' AND state <> 'settled');"
                         [ "@session", box (SessionId.toText session) ]
                     |> unbox<int64>
+
+                let continueGoal goal source key =
+                    GoalRecords.retireContinuation transaction session
+
+                    let input =
+                        derivedInput
+                            transaction
+                            session
+                            source
+                            key
+                            InputKind.Continuation
+                            (content limits GoalRecords.continuation)
+
+                    GoalRecords.save transaction session goal
+
+                    execute
+                        transaction
+                        "UPDATE goals SET continuation_id = @input WHERE session_id = @session;"
+                        [ "@input", box (InputId.toText input.id)
+                          "@session", box (SessionId.toText session) ]
+                    |> ignore
+
+                    Some input
 
                 if controls.ended || controls.paused || controls.budgetPaused || busy <> 0L then
                     None
@@ -516,62 +491,23 @@ module GoalStore =
                             |> Option.map (attemptIn transaction)
                             |> Option.defaultWith (fun () -> invalidOp "Waiting requires a recorded decision.")
 
-                        GoalRecords.retireContinuation transaction session
-
-                        let input =
-                            derivedInput
-                                transaction
-                                session
-                                decision.call
-                                "goal-wake"
-                                InputKind.Continuation
-                                (content limits GoalPolicy.wakeContinuation)
-
-                        GoalRecords.save
-                            transaction
-                            session
+                        continueGoal
                             { goal with
                                 state = GoalState.Active
                                 waitingFor = [] }
-
-                        execute
-                            transaction
-                            "UPDATE goals SET continuation_id = @input WHERE session_id = @session;"
-                            [ "@input", box (InputId.toText input.id)
-                              "@session", box (SessionId.toText session) ]
-                        |> ignore
-
-                        Some input
+                            decision.call
+                            "goal-wake"
                     | Some goal when goal.state = GoalState.Active ->
                         GoalSnapshots.stoppingAttempt transaction session goal
                         |> Option.bind (fun stop ->
-                            if GoalSnapshots.hasReminder transaction stop then
+                            if GoalSnapshots.hasContinuation transaction stop then
                                 None
                             else
-                                GoalRecords.retireContinuation transaction session
-
-                                let input =
-                                    derivedInput
-                                        transaction
-                                        session
-                                        stop.call
-                                        ("goal-reminder:" + AttemptId.toText stop.id)
-                                        InputKind.Continuation
-                                        (content limits GoalPolicy.missingDecisionReminder)
-
                                 let goal =
                                     { goal with
-                                        noProgress = GoalPolicy.withoutProgress goal.noProgress }
+                                        continuations = goal.continuations + 1 }
 
-                                GoalRecords.save transaction session goal
-
-                                execute
-                                    transaction
-                                    "UPDATE goals SET continuation_id = @input WHERE session_id = @session;"
-                                    [ "@input", box (InputId.toText input.id)
-                                      "@session", box (SessionId.toText session) ]
-                                |> ignore
-
+                                let input = continueGoal goal stop.call (GoalSnapshots.continuationKey stop)
                                 GoalTransitions.pauseIfNeeded transaction session goal
-                                Some input)
+                                input)
                     | _ -> None)

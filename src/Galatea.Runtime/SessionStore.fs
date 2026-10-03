@@ -426,6 +426,27 @@ module SessionStore =
                     SessionId.tryParse (reader.GetString 0) |> Database.require)
                 |> List.choose (effectiveSessionIn transaction))
 
+        member internal this.SchedulingSessions() =
+            this.Transact(fun transaction ->
+                // Keep this a conservative candidate query. Dispatch owns readiness,
+                // authority, retry deadlines, reconciliation, and capacity checks.
+                query transaction """
+                    SELECT s.id FROM sessions s
+                    WHERE EXISTS(SELECT 1 FROM calls c WHERE c.session_id = s.id
+                                 AND (c.state IN ('admitted', 'running', 'blocked')
+                                      OR (c.kind = 'tool' AND c.initial_result = 0)))
+                       OR (s.ended = 0 AND (
+                           EXISTS(SELECT 1 FROM inputs i WHERE i.session_id = s.id
+                                  AND i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1)
+                           OR json_extract(s.controls, '$.compactRequested') = 1
+                           OR EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id
+                                     AND g.state IN ('active', 'waiting'))
+                           OR EXISTS(SELECT 1 FROM deferred_results d WHERE d.session_id = s.id
+                                     AND d.state = 'pending')
+                       ))
+                    ORDER BY s.id;
+                    """ [] (fun reader -> SessionId.tryParse (reader.GetString 0) |> Database.require))
+
         member this.ListSessions
             (
                 principal: string,
@@ -912,11 +933,7 @@ module SessionStore =
                         GoalRecords.read transaction sessionId
                         |> Option.filter Goals.isOpen
                         |> Option.iter (fun goal ->
-                            GoalRecords.save
-                                transaction
-                                sessionId
-                                { goal with
-                                    noProgress = GoalPolicy.resetNoProgress })
+                            GoalRecords.save transaction sessionId { goal with continuations = 0 })
                     | _ -> ()
 
                     { input = id

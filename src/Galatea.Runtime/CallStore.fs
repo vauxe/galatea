@@ -324,13 +324,24 @@ module CallStore =
             )
             |> Result.mapError DispatchError.message
 
-        member this.PendingResults(contentLimits, session) =
+        member this.PendingResults(contentLimits, session, Instant now, resultWindow: TimeSpan) =
             this.Transact(fun transaction ->
                 let calls =
                     query
                         transaction
-                        "SELECT payload FROM calls WHERE session_id = @session AND kind = 'tool' AND initial_result = 0;"
-                        [ "@session", box (SessionId.toText session) ]
+                        """
+                        SELECT c.payload FROM calls c
+                        WHERE c.session_id = @session AND c.kind = 'tool' AND c.initial_result = 0
+                          AND (
+                            EXISTS(SELECT 1 FROM inputs
+                                   WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1)
+                            OR EXISTS(SELECT 1 FROM attempts a
+                                      WHERE a.call_id = c.parent_id AND a.context_committed = 1
+                                        AND json_extract(a.metadata, '$.completedAt') <= @completedBefore)
+                          );
+                        """
+                        [ "@session", box (SessionId.toText session)
+                          "@completedBefore", box (now - int64 resultWindow.TotalMilliseconds) ]
                         (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0))
 
                 for call in calls do
@@ -386,10 +397,9 @@ module CallStore =
                 let outcome =
                     match prepared with
                     | Some(Error reason) -> CallOutcome.Refused(Problem.create (content contentLimits reason))
-                    | Some(Ok(goal, decision, _)) ->
+                    | Some(Ok(goal, decision)) ->
                         let action =
                             match decision.action with
-                            | GoalAction.Continue _ -> "continue"
                             | GoalAction.Wait _ -> "wait"
                             | GoalAction.Complete _ -> "complete"
                             | GoalAction.Fail -> "fail"
@@ -466,8 +476,8 @@ module CallStore =
 
                 match prepared, result with
                 | Some(Ok _), Some receipt ->
-                    // Goal continuation is scheduled by its tracked Input. The receipt
-                    // preserves native pairing without independently waking the model.
+                    // Successful goal decisions preserve native pairing without
+                    // independently waking the model.
                     execute
                         transaction
                         "UPDATE inputs SET useful = 0 WHERE id = @id;"

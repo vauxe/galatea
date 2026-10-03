@@ -2,29 +2,28 @@
 
 Protocol defines the JSON Lines messages shared by the backend in
 [App](../Galatea.App/README.md) and the [terminal client](../Galatea.Tui/README.md).
-It has no dependency on Core or Runtime; wire snapshots carry the information
-clients need without exposing database records.
+It depends on neither Core nor Runtime. Wire snapshots carry client data
+without exposing database records.
 
 ## Files and flow
 
 | file | responsibility |
 |---|---|
-| [ClientContracts.fs](ClientContracts.fs) | Shared Session-query filters and retained conversation item types and codecs. |
-| [Protocol.fs](Protocol.fs) | Request, notification, and snapshot types; server-side request decoding and notification encoding; bounded UTF-8 line reading. |
-| [ClientProtocol.fs](ClientProtocol.fs) | Client-side request encoding and notification decoding. |
+| [ClientContracts.fs](ClientContracts.fs) | Define shared Session-query filters and retained conversation item types and codecs. |
+| [Protocol.fs](Protocol.fs) | Define requests, notifications, and snapshots. Decode backend requests and encode notifications. Read UTF-8 lines within a byte limit. |
+| [ClientProtocol.fs](ClientProtocol.fs) | Encode client requests and decode notifications. |
 
 ```text
-Client Request → ClientProtocol.encode → JSON line → Protocol.decode → backend
-Client Notification ← ClientProtocol.decode ← JSON line ← Protocol.encode ← backend
+Client Request -> ClientProtocol.encode -> JSON line -> Protocol.decode -> backend
+Client Notification <- ClientProtocol.decode <- JSON line <- Protocol.encode <- backend
 ```
 
 Start with `Request` and `Notification`, then follow their codecs.
-`LineReader` handles stream framing; connection setup and request execution
-belong to the callers. App validates the operation-specific control, history,
-workspace, and settings request bodies.
+`LineReader` separates incoming bytes into bounded UTF-8 lines.
+Callers own connections and request execution. App validates operation-specific control, history, workspace,
+and settings request bodies.
 
 When changing a wire message, update its types and both sides of the codec.
-The exact fields and behavior belong to the
-[client protocol](../../docs/client.md).
-[Galatea.Protocol.fsproj](Galatea.Protocol.fsproj) lists compilation order and
-project dependencies.
+Exact fields and behavior belong to the [client protocol](../../docs/client.md).
+[Galatea.Protocol.fsproj](Galatea.Protocol.fsproj) lists compilation order
+and project dependencies.

@@ -31,6 +31,27 @@ let private definition objective =
       requiredChecks = set [ "tests" ]
       deadline = None }
 
+let private checkBinding =
+    ToolAdapter.binding "check-v1" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
+
+let private completion version calls =
+    { action = GoalAction.Complete(Map.ofList [ "tests", version ], calls)
+      reason = text "The required check passed." }
+
+let private goalForChecks (store: Store) session instant =
+    store.ApplyControl(
+        limits,
+        session,
+        "completion-goal",
+        owner,
+        SessionControl.Goal(Some(definition "Finish checked output")),
+        instant
+    )
+    |> ok
+    |> ignore
+
+    store.Goal session |> ok |> Option.get
+
 let private temporary action =
     let root =
         Path.Combine(Path.GetTempPath(), "galatea-goals-" + Guid.NewGuid().ToString("N"))
@@ -109,14 +130,7 @@ let private checkCalls (store: Store) root names =
           usage = ModelUsage.unknown }
 
     let _, calls =
-        store.CommitTurn(
-            limits,
-            attempt.id,
-            response,
-            (fun _ _ -> Ok("check-v1", ReplayPolicy.Repeatable, None)),
-            Instant 2L
-        )
-        |> ok
+        store.CommitTurn(limits, attempt.id, response, checkBinding, Instant 2L) |> ok
 
     session, calls
 
@@ -425,9 +439,7 @@ let tests =
                                                            reason = "The required check passed."
                                                            versions =
                                                             Map.ofList [ "tests", ContentDigest.toText version ]
-                                                           evidence = [ CallId.toText check.id ]
-                                                           progress = ([]: string list)
-                                                           relevant = ([]: string list) |}
+                                                           evidence = [ CallId.toText check.id ] |}
 
                                                 Task.FromResult(
                                                     CallOutcome.Returned
@@ -464,7 +476,7 @@ let tests =
                             "native completion uses recorded checks"
 
                         let evidence =
-                            store.CheckEvidence(session, "check-v1", version) |> ok |> List.exactlyOne
+                            store.GoalDecisionContext(session, adapter.bind) |> ok |> List.exactlyOne
 
                         Expect.equal evidence.call check.id "internal check has an ordinary durable receipt"
 
@@ -521,6 +533,14 @@ let tests =
                             Expect.equal repeated.input first.input "same authorization"
                             Expect.equal (ready store session).Length 1 "one initial continuation"
 
+                            store.RecordPresentation(
+                                limits,
+                                session,
+                                store.PresentationEpoch session |> ok |> Option.get,
+                                None
+                            )
+                            |> ok
+
                             Expect.isError
                                 (store.ApplyControl(
                                     limits,
@@ -548,10 +568,29 @@ let tests =
                             Expect.equal current.source revised.input "records its authorizing Input"
                             Expect.equal (ready store session).Length 1 "old continuation retired atomically"
 
+                            store.RecordPresentation(
+                                limits,
+                                session,
+                                store.PresentationEpoch session |> ok |> Option.get,
+                                None
+                            )
+                            |> ok
+
+                            let presented =
+                                store.PendingInputs session
+                                |> ok
+                                |> List.filter (fun input -> input.kind = InputKind.Presentation)
+                                |> List.map (fun input -> Content.preview input.content)
+                                |> String.concat "\n"
+
                             Expect.stringContains
-                                (Content.preview (ready store session).Head.content)
+                                presented
                                 "Revised task"
-                                "new direction"
+                                "presentation supplies the current direction"
+
+                            Expect.isFalse
+                                (presented.Contains("Original task", StringComparison.Ordinal))
+                                "revision retires the old unconsumed presentation"
 
                             session, revised.input
 
@@ -759,12 +798,24 @@ let tests =
                         Expect.isEmpty (ready store session) "old goal stays stopped")
                 testCase "native completion requires visible current evidence for the exact reported version"
                 <| fun () ->
-                    for case in [ "matching"; "wrong-version"; "superseded"; "unseen"; "changed-adapter" ] do
+                    for case in
+                        [ "matching"
+                          "wrong-version"
+                          "superseded"
+                          "unseen"
+                          "changed-adapter"
+                          "old-version"
+                          "old-version-superseded"
+                          "old-version-unknown"
+                          "old-version-changed-after-request" ] do
                         temporary (fun root ->
                             use store = Store.openDirectory root |> ok
+                            let outsideDisplay = case.StartsWith "old-version"
 
                             let names =
-                                if case = "superseded" || case = "unseen" then
+                                if outsideDisplay then
+                                    List.replicate 131 "check"
+                                elif case = "superseded" || case = "unseen" then
                                     [ "check"; "check" ]
                                 else
                                     [ "check" ]
@@ -773,30 +824,50 @@ let tests =
                             let version = ContentDigest.compute (Utf8.encode "original artifact")
                             let changedVersion = ContentDigest.compute (Utf8.encode "revised artifact")
 
-                            let report verdict =
+                            let report version verdict =
                                 CheckResults.content
                                     limits
                                     { requirement = "tests"
-                                      version = Some version
+                                      version = version
                                       verdict = verdict
                                       details = body "recorded check" }
 
-                            let settle (check: Call) verdict =
+                            let settleVersion (check: Call) version verdict =
                                 let _, attempt = store.ClaimCall(limits, check.id, Instant 3L) |> ok
 
                                 store.CompleteCall(
                                     limits,
                                     attempt.id,
-                                    CallOutcome.Returned(Some(report verdict)),
+                                    CallOutcome.Returned(Some(report version verdict)),
                                     Instant 4L
                                 )
                                 |> ok
                                 |> ignore
 
+                            let settle check verdict =
+                                settleVersion check (Some version) verdict
+
                             settle checks.Head CheckVerdict.Pass
 
                             if case = "superseded" then
                                 settle checks[1] CheckVerdict.Fail
+
+                            if outsideDisplay then
+                                for index in 1..129 do
+                                    let otherVersion = ContentDigest.compute (Utf8.encode (string index))
+                                    settleVersion checks[index] (Some otherVersion) CheckVerdict.Pass
+
+                                let displayed = store.GoalDecisionContext(session, checkBinding) |> ok
+
+                                Expect.isFalse
+                                    (displayed |> List.exists (fun item -> item.call = checks.Head.id))
+                                    "the cited version is outside the bounded status list"
+
+                                match case with
+                                | "old-version-superseded" -> settle checks[130] CheckVerdict.Fail
+                                | "old-version-unknown" -> settleVersion checks[130] None CheckVerdict.Unknown
+                                | "old-version-changed-after-request" -> ()
+                                | _ -> settleVersion checks[130] (Some changedVersion) CheckVerdict.Pass
 
                             let authorization =
                                 store.ApplyControl(
@@ -835,9 +906,7 @@ let tests =
                                               ContentDigest.toText (
                                                   if case = "wrong-version" then changedVersion else version
                                               ) ]
-                                       evidence = [ CallId.toText selected ]
-                                       progress = ([]: string list)
-                                       relevant = ([]: string list) |}
+                                       evidence = [ CallId.toText selected ] |}
 
                             let bind _ (tool: ToolRequest) =
                                 if tool.name = "goal_decide" then
@@ -869,6 +938,9 @@ let tests =
                             if case = "unseen" then
                                 settle checks[1] CheckVerdict.Pass
 
+                            if case = "old-version-changed-after-request" then
+                                settle checks[130] CheckVerdict.Fail
+
                             let _, attempt =
                                 store.ClaimCall(limits, (List.exactlyOne calls).id, Instant 8L) |> ok
 
@@ -885,7 +957,7 @@ let tests =
                             let goal = store.Goal session |> ok |> Option.get
                             Expect.equal goal.source authorization.input "decision preserves authorizing source"
 
-                            if case = "matching" then
+                            if case = "matching" || case = "old-version" then
                                 Expect.equal goal.state GoalState.Completed "exact visible evidence permits completion"
                                 Expect.equal goal.evidence [ selected ] "completion records the cited checker"
                                 Expect.equal goal.lastDecision (Some attempt.id) "records the native decision Attempt"
@@ -923,17 +995,26 @@ let tests =
                             let _, second = store.ClaimCall(limits, calls[1].id, Instant 5L) |> ok
                             store.CompleteCall(limits, second.id, outcome, Instant 6L) |> ok |> ignore
 
-                            let evidence =
-                                store.CheckEvidence(session, "check-v1", version) |> ok |> List.exactlyOne
+                            let evidence = store.GoalDecisionContext(session, checkBinding) |> ok
+                            let latest = evidence |> List.maxBy _.position
 
-                            Expect.equal evidence.call calls[1].id "latest execution owns the evidence"
+                            Expect.equal latest.call calls[1].id "latest execution owns the evidence"
 
-                            Expect.equal
-                                evidence.verdict
-                                CheckVerdict.Unknown
-                                "old pass cannot hide failed observation"
+                            Expect.equal latest.verdict CheckVerdict.Unknown "old pass cannot hide failed observation"
 
-                            Expect.isNone evidence.version "no version is invented")
+                            Expect.isNone latest.version "no version is invented"
+
+                            Expect.isTrue
+                                (evidence
+                                 |> List.exists (fun item ->
+                                     item.call = calls[0].id && item.verdict = CheckVerdict.Pass))
+                                "the earlier pass remains available for completion validation"
+
+                            let goal = goalForChecks store session (Instant 7L)
+
+                            Expect.isError
+                                (Goals.validateDecision goal evidence Set.empty (completion version [ calls[0].id ]))
+                                "the newer versionless unknown prevents completion with the earlier pass")
                 testCase "restart and sourced resolution update check evidence through the same attempt boundary"
                 <| fun () ->
                     temporary (fun root ->
@@ -963,14 +1044,14 @@ let tests =
                         store.AbandonRunning(limits, Instant 6L) |> ok |> ignore
 
                         let interrupted =
-                            store.CheckEvidence(session, "check-v1", version) |> ok |> List.exactlyOne
+                            store.GoalDecisionContext(session, checkBinding) |> ok |> List.maxBy _.position
 
                         Expect.equal interrupted.call pending "interruption belongs to the latest checker"
 
                         Expect.equal
                             interrupted.verdict
                             CheckVerdict.Unknown
-                            "even before adapters activate, interruption invalidates old pass"
+                            "interruption supersedes the previous passing check"
 
                         store.ConfigureChecks(set [ "tests" ])
 
@@ -986,7 +1067,7 @@ let tests =
                         |> ignore
 
                         let resolved =
-                            store.CheckEvidence(session, "check-v1", version) |> ok |> List.exactlyOne
+                            store.GoalDecisionContext(session, checkBinding) |> ok |> List.exactlyOne
 
                         Expect.equal resolved.verdict CheckVerdict.Pass "sourced receipt resolves the actual check"
                         Expect.isGreaterThan resolved.position interrupted.position "confirmation is new evidence")
@@ -998,6 +1079,7 @@ let tests =
                         let session, lastCall =
                             use store = Store.openDirectory root |> ok
                             let session, calls = checkCalls store root [ "check"; "check"; "echo"; "check" ]
+                            let goal = goalForChecks store session (Instant 3L)
 
                             let receipt verdict =
                                 CheckResults.content
@@ -1021,7 +1103,28 @@ let tests =
                                 |> ok
                                 |> ignore
 
-                            let evidence = store.CheckEvidence(session, "check-v1", version) |> ok
+                                if index = 0 then
+                                    let evidence = store.GoalDecisionContext(session, checkBinding) |> ok
+
+                                    Expect.isOk
+                                        (Goals.validateDecision
+                                            goal
+                                            evidence
+                                            Set.empty
+                                            (completion version [ calls[0].id ]))
+                                        "the passing check applies to its exact version"
+
+                                    let changedVersion = ContentDigest.compute (Utf8.encode "new artifact")
+
+                                    Expect.isError
+                                        (Goals.validateDecision
+                                            goal
+                                            evidence
+                                            Set.empty
+                                            (completion changedVersion [ calls[0].id ]))
+                                        "a passing check cannot complete a different artifact version"
+
+                            let evidence = store.GoalDecisionContext(session, checkBinding) |> ok
                             Expect.equal evidence.Length 1 "one latest verdict per requirement and input version"
 
                             Expect.equal
@@ -1035,17 +1138,16 @@ let tests =
                                 "new uncertainty supersedes an old pass"
 
                             Expect.isEmpty
-                                (store.CheckEvidence(session, "changed-contract", version) |> ok)
-                                "changed adapters cannot reuse evidence"
-
-                            Expect.isEmpty
-                                (store.CheckEvidence(
+                                (store.GoalDecisionContext(
                                     session,
-                                    "check-v1",
-                                    ContentDigest.compute (Utf8.encode "new artifact")
+                                    ToolAdapter.binding "changed-contract" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
                                  )
                                  |> ok)
-                                "different artifact has no evidence"
+                                "changed adapters cannot reuse evidence"
+
+                            Expect.isError
+                                (Goals.validateDecision goal evidence Set.empty (completion version [ calls[1].id ]))
+                                "the latest unknown cannot satisfy the required check"
 
                             let _, unknown = store.ClaimCall(limits, calls[3].id, Instant 10L) |> ok
 
@@ -1062,7 +1164,8 @@ let tests =
                             |> ignore
 
                             Expect.isNone
-                                (store.CheckEvidence(session, "check-v1", version) |> ok |> List.exactlyOne).version
+                                (store.GoalDecisionContext(session, checkBinding) |> ok |> List.maxBy _.position)
+                                    .version
                                 "unknown can record that no version was established"
 
                             session, calls[3].id
@@ -1070,7 +1173,10 @@ let tests =
                         use restored = Store.openDirectory root |> ok
 
                         Expect.equal
-                            (restored.CheckEvidence(session, "check-v1", version) |> ok |> List.exactlyOne).call
+                            (restored.GoalDecisionContext(session, checkBinding)
+                             |> ok
+                             |> List.maxBy _.position)
+                                .call
                             lastCall
                             "check receipt survives restart")
                 testCase "a mismatched check report rolls back both receipt and native result"
@@ -1097,7 +1203,7 @@ let tests =
                             "mismatched evidence refused"
 
                         Expect.equal (store.CallState calls.Head.id |> ok) "running" "no partial execution receipt"
-                        Expect.isEmpty (store.CheckEvidence(session, "check-v1", version) |> ok) "no partial evidence"
+                        Expect.isEmpty (store.GoalDecisionContext(session, checkBinding) |> ok) "no partial evidence"
 
                         Expect.isFalse
                             (store.PendingInputs session
@@ -1120,6 +1226,6 @@ let tests =
                         |> ignore
 
                         Expect.equal
-                            (store.CheckEvidence(session, "check-v1", version) |> ok).Length
+                            (store.GoalDecisionContext(session, checkBinding) |> ok).Length
                             1
                             "valid verdict commits once") ] ]

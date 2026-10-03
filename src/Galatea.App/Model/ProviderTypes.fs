@@ -278,6 +278,7 @@ module internal ProviderJson =
                               dialect = dialect configuration
                               model = configuration.model
                               prefixDigest = request.prefixDigest
+                              predecessorsRemoved = false
                               content = content } }
             | Error _ ->
                 { response with
@@ -289,6 +290,7 @@ module internal ProviderJson =
     let reusable (configuration: ProviderConfiguration) (request: TurnRequest) (envelope: NativeEnvelope) =
         envelope.dialect = dialect configuration
         && envelope.prefixDigest = request.prefixDigest
+        && not envelope.predecessorsRemoved
         && envelope.startIndex <= request.conversation.Length
         && (match configuration.capabilities.reasoningReplay with
             | ReasoningReplay.None -> false

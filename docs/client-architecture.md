@@ -1,0 +1,294 @@
+# Client architecture
+
+This document defines state ownership, event processing, effects, and terminal
+rendering. It gives contributors the client design contract.
+[Implementation status](status.md#client-architecture) records the implementation
+and remaining gaps.
+
+For transition changes, read [state ownership](#state-and-module-responsibilities).
+For new I/O, read [effects](#event-processing-and-effects).
+For frame changes, read [rendering](#rendering).
+[Client protocol](client.md) defines wire contracts.
+[Terminal client](terminal-client.md) defines user interactions.
+[Client acceptance](client-acceptance.md) defines verification requirements.
+
+Clients use Model–View–Update (MVU). A pure transition returns a replacement
+snapshot and effects, which describe external operations. Views read the
+snapshot. Effect results return as events. Independent I/O can run concurrently,
+but the client commits state changes in sequence. Rendering never starts
+requests or repeats actions.
+
+```text
+user action / backend notification -> update(state, event)
+                                       |             |
+                                   new state       effects
+                                       |             |
+                                      view      asynchronous I/O
+                                                     |
+                                                 result event
+```
+
+`ClientTransition.update` is the complete entry point for the terminal host and
+interaction scenarios. It combines event handling, navigation, Git refresh
+decisions, and presentation reconciliation. The caller supplies terminal
+dimensions explicitly. When the client accepts a shell command, the same
+transition records its history and returns the process effect.
+
+| state | owner |
+|---|---|
+| execution facts: work, outcomes, authority, budgets | Runtime owns these facts. Clients hold display copies. |
+| selected Session, active view, picker, pending requests, user processes | Each client owns its local state. |
+| drafts, references, editor cursor/selection/undo, filters, pages, details, focus, reading anchors | The originating conversation or control owns these values in the client snapshot. |
+
+Editors and readers expose immutable values. Controls keep no second
+authoritative copy. The active work view and temporary picker are independent.
+Opening a picker over a file preserves the file view. The client derives layout
+from size instead of storing another navigation state.
+
+Several clients can inspect one Session with independent local state. One client
+can manage many Sessions. Switching views or quitting does not stop admitted
+execution. Accepted controls change shared facts. Selection and clipboard data
+stay local and never become agent requests.
+
+Clients use Protocol, never Runtime or its database. Notifications update their
+source Session. Query replies must also match their request `id`.
+Keep the active history read separate from the latest requested jump.
+Repeated jumps replace the pending target. After the active read succeeds or
+fails, the client processes that target.
+
+Disconnecting or rebinding clears pending navigation.
+The [stream lifecycle](client.md#outbound-objects) defines provisional text and
+confirmation.
+
+## State and module responsibilities
+
+Keep one snapshot with received facts, history, conversation interactions,
+client navigation, and pending-operation identities. Group these values by
+lifetime. Switching a Session changes navigation without rebuilding that
+Session's interaction state.
+
+| responsibility | boundary |
+|---|---|
+| state transitions | Decide delivery, navigation, editing, admission display, and result acceptance. Return a snapshot and effects without device or process access. |
+| presentation | Convert transcripts, command availability, and screen composition into elements and typed actions. |
+| effect execution | Own sockets, processes, tasks, cancellation sources, clipboard, and preference I/O. Accept explicit targets and values. Return result events. |
+| terminal primitives | Decode input, resolve focus, arrange controls, and draw frames. These primitives know no Session or protocol semantics. |
+| client composition | Connect startup and shutdown components. Do not define conversation or focus policy here. |
+
+Focused transition functions share the snapshot and effects through one entry
+point. They create no independent stores or event buses. Focus restoration and
+draft recovery are transitions. Terminal resolves requested focus against
+available controls.
+
+Tui owns semantic styles and shared compositions for pickers, activity,
+notices, and hints. Terminal owns generic editing, selection, layout, and
+drawing primitives. Add a primitive only for a concrete interaction.
+Extract reusable transitions when actual clients can share them.
+These boundaries require neither more projects nor a universal widget framework.
+
+## Event processing and effects
+
+The client applies each event within one serialized boundary.
+It reconciles affected interactions, commits the snapshot, and then schedules
+effects. During the commit, do not expose intermediate state or dispatch events
+recursively. Allocate request identities from state. Capture external values
+at initialization, or supply them as event data.
+
+Route decoded terminal input in order. Apply focus, dismissal, and mode changes
+before the next key in the batch. Synchronous input follows the same commit
+rules as backend events. Combine ordinary text into one edit only when it is
+equivalent to sequential grapheme insertion. End that text run at a binding,
+focus change, or mode change. Custom handlers remain sequential unless they
+explicitly permit combined input.
+
+Process input in bounded slices. Yield to the frame scheduler between slices.
+Keep pending input ahead of later events. Frames must not depend on an empty
+event queue.
+
+Submission captures the conversation, draft revision, text, and references.
+Local acceptance moves them into pending state and clears that editor revision.
+Local refusal preserves the draft and references. For later rejection or unknown
+admission, follow [Input and Session controls](terminal-client.md#input-and-session-controls).
+An effect uses its captured target, regardless of the Session visible when the
+effect runs.
+
+Use one ordered protocol sender. Do not block state processing on I/O.
+Bound pending work. If capacity is unavailable, refuse the operation before it
+starts. Message admission capacity includes all conversations, deferred messages,
+and messages written without acknowledgement. A write does not release a slot;
+a receipt or rejection does.
+
+Accepted messages awaiting model output do not occupy admission slots.
+Moving a deferred request consumes no extra slot. Explicitly retrying an
+unconfirmed identity also consumes no extra slot. At capacity, preserve the
+editor and references.
+
+Apply backpressure to incoming data while keeping input and shutdown responsive.
+Combine only adjacent deltas with the same Session, turn, Attempt, and output
+kind. Preserve their text order. Do not combine deltas across admission,
+completion, interruption, or failure events. Never discard those events.
+
+Each asynchronous result carries its operation and original target.
+It also carries each draft, picker, selection, or connection version on which
+it depends. Reopening a picker does not make an old result valid.
+Stale local results can retire their operation. They cannot change another
+draft, selection, or focus. Old connection failures cannot mark a replacement
+connection as disconnected.
+
+Backend facts update their source Session even when that Session is hidden.
+A cancellation request does not confirm cancellation. Connection failure does
+not prove execution state. On disconnect, label facts as last known.
+Restore unacknowledged input with an admission-unknown notice.
+Do not replay it automatically.
+
+The effect executor observes failures from local effects. During shutdown, it
+refuses new effects, cancels cancellable work, and releases owned resources.
+Noncancellable OS work must not delay terminal restoration indefinitely.
+It must not change a closed client. Cancelling I/O neither undoes admission nor
+proves that an external action had no effect.
+
+## View preparation
+
+Prepare each frame from one committed snapshot and terminal size.
+Return the updated editor viewport, resolved focus, and reader layout.
+Commit these values together before drawing. Hit regions and cursor belong to
+the presented snapshot. Pointer events use that snapshot's geometry.
+Editor gestures must not overwrite newer accepted text with an old frame.
+
+Preparation never sends requests, copies text, or starts processes.
+Drawing cannot repair state. Reconcile only affected conversations and controls.
+Keep reconstructible caches separate from authoritative text, source anchors,
+and selections. Cache eviction must preserve those values.
+
+Merge invalidations through the existing frame scheduler.
+Do not add a timer for each view. Set cache limits from long-history memory and
+reflow measurements.
+
+Keep stream and range-read fragments as immutable segments until needed.
+A revision can cache its full string. An append must not retain earlier complete
+string copies. Completion and replacement follow protocol identity rules.
+Index entries and row ranges for each presented revision.
+Resolve metadata and materialize cells only for visible rows and columns.
+
+Cursor movement uses adjacent source boundaries. Copying visits each selected
+range once. When data arrives, validate cursor and source lifetimes, even if
+full projection is deferred. Shared append ancestry can preserve selection
+without flattening every revision. This includes appends that complete a trailing
+grapheme. Replacement must check unpresented appends and must not restore a lost
+selection.
+
+Readers share a glyph cache with a byte budget. Retain compact source geometry,
+style runs, and exceptional display text. These values let the client rebuild
+evicted cells without parsing an entire entry. For long lines, materialize only
+the requested cells. Reflow need not parse every evicted entry.
+
+The glyph budget does not bound loaded source or all geometry.
+Dropping caches preserves snapshots, offsets, selection, and scrolling.
+[Acceptance tests](client-acceptance.md#tests) cover commit ordering, stale
+results, and bounded effects. They also check that repeated drawing changes
+neither state nor effects. Real terminal window acceptance has a separate record.
+
+## Rendering
+
+Each frame is a cell grid. Cells contain graphemes, wide-grapheme continuations,
+styles, and optional links. Compare each frame with its predecessor.
+Write only changed cells. If the terminal supports synchronized output, write
+these cells as one update.
+
+View preparation derives the frame, cursor, and pointer regions from the
+snapshot and terminal size. The focused editor's cursor marks its insertion
+point for the terminal's input method editor (IME). Layout, cursor placement,
+hit testing, and output use one width rule. Qualify that rule against actual
+CJK, combining, emoji, and ambiguous-width rendering for each terminal and font.
+
+Drawing performs no I/O. The frame scheduler combines invalidations and lays out
+batched stream updates together. It draws nothing while idle. Tool lifecycle
+updates change existing entries. They do not show incomplete argument JSON as
+prose. Streaming shows output and visible reasoning without exposing live request
+context.
+
+The client owns scrolling and selection. Paged history, source anchors, and
+visible-row drawing work independently of terminal scrollback. They do not
+require an unbounded drawing widget.
+
+Use a Markdown parser library that reports source ranges for blocks and inline
+elements. Retain original text for Copy Markdown.
+
+| content | presentation |
+|---|---|
+| prose, headings, lists, quotes, and links | Style inline emphasis, code, and links. Wrap to width. |
+| code | Preserve literal indentation and lines. Allow syntax highlighting for known languages and horizontal scrolling. |
+| diff | Show signs, color, and aligned line numbers. |
+| table | Align columns. Provide horizontal access to all cells. |
+| LaTeX | Show literal source for inline and block formulas. Preserve that source in copies. |
+| incomplete or unsupported markup | Keep the source readable. Do not hide pending text. |
+
+The client executes neither code nor formulas. It requires no typesetting engine
+or image protocol. Completing markup preserves source selection and the reading
+anchor under the same item identity.
+
+Layout retains a stable prefix and a replaceable tail. Stability permits reuse;
+it proves neither a commit nor history authority. Cache by identity, revision,
+and width. Apply the theme when drawing. Source dependencies, including late
+reference definitions, move the reusable boundary back. Completed items retain
+their layout until a relevant change occurs.
+
+Plain paragraphs without inline Markdown syntax can reuse earlier rows.
+They rebuild the final grapheme and row. An open, unhighlighted, top-level code
+fence can append geometry for its final line. Both optimizations require proof
+that the source only appended and its Markdown interpretation did not change.
+Otherwise, parse normally. As fragments grow, joined geometry retains indexed
+access and glyph eviction.
+
+A height-only resize changes the viewport and reading anchor without reflowing
+content. Changes to width, text, or symbol geometry recompute affected content.
+Separate width-independent parsing and character measurement from row geometry.
+Use immutable slices to avoid copying cells for every width.
+Materialize cells for drawing, inspection, or copying without exposing mutable
+backing arrays.
+
+After source invalidation, the client can defer layout until a frame or action
+needs geometry. Map rows to original source or independent generated regions
+for copying and reflow. The editor's cursor and undo state remain independent
+of conversation redraw.
+
+While table columns can widen, keep the growing table in the replaceable tail.
+Use the same rule for incomplete links and fences whose interpretation can change.
+Keep temporary source and previews in the same transcript.
+They must never hide the whole response. Finished blocks replace presentation
+under the same source mapping. Reflow must not enlarge a selection.
+
+Combine bursts without a typewriter delay. Keep input and the newest visible
+text responsive. The client retains control of its viewport and changed-cell
+rendering.
+
+Completion reconciles an existing stream with retained source instead of adding
+a second answer. A shortened completion preview is not full text.
+When viewing or copying requires full content, read the retained source.
+Label unresolved completeness. Changed source replaces content under the same
+identity and invalidates its selection.
+
+Interrupted text stays local and readable with its reason. It never becomes
+model history. Retries use new identities.
+
+### Terminal modes and capabilities
+
+At startup, the client switches the terminal to raw input and the alternate
+screen. It then enables mouse reporting, bracketed paste, and focus reports.
+On exit or fatal error, it restores every mode that it changed.
+
+Before drawing the first frame, the client queries terminal capabilities once.
+The query has a bounded wait. An unanswered query means that capability is
+unavailable. The answers select these behaviors:
+
+| capability | when available | otherwise |
+|---|---|---|
+| background and foreground colors | Auto derives text and surface colors. | Keep terminal-default text and surfaces. Use named ANSI semantic accents. Explicit appearance choices remain available. |
+| color depth | Use 24-bit color. | Map to 256 or 16 colors. Keep diff signs. |
+| synchronized output | Write each frame as one update. | Write frames directly. |
+| enhanced keyboard reporting | Distinguish chords such as Shift+Enter. | Keep the documented default keys. |
+| color-scheme change reports | Follow light or dark switches while running. | Keep startup colors until restart. |
+
+Basic operation never depends on an enhanced capability.
+The client disables capabilities known to fail in the detected terminal or
+multiplexer.

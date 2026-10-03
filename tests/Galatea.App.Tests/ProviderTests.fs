@@ -1150,11 +1150,21 @@ let tests =
                                   capabilities =
                                       { config.capabilities with
                                           reasoningReplay = ReasoningReplay.None } },
-                              following ] do
+                              following
+                              config,
+                              { following with
+                                  conversation =
+                                      TranscriptItem.Input(source, body "Earlier work summarized.")
+                                      :: List.tail following.conversation
+                                  envelopes =
+                                      following.envelopes
+                                      |> List.map (fun envelope ->
+                                          { envelope with
+                                              predecessorsRemoved = true }) } ] do
                             Expect.equal
                                 (replay cfg req |> List.map normalized)
                                 (List.tail original |> List.map normalized)
-                                "dropping reasoning does not drop assistant phase or call metadata"
+                                "prefix changes, disabled replay and removed predecessors retain each native message and call once"
                 testCase "Responses retains admitted work when native continuity exceeds its limit"
                 <| fun () ->
                     let config =
@@ -1331,6 +1341,44 @@ let tests =
                         (changed.GetRawText())
                         "native-call"
                         "neutral calls remain after envelope invalidation"
+
+                    let compacted =
+                        MessagesCodec.render
+                            configuration
+                            (noMedia request.session)
+                            { following with
+                                conversation =
+                                    TranscriptItem.Input(source, body "Earlier work summarized.")
+                                    :: List.tail following.conversation
+                                envelopes =
+                                    following.envelopes
+                                    |> List.map (fun envelope ->
+                                        { envelope with
+                                            predecessorsRemoved = true }) }
+                        |> json
+
+                    Expect.isFalse
+                        (compacted.GetRawText().Contains("signed", StringComparison.Ordinal))
+                        "a cut invalidates signed thinking even when the prefix is unchanged"
+
+                    let blocks =
+                        compacted.GetProperty("messages").EnumerateArray()
+                        |> Seq.collect (fun message -> message.GetProperty("content").EnumerateArray())
+                        |> Seq.toList
+
+                    Expect.equal
+                        (blocks
+                         |> List.filter (fun block -> block.GetProperty("type").GetString() = "tool_use")
+                         |> List.length)
+                        1
+                        "the retained tool call is rendered once"
+
+                    Expect.equal
+                        (blocks
+                         |> List.filter (fun block -> block.GetProperty("type").GetString() = "tool_result")
+                         |> List.length)
+                        1
+                        "the native result remains paired"
                 testCase "Chat assembles partial native arguments and retains final usage"
                 <| fun () ->
                     let configuration = configuration "openai-chat"

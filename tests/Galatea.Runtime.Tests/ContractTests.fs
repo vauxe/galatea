@@ -841,8 +841,7 @@ let tests =
                                                   { name = "goal_decide"
                                                     providerCallId = "wait"
                                                     arguments =
-                                                      exact
-                                                          """{"action":"wait","reason":"Need input","next":"User input","progress":[],"relevant":[]}""" } ]
+                                                      exact """{"action":"wait","reason":"Need input","calls":[]}""" } ]
                                     | 3 -> response []
                                     | _ -> failtest "Tool publication caused an extra model request")
 
@@ -932,7 +931,7 @@ let tests =
                                                             providerCallId = "wait"
                                                             arguments =
                                                               exact
-                                                                  """{"action":"wait","reason":"Need input","next":"User input","progress":[],"relevant":[]}""" } ]
+                                                                  """{"action":"wait","reason":"Need input","calls":[]}""" } ]
                                             )
                                         ) }
 
@@ -1034,7 +1033,7 @@ let tests =
 
                         let check = List.exactlyOne calls
                         let _, checking = store.ClaimCall(limits, check.id, now ()) |> ok
-                        store.PendingResults(limits, session) |> ok
+                        store.PendingResults(limits, session, now (), TimeSpan.Zero) |> ok
                         admit store root "inspect-pending" [ "check" ] |> ignore
                         let parent, original = store.ClaimTurn(request (), "fixture", now ()) |> ok
 
@@ -1085,9 +1084,7 @@ let tests =
                                             {| action = "complete"
                                                reason = "The refreshed request read a passing check."
                                                versions = Map.ofList [ "artifact", ContentDigest.toText version ]
-                                               evidence = [ CallId.toText check.id ]
-                                               progress = [ CallId.toText check.id ]
-                                               relevant = ([]: string list) |}
+                                               evidence = [ CallId.toText check.id ] |}
                                     ) }
 
                         let _, decisions =
@@ -1104,7 +1101,7 @@ let tests =
                             (store.Goal session |> ok |> Option.get).state
                             GoalState.Completed
                             "the successful retry snapshot accepts the newer evidence")
-                testCase "new guidance wakes a waiting goal and missing decisions receive bounded reminders"
+                testCase "new guidance wakes a waiting goal and natural stops share the continuation limit"
                 <| fun () ->
                     temporary (fun root store ->
                         let receipt = admit store root "first" []
@@ -1132,8 +1129,7 @@ let tests =
                                               { name = "goal_decide"
                                                 providerCallId = "wait"
                                                 arguments =
-                                                  exact
-                                                      """{"action":"wait","reason":"Need guidance","next":"User input","progress":[],"relevant":[]}""" } ]
+                                                  exact """{"action":"wait","reason":"Need guidance","calls":[]}""" } ]
                                 else
                                     response
                                         [ ModelItem.Text(body "I read the new guidance but omitted the decision.") ])
@@ -1156,20 +1152,20 @@ let tests =
                         run store configuration receipt.session
                         let goal = store.Goal receipt.session |> ok |> Option.get
                         Expect.equal goal.state GoalState.Active "consuming guidance leaves the old wait"
-                        Expect.equal turns 3 "guidance and one reminder each receive an ordinary response"
-                        Expect.equal goal.noProgress 2 "missing decisions count toward the existing continuation limit"
+                        Expect.equal turns 3 "guidance and one continuation each receive an ordinary response"
+                        Expect.equal goal.continuations 2 "natural stops consume the continuation allowance"
 
                         Expect.equal
                             (store.SessionState receipt.session |> ok)
                             "paused"
-                            "the second missing decision pauses pursuit"
+                            "the second natural stop pauses pursuit"
 
-                        let reminders =
+                        let continuations =
                             store.PendingInputs receipt.session
                             |> ok
                             |> List.filter (fun input -> input.kind = InputKind.Continuation)
 
-                        Expect.equal reminders.Length 1 "one ready reminder remains for resume"
+                        Expect.equal continuations.Length 1 "one ready continuation remains for resume"
                         run store configuration receipt.session
                         Expect.equal turns 3 "another scheduler instance does not bypass the pause or duplicate work")
                 testCase "goal revision refreshes its presentation and compaction rebuilds exact goal inputs"
@@ -1190,8 +1186,7 @@ let tests =
                                               { name = "goal_decide"
                                                 providerCallId = "wait"
                                                 arguments =
-                                                  exact
-                                                      """{"action":"wait","reason":"Need input","next":"User input","progress":[],"relevant":[]}""" } ]
+                                                  exact """{"action":"wait","reason":"Need input","calls":[]}""" } ]
                                 | ModelPurpose.Compact _ -> response [ ModelItem.Text(body "Earlier discussion.") ])
 
                         let due = DateTimeOffset.UtcNow.AddHours(1.).ToUnixTimeMilliseconds()
