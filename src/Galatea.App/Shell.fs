@@ -22,40 +22,16 @@ module Shell =
         | Interact of session: string * input: byte[] option * eof: bool * waitMilliseconds: int
         | Terminate of session: string * waitMilliseconds: int
 
-    let private textContent (limits: ContentLimits) (value: string) =
-        ExactText.tryCreate limits.maxInlineUtf8Bytes value
-        |> Result.mapError (sprintf "%A")
-        |> Result.bind (fun text ->
-            AgentContent.tryCreate limits [ ContentPart.Text text ]
-            |> Result.mapError (sprintf "%A"))
-
-    let private boundedUtf8 (maximum: int64) (value: string) =
-        let result = StringBuilder()
-        let mutable used = 0L
-        let mutable complete = false
-
-        for rune in value.EnumerateRunes() do
-            if not complete then
-                let length = int64 rune.Utf8SequenceLength
-
-                if used > maximum - length then
-                    complete <- true
-                else
-                    result.Append(rune.ToString()) |> ignore
-                    used <- used + length
-
-        result.ToString()
-
     let private diagnostic (limits: ContentLimits) (status: string) (reason: string) =
         let root = JsonObject()
         root["status"] <- JsonValue.Create status
         root["transport"] <- JsonValue.Create "pipe"
-        root["reason"] <- JsonValue.Create(boundedUtf8 384L reason)
+        root["reason"] <- JsonValue.Create(UnicodeText.prefixUtf8Bytes 384L reason)
 
         root.ToJsonString()
-        |> textContent limits
+        |> Content.text limits
         |> Result.defaultWith (fun _ ->
-            textContent limits "{\"status\":\"unavailable\"}"
+            Content.text limits "{\"status\":\"unavailable\"}"
             |> Result.defaultWith (fun failure -> invalidOp ("invalid shell diagnostic: " + failure)))
         |> Problem.create
 
@@ -183,7 +159,8 @@ module Shell =
         match state with
         | ShellCommandState.Exited code
         | ShellCommandState.Terminated(Some code) -> root["exit_code"] <- JsonValue.Create code
-        | ShellCommandState.Lost reason -> root["state_reason"] <- JsonValue.Create(boundedUtf8 384L reason)
+        | ShellCommandState.Lost reason ->
+            root["state_reason"] <- JsonValue.Create(UnicodeText.prefixUtf8Bytes 384L reason)
         | ShellCommandState.Running
         | ShellCommandState.Terminated None -> ()
 
@@ -192,7 +169,7 @@ module Shell =
         | ShellCaptureState.Incomplete(offset, reason) ->
             root["capture_state"] <- JsonValue.Create "incomplete"
             root["first_missing_byte"] <- JsonValue.Create offset
-            root["capture_reason"] <- JsonValue.Create(boundedUtf8 384L reason)
+            root["capture_reason"] <- JsonValue.Create(UnicodeText.prefixUtf8Bytes 384L reason)
 
         root["input_closed"] <- JsonValue.Create(ShellSnapshot.inputClosed snapshot)
         root["output_start"] <- JsonValue.Create(ShellSnapshot.outputStart snapshot)
@@ -206,7 +183,7 @@ module Shell =
         let output = ShellSnapshot.output snapshot
 
         if output.Length = 0 then
-            metadata snapshot "none" |> textContent limits
+            metadata snapshot "none" |> Content.text limits
         else
             let inlineResult =
                 try

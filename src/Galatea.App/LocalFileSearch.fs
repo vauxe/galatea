@@ -191,22 +191,7 @@ module internal LocalFileSearch =
         if int64 (Utf8.byteCount value) <= maximum then
             value, false
         else
-            let builder = StringBuilder()
-            let mutable used = 0L
-            let mutable complete = false
-
-            for rune in value.EnumerateRunes() do
-                if not complete then
-                    let scalar = rune.ToString()
-                    let bytes = int64 (Utf8.byteCount scalar)
-
-                    if used > maximum - bytes then
-                        complete <- true
-                    else
-                        builder.Append scalar |> ignore
-                        used <- used + bytes
-
-            builder.ToString(), true
+            UnicodeText.prefixUtf8Bytes maximum value, true
 
     let private kindText =
         function

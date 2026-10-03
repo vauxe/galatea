@@ -487,21 +487,8 @@ module internal ClientWorkspace =
             let value = Utf8.decode bytes
             let truncated = bytes.Length > 4096
             let maximum = if truncated then 4093 else 4096
-            let preview = StringBuilder()
-            let mutable used = 0
-            let mutable collecting = true
-
-            for rune in value.EnumerateRunes() do
-                if collecting && used + rune.Utf8SequenceLength <= maximum then
-                    preview.Append(rune.ToString()) |> ignore
-                    used <- used + rune.Utf8SequenceLength
-                else
-                    collecting <- false
-
-            if truncated then
-                preview.Append('…') |> ignore
-
-            Some(preview.ToString()), truncated, false
+            let preview = UnicodeText.prefixUtf8Bytes (int64 maximum) value
+            Some(if truncated then preview + "…" else preview), truncated, false
         with :? DecoderFallbackException ->
             None, false, true
 

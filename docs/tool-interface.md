@@ -300,6 +300,7 @@ A natural model stop does not schedule required checks automatically.
 A goal succeeds after a valid completion decision with passing checks for the
 reported versions. Missing, failed, or unknown required checks prevent success.
 They do not prevent progress updates or failure reports.
+Success without required checks remains unverified.
 [Goals](../ARCHITECTURE.md#goals) defines continuation and waiting.
 
 Before requesting completion, the model must finish or resolve work it judges

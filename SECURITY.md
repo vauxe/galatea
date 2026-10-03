@@ -39,6 +39,8 @@ results. Type checks and byte limits restrict data shape and size. Source
 labels identify attribution. These controls do not establish truth or prevent
 prompt injection.
 
+[Instruction trust and precedence](docs/layout-and-config.md#instruction-trust-and-precedence) defines workspace instruction loading and intended conflict handling.
+
 Before an adapter executes a Call, Runtime saves the Call and its running
 Attempt.
 A Call records one action; an Attempt records one execution of that action.
