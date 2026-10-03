@@ -36,6 +36,8 @@ A source change takes effect on the next turn without forcing compaction.
 [Agent instructions](layout-and-config.md#user-instructions) defines file locations, loading order, and failure behavior.
 [Envelope validity](providers.md#envelope-validity) defines the effect on native replay.
 
+[Instruction trust and precedence](layout-and-config.md#instruction-trust-and-precedence) defines how workspace instructions relate to user instructions and enforced authority.
+
 File preparation runs separately from the scheduler.
 Each Session has at most one preparation task.
 Before using its result, Runtime validates the captured binding, presentation epoch, and cancellation boundary.

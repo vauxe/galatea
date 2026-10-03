@@ -37,6 +37,50 @@ let private response items =
       stopReason = StopReason.Natural
       usage = ModelUsage.unknown }
 
+let private owner =
+    { principal = "owner"
+      channel = "test"
+      origin = InputOrigin.Principal }
+
+let private delegateDeclaration =
+    { name = "delegate"
+      description = "delegate"
+      inputSchema = exact "{}"
+      contractKey = "delegate" }
+
+let private claimOwnerTurn (store: Store) session tools =
+    match store.PresentationEpoch session |> ok with
+    | Some epoch -> store.RecordPresentation(limits, session, epoch, None) |> ok
+    | None -> ()
+
+    let current = store.Session session |> ok |> Option.get
+    let history, envelopes = store.Conversation(session, limits) |> ok
+    let inputs = store.PendingInputs session |> ok
+
+    store.ClaimTurn(
+        { session = session
+          purpose = ModelPurpose.Respond
+          binding = current.binding
+          prefix = body "test"
+          prefixDigest = "test"
+          tools = tools
+          conversation = Transcript.appendInputs history inputs
+          envelopes = envelopes
+          inputs = inputs |> List.map _.id },
+        "fixture",
+        now ()
+    )
+    |> ok
+
+type private WorkerFixture =
+    { root: string
+      sessions: string
+      backend: ShellWorker.Backend
+      store: Store
+      ownerSession: SessionId
+      launch: Call
+      turn: Attempt }
+
 let private withWorkerOptions maximumOutput terminationIsConclusive test =
     if not (OperatingSystem.IsLinux()) then
         skiptest "Linux shell worker test"
@@ -48,7 +92,30 @@ let private withWorkerOptions maximumOutput terminationIsConclusive test =
 
     try
         use store = Store.openDirectory (Path.Combine(root, "store")) |> ok
-        let sessions = Path.Combine(root, "sessions")
+        let sessions = Path.Combine(store.Directory, "shell-sessions")
+
+        let binding =
+            { model = "fixture"
+              dialect = "test"
+              reasoningEffort = None
+              workingDirectory = root
+              tools = set [ "shell"; "delegate" ]
+              readScope = [ root ]
+              writeScope = [ root ] }
+
+        let admitted =
+            store.AdmitMessage(
+                limits,
+                { requestId = "start"
+                  selector = "main"
+                  requestedWorkdir = None
+                  source = owner
+                  binding = binding
+                  content = body "Run a command." }
+            )
+            |> ok
+
+        let launch, turn = claimOwnerTurn store admitted.session [ delegateDeclaration ]
 
         let bounds =
             ShellWorkerLimits.tryCreate 65_536L 65_536L maximumOutput (int (min 65_536L maximumOutput)) 1000 8
@@ -68,7 +135,14 @@ let private withWorkerOptions maximumOutput terminationIsConclusive test =
             )
 
         try
-            test root sessions backend
+            test
+                { root = root
+                  sessions = sessions
+                  backend = backend
+                  store = store
+                  ownerSession = admitted.session
+                  launch = launch
+                  turn = turn }
         finally
             if Directory.Exists sessions then
                 for directory in Directory.EnumerateDirectories sessions do
@@ -89,13 +163,92 @@ let private withWorkerOptions maximumOutput terminationIsConclusive test =
 
 let private withWorker test = withWorkerOptions 1_048_576L true test
 
-let private startWorker root (backend: ShellWorker.Backend) command =
-    backend
-        .StartAsync(CallId.derive [ "start" ] |> ok, root, command, 200, CancellationToken.None)
+let private startWorker fixture command =
+    fixture.backend
+        .StartAsync(fixture.launch.id, fixture.root, command, 200, CancellationToken.None)
         .GetAwaiter()
         .GetResult()
     |> ok
     |> ShellSnapshot.session
+
+let private childOwner fixture =
+    let _, calls =
+        fixture.store.CommitTurn(
+            limits,
+            fixture.turn.id,
+            { response
+                  [ ModelItem.ToolCall
+                        { name = "delegate"
+                          providerCallId = "child"
+                          arguments = exact "{}" } ] with
+                stopReason = StopReason.ToolUse },
+            (fun _ _ -> Ok("delegate", ReplayPolicy.Repeatable, None)),
+            now ()
+        )
+        |> ok
+
+    let call = calls |> List.exactlyOne
+    let _, attempt = fixture.store.ClaimCall(limits, call.id, now ()) |> ok
+
+    let child =
+        fixture.store.StartChild(
+            limits,
+            call.id,
+            { objective = exact "Run a command."
+              inputs = body "Selected context."
+              binding = call.binding
+              requiredChecks = Set.empty
+              goal = false
+              deadline = None }
+        )
+        |> ok
+
+    fixture.store.CompleteCall(limits, attempt.id, CallOutcome.Returned(Some(body "pending child")), now ())
+    |> ok
+    |> ignore
+
+    let launch, turn = claimOwnerTurn fixture.store child []
+
+    { fixture with
+        ownerSession = child
+        launch = launch
+        turn = turn }
+
+let private applyOwnerControl fixture session id control =
+    fixture.store.ApplyControl(limits, session, id, owner, control, now ())
+    |> ok
+    |> ignore
+
+let private awaitWorkerRunning fixture session =
+    let directory = Path.Combine(fixture.sessions, session)
+
+    Expect.isTrue
+        (SpinWait.SpinUntil((fun () -> (ShellWorkerStore.readState directory).status = "running"), 2000))
+        "command starts before its owner changes"
+
+let private settleOwnerTurn fixture =
+    fixture.store.CommitTurn(limits, fixture.turn.id, response [], (fun _ _ -> Error "No tools"), now ())
+    |> ok
+    |> ignore
+
+    Expect.equal (fixture.store.CallState fixture.launch.id |> ok) "settled" "launch Call is already settled"
+
+let private awaitWorkerStopped fixture session =
+    let directory = Path.Combine(fixture.sessions, session)
+
+    Expect.isTrue
+        (SpinWait.SpinUntil(
+            (fun () ->
+                let state = ShellWorkerStore.readState directory
+
+                state.status <> "starting"
+                && state.status <> "running"
+                && not (ShellWorkerProcess.workerAlive state)),
+            5000
+        ))
+        "worker stops after its owner ends without another model input"
+
+    ShellWorkerStore.readState directory
 
 let private fillInput (backend: ShellWorker.Backend) session =
     let bytes = Some(Array.create 65_536 65uy)
@@ -127,8 +280,9 @@ let tests =
               [ testCase "termination closes full output pipes and preserves captured bytes"
                 <| fun () ->
                     for conclusive in [ true; false ] do
-                        withWorkerOptions 16L conclusive (fun root sessions backend ->
-                            let session = startWorker root backend "printf 1234567890123456more; exec sleep 60"
+                        withWorkerOptions 16L conclusive (fun fixture ->
+                            let sessions, backend = fixture.sessions, fixture.backend
+                            let session = startWorker fixture "printf 1234567890123456more; exec sleep 60"
                             let directory = Path.Combine(sessions, session)
 
                             Expect.isTrue
@@ -194,10 +348,66 @@ let tests =
                                     2000
                                 ))
                                 "worker exits without waiting for output consumption")
+                testCase "owner closure preserves a natural exit while releasing full output capture"
+                <| fun () ->
+                    withWorkerOptions 16L false (fun fixture ->
+                        let session = startWorker fixture "printf 1234567890123456more"
+                        let directory = Path.Combine(fixture.sessions, session)
+
+                        Expect.isTrue
+                            (SpinWait.SpinUntil(
+                                (fun () ->
+                                    let state = ShellWorkerStore.readState directory
+
+                                    state.capturedBytes = 16L
+                                    && match state.childPid with
+                                       | None -> false
+                                       | Some pid ->
+                                           try
+                                               use command = Process.GetProcessById pid
+                                               command.HasExited
+                                           with :? ArgumentException ->
+                                               true),
+                                2000
+                            ))
+                            "the command exits naturally before its owner closes"
+
+                        Expect.equal
+                            (ShellWorkerStore.readState directory).status
+                            "running"
+                            "unread output still blocks capture completion"
+
+                        applyOwnerControl fixture fixture.ownerSession "close-after-exit" SessionControl.Close
+                        let state = awaitWorkerStopped fixture session
+                        Expect.equal state.status "exited" "owner cleanup preserves the observed natural exit"
+                        Expect.equal state.exitCode (Some 0) "the natural exit code remains available"
+                        Expect.isTrue state.ownershipComplete "an observed exit retains conclusive ownership"
+
+                        let snapshot =
+                            fixture.backend
+                                .SnapshotAsync(
+                                    CallId.derive [ "inspect-natural-exit" ] |> ok,
+                                    session,
+                                    0,
+                                    CancellationToken.None
+                                )
+                                .GetAwaiter()
+                                .GetResult()
+                            |> ok
+
+                        Expect.equal
+                            (Utf8.decode (ShellSnapshot.output snapshot))
+                            "1234567890123456"
+                            "already captured bytes remain available"
+
+                        match ShellSnapshot.captureState snapshot with
+                        | ShellCaptureState.Incomplete(16L, _) -> ()
+                        | capture -> failtestf "discarded pipe tail must retain its capture boundary: %A" capture)
                 testCase "input and EOF queue while the worker is starting"
                 <| fun () ->
-                    withWorker (fun root sessions backend ->
-                        let launchId = CallId.derive [ "start" ] |> ok
+                    withWorker (fun fixture ->
+                        let root, sessions, backend = fixture.root, fixture.sessions, fixture.backend
+                        let launchId = fixture.launch.id
                         let session = ShellWorker.deriveSession launchId
                         let directory = Path.Combine(sessions, session)
 
@@ -257,9 +467,11 @@ let tests =
                             "EOF is acknowledged")
                 testCase "termination interrupts a blocked input write"
                 <| fun () ->
-                    withWorker (fun root _ backend ->
+                    withWorker (fun fixture ->
+                        let root, backend = fixture.root, fixture.backend
+
                         let session =
-                            startWorker root backend "dd bs=1 count=1 of=received status=none; exec sleep 60"
+                            startWorker fixture "dd bs=1 count=1 of=received status=none; exec sleep 60"
 
                         let action, _ = fillInput backend session
                         Expect.isTrue (File.Exists(Path.Combine(root, "received"))) "command consumed input"
@@ -282,9 +494,11 @@ let tests =
                         | state -> failtestf "partially delivered input must stay indeterminate: %A" state)
                 testCase "a queued input stays indeterminate after its worker is lost"
                 <| fun () ->
-                    withWorker (fun root sessions backend ->
+                    withWorker (fun fixture ->
+                        let sessions, backend = fixture.sessions, fixture.backend
+
                         let session =
-                            startWorker root backend "dd bs=1 count=1 of=received status=none; exec sleep 60"
+                            startWorker fixture "dd bs=1 count=1 of=received status=none; exec sleep 60"
 
                         let action, bytes = fillInput backend session
                         let requests = ShellWorkerStore.requestDirectory (Path.Combine(sessions, session))
@@ -315,8 +529,9 @@ let tests =
                             "recovery does not enqueue the operation again")
                 testCase "acknowledged EOF remains applied after input closes"
                 <| fun () ->
-                    withWorker (fun root _ backend ->
-                        let session = startWorker root backend "cat > received"
+                    withWorker (fun fixture ->
+                        let root, backend = fixture.root, fixture.backend
+                        let session = startWorker fixture "cat > received"
                         let action = CallId.derive [ "eof" ] |> ok
 
                         let send () =
@@ -337,7 +552,125 @@ let tests =
                         Expect.equal
                             (backend.OperationState(session, action))
                             ShellOperationState.Applied
-                            "original acknowledgement wins") ]
+                            "original acknowledgement wins")
+                testCase "ended owners stop settled shell launches without another model input"
+                <| fun () ->
+                    for transition in [ "child-complete"; "child-cancel"; "parent-cancel"; "root-close" ] do
+                        withWorker (fun fixture ->
+                            let commandOwner =
+                                if transition = "root-close" then
+                                    fixture
+                                else
+                                    childOwner fixture
+
+                            let session = startWorker commandOwner "exec sleep 60"
+                            awaitWorkerRunning commandOwner session
+                            settleOwnerTurn commandOwner
+
+                            match transition with
+                            | "child-complete" ->
+                                Expect.equal
+                                    (fixture.store.AdvanceChildren(limits, now (), (fun _ _ -> Error "No checks"))
+                                     |> ok)
+                                    1
+                                    "normal child completion ends its Session"
+                            | "child-cancel" ->
+                                applyOwnerControl
+                                    commandOwner
+                                    commandOwner.ownerSession
+                                    transition
+                                    SessionControl.Cancel
+                            | "parent-cancel" ->
+                                applyOwnerControl fixture fixture.ownerSession transition SessionControl.Cancel
+                            | "root-close" ->
+                                applyOwnerControl fixture fixture.ownerSession transition SessionControl.Close
+                                (fixture.store :> IDisposable).Dispose()
+                            | _ -> failtest "unknown fixture transition"
+
+                            let state = awaitWorkerStopped commandOwner session
+                            Expect.equal state.status "terminated" (transition + " terminates the host fixture")
+                            Expect.isTrue state.ownershipComplete "conclusive boundary confirms termination"
+
+                            Expect.stringContains
+                                (state.reason |> Option.defaultValue "")
+                                "owning Session has ended"
+                                "termination records the ended owner")
+                testCase "root cancellation and closing the Store leave an open owner running"
+                <| fun () ->
+                    withWorker (fun fixture ->
+                        let session = startWorker fixture "exec sleep 60"
+                        awaitWorkerRunning fixture session
+                        settleOwnerTurn fixture
+                        applyOwnerControl fixture fixture.ownerSession "cancel-root" SessionControl.Cancel
+                        Expect.isFalse (fixture.store.Controls fixture.ownerSession |> ok).ended "root remains open"
+                        (fixture.store :> IDisposable).Dispose()
+                        let directory = Path.Combine(fixture.sessions, session)
+
+                        Expect.isFalse
+                            (SpinWait.SpinUntil(
+                                (fun () ->
+                                    let state = ShellWorkerStore.readState directory
+                                    state.status <> "running" || not (ShellWorkerProcess.workerAlive state)),
+                                2200
+                            ))
+                            "the independent owner reader survives backend Store disposal and root cancel")
+                testCase "ended owner termination remains lost at an inconclusive sandbox boundary"
+                <| fun () ->
+                    withWorkerOptions 1_048_576L false (fun fixture ->
+                        let session = startWorker fixture "exec sleep 60"
+                        awaitWorkerRunning fixture session
+                        settleOwnerTurn fixture
+                        applyOwnerControl fixture fixture.ownerSession "close-root" SessionControl.Close
+                        let state = awaitWorkerStopped fixture session
+                        Expect.equal state.status "lost" "host termination cannot prove sandbox termination"
+                        Expect.isFalse state.ownershipComplete "sandbox ownership remains unknown"
+
+                        Expect.stringContains
+                            (state.reason |> Option.defaultValue "")
+                            "sandbox command termination could not be confirmed"
+                            "boundary uncertainty stays explicit"
+
+                        Expect.stringContains
+                            (state.reason |> Option.defaultValue "")
+                            "owning Session has ended"
+                            "the owner-triggered termination reason is preserved")
+                testCase "an owner ended before startup cannot launch its command"
+                <| fun () ->
+                    withWorkerOptions 1_048_576L false (fun fixture ->
+                        settleOwnerTurn fixture
+                        applyOwnerControl fixture fixture.ownerSession "close-before-start" SessionControl.Close
+                        let marker = Path.Combine(fixture.root, "unexpected-launch")
+                        let session = startWorker fixture "printf started > unexpected-launch"
+                        let state = awaitWorkerStopped fixture session
+                        Expect.isFalse (File.Exists marker) "the command never executes"
+                        Expect.isNone state.childPid "no command process was started"
+                        Expect.equal state.status "terminated" "a prevented launch has no unknown sandbox effect"
+                        Expect.isTrue state.ownershipComplete "no command ownership was acquired"
+
+                        Expect.stringContains
+                            (state.reason |> Option.defaultValue "")
+                            "owning Session has ended"
+                            "startup refusal names the ended owner")
+                testCase "owner read failure stops a command without claiming that its Session ended"
+                <| fun () ->
+                    withWorker (fun fixture ->
+                        let session = startWorker fixture "exec sleep 60"
+                        awaitWorkerRunning fixture session
+                        settleOwnerTurn fixture
+                        let database = Path.Combine(fixture.store.Directory, "agent.sqlite")
+                        (fixture.store :> IDisposable).Dispose()
+                        File.Move(database, database + ".unavailable")
+                        let state = awaitWorkerStopped fixture session
+                        Expect.equal state.status "terminated" "unreadable owner evidence stops the host command"
+
+                        Expect.stringContains
+                            (state.reason |> Option.defaultValue "")
+                            "cannot verify the owning Session"
+                            "the read failure remains explicit"
+
+                        Expect.isFalse
+                            ((state.reason |> Option.defaultValue "").Contains("owning Session has ended"))
+                            "uncertain ownership is not reported as an ended Session") ]
           testList
               "e2e"
               [ testCase "a new runtime reconnects and sends each interaction once"

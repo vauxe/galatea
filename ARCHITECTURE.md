@@ -176,20 +176,17 @@ A child brief can request continued work. Messages guide the task, but the
 model cannot weaken the objective or required checks. Plans and notes do not
 grant authority.
 
-The working model uses ordinary tools to pursue the goal. It submits
-`goal_decide` to wait, complete, or fail. A wait decision explains the needed
-input or work and can name unfinished Calls. The tool cannot revise the
-objective, requirements, or authority.
+The working model uses ordinary tools to pursue the goal.
+It requests checks through `check` and submits `goal_decide` to wait, complete, or fail.
+The decision must be the response's only tool request.
+This prevents completion from racing sibling actions that the model has not observed.
+[Goal decisions](docs/tool-interface.md#goal-decisions) defines the arguments, validation, and receipt rules.
 
-`goal_decide` must be the only tool in its response. This prevents completion
-from racing sibling actions that the model has not observed. Runtime validates
-the decision against its parent request, current revision, guidance, and
-recorded evidence. Success requires the
+Success requires the
 [completion conditions](docs/tool-interface.md#completion-and-publication).
 A pause or exhausted resource never counts as success.
 
-During goal execution, the model requests checks through `check`. A natural stop
-does not automatically run required checks or start a separate model assessment.
+A natural stop does not automatically run required checks or start a separate model assessment.
 Ordinary children follow separate [reporting rules](docs/subagents.md#report).
 If completion evidence is missing or stale, Runtime refuses completion and
 returns the reason to the working model.
@@ -208,8 +205,7 @@ Each goal retains its objective, authorizing Input, revision, required checks,
 and optional UTC deadline. It also retains its state, reason, evidence, and
 continuation count. Runtime applies these rules:
 
-- The request presents the recorded goal before its first turn, after revision,
-  and after compaction. Goal text stays outside the stable instruction prefix.
+- [Request composition](docs/memory.md#request) presents the recorded goal outside the stable instruction prefix.
   Continuation Inputs use one short instruction and do not repeat the objective.
 - Creation commits the goal and its first continuation together. Revision
   replaces queued continuations with one for the new revision. It preserves
@@ -221,18 +217,15 @@ continuation count. Runtime applies these rules:
   an extra turn.
 - The working model judges task progress and relevance. Runtime owns scheduling,
   limits, authority, and completion validation. [Evaluation](docs/evaluation.md)
-  defines strategy comparisons. Ordinary conversations need no goal decision.
-  Success without required checks remains unverified.
+  defines strategy comparisons.
 - Each decision belongs to the committed response that requested its native
   tool. Its model Attempt retains the request position after completion.
   A retry that composes a fresh request records that request's position.
   New guidance, newer model requests, or superseding check observations can
   invalidate decisions. Unrelated settled results do not invalidate them.
 - A decision, its native receipt, and any goal notice commit together.
-  A successful receipt remains in history without independently scheduling a
-  model request. Runtime records each automatic continuation once for its
-  source turn. Recovery does not reapply completed decisions or duplicate
-  continuations.
+  Runtime records each automatic continuation once for its source turn.
+  Recovery does not reapply completed decisions or duplicate continuations.
 - Automatic continuations and invalid decisions from current requests consume
   one shared allowance. At its limit, Runtime pauses work. Tool activity does
   not prove semantic progress. Ordinary tool-result turns and waiting neither
@@ -312,6 +305,10 @@ For a child, `cancel` ends the Session with a cancelled report. For a root,
 new external Inputs. A new selector starts a new Session. `limits.max_root_sessions`
 counts root Sessions that have not ended.
 
+External resources follow their adapter's ownership contract.
+[Durable shell workers](docs/shell.md#session-lifetime) observe committed Session termination and request command cleanup, independently of the backend.
+Ending a Session does not prove that external effects stopped.
+
 ## Inputs
 
 Runtime accepts Inputs while a model or tool runs. Ordinary messages wait for
@@ -371,9 +368,9 @@ Runtime derives Call state from Attempts and controls:
 | settled | Execution ended. A child report or timer notice can still be owed. |
 | blocked | Normal execution cannot continue. Recovery or `resolve` must establish how to proceed. |
 
-Runtime checks each requested Call separately. It commits accepted Calls with
-the turn. Calls execute independently. The database transaction does not cover
-external actions.
+Runtime commits accepted Calls with the turn under
+[per-call admission](docs/tool-interface.md#per-call-admission).
+Calls execute independently outside that transaction.
 
 A Session runs at most one turn or compaction at a time.
 Independent tools and other Sessions can run concurrently within the
@@ -397,17 +394,12 @@ Read-only work queries remain available during execution. They include newly
 admitted database work before the next scheduler round. SQLite transactions
 protect shared records and dispatch preconditions.
 
-Each Session uses a separate task to prepare instruction and notes files.
-During preparation, the scheduler can dispatch other Sessions.
-Before it uses prepared files, Runtime checks the Session binding, presentation
-epoch, and cancellation boundary. The presentation epoch identifies the current
-presentation settings. If a boundary changed, it discards the
-preparation. It then composes the request from current records.
-
+[Request preparation](docs/memory.md#request) runs separately so file reads do not block scheduling other Sessions.
+The presentation epoch identifies the current presentation settings.
 Preparation does not claim an Attempt or reserve provider capacity.
-Dispatch checks those limits afterward. The claim transaction checks the
-captured cancellation boundary again. A concurrent cancel followed by new input
-therefore cannot admit an old preparation.
+Dispatch checks those limits afterward.
+The claim transaction rechecks the captured cancellation boundary.
+A concurrent cancel followed by new input therefore cannot admit an old preparation.
 
 If its stop token is cancelled or scheduling fails, the execution loop stops
 dispatch. It waits for preparation and Attempt workers, then records their

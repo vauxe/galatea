@@ -68,6 +68,20 @@ Galatea does not load or fall back to `seed.md`.
 Changes take effect on the next model request.
 Unchanged sources produce the same prefix.
 
+### Instruction trust and precedence
+
+Automatic loading uses readable workspace `AGENTS.md` files as project instructions.
+Read permission permits loading; it does not verify that the content is trustworthy.
+File order determines presentation order, not authority.
+
+Bundled runtime rules and explicit user instructions take precedence over workspace instructions.
+Workspace instructions cannot revise recorded objectives or required checks.
+This precedence defines intended model behavior.
+It does not technically enforce instruction compliance or prevent prompt injection.
+
+Runtime and action adapters enforce configured and Session authority independently of the model's interpretation.
+The [tool authority contract](tool-interface.md#authority) defines that execution boundary.
+
 ## Commands
 
 With no arguments, Galatea opens the terminal client and requires interactive stdin and stdout.

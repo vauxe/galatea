@@ -24,6 +24,11 @@ module internal ShellWorkerProcess =
     [<Literal>]
     let private waitNoHang = 1
 
+    type private TerminationRequest =
+        { requestedAt: DateTimeOffset
+          reason: string
+          exitedBeforeRequest: bool }
+
     let internal processStartTicks (candidate: Process) =
         if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
             let stat = File.ReadAllText(sprintf "/proc/%d/stat" candidate.Id)
@@ -201,6 +206,14 @@ module internal ShellWorkerProcess =
     let internal runWorker directory =
         task {
             let launch = readLaunch directory
+            let storeDirectory = Path.GetFullPath(Path.Combine(directory, "..", ".."))
+
+            let ownerStopReason () =
+                match Store.callOwnerEnded storeDirectory launch.actionId with
+                | Ok false -> None
+                | Ok true -> Some "owning Session has ended"
+                | Error reason -> Some("cannot verify the owning Session: " + reason)
+
             let gate = obj ()
             let currentProcess = Process.GetCurrentProcess()
 
@@ -307,9 +320,8 @@ module internal ShellWorkerProcess =
                             captureReason = Some reason })
 
             use command = new Process(StartInfo = commandStartInfo launch)
-            let mutable terminationRequested = false
-            let mutable terminationRequestedAt = None
-            let mutable terminationReason = None
+            let mutable startAttempted = false
+            let mutable termination: TerminationRequest option = None
             let mutable inputClosed = false
             use inputCancellation = new CancellationTokenSource()
 
@@ -321,10 +333,20 @@ module internal ShellWorkerProcess =
                     update (fun current -> { current with inputClosed = true })
 
             let terminate reason =
-                if not terminationRequested then
-                    terminationRequested <- true
-                    terminationRequestedAt <- Some DateTimeOffset.UtcNow
-                    terminationReason <- reason
+                if termination.IsNone then
+                    let exitedBeforeRequest =
+                        try
+                            command.HasExited
+                            && (not (OperatingSystem.IsLinux() || OperatingSystem.IsAndroid())
+                                || List.isEmpty (ownedDescendants command.Id))
+                        with _ ->
+                            false
+
+                    termination <-
+                        Some
+                            { requestedAt = DateTimeOffset.UtcNow
+                              reason = reason
+                              exitedBeforeRequest = exitedBeforeRequest }
 
                     try
                         closeInput ()
@@ -332,10 +354,11 @@ module internal ShellWorkerProcess =
                         ()
 
                     try
-                        if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
-                            signalOwnedProcessSet command.Id 15
-                        elif not command.HasExited then
-                            command.Kill true
+                        if not exitedBeforeRequest then
+                            if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
+                                signalOwnedProcessSet command.Id 15
+                            elif not command.HasExited then
+                                command.Kill true
                     with _ ->
                         ()
 
@@ -346,7 +369,10 @@ module internal ShellWorkerProcess =
                     acknowledgementJson status reason |> Durable.writeJsonNew path
 
             try
+                ownerStopReason () |> Option.iter invalidOp
                 enableChildSubreaper ()
+
+                startAttempted <- true
 
                 if not (command.Start()) then
                     invalidOp "shell command did not start"
@@ -370,7 +396,7 @@ module internal ShellWorkerProcess =
                                         reservation <- reserveOutput buffer.Length
 
                                         if reservation = 0 then
-                                            if terminationRequested then
+                                            if termination.IsSome then
                                                 stoppedForTermination <- true
                                                 reading <- false
                                             else
@@ -385,8 +411,8 @@ module internal ShellWorkerProcess =
                                         if count = 0 then
                                             reading <- false
                             with
-                            | :? ObjectDisposedException when terminationRequested -> ()
-                            | :? IOException when terminationRequested -> ()
+                            | :? ObjectDisposedException when termination.IsSome -> ()
+                            | :? IOException when termination.IsSome -> ()
                             | failure -> markCaptureLoss ("output capture failed: " + failure.Message)
                         finally
                             if reservation > 0 then
@@ -426,6 +452,9 @@ module internal ShellWorkerProcess =
                             return Error("session input may be partial: " + failure.Message)
                     }
 
+                let mutable ownerCheck: Task<string option> option = None
+                let mutable nextOwnerCheck = Environment.TickCount64 + 1000L
+
                 while not finished do
                     match pendingInput with
                     | Some(request, writing) when writing.IsCompleted ->
@@ -463,7 +492,7 @@ module internal ShellWorkerProcess =
                             else
                                 pendingInput <- Some(request, writeInput request)
                         | "terminate" ->
-                            terminate (Some "termination requested")
+                            terminate "termination requested"
                             acknowledge request.operationId "applied" None
                         | _ -> acknowledge request.operationId "refused" (Some "unknown session operation")
 
@@ -495,12 +524,13 @@ module internal ShellWorkerProcess =
                         command.StandardOutput.BaseStream.Dispose()
                         command.StandardError.BaseStream.Dispose()
 
-                        let ownershipComplete = not terminationRequested || launch.terminationIsConclusive
+                        let naturalExit = termination |> Option.forall _.exitedBeforeRequest
+                        let ownershipComplete = naturalExit || launch.terminationIsConclusive
 
                         let finalStatus =
                             if not ownershipComplete then "lost"
-                            elif terminationRequested then "terminated"
-                            else "exited"
+                            elif naturalExit then "exited"
+                            else "terminated"
 
                         update (fun current ->
                             { current with
@@ -508,18 +538,28 @@ module internal ShellWorkerProcess =
                                 exitCode = rootExitCode
                                 ownershipComplete = ownershipComplete
                                 reason =
-                                    if ownershipComplete then
-                                        terminationReason
-                                    else
-                                        Some "sandbox command termination could not be confirmed" })
+                                    termination
+                                    |> Option.map (fun request ->
+                                        if ownershipComplete then
+                                            request.reason
+                                        else
+                                            "sandbox command termination could not be confirmed: " + request.reason) })
 
                         finished <- true
                     else
-                        if terminationRequested && ownedRunning then
-                            let terminationAge =
-                                terminationRequestedAt
-                                |> Option.map (fun requested -> DateTimeOffset.UtcNow - requested)
-                                |> Option.defaultValue TimeSpan.Zero
+                        // Observe ownership without blocking pipe controls or replacing an observed natural exit.
+                        match ownerCheck with
+                        | Some checking when checking.IsCompleted ->
+                            checking.GetAwaiter().GetResult() |> Option.iter terminate
+                            ownerCheck <- None
+                            nextOwnerCheck <- Environment.TickCount64 + 1000L
+                        | None when termination.IsNone && Environment.TickCount64 >= nextOwnerCheck ->
+                            ownerCheck <- Some(Task.Run(fun () -> ownerStopReason ()))
+                        | _ -> ()
+
+                        match termination with
+                        | Some request when not request.exitedBeforeRequest && ownedRunning ->
+                            let terminationAge = DateTimeOffset.UtcNow - request.requestedAt
 
                             signalOwnedProcessSet
                                 command.Id
@@ -538,9 +578,11 @@ module internal ShellWorkerProcess =
                                     { current with
                                         status = "lost"
                                         ownershipComplete = false
-                                        reason = Some "termination could not be confirmed" })
+                                        reason = Some("termination could not be confirmed: " + request.reason) })
 
                                 finished <- true
+                        | Some _
+                        | None -> ()
 
                         if not finished then
                             do! Task.Delay 20
@@ -548,7 +590,7 @@ module internal ShellWorkerProcess =
                 return 0
             with failure ->
                 try
-                    terminate (Some "worker failed")
+                    terminate "worker failed"
                 with _ ->
                     ()
 
@@ -562,9 +604,17 @@ module internal ShellWorkerProcess =
 
                 update (fun current ->
                     { current with
-                        status = "lost"
-                        ownershipComplete = false
-                        reason = Some("shell worker failed: " + failure.Message) })
+                        status = if startAttempted then "lost" else "terminated"
+                        ownershipComplete = not startAttempted
+                        inputClosed = not startAttempted || current.inputClosed
+                        reason =
+                            Some(
+                                (if startAttempted then
+                                     "shell worker failed: "
+                                 else
+                                     "command not started: ")
+                                + failure.Message
+                            ) })
 
                 return 2
         }

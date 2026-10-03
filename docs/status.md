@@ -34,6 +34,9 @@ An underlying operation can continue after its Attempt times out.
 Runtime tracks its uncertain effect and occupied capacity separately.
 The host cannot forcibly cancel synchronous file callbacks.
 
+Durable shell requests cleanup when the [owning Session ends](shell.md#session-lifetime), independently of backend lifetime.
+Real Docker termination remains unqualified, and ended Sessions cannot collect remaining output through model tools.
+
 Startup loads configuration and acquires the store before it records abandoned Attempts.
 It then activates providers and tools.
 If configuration loading fails, startup does not reach the step that records abandoned Attempts.
@@ -115,9 +118,9 @@ They do not establish current end-to-end latency. Responsiveness across differen
 
 ## Verification
 
-The latest full `check` passed on 2026-10-03 for the working tree based on `2c2ff0d`.
-**852 cases passed: Core 16, Runtime 169, App 564, and Terminal 103.**
-This run includes goal protocol v2, strict record format 2, exact completion evidence selection, and scheduler candidate filtering.
+The latest full `check` passed on 2026-10-03 for the working tree based on `e9ebd40`.
+**862 cases passed: Core 16, Runtime 173, App 570, and Terminal 103.**
+This run covers shell lifecycle behavior after termination-state consolidation and shared UTF-8 prefix handling.
 The solution graph build had no warnings or errors.
 Formatting, locked restore, dependency audit, and configured analyzer error gates passed.
 Advisory analyzer warnings remained.
