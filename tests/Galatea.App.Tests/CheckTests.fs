@@ -433,9 +433,8 @@ let tests =
                             |> List.find (fun recorded -> recorded.target = CallTarget.nativeTool native)
 
                         let evidence =
-                            store.CheckEvidence(context.session, recorded.adapterFingerprint, version)
-                            |> ok
-                            |> List.exactlyOne
+                            store.GoalDecisionContext(context.session, tool.bind) |> ok |> List.exactlyOne
 
                         Expect.equal evidence.call recorded.id "evidence belongs to the committed check"
-                        Expect.equal evidence.verdict CheckVerdict.Pass "only exact version passes") ] ]
+                        Expect.equal evidence.verdict CheckVerdict.Pass "only exact version passes"
+                        Expect.equal evidence.version (Some version) "the checker records its exact input version") ] ]

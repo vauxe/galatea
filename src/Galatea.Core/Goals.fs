@@ -48,21 +48,17 @@ type Goal =
       evidence: CallId list
       lastDecision: AttemptId option
       waitingFor: CallId list
-      noProgress: int
-      progressThrough: int64 }
+      continuations: int }
 
 [<RequireQualifiedAccess>]
 type GoalAction =
-    | Continue of nextAction: ExactText
-    | Wait of needs: ExactText
+    | Wait of calls: CallId list
     | Complete of versions: Map<string, ContentDigest> * evidence: CallId list
     | Fail
 
 type GoalDecision =
     { action: GoalAction
-      reason: ExactText
-      progress: CallId list
-      relevant: CallId list }
+      reason: ExactText }
 
 module Goals =
     let isOpen goal =
@@ -78,26 +74,15 @@ module Goals =
         else
             Ok()
 
-    let validateDecision
-        (goal: Goal)
-        (evidence: CheckEvidence list)
-        (availableResults: Set<CallId>)
-        (pending: Set<CallId>)
-        (decision: GoalDecision)
-        =
+    let validateDecision (goal: Goal) (evidence: CheckEvidence list) (pending: Set<CallId>) (decision: GoalDecision) =
         if not (isOpen goal) then
             Error "This goal has ended."
         elif String.IsNullOrWhiteSpace(ExactText.value decision.reason) then
             Error "A goal decision requires a reason."
-        elif not (Set.isSubset (Set.ofList decision.progress) availableResults) then
-            Error "Progress must cite recorded results."
-        elif not (Set.isSubset (Set.ofList decision.relevant) pending) then
-            Error "Relevant unfinished work must name pending Calls."
         else
             match decision.action with
-            | GoalAction.Continue next
-            | GoalAction.Wait next when String.IsNullOrWhiteSpace(ExactText.value next) ->
-                Error "Continuation or waiting must name what is needed next."
+            | GoalAction.Wait calls when not (Set.isSubset (Set.ofList calls) pending) ->
+                Error "Waiting must name pending Calls."
             | GoalAction.Complete(versions, selected) ->
                 let selectedSet = Set.ofList selected
 
@@ -118,9 +103,7 @@ module Goals =
                             && item.version = Some version
                             && Set.contains item.call selectedSet)
 
-                if not decision.relevant.IsEmpty then
-                    Error "Relevant unfinished work prevents completion."
-                elif
+                if
                     selectedSet.Count <> selected.Length
                     || selectedEvidence.Length <> selected.Length
                 then

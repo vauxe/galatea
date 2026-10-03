@@ -92,6 +92,14 @@ module internal Delegation =
 
         child
 
+    let steerTarget transaction source handle =
+        let child = target transaction source handle
+
+        if child.assignment.Value.review.IsSome then
+            invalidOp "Configured reviews do not accept producer guidance or assignment revisions."
+
+        child
+
     type ReportState =
         { assignment: ChildAssignment
           own: ControlState
@@ -479,7 +487,9 @@ module DelegationStore =
                     let checksSettled =
                         not canCheck
                         || (checks.Length = assignment.brief.requiredChecks.Count
-                            && (checks |> List.forall (CheckWork.pending transaction >> not)))
+                            // ordinaryFinished already excludes owed results; admission only adds Calls in this transaction.
+                            && (checks
+                                |> List.forall (fun (_, state) -> state <> "admitted" && state <> "running")))
 
                     let outcome =
                         Delegation.reportOutcome state (checksSettled && Delegation.workSettled state checkerIds)
@@ -818,7 +828,7 @@ module DelegationStore =
 
         member this.HasSteeredChild(sourceCall, handle) =
             this.Transact(fun transaction ->
-                let child = Delegation.target transaction sourceCall handle
+                let child = Delegation.steerTarget transaction sourceCall handle
                 let id = InputId.derive [ CallId.toText sourceCall; "steer" ] |> Database.require
 
                 scalar
@@ -833,7 +843,7 @@ module DelegationStore =
 
         member this.SteerChild(limits, sourceCall, handle, body: AgentContent, revision: DelegationRevision option) =
             this.Transact(fun transaction ->
-                let child = Delegation.target transaction sourceCall handle
+                let child = Delegation.steerTarget transaction sourceCall handle
 
                 ContentPart.validateAll limits (AgentContent.parts body) |> Database.require
                 let parent = child.assignment.Value.parent
@@ -857,9 +867,6 @@ module DelegationStore =
                         invalidOp "The child has ended."
 
                     Delegation.validateReferences transaction parent body
-
-                    if revision.IsSome && child.assignment.Value.review.IsSome then
-                        invalidOp "Configured review criteria and inputs cannot be revised by the producer."
 
                     revision
                     |> Option.iter (fun revision ->

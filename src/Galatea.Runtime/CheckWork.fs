@@ -47,12 +47,3 @@ module internal CheckWork =
 
                 appendCall transaction call
                 Some(call, "admitted"))
-
-    let pending transaction (call: Call, state) =
-        state = "admitted"
-        || state = "running"
-        || (scalar
-                transaction
-                "SELECT COUNT(*) FROM deferred_results WHERE call_id = @call AND state = 'pending';"
-                [ "@call", box (CallId.toText call.id) ]
-            |> unbox<int64> > 0L)

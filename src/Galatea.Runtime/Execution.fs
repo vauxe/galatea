@@ -195,7 +195,6 @@ type Execution(store: Store, settings: ExecutionSettings) =
     let estimates = ConcurrentDictionary<SessionId, PreparedEstimate>()
     let running = ConcurrentDictionary<CallId, RunningAttempt>()
     let physical = ConcurrentDictionary<CallId, Call * Task>()
-    let windowEnds = Dictionary<SessionId, int64>()
     let dispatchProblems = Dictionary<SessionId, string>()
     let pulse = new SemaphoreSlim(0, 1)
 
@@ -314,56 +313,23 @@ type Execution(store: Store, settings: ExecutionSettings) =
                 then
                     emit delta }
 
-    let executeTool (call: Call) (attempt: Attempt) cancellation =
+    let executeWithDeadline
+        (context: AttemptContext)
+        cancellation
+        (invoke: CancellationToken -> Task<CallOutcome<'a>>)
+        =
         task {
             let mutable physicalWork = None
 
             use timeout =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
 
-            let context = context call attempt ignore
             let (Instant due) = context.deadline
             let (Instant now) = settings.clock ()
             timeout.CancelAfter(TimeSpan.FromMilliseconds(float (max 0L (due - now))))
 
             try
-                let pending =
-                    match call.target with
-                    | CallTarget.Reply(body, _) -> settings.reply call attempt body timeout.Token
-                    | CallTarget.Tool(tool, _) ->
-                        match Map.tryFind tool.name tools with
-                        | Some adapter when ToolAdapter.matches call tool adapter ->
-                            let current =
-                                store.Session call.session
-                                |> require
-                                |> Option.defaultWith (fun () -> invalidOp "Session not found.")
-
-                            if
-                                attempt.kind = AttemptKind.Execute
-                                && (not (
-                                    ToolAdapter.available current.binding adapter
-                                    && ToolAdapter.available call.binding adapter
-                                ))
-                            then
-                                Task.FromResult(CallOutcome.Refused(problem "Session no longer grants this tool."))
-                            elif attempt.kind = AttemptKind.Reconcile then
-                                match adapter.reconcile with
-                                | Some reconcile -> reconcile context tool timeout.Token
-                                | None ->
-                                    Task.FromResult(
-                                        CallOutcome.Indeterminate(problem "Adapter has no reconciliation method.")
-                                    )
-                            else
-                                adapter.execute context tool timeout.Token
-                        | _ ->
-                            Task.FromResult(
-                                CallOutcome.Refused(problem "Tool binding no longer matches the admitted Call.")
-                            )
-                    | CallTarget.Model ->
-                        Task.FromResult(
-                            CallOutcome.Refused(problem "Model Calls are dispatched through the model adapter.")
-                        )
-
+                let pending = invoke timeout.Token
                 physicalWork <- Some(pending :> Task)
                 let! outcome = pending.WaitAsync timeout.Token
                 return outcome, physicalWork
@@ -371,13 +337,42 @@ type Execution(store: Store, settings: ExecutionSettings) =
                 return CallOutcome.Indeterminate(problem failure.Message), physicalWork
         }
 
+    let executeTool (call: Call) (attempt: Attempt) cancellation =
+        let context = context call attempt ignore
+
+        executeWithDeadline context cancellation (fun token ->
+            match call.target with
+            | CallTarget.Reply(body, _) -> settings.reply call attempt body token
+            | CallTarget.Tool(tool, _) ->
+                match Map.tryFind tool.name tools with
+                | Some adapter when ToolAdapter.matches call tool adapter ->
+                    let current =
+                        store.Session call.session
+                        |> require
+                        |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+
+                    if
+                        attempt.kind = AttemptKind.Execute
+                        && (not (
+                            ToolAdapter.available current.binding adapter
+                            && ToolAdapter.available call.binding adapter
+                        ))
+                    then
+                        Task.FromResult(CallOutcome.Refused(problem "Session no longer grants this tool."))
+                    elif attempt.kind = AttemptKind.Reconcile then
+                        match adapter.reconcile with
+                        | Some reconcile -> reconcile context tool token
+                        | None ->
+                            Task.FromResult(CallOutcome.Indeterminate(problem "Adapter has no reconciliation method."))
+                    else
+                        adapter.execute context tool token
+                | _ ->
+                    Task.FromResult(CallOutcome.Refused(problem "Tool binding no longer matches the admitted Call."))
+            | CallTarget.Model ->
+                Task.FromResult(CallOutcome.Refused(problem "Model Calls are dispatched through the model adapter.")))
+
     let executeModel (call: Call) (attempt: Attempt) request cancellation =
         task {
-            let mutable physicalWork = None
-
-            use timeout =
-                CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
-
             let streamGate = obj ()
             let mutable streaming = true
             let visibleReasoning = VisibleReasoningCapture(65_536)
@@ -391,32 +386,25 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
                             notify (RuntimeEvent.Delta delta)))
 
-            let (Instant due) = context.deadline
-            let (Instant now) = settings.clock ()
-            timeout.CancelAfter(TimeSpan.FromMilliseconds(float (max 0L (due - now))))
-
             try
-                try
-                    let pending = (modelFor request).turn context request timeout.Token
-                    physicalWork <- Some(pending :> Task)
-                    let! outcome = pending.WaitAsync timeout.Token
+                let! outcome, physicalWork =
+                    executeWithDeadline context cancellation (fun token ->
+                        (modelFor request).turn context request token)
 
-                    let summary =
-                        lock streamGate (fun () ->
-                            streaming <- false
-                            visibleReasoning.Snapshot())
+                let summary =
+                    lock streamGate (fun () ->
+                        streaming <- false
+                        visibleReasoning.Snapshot())
 
-                    let recorded =
-                        match outcome with
-                        | CallOutcome.Returned response when response.visibleReasoning.IsNone && summary.Length > 0 ->
-                            CallOutcome.Returned
-                                { response with
-                                    visibleReasoning = Some summary }
-                        | _ -> outcome
+                let recorded =
+                    match outcome with
+                    | CallOutcome.Returned response when response.visibleReasoning.IsNone && summary.Length > 0 ->
+                        CallOutcome.Returned
+                            { response with
+                                visibleReasoning = Some summary }
+                    | _ -> outcome
 
-                    return recorded, physicalWork
-                with failure ->
-                    return CallOutcome.Indeterminate(problem failure.Message), physicalWork
+                return recorded, physicalWork
             finally
                 lock streamGate (fun () -> streaming <- false)
         }
@@ -689,19 +677,14 @@ type Execution(store: Store, settings: ExecutionSettings) =
                       ->
                       yield RuntimeEvent.GoalChanged(call.session, committed.attempt.position, goal)
 
-                      if goal.noProgress >= settings.limits.maxGoalContinuations then
+                      if goal.continuations >= settings.limits.maxGoalContinuations then
                           yield
                               RuntimeEvent.Problem(
                                   call.session,
-                                  "Goal continuation paused because no new progress was recorded."
+                                  "Goal continuation allowance exhausted. Use resume to authorize another bounded run."
                               )
                   | _ -> ()
               | _ -> () ]
-
-        match committed.attempt.request, committed.attempt.outcome, committed.attempt.completedAt with
-        | Some { purpose = ModelPurpose.Respond }, Some(CallOutcome.Returned(AttemptOutput.Model _)), Some(Instant at) ->
-            windowEnds[call.session] <- at + int64 settings.resultWindow.TotalMilliseconds
-        | _ -> ()
 
         for event in events do
             notify event
@@ -1036,18 +1019,10 @@ type Execution(store: Store, settings: ExecutionSettings) =
                             call.session <> sessionId || call.target <> CallTarget.Model || work.IsCompleted))
                     && hasCapacity CallTarget.Model
                 then
+                    store.PendingResults(settings.contentLimits, sessionId, Instant now, settings.resultWindow)
+                    |> require
+
                     let useful = store.HasUsefulInput sessionId |> require
-
-                    let windowExpired =
-                        match windowEnds.TryGetValue sessionId with
-                        | true, due when now < due -> false
-                        | true, _ ->
-                            windowEnds.Remove sessionId |> ignore
-                            true
-                        | _ -> true
-
-                    if useful || windowExpired then
-                        store.PendingResults(settings.contentLimits, sessionId) |> require
 
                     if useful || controls.compactRequested then
                         let session =
@@ -1189,11 +1164,11 @@ type Execution(store: Store, settings: ExecutionSettings) =
                             notify (RuntimeEvent.SessionChanged sessionId)
 
                             match store.Goal sessionId |> require with
-                            | Some goal when goal.noProgress >= settings.limits.maxGoalContinuations ->
+                            | Some goal when goal.continuations >= settings.limits.maxGoalContinuations ->
                                 notify (
                                     RuntimeEvent.Problem(
                                         sessionId,
-                                        "Goal continuation paused because no new progress was recorded."
+                                        "Goal continuation allowance exhausted. Use resume to authorize another bounded run."
                                     )
                                 )
                             | _ -> ()
@@ -1243,8 +1218,8 @@ type Execution(store: Store, settings: ExecutionSettings) =
             try
                 while not cancellation.IsCancellationRequested do
                     let sessions =
-                        [ yield! store.Sessions() |> require |> List.map _.id
-                          yield! store.ActiveCalls() |> require |> List.map (fun (call, _) -> call.session)
+                        [ yield! store.SchedulingSessions() |> require
+                          yield! preparations.Keys
                           yield! running.Values |> Seq.map (fun pending -> pending.call.session)
                           yield! physical.Values |> Seq.map (fun (call, _) -> call.session) ]
                         |> List.distinct

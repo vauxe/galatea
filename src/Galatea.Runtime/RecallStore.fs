@@ -122,6 +122,8 @@ module RecallStore =
                         WHERE access.session_id = @session AND access.position <= @snapshot
                         """
 
+                // Match decoded string values, not JSON keys or escaped storage bytes.
+                // Returned slices still contain the original, unmodified record encoding.
                 let sql =
                     "WITH records AS ("
                     + source
@@ -132,7 +134,10 @@ module RecallStore =
                     SELECT kind, id, position, recorded_at, principal, COALESCE(length(payload), json_extract(metadata, '$.byteLength')), substr(COALESCE(payload, X''), @offset + 1, @bytes),
                         (@kind IS NULL OR kind = @kind) AND (@principal IS NULL OR principal = @principal)
                         AND (@from IS NULL OR recorded_at >= @from) AND (@until IS NULL OR recorded_at <= @until)
-                        AND (@query IS NULL OR instr(CAST(COALESCE(payload, metadata) AS TEXT), @query) > 0), payload IS NOT NULL, metadata
+                        AND (@query IS NULL OR EXISTS (
+                            SELECT 1 FROM json_tree(CAST(COALESCE(payload, metadata) AS TEXT)) AS text
+                            WHERE text.type = 'text' AND instr(text.atom, @query) > 0
+                        )), payload IS NOT NULL, metadata
                     FROM page ORDER BY position;
                     """
 

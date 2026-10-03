@@ -160,6 +160,7 @@ let tests =
                           dialect = "test"
                           model = "scripted"
                           prefixDigest = "prefix"
+                          predecessorsRemoved = false
                           content = exact "opaque replay" }
 
                     let complete =
@@ -253,6 +254,7 @@ let tests =
                           dialect = "test"
                           model = "scripted"
                           prefixDigest = "prefix"
+                          predecessorsRemoved = false
                           content = exact (String.replicate 5000 "e") }
 
                     let call =
@@ -334,6 +336,7 @@ let tests =
                           dialect = "test"
                           model = "scripted"
                           prefixDigest = "prefix"
+                          predecessorsRemoved = false
                           content = exact (String.replicate 1000 "e") }
 
                     let baseline =

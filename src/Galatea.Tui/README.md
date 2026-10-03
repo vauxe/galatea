@@ -2,75 +2,52 @@
 
 Tui presents conversations and handles client-side interaction. It depends on
 [Protocol](../Galatea.Protocol/README.md) for backend communication and
-[Terminal](../Galatea.Terminal/README.md) for terminal input, output, layout,
-focus, and text editing. The shared backend owns agent execution, so multiple
-clients can read the same Session independently.
+[Terminal](../Galatea.Terminal/README.md) for input, output, layout, focus, and
+text editing. It builds transcripts and panels as Terminal elements. The shared
+backend owns agent execution. Each client owns its interaction state and local
+commands.
 
-Tui builds its transcript and panels as `Galatea.Terminal` elements and renders
-them through that project's terminal host. It has no Hex1b dependency. Tui owns
-conversation presentation and the interaction model; Terminal owns the generic
-terminal controls and drawing primitives.
+## Source map
 
-## Files and flow
-
-| file | responsibility |
+| files | responsibility |
 |---|---|
-| [ClientTransition.fs](ClientTransition.fs) | Complete pure transition: event handling, navigation, Git refresh decisions, and affected presentation reconciliation. Shared by the host and interaction scenarios. |
-| [ClientFeedback.fs](ClientFeedback.fs) | Retain owned unresolved conditions and derive stable, dismissible announcements without a notification history. |
-| [ClientState.fs](ClientState.fs) | Pure transitions for messages, notifications, history, references, reader and Settings visibility, picker fields, capability paging, goal edits, and per-message admission recovery. Keeps each pending submission's draft and recovery status together; returns effects instead of performing I/O. |
-| [ClientNavigation.fs](ClientNavigation.fs) | Restore nested and cross-Session source pages, controls, and per-Session browser scroll, including accepted replies while the page is hidden; Terminal resolves available controls. |
-| [ClientPresentation.fs](ClientPresentation.fs) | Reconcile affected transcript projections and prepare reader layouts from immutable snapshots. |
-| [ClientChrome.fs](ClientChrome.fs) | Derive compact Session identity, reserved attention, activity, and complete Status details shared by the conversation and browsers. |
-| [ClientEffects.fs](ClientEffects.fs) | Execute bounded ordered connection writes, single-flight clipboard operations, and serialized background preference saves, with correlated results and bounded shutdown. |
-| [ClientGit.fs](ClientGit.fs) | Read optional local branch metadata with bounded output and cancellation; ClientState correlates results with their conversation and directory. |
-| [CommandAvailability.fs](CommandAvailability.fs) | Explain local command prerequisites without predicting backend admission. |
-| [ConversationLinks.fs](ConversationLinks.fs) | Distinguish HTTP(S) links from workspace file locations and parse source line numbers. |
-| [Connection.fs](Connection.fs) | Connect, perform the readiness handshake, send and read bounded JSON Lines, and explicitly reconnect. App supplies the backend launch command. |
-| [Transcript.fs](Transcript.fs) | Parse and lay out Markdown, code, diffs, and tables while preserving source positions, reading positions, and separate body and generated-summary selections through wrapping and updates; bound folded command previews by screen rows. |
-| [ToolPresentation.fs](ToolPresentation.fs) | Project readable structured content and result-first tool output; keep arguments, metadata, and ordered source records in explicit diagnostics. |
-| [CodeHighlight.fs](CodeHighlight.fs) | Tokenize supported code and diff lines for display. This is a lightweight highlighter, not a language parser. |
-| [ConversationView.fs](ConversationView.fs) | Turn transcript rows and per-cell styles into terminal elements and translate pointer and reader-key actions. |
-| [ElementExtensions.fs](ElementExtensions.fs) | Add fluent sizing and event bindings to Terminal elements. |
-| [CommandCompletion.fs](CommandCompletion.fs) | Filter command suggestions from editor text and retain selection and token-scoped dismissal state. |
-| [TerminalPanels.fs](TerminalPanels.fs) | Build Session selection, search, file and Git pickers, reader controls, Settings and interface preference forms. Own panel editing and dismissal bindings; read preferences and drafts from the client snapshot. |
-| [TerminalLayout.fs](TerminalLayout.fs) | Derive composer, picker, and conversation/reader arrangement from terminal rows and columns. |
-| [TerminalTheme.fs](TerminalTheme.fs) | Define shared text, surface, focus, and selection styles for Auto and explicit high-contrast appearances; preserve terminal defaults when its background is unknown. |
-| [TerminalClient.fs](TerminalClient.fs) | Run the client, hold its current snapshot and resources, compose the screen, commit transitions, execute effects, and run noninteractive local commands and the single-request client. |
-| [UserShell.fs](UserShell.fs) | Run and interrupt client-owned local commands, capture bounded output, and clean up child processes. |
-| [ClientPreferences.fs](ClientPreferences.fs) | Validate and save local display and key preferences, and access the clipboard. |
-| [TerminalKeys.fs](TerminalKeys.fs), [TerminalInput.fs](TerminalInput.fs) | Apply TUI key bindings, normalize legacy key chords, and keep wheel scrolling from changing keyboard focus. |
+| [ClientTransition.fs](ClientTransition.fs) | Combine event handling, navigation, Git refresh decisions, and presentation updates in one pure transition. |
+| [ClientState.fs](ClientState.fs), [ClientFeedback.fs](ClientFeedback.fs) | Define client state and event rules. Track pending request recovery, commands, and unresolved conditions. Return effects for I/O. |
+| [ClientNavigation.fs](ClientNavigation.fs) | Manage focus, nested return paths, and restoration of browser scroll positions. |
+| [ClientPresentation.fs](ClientPresentation.fs), [ClientChrome.fs](ClientChrome.fs) | Update transcript projections and prepare reader layouts. Derive shared context and status. |
+| [Connection.fs](Connection.fs), [ClientEffects.fs](ClientEffects.fs) | Connect and perform the handshake. Exchange bounded JSON Lines. Serialize sends and preference saves. Execute clipboard operations. App supplies the backend launch command. |
+| [ClientGit.fs](ClientGit.fs), [UserShell.fs](UserShell.fs) | Read local branch metadata and run client-owned noninteractive commands with bounded capture and cancellation. |
+| [Transcript.fs](Transcript.fs), [CodeHighlight.fs](CodeHighlight.fs), [ToolPresentation.fs](ToolPresentation.fs) | Lay out Markdown and highlight code. Track source-based selection and reading positions. Present tool results. |
+| [ConversationView.fs](ConversationView.fs), [TerminalPanels.fs](TerminalPanels.fs) | Compose conversation, browser, reader, Settings, and preference elements and their actions. |
+| [CommandAvailability.fs](CommandAvailability.fs), [CommandCompletion.fs](CommandCompletion.fs), [ConversationLinks.fs](ConversationLinks.fs) | Define command prerequisites and suggestions. Interpret external and workspace links. |
+| [TerminalLayout.fs](TerminalLayout.fs), [TerminalTheme.fs](TerminalTheme.fs), [ElementExtensions.fs](ElementExtensions.fs) | Define screen geometry, styles, and fluent element configuration. |
+| [ClientPreferences.fs](ClientPreferences.fs), [TerminalKeys.fs](TerminalKeys.fs), [TerminalInput.fs](TerminalInput.fs) | Manage preferences, clipboard helpers, and editing bindings. Normalize terminal key aliases. |
+| [TerminalClient.fs](TerminalClient.fs) | Own the current snapshot and host resources. Compose and prepare frames. Commit transitions and execute effects. Provide the single-request client. |
 
 ```text
 User action / backend notification
-                 ↓
+                 |
          ClientTransition.update
-            ↙          ↘
+            /          \
      updated state    effects
-           ↓             ↓
-    Terminal elements ClientEffects / host resources
-           |             ↓
-           ↓          result events → update
-    Terminal.UiApp
-           ↓
+           |             |
+    Terminal elements  host executes I/O
+           |             |
+    Terminal.UiApp     result events -> update
+           |
      terminal frames
 ```
 
-Start with `ClientTransition.update`, then `TerminalClient.runWith`. Editor and
-reader state survive redraws and Session changes. The full-width composer and
-footer follow the [screen layout](../../docs/client.md#screen), keeping context,
-action hints and bottom spacing stable in ordinary windows. Empty conversations show brief
-guidance near the top; welcome text stays separate from Session transcripts.
-A Session retains its last inspected item when the reader closes. Settings
-occupies the work area. Files and Changes temporarily fill the terminal;
-compact pickers appear over the current view. Esc and Ctrl+C dismiss pickers
-without interrupting agent work. Slash-command suggestions stay above the
-composer and keep editing focus there. Workspace queries update only their
-originating request and Session, so a late reply cannot reopen a dismissed
-picker. Closing a client stops its own user commands; admitted agent work
-belongs to the backend.
+Start with `ClientTransition.update`, then `TerminalClient.runWith`. The host
+commits each transition under one gate before executing its effects. Editor and
+reader snapshots survive redraws and Session changes. Closing a client stops its
+local commands. Admitted agent work remains with the backend.
 
-Interaction and wire contracts belong to [Client](../../docs/client.md).
-The [responsibility boundaries](../../docs/client.md#state-and-module-responsibilities)
-describe the state, presentation and effect modules; [status](../../docs/status.md#client-architecture)
-records implementation and verification scope.
-[The project file](Galatea.Tui.fsproj) lists compilation order and dependencies.
+Read the [client architecture](../../docs/client-architecture.md) for state,
+effects, and rendering, and the [terminal client](../../docs/terminal-client.md)
+for interaction rules. The [client protocol](../../docs/client.md) defines wire
+messages. [Client testing and acceptance](../../docs/client-acceptance.md)
+defines the required regression cases and terminal checks. [Implementation
+status](../../docs/status.md#client-architecture) records verification and
+remaining gaps. [Galatea.Tui.fsproj](Galatea.Tui.fsproj) lists compilation order
+and dependencies.

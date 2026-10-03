@@ -232,7 +232,7 @@ let tests =
                                                         [ native
                                                               "goal_decide"
                                                               "wait"
-                                                              """{"action":"wait","reason":"The selected tools are known.","next":"Wait for further guidance.","progress":[],"relevant":[]}""" ]
+                                                              """{"action":"wait","reason":"Wait for further guidance now that the selected tools are known.","calls":[]}""" ]
                                                     else
                                                         []
                                                 | _ -> failtest "Status inspection must not trigger extra turns."

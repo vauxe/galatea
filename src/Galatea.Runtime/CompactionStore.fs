@@ -65,6 +65,22 @@ module CompactionStore =
                     let covered, retained = history |> List.splitAt count
                     let prefix = content limits Context.instruction
 
+                    let retainedEnvelopes =
+                        request.envelopes
+                        |> List.choose (fun envelope ->
+                            if
+                                envelope.startIndex >= count
+                                && envelope.startIndex <= history.Length
+                                && envelope.itemCount > 0
+                                && envelope.itemCount <= history.Length - envelope.startIndex
+                            then
+                                Some
+                                    { envelope with
+                                        startIndex = envelope.startIndex - count + 1
+                                        predecessorsRemoved = count > 0 || envelope.predecessorsRemoved }
+                            else
+                                None)
+
                     // Prefix, declarations and Inputs outside the cut do not change.
                     // Compare the affected conversation under the same estimate as
                     // model dispatch, including replay that compaction discards.
@@ -80,6 +96,8 @@ module CompactionStore =
                         { position = position
                           itemCount = count
                           retained = retained
+                          retainedEnvelopes = retainedEnvelopes
+                          sourceModel = request.binding.model
                           originalTokens = originalTokens
                           retainedTurns =
                             candidates |> List.filter (fun (_, boundary) -> boundary > count) |> List.length }
@@ -290,8 +308,11 @@ module CompactionStore =
                     let rebuiltTokens =
                         Context.estimate
                             { request with
+                                binding =
+                                    { request.binding with
+                                        model = cut.sourceModel }
                                 conversation = rebuilt
-                                envelopes = []
+                                envelopes = cut.retainedEnvelopes
                                 inputs = [] }
 
                     if rebuiltTokens >= cut.originalTokens then

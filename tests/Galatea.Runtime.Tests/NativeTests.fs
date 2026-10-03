@@ -335,7 +335,8 @@ let tests =
                             let session, call, _ = admittedTool store directory "check"
 
                             if acknowledged then
-                                store.PendingResults(limits, session) |> ok
+                                store.PendingResults(limits, session, Instant Int64.MaxValue, TimeSpan.Zero)
+                                |> ok
 
                             store.AbandonRunning(limits, Instant 4L) |> ok
                             let version = ContentDigest.compute (Utf8.encode "artifact")
@@ -390,12 +391,19 @@ let tests =
                             | _ -> failtest "Check receipt is missing"
 
                             let evidence =
-                                store.CheckEvidence(session, "tool-v1", version) |> ok |> List.exactlyOne
+                                store.GoalDecisionContext(
+                                    session,
+                                    ToolAdapter.binding "tool-v1" ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
+                                )
+                                |> ok
+                                |> List.exactlyOne
 
                             Expect.equal
                                 evidence.call
                                 call.id
                                 "the receipt and durable check evidence identify the same Call"
+
+                            Expect.equal evidence.version (Some version) "resolution retains the exact checked version"
 
                             let repeated = resolve ()
                             Expect.isTrue repeated.duplicate "resolution redelivery is deduplicated"
@@ -420,7 +428,8 @@ let tests =
                             store.ScheduleTimer(limits, call.id, Instant 100L, body "Wake up later.") |> ok
 
                             if acknowledged then
-                                store.PendingResults(limits, session) |> ok
+                                store.PendingResults(limits, session, Instant Int64.MaxValue, TimeSpan.Zero)
+                                |> ok
 
                             store.AbandonRunning(limits, Instant 4L) |> ok
                             let source = (admission directory "request" "").source
@@ -567,10 +576,10 @@ let tests =
                                 "matching structure opens regardless of unused version metadata"
 
                         updateDatabase
-                            "ALTER TABLE attempts DROP COLUMN request_position; PRAGMA wal_checkpoint(TRUNCATE);"
+                            "ALTER TABLE metadata DROP COLUMN record_format; PRAGMA wal_checkpoint(TRUNCATE);"
 
                         let before = File.ReadAllBytes database
-                        Expect.isError (Store.openDirectory directory) "incompatible structure is refused"
+                        Expect.isError (Store.openDirectory directory) "the previous record format is refused"
 
                         Expect.equal
                             (File.ReadAllBytes database)

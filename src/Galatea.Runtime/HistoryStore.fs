@@ -299,7 +299,7 @@ module HistoryStore =
                         |> List.tryHead
                         |> Option.defaultWith (fun () -> invalidOp "Compaction summary is missing.")
 
-                    Transcript.input summary :: cut.retained, []
+                    Transcript.input summary :: cut.retained, cut.retainedEnvelopes
                 | Some({ request = Some request
                          outcome = Some(CallOutcome.Returned(AttemptOutput.Model response)) } as attempt) ->
                     let controls = dispatchControlsIn transaction session

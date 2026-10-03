@@ -38,7 +38,7 @@ module internal BuiltinTools =
         let status =
             declaration
                 "status"
-                "Show Session state, token usage, unfinished Calls, and recorded check evidence and recent result Call IDs for goal_decide."
+                "Show Session state, token usage, unfinished Calls, and recorded check evidence for goal_decide."
                 "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 
         [ { declaration = status
@@ -69,7 +69,7 @@ module internal BuiltinTools =
                                   session.binding
                                   (catalog ())
 
-                          let evidence, results =
+                          let evidence =
                               if goal |> Option.exists Goals.isOpen then
                                   let bind id request =
                                       catalog ()
@@ -79,7 +79,7 @@ module internal BuiltinTools =
 
                                   store.GoalDecisionContext(context.session, bind) |> require
                               else
-                                  [], []
+                                  []
 
                           let calls = store.ActiveCalls(session = context.session) |> require
 
@@ -93,7 +93,6 @@ module internal BuiltinTools =
                                          requirement = item.requirement
                                          version = item.version |> Option.map ContentDigest.toText
                                          verdict = CheckResults.verdict item.verdict |})
-                                 recent_results = results |> List.map (fun (id, _) -> CallId.toText id)
                                  binding = session.binding
                                  balance = resources.balance
                                  tokens_charged = resources.tokens_charged

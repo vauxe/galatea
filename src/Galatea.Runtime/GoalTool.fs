@@ -7,16 +7,16 @@ open Galatea.Core
 
 module internal GoalTool =
     let toolName = "goal_decide"
-    let fingerprint = "goal-decide:v1"
+    let fingerprint = "goal-decide:v2"
 
     let declaration =
         { name = toolName
           description =
-            "Decide how the authorized goal proceeds. Call this as the only tool in its response. Use continue with a concrete next action, wait for needed input or pending Calls, complete with passing configured checks for exact versions, or fail. progress cites recorded result Call IDs; relevant cites unfinished Call IDs. Never change the objective or required checks. Missing or failed evidence prevents completion; call check to obtain it or status to inspect available evidence and result Call IDs."
+            "Wait, complete, or fail the authorized goal. Call this as the only tool in its response. Otherwise continue working with ordinary tools. For wait, reason explains the needed input or work and calls lists pending Call IDs; use an empty list when waiting for new input. Complete requires passing configured checks for exact versions. Never change the objective or required checks. Call check to obtain evidence or status to inspect it and unfinished Calls."
           inputSchema =
             ExactText.tryCreate
                 65_536L
-                """{"type":"object","properties":{"action":{"type":"string","enum":["continue","wait","complete","fail"]},"reason":{"type":"string"},"progress":{"type":"array","items":{"type":"string"}},"relevant":{"type":"array","items":{"type":"string"}},"next":{"type":"string"},"versions":{"type":"object","additionalProperties":{"type":"string"}},"evidence":{"type":"array","items":{"type":"string"}}},"required":["action","reason","progress","relevant"],"additionalProperties":false}"""
+                """{"type":"object","properties":{"action":{"type":"string","enum":["wait","complete","fail"]},"reason":{"type":"string"},"calls":{"type":"array","items":{"type":"string"}},"versions":{"type":"object","additionalProperties":{"type":"string"}},"evidence":{"type":"array","items":{"type":"string"}}},"required":["action","reason"],"additionalProperties":false}"""
             |> Result.defaultWith (fun error -> invalidOp (string error))
           contractKey = fingerprint }
 
@@ -64,13 +64,12 @@ module internal GoalTool =
 
             let extra =
                 match action with
-                | "continue"
-                | "wait" -> [ "next" ]
+                | "wait" -> [ "calls" ]
                 | "complete" -> [ "versions"; "evidence" ]
                 | "fail" -> []
                 | _ -> invalidOp "Unknown goal action."
 
-            let fields = set ([ "action"; "reason"; "progress"; "relevant" ] @ extra)
+            let fields = set ([ "action"; "reason" ] @ extra)
 
             for field in root.EnumerateObject() do
                 if not (Set.contains field.Name fields) then
@@ -89,8 +88,7 @@ module internal GoalTool =
 
             let selected =
                 match action with
-                | "continue" -> GoalAction.Continue(text "next")
-                | "wait" -> GoalAction.Wait(text "next")
+                | "wait" -> GoalAction.Wait(calls "calls")
                 | "complete" ->
                     let versions =
                         root.GetProperty("versions").EnumerateObject()
@@ -102,8 +100,6 @@ module internal GoalTool =
 
             Ok
                 { action = selected
-                  reason = text "reason"
-                  progress = calls "progress"
-                  relevant = calls "relevant" }
+                  reason = text "reason" }
         with failure ->
             Error failure.Message
