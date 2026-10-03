@@ -22,45 +22,27 @@ AdmitMessage → Execution.Run → ClaimTurn → model adapter → CommitTurn
 Before it invokes an adapter, Runtime records an Attempt.
 It commits the result after the adapter returns.
 External execution occurs outside the database transaction.
-The result window uses the parent model Attempt's stored completion time.
-Execution does not retain a separate deadline for that window.
-Recovery therefore distinguishes confirmed results from unknown effects.
 
-`Execution.Run` owns recovery, scheduling, and shutdown as one lifecycle.
-If its stop token is cancelled, Run stops dispatch.
-It waits for preparation and Attempt workers, then commits available results.
-A scheduler failure also triggers this cleanup.
-Cleanup does not remove the scheduler failure.
+The [Call lifecycle](../../ARCHITECTURE.md#calls) defines scheduler ownership, preparation, completion, and shutdown.
+The [result window](../../docs/tool-interface.md#result-window) uses the model Attempt's stored completion time, without a separate Execution deadline.
+Synchronous file callbacks can delay shutdown because cancellation cannot forcibly stop them.
+Cleanup preserves scheduler failures.
 
-Before disposal of the store or adapters, the host cancels and awaits Run.
-The host does not call recovery or drain separately.
-Work and context queries are read-only and can run concurrently.
+The internal `Step`, `RunUntilIdle`, `Recover`, and `Drain` methods support controlled tests.
+Overlapping or reentrant drivers fail immediately.
+Recovery rejects an Execution with preparation tasks, Attempt results, or unfinished underlying operations.
+Rejection does not cancel or drain that work.
+`Run` must pass recovery before scheduling or draining.
 
-After a timeout, an Attempt worker can return while its underlying operation
-remains active. Shutdown does not join that underlying operation.
-It still waits for preparation and Attempt workers.
-Synchronous file callbacks can delay those workers because cancellation cannot
-forcibly stop the callbacks.
-
-The internal `Step`, `RunUntilIdle`, `Recover`, and `Drain` methods support
-controlled tests. Overlapping or reentrant drivers fail immediately.
-If an Execution holds preparation tasks, Attempt results, or unfinished
-underlying operations, recovery rejects it. Rejection does not cancel or drain
-that work. Run must pass recovery before it schedules or drains work.
-
-Each scheduler round performs global child reporting and completed-task cleanup
-before Session dispatch. It performs this maintenance once per round.
-The store selects candidate Sessions from pending work. Execution also includes its unfinished in-memory work.
-Idle Sessions without pending work skip per-Session dispatch checks. Candidate selection does not replace dispatch validation.
-
-A standalone step also performs this maintenance.
-Dispatch uses queries scoped to the Session and typed failures for stale
-requests or insufficient budgets. Diagnostic text does not determine scheduling.
+Each scheduler round or standalone step performs global child reporting and completed-task cleanup once before Session dispatch.
+Candidate selection includes pending database work and unfinished in-memory work.
+Idle Sessions without pending work skip per-Session dispatch checks.
+Dispatch still validates candidates through Session queries and typed failures.
+Diagnostic text does not determine scheduling.
 
 `StoreRecords` and `GoalRecords` receive an existing transaction.
 Higher-level Store operations can combine related changes in one commit.
-For example, a goal revision and its replacement continuation commit together.
-Context helpers use the records that these operations read.
+Context helpers use the same records.
 
 ## Files
 

@@ -35,6 +35,8 @@ A `run` request also needs a nonblank `command`.
 `interact` and `terminate` need the `session` handle that `run` returned.
 That handle belongs to the Galatea Session that launched the command.
 Another Session cannot interact with or terminate it.
+The worker requests termination when the owning Session ends.
+See [Session lifetime](#session-lifetime) for inherited cancellation and uncertain termination.
 
 For example, start a pipe command that echoes its input:
 
@@ -151,8 +153,30 @@ Normal pipe backpressure then pauses further command output until committed slic
 Termination does not wait for consumption.
 The worker preserves captured segments.
 If the full buffer prevents observation of the pipe's end, the worker marks capture incomplete.
+Stopping blocked capture after a confirmed natural exit preserves the command's exit state.
 
 ## Termination and recovery
+
+### Session lifetime
+
+A command belongs to its launching Session, even after the launch Call settles.
+The worker checks the owner's committed state before launch and approximately once per second afterward.
+It uses a separate read-only connection, so checks continue without the backend.
+
+| condition | worker behavior |
+|---|---|
+| Child completion, cancellation, or inherited termination; root closure | Request termination. |
+| Session pause or backend restart | Keep command ownership. |
+| Root task cancellation | Keep root commands; request termination for existing child assignments. |
+| Ownership lookup failure | Request termination and record the failure. Do not infer that the Session ended. |
+
+Cleanup does not wait for output consumption or delay Session reports.
+Captured output and termination evidence remain in worker records.
+Ended Sessions cannot collect remaining output through model tools.
+Session completion does not prove that external effects stopped.
+The [execution-boundary rules](#attempt-recovery) below determine whether termination is conclusive.
+
+### Attempt recovery
 
 The adapter uses `ReplayPolicy.AtMostOnce` with reconciliation.
 During recovery, the adapter uses these rules:
@@ -167,6 +191,7 @@ During recovery, the adapter uses these rules:
 The worker can terminate the local `sbx exec` process tree and confirm it has stopped.
 The command inside Docker Sandbox may keep running after that client is killed.
 This termination path therefore reports `lost`, which the adapter returns as `Indeterminate`.
+When ownership is incomplete, the operator must establish the external result at that boundary.
 When the attached process exits on its own, the worker can still observe its exit status.
 
 A Runtime Attempt deadline ends the current wait without claiming that the worker or sandboxed command stopped.

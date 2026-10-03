@@ -152,6 +152,8 @@ the parent report. Runtime refuses unstarted Calls.
 It cancels active unrelated work where possible and reconciles it otherwise.
 No later turn commits on the ended child.
 Reports identify unresolved effects.
+Durable shell workers independently observe that end and request [command termination](shell.md#session-lifetime).
+The report does not wait for worker cleanup or prove that sandbox commands stopped.
 A new brief can reference the child's retained history and artifacts for
 follow-up work.
 

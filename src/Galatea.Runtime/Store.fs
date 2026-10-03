@@ -147,6 +147,42 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
                 ownership.Dispose())
 
 module Store =
+    /// Observe a Call owner's effective end state without acquiring executor ownership.
+    let callOwnerEnded directory callId : Result<bool, string> =
+        try
+            use connection =
+                new SqliteConnection(
+                    SqliteConnectionStringBuilder(
+                        DataSource = Path.Combine(directory, "agent.sqlite"),
+                        Mode = SqliteOpenMode.ReadOnly,
+                        Pooling = false,
+                        DefaultTimeout = 1
+                    )
+                        .ToString()
+                )
+
+            connection.Open()
+            use snapshot = connection.BeginTransaction(deferred = true)
+
+            let transaction =
+                { connection = connection
+                  transaction = snapshot
+                  checks = Set.empty
+                  limits = ExecutionLimits.defaults }
+
+            let owner =
+                StoreRecords.query
+                    transaction
+                    "SELECT session_id FROM calls WHERE id = @id;"
+                    [ "@id", box (CallId.toText callId) ]
+                    (fun reader -> SessionId.tryParse (reader.GetString 0) |> Database.require)
+                |> List.tryHead
+                |> Option.defaultWith (fun () -> invalidOp "Call owner is unavailable: Call not found.")
+
+            Ok((StoreRecords.dispatchControlsIn transaction owner).ended)
+        with failure ->
+            Error failure.Message
+
     let tryOpenDirectory directory =
         try
             Directory.CreateDirectory directory |> ignore

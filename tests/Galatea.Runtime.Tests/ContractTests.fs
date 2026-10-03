@@ -123,12 +123,183 @@ let private text (request: TurnRequest) =
         | _ -> None)
     |> String.concat "\n"
 
+let private claimOwnerTurn (store: Store) session tools =
+    match store.PresentationEpoch session |> ok with
+    | Some epoch -> store.RecordPresentation(limits, session, epoch, None) |> ok
+    | None -> ()
+
+    let current = store.Session session |> ok |> Option.get
+    let history, envelopes = store.Conversation(session, limits) |> ok
+    let inputs = store.PendingInputs session |> ok
+
+    store.ClaimTurn(
+        { session = session
+          purpose = ModelPurpose.Respond
+          binding = current.binding
+          prefix = body "instructions"
+          prefixDigest = "prefix"
+          tools = tools
+          conversation = Transcript.appendInputs history inputs
+          envelopes = envelopes
+          inputs = inputs |> List.map _.id },
+        "fixture",
+        now ()
+    )
+    |> ok
+
 let tests =
     testList
         "execution contracts"
         [ testList
               "integration"
-              [ testCase "cancelled source preparation cannot claim a turn with newer guidance"
+              [ testCase "Call owner observation distinguishes root cancellation from close without executor ownership"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let admitted = admit store root "owner" []
+                        let call, _ = claimOwnerTurn store admitted.session []
+                        Expect.equal (Store.callOwnerEnded root call.id) (Ok false) "the live owner stays open"
+                        control store admitted.session "cancel-owner" SessionControl.Cancel
+
+                        Expect.equal
+                            (Store.callOwnerEnded root call.id)
+                            (Ok false)
+                            "root cancellation keeps its Session"
+
+                        store.Transact(fun transaction ->
+                            StoreRecords.execute
+                                transaction
+                                "UPDATE calls SET payload = NULL WHERE id = @id;"
+                                [ "@id", box (CallId.toText call.id) ]
+                            |> ignore)
+                        |> ok
+
+                        Expect.equal
+                            (Store.callOwnerEnded root call.id)
+                            (Ok false)
+                            "retained columns identify the owner"
+
+                        control store admitted.session "close-owner" SessionControl.Close
+                        Expect.equal (Store.callOwnerEnded root call.id) (Ok true) "root close ends the owner")
+                testCase "Call owner observation reads committed state during an executor write transaction"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let admitted = admit store root "owner" []
+                        let call, _ = claimOwnerTurn store admitted.session []
+
+                        store.Transact(fun transaction ->
+                            let controls = StoreRecords.controlsIn transaction admitted.session
+
+                            StoreRecords.saveControls transaction admitted.session { controls with ended = true }
+
+                            Expect.equal
+                                (Store.callOwnerEnded root call.id)
+                                (Ok false)
+                                "the reader neither sees uncommitted controls nor waits for writer ownership")
+                        |> ok
+
+                        Expect.equal
+                            (Store.callOwnerEnded root call.id)
+                            (Ok true)
+                            "a later observation sees the commit")
+                testCase "Call owner observation follows child completion and inherited end boundaries"
+                <| fun () ->
+                    for ending in [ "complete"; "parent-cancel"; "parent-close"; "delegation-cancel" ] do
+                        temporary (fun root store ->
+                            let admitted = admit store root "owner" [ "delegate" ]
+
+                            let declaration =
+                                (tool "delegate" (fun _ _ _ -> Task.FromResult(CallOutcome.Returned None))).declaration
+
+                            let _, parentAttempt = claimOwnerTurn store admitted.session [ declaration ]
+
+                            let _, calls =
+                                store.CommitTurn(
+                                    limits,
+                                    parentAttempt.id,
+                                    response [ native "delegate" ],
+                                    (fun _ _ -> Ok("delegate", ReplayPolicy.Repeatable, None)),
+                                    now ()
+                                )
+                                |> ok
+
+                            let source = List.exactlyOne calls
+                            let _, sourceAttempt = store.ClaimCall(limits, source.id, now ()) |> ok
+
+                            let child =
+                                store.StartChild(
+                                    limits,
+                                    source.id,
+                                    { objective = exact "Finish child work."
+                                      inputs = body "Selected context."
+                                      binding = source.binding
+                                      requiredChecks = Set.empty
+                                      goal = false
+                                      deadline = None }
+                                )
+                                |> ok
+
+                            store.CompleteCall(limits, sourceAttempt.id, CallOutcome.Returned None, now ())
+                            |> ok
+                            |> ignore
+
+                            let call, childAttempt = claimOwnerTurn store child []
+                            Expect.equal (Store.callOwnerEnded root call.id) (Ok false) "the child starts open"
+
+                            match ending with
+                            | "complete" ->
+                                store.CommitTurn(
+                                    limits,
+                                    childAttempt.id,
+                                    response [],
+                                    (fun _ _ -> Error "No tools"),
+                                    now ()
+                                )
+                                |> ok
+                                |> ignore
+
+                                store.AdvanceChildren(limits, now (), (fun _ _ -> Error "No checks"))
+                                |> ok
+                                |> ignore
+
+                                Expect.isTrue (store.Controls child |> ok).ended "normal reporting ends the child"
+                            | "parent-cancel" -> control store admitted.session ending SessionControl.Cancel
+                            | "parent-close" -> control store admitted.session ending SessionControl.Close
+                            | "delegation-cancel" ->
+                                store.Transact(fun transaction ->
+                                    StoreRecords.cancelCalls transaction limits admitted.session (now ()) None)
+                                |> ok
+                            | _ -> failtest "Unknown fixture ending."
+
+                            if ending <> "complete" then
+                                Expect.isFalse
+                                    (store.Transact(fun transaction -> StoreRecords.controlsIn transaction child)
+                                     |> ok)
+                                        .ended
+                                    "the observer must follow inherited controls"
+
+                            Expect.equal (Store.callOwnerEnded root call.id) (Ok true) ending)
+                testCase "Call owner observation fails explicitly for missing storage or ownership"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let missing = CallId.derive [ "missing-owner" ] |> ok
+                        let absent = Path.Combine(root, "absent")
+
+                        Expect.isError
+                            (Store.callOwnerEnded absent missing)
+                            "an unavailable database is not an open owner"
+
+                        Expect.isFalse (Directory.Exists absent) "observation never creates a store"
+                        Expect.isError (Store.callOwnerEnded root missing) "a missing Call is not an open owner"
+                        let admitted = admit store root "owner" []
+                        let call, _ = claimOwnerTurn store admitted.session []
+
+                        store.WithConnection(fun connection ->
+                            use command = connection.CreateCommand()
+                            command.CommandText <- "PRAGMA foreign_keys = OFF; DELETE FROM sessions;"
+                            command.ExecuteNonQuery() |> ignore)
+
+                        Expect.isError (Store.callOwnerEnded root call.id) "a missing Session is not an open owner")
+                testCase "cancelled source preparation cannot claim a turn with newer guidance"
                 <| fun () ->
                     temporary (fun root store ->
                         let first = admit store root "first" []
