@@ -8,12 +8,11 @@ and [Tui](../Galatea.Tui/README.md).
 
 ## Startup path
 
-`Program` routes command-line arguments. The default terminal UI, `open`, and
-`--request` connect through `Tui.Connection.Connect`.
+`Program` routes command-line arguments. The terminal UI and `open` share [Connection](Connection.fs).
 `HostProcess` supplies the backend launch command.
 When necessary, the connection starts a candidate backend and waits for readiness.
 The `open` command uses `LocalClient` to relay JSON Lines.
-The `--request` option sends one protocol request.
+The connection discovers the local HTTP endpoint and merges responses with NDJSON events.
 
 The `serve` command starts `AgentHost`.
 The host loads configuration and opens the store.
@@ -25,6 +24,7 @@ It coordinates recovery, scheduling, client requests, and Runtime notifications.
 | files | responsibility |
 |---|---|
 | [Program.fs](Program.fs), [HostProcess.fs](HostProcess.fs), [LocalClient.fs](LocalClient.fs) | Route commands, launch and detach the backend, and bridge the stdio client connection. |
+| [Connection.fs](Connection.fs), [BackendDiscovery.fs](BackendDiscovery.fs) | Discover the private endpoint, start the backend, and share bounded HTTP communication between clients. |
 | [AgentHost.fs](AgentHost.fs) | Assemble backend services and manage host lifetime. |
 | [Config.fs](Config.fs), [AgentDirectory.fs](AgentDirectory.fs), [Maintenance.fs](Maintenance.fs) | Load configuration, initialize application data, and perform backup and restore. |
 | [Model/ProviderTypes.fs](Model/ProviderTypes.fs), [Model/ProviderFactory.fs](Model/ProviderFactory.fs), other `Model/` files | Classify and create providers. Handle codecs, streams, media, authentication, and transports. |

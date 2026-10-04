@@ -4,7 +4,6 @@ open System
 open System.Collections.Concurrent
 open System.Collections.Generic
 open System.IO
-open System.Net.Sockets
 open System.Reflection
 open System.Text
 open System.Text.Json
@@ -247,27 +246,12 @@ let stopView (app: UiApp) (running: Task) =
     if not (running.Wait(TimeSpan.FromSeconds 5.)) then
         failtest "The terminal view did not stop within five seconds."
 
-let private readRequest (reader: StreamReader) cancellation =
-    task {
-        let! received = reader.ReadLineAsync(cancellation)
+let private readRequest (reader: ClientConnectionFixture) cancellation = reader.ReadRequest cancellation
 
-        let line =
-            received
-            |> Option.ofObj
-            |> Option.defaultWith (fun () -> failtest "Client connection closed before request.")
+let private send (writer: ClientConnectionFixture) notification cancellation =
+    writer.Notify(notification, cancellation)
 
-        match Protocol.decode 1_048_576 line with
-        | Ok request -> return request
-        | Error problem -> return failtestf "Invalid client request: %A" problem
-    }
-
-let private send (writer: StreamWriter) notification cancellation =
-    task {
-        do! writer.WriteLineAsync((Protocol.encode notification).AsMemory(), cancellation)
-        do! writer.FlushAsync cancellation
-    }
-
-let private sendQuery (writer: StreamWriter) kind id (json: string) cancellation =
+let private sendQuery (writer: ClientConnectionFixture) kind id (json: string) cancellation =
     use value = JsonDocument.Parse json
 
     send writer (Notification.Query(kind, id, value.RootElement)) cancellation
@@ -277,8 +261,8 @@ let private testSettings =
     """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"},"model_choices":["echo","review-model"],"reasoning_choices":[],"local":{"saved_enabled":true}}"""
 
 let private expectRequest
-    (reader: StreamReader)
-    (writer: StreamWriter)
+    (reader: ClientConnectionFixture)
+    (writer: ClientConnectionFixture)
     (presentation: TestPresentation)
     cancellation
     expected
@@ -454,12 +438,6 @@ let tests =
               [ testCase "editing a draft model in Settings keeps project reasoning inherited"
                 <| fun _ ->
                     if not (OperatingSystem.IsWindows()) then
-                        let path =
-                            Path.Combine(
-                                Path.GetTempPath(),
-                                "galatea-settings-model-" + Guid.NewGuid().ToString("N") + ".socket"
-                            )
-
                         let directory =
                             Path.GetFullPath(
                                 Path.Combine(
@@ -470,38 +448,12 @@ let tests =
 
                         Directory.CreateDirectory directory |> ignore
 
-                        use listener =
-                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-
-                        listener.Bind(UnixDomainSocketEndPoint path)
-                        listener.Listen 1
+                        use peer = new ClientConnectionFixture()
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
 
                         try
-                            let connecting =
-                                Connection.Connect(
-                                    path,
-                                    directory,
-                                    (fun () -> failtest "Unexpected launch."),
-                                    cancellation.Token
-                                )
-
-                            use peer = listener.Accept()
-                            use stream = new NetworkStream(peer, false)
-                            use reader = new StreamReader(stream, Encoding.UTF8, false, 4096, true)
-                            use writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, true)
-                            writer.AutoFlush <- true
-
-                            let initialize =
-                                readRequest reader cancellation.Token
-                                |> fun work -> work.GetAwaiter().GetResult()
-
-                            send
-                                writer
-                                (Notification.Query("ready", Request.id initialize, ClientJson.empty))
-                                cancellation.Token
-                            |> fun work -> work.GetAwaiter().GetResult()
-
+                            let reader = peer
+                            let writer = peer
                             let presentation = TestPresentation()
 
                             let running =
@@ -511,7 +463,7 @@ let tests =
                                     (fun _ -> Error "No graphical clipboard session is available.")
                                     directory
                                     "main"
-                                    (connecting.GetAwaiter().GetResult())
+                                    peer.Connection
                                     cancellation.Token
 
                             let projectSettings =
@@ -592,8 +544,7 @@ let tests =
                         finally
                             cancellation.Cancel()
 
-                            if File.Exists path then
-                                File.Delete path
+                            cancellation.Cancel()
 
                             if Directory.Exists directory then
                                 Directory.Delete(directory, true)
@@ -601,40 +552,13 @@ let tests =
                 testCase "panel dismissal restores the exact control through resize and late replies"
                 <| fun _ ->
                     if not (OperatingSystem.IsWindows()) then
-                        let path =
-                            Path.Combine(
-                                Path.GetTempPath(),
-                                "galatea-focus-" + Guid.NewGuid().ToString("N") + ".socket"
-                            )
-
-                        use listener =
-                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-
-                        listener.Bind(UnixDomainSocketEndPoint path)
-                        listener.Listen 1
+                        use peer = new ClientConnectionFixture()
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
 
                         try
-                            let connecting =
-                                Connection.Connect(
-                                    path,
-                                    Path.GetTempPath(),
-                                    (fun () -> failtest "Unexpected launch."),
-                                    cancellation.Token
-                                )
-
-                            use peer = listener.Accept()
-                            use stream = new NetworkStream(peer, false)
-                            use reader = new StreamReader(stream, Encoding.UTF8, false, 4096, true)
-                            use writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, true)
-                            writer.AutoFlush <- true
-
-                            let initialize =
-                                readRequest reader cancellation.Token
-                                |> fun work -> work.GetAwaiter().GetResult()
-
-                            sendQuery writer "ready" (Request.id initialize) "{}" cancellation.Token
-                            let connection = connecting.GetAwaiter().GetResult()
+                            let reader = peer
+                            let writer = peer
+                            let connection = peer.Connection
 
                             let presentation = TestPresentation(background = (0xfauy, 0xf8uy, 0xf5uy))
 
@@ -851,7 +775,7 @@ let tests =
                                 "pasted command remains in the composer before the draft"
 
                             Task.Delay(100, cancellation.Token).GetAwaiter().GetResult()
-                            Expect.equal peer.Available 0 "pasting a command does not send a workspace request"
+                            Expect.equal peer.PendingRequests 0 "pasting a command does not send a workspace request"
 
                             Expect.isFalse
                                 (presentation.ScreenContains "Tab complete · Enter run")
@@ -1036,47 +960,18 @@ let tests =
                         finally
                             cancellation.Cancel()
 
-                            if File.Exists path then
-                                File.Delete path
+                            cancellation.Cancel()
                 testCase
                     "pasted text stays in composer; continuation newline sends one multiline message; stream updates in place"
                 <| fun _ ->
                     if not (OperatingSystem.IsWindows()) then
-                        let path =
-                            Path.Combine(Path.GetTempPath(), "galatea-ui-" + Guid.NewGuid().ToString("N") + ".socket")
-
-                        use listener =
-                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-
-                        listener.Bind(UnixDomainSocketEndPoint path)
-                        listener.Listen 1
+                        use peer = new ClientConnectionFixture()
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
 
                         try
-                            let connecting =
-                                Connection.Connect(
-                                    path,
-                                    Path.GetTempPath(),
-                                    (fun () -> failtest "No host launch expected."),
-                                    cancellation.Token
-                                )
-
-                            use peer = listener.Accept()
-                            use stream = new NetworkStream(peer, false)
-                            use reader = new StreamReader(stream, Encoding.UTF8, false, 4096, true)
-                            use writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, true)
-                            writer.AutoFlush <- true
-
-                            let initialize =
-                                readRequest reader cancellation.Token
-                                |> fun task -> task.GetAwaiter().GetResult()
-
-                            let readyId = Request.id initialize
-
-                            send writer (Notification.Query("ready", readyId, ClientJson.empty)) cancellation.Token
-                            |> fun task -> task.GetAwaiter().GetResult()
-
-                            let connection = connecting.GetAwaiter().GetResult()
+                            let reader = peer
+                            let writer = peer
+                            let connection = peer.Connection
                             let presentation = TestPresentation()
 
 
@@ -1795,6 +1690,8 @@ let tests =
                                   budget_owner = "session-id"
                                   budget_limit = None
                                   balance = None
+                                  instance = "fixture"
+                                  revision = 0L
                                   tokens_charged = 0L
                                   blocked_calls = []
                                   running_calls = 0
@@ -2389,54 +2286,21 @@ let tests =
                                 cancellation.Cancel()
                                 failtestf "Ctrl+C did not exit an idle empty composer. Screen: %s" presentation.Screen
                         finally
-                            if File.Exists path then
-                                File.Delete path
+                            cancellation.Cancel()
                 testCase "keyboard workflow configures and inspects a conversation"
                 <| fun _ ->
                     if OperatingSystem.IsLinux() then
-                        let path =
-                            Path.Combine(
-                                Path.GetTempPath(),
-                                "galatea-keyboard-" + Guid.NewGuid().ToString("N") + ".socket"
-                            )
-
                         let directory =
                             Path.Combine(Path.GetTempPath(), "galatea-work-" + Guid.NewGuid().ToString("N"))
 
                         Directory.CreateDirectory directory |> ignore
 
-                        use listener =
-                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-
-                        listener.Bind(UnixDomainSocketEndPoint path)
-                        listener.Listen 1
+                        use peer = new ClientConnectionFixture()
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
 
                         try
-                            let connecting =
-                                Connection.Connect(
-                                    path,
-                                    Path.GetTempPath(),
-                                    (fun () -> failtest "No host launch expected."),
-                                    cancellation.Token
-                                )
-
-                            use peer = listener.Accept()
-                            use stream = new NetworkStream(peer, false)
-                            use reader = new StreamReader(stream, Encoding.UTF8, false, 4096, true)
-                            use writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, true)
-                            writer.AutoFlush <- true
-
-                            let initialize =
-                                readRequest reader cancellation.Token
-                                |> fun work -> work.GetAwaiter().GetResult()
-
-                            send
-                                writer
-                                (Notification.Query("ready", Request.id initialize, ClientJson.empty))
-                                cancellation.Token
-                            |> fun work -> work.GetAwaiter().GetResult()
-
+                            let reader = peer
+                            let writer = peer
                             let presentation = TestPresentation()
 
 
@@ -2447,7 +2311,7 @@ let tests =
                                     (fun _ -> Error "No graphical clipboard session is available.")
                                     (Path.GetTempPath())
                                     "main"
-                                    (connecting.GetAwaiter().GetResult())
+                                    peer.Connection
                                     cancellation.Token
 
                             let initial =
@@ -2656,6 +2520,8 @@ let tests =
                                   budget_owner = "session-id"
                                   budget_limit = None
                                   balance = None
+                                  instance = "fixture"
+                                  revision = 0L
                                   tokens_charged = 0L
                                   blocked_calls = []
                                   running_calls = 0
@@ -3146,8 +3012,7 @@ let tests =
                                 failtestf "Ctrl+D did not exit the empty child composer. Screen: %s" presentation.Screen
                         finally
 
-                            if File.Exists path then
-                                File.Delete path
+                            cancellation.Cancel()
 
                             if Directory.Exists directory then
                                 Directory.Delete directory ] ]

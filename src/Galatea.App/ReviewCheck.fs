@@ -181,12 +181,7 @@ module internal ReviewCheck =
                                         writeScope = [] }
                                   requiredChecks = Set.empty
                                   goal = false
-                                  deadline =
-                                    [ parent.assignment |> Option.bind (fun assignment -> assignment.brief.deadline)
-                                      store.GoalDeadline context.callId |> require ]
-                                    |> List.choose id
-                                    |> List.sort
-                                    |> List.tryHead }
+                                  deadline = store.CallDeadline context.callId |> require }
 
                             store.StartChild(
                                 limits,

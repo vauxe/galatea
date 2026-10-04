@@ -156,12 +156,364 @@ let private prepareSession (store: Store) directory selector items policy key =
 let private prepare store directory items policy key =
     prepareSession store directory "main" items policy key
 
+let private prepareGoalCall (store: Store) directory =
+    let receipt =
+        store.AdmitMessage(contentLimits, message directory "goal-deadline" "work")
+        |> ok
+
+    store.ApplyControl(
+        contentLimits,
+        receipt.session,
+        "goal",
+        source,
+        SessionControl.Goal(
+            Some
+                { objective = exact "Finish work"
+                  requiredChecks = Set.empty
+                  deadline = Some(Instant 100L) }
+        ),
+        Instant 1L
+    )
+    |> ok
+    |> ignore
+
+    let inputs = store.PendingInputs receipt.session |> ok
+
+    let _, attempt =
+        store.ClaimTurn(
+            { request store directory receipt with
+                inputs = inputs |> List.map _.id
+                conversation = Transcript.appendInputs [] inputs },
+            "model-v1",
+            Instant 1L
+        )
+        |> ok
+
+    let _, calls =
+        store.CommitTurn(
+            contentLimits,
+            attempt.id,
+            response [ toolCall "deadline" ],
+            (fun _ _ -> Ok("work-v1", ReplayPolicy.AtMostOnce, None)),
+            Instant 2L
+        )
+        |> ok
+
+    receipt.session, calls.Head
+
 let tests =
     testList
         "scheduling"
         [ testList
               "e2e"
-              [ testCase "scheduler candidates omit idle history and retain new and cancelled running work"
+              [ testCase "goal deadlines reject claims while permitting reconciliation and outcome delivery"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+                        let session, call = prepareGoalCall store directory
+
+                        Expect.equal
+                            (store.CallDeadline call.id |> ok)
+                            (Some(Instant 100L))
+                            "the Call retains its goal deadline"
+
+                        Expect.isError
+                            (store.ClaimCall(contentLimits, call.id, Instant 100L))
+                            "claim checks expiry without a scheduler scan"
+
+                        let _, attempt = store.ClaimCall(contentLimits, call.id, Instant 99L) |> ok
+
+                        store.CompleteCall(
+                            contentLimits,
+                            attempt.id,
+                            CallOutcome.Indeterminate(Problem.create (body "Unknown effect.")),
+                            Instant 99L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let _, reconciliation =
+                            store.ClaimReconciliation(call.id, "work-v1", Instant 100L) |> ok
+
+                        Expect.equal reconciliation.kind AttemptKind.Reconcile "expired work can still be reconciled"
+
+                        store.CompleteCall(contentLimits, reconciliation.id, CallOutcome.Returned None, Instant 100L)
+                        |> ok
+                        |> ignore
+
+                        let notice =
+                            store.ExpireGoal(session, contentLimits, Instant 100L) |> ok |> Option.get
+
+                        Expect.isOk
+                            (store.ClaimCall(contentLimits, notice.id, Instant 100L))
+                            "expiry does not suppress the terminal notice")
+                testCase "current goal deadlines constrain Calls from earlier revisions"
+                <| fun () ->
+                    for deadline, claimAt, permitted in
+                        [ Some(Instant 100L), Instant 100L, false
+                          Some(Instant 50L), Instant 50L, false
+                          Some(Instant 200L), Instant 100L, true
+                          None, Instant 300L, true ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+                            let session, call = prepareGoalCall store directory
+
+                            let definition =
+                                deadline
+                                |> Option.map (fun deadline ->
+                                    { objective = exact "Updated objective"
+                                      requiredChecks = Set.empty
+                                      deadline = Some deadline })
+
+                            store.ApplyControl(
+                                contentLimits,
+                                session,
+                                "revise",
+                                source,
+                                SessionControl.Goal definition,
+                                Instant 3L
+                            )
+                            |> ok
+                            |> ignore
+
+                            Expect.equal
+                                (store.CallDeadline call.id |> ok)
+                                deadline
+                                "the current goal governs old unfinished work"
+
+                            Expect.equal
+                                (store.ClaimCall(contentLimits, call.id, claimAt) |> Result.isOk)
+                                permitted
+                                "revision cannot silently remove the deadline")
+                testCase "goal expiry retires older work and permits a new ordinary task"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+                        let session, call = prepareGoalCall store directory
+
+                        store.ApplyControl(
+                            contentLimits,
+                            session,
+                            "revise",
+                            source,
+                            SessionControl.Goal(
+                                Some
+                                    { objective = exact "Updated objective"
+                                      requiredChecks = Set.empty
+                                      deadline = Some(Instant 100L) }
+                            ),
+                            Instant 3L
+                        )
+                        |> ok
+                        |> ignore
+
+                        store.ExpireGoal(session, contentLimits, Instant 100L)
+                        |> ok
+                        |> Option.get
+                        |> ignore
+
+                        Expect.isTrue
+                            (store.CallCancelled call.id |> ok)
+                            "expiry retires work from the earlier revision"
+
+                        Expect.isError
+                            (store.ClaimCall(contentLimits, call.id, Instant 101L))
+                            "failed goal state cannot release old work"
+
+                        let next =
+                            store.AdmitMessage(contentLimits, message directory "new-task" "New ordinary task.")
+                            |> ok
+
+                        let inputs = store.PendingInputs session |> ok
+                        let history, envelopes = store.Conversation(session, contentLimits) |> ok
+
+                        let request =
+                            { request store directory next with
+                                inputs = inputs |> List.map _.id
+                                conversation = Transcript.appendInputs history inputs
+                                envelopes = envelopes }
+
+                        Expect.isOk
+                            (store.ClaimTurn(request, "model-v1", Instant 101L))
+                            "the finished goal does not constrain new user work")
+                testCase "a shortened goal deadline cancels a running tool without proving physical termination"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+                        let session, call = prepareGoalCall store directory
+
+                        let revise id due =
+                            store.ApplyControl(
+                                contentLimits,
+                                session,
+                                id,
+                                source,
+                                SessionControl.Goal(
+                                    Some
+                                        { objective = exact "Keep working"
+                                          requiredChecks = Set.empty
+                                          deadline = Some(Instant due) }
+                                ),
+                                Instant 3L
+                            )
+                            |> ok
+                            |> ignore
+
+                        revise "extend" 30000L
+                        let started, cancelled = gates (), gates ()
+
+                        let physical =
+                            TaskCompletionSource<CallOutcome<AgentContent option>>(
+                                TaskCreationOptions.RunContinuationsAsynchronously
+                            )
+
+                        let mutable current = 10L
+
+                        let adapter =
+                            tool ReplayPolicy.AtMostOnce (fun _ _ -> Ok None) (fun _ _ token ->
+                                token.Register(fun () -> cancelled.TrySetResult() |> ignore) |> ignore
+                                started.TrySetResult() |> ignore
+                                physical.Task)
+
+                        let execution =
+                            Execution(
+                                store,
+                                { settings [ adapter ] emptyModel with
+                                    clock = fun () -> Instant(Interlocked.Read(&current)) }
+                            )
+
+                        try
+                            execution.Step(session, CancellationToken.None).GetAwaiter().GetResult()
+                            |> ignore
+
+                            started.Task.WaitAsync(TimeSpan.FromSeconds 3.0).GetAwaiter().GetResult()
+                            revise "shorten" 20L
+                            Interlocked.Exchange(&current, 20L) |> ignore
+
+                            execution.Step(session, CancellationToken.None).GetAwaiter().GetResult()
+                            |> ignore
+
+                            cancelled.Task.WaitAsync(TimeSpan.FromSeconds 3.0).GetAwaiter().GetResult()
+                            execution.Drain().GetAwaiter().GetResult()
+
+                            Expect.isFalse
+                                physical.Task.IsCompleted
+                                "the cancellation signal does not establish physical termination"
+
+
+                            let attempt =
+                                store.Attempts() |> ok |> List.find (fun attempt -> attempt.call = call.id)
+
+                            match attempt.outcome with
+                            | Some(CallOutcome.Indeterminate _) -> ()
+                            | outcome -> failtestf "Expected an unknown external outcome, got %A" outcome
+                        finally
+                            physical.TrySetResult(CallOutcome.Returned None) |> ignore)
+                testCase "cancellation before reconciliation preserves the original unknown effect"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let session, calls =
+                            prepare store directory [ toolCall "unknown" ] ReplayPolicy.AtMostOnce None
+
+                        let call = calls.Head
+                        let _, attempt = store.ClaimCall(contentLimits, call.id, now ()) |> ok
+
+                        store.CompleteCall(
+                            contentLimits,
+                            attempt.id,
+                            CallOutcome.Indeterminate(Problem.create (body "Unknown effect.")),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        use stop = new CancellationTokenSource()
+                        let mutable invoked = false
+
+                        let adapter =
+                            { tool ReplayPolicy.AtMostOnce (fun _ _ -> Ok None) (fun _ _ _ ->
+                                  failtest "Execution must not repeat.") with
+                                reconcile =
+                                    Some(fun _ _ _ ->
+                                        invoked <- true
+                                        Task.FromResult(CallOutcome.Returned None)) }
+
+                        let configuration =
+                            { settings [ adapter ] emptyModel with
+                                notify =
+                                    function
+                                    | RuntimeEvent.CallChanged(_, Some attempt, CallState.Running) when
+                                        attempt.kind = AttemptKind.Reconcile
+                                        ->
+                                        stop.Cancel()
+                                    | _ -> () }
+
+                        let execution = Execution(store, configuration)
+
+                        try
+                            execution.Step(session, stop.Token).GetAwaiter().GetResult() |> ignore
+                        with :? OperationCanceledException ->
+                            ()
+
+                        execution.Drain().GetAwaiter().GetResult()
+                        Expect.isFalse invoked "the cancelled reconciliation adapter did not start"
+
+                        let reconciliation =
+                            store.Attempts()
+                            |> ok
+                            |> List.find (fun attempt -> attempt.kind = AttemptKind.Reconcile)
+
+                        match reconciliation.outcome with
+                        | Some(CallOutcome.Indeterminate problem) ->
+                            Expect.equal
+                                problem.kind
+                                ProblemKind.Interrupted
+                                "unstarted observation can be retried within the interruption limit"
+                        | outcome -> failtestf "Expected the original action to remain unknown, got %A" outcome
+
+                        Expect.isTrue
+                            (store.ActiveCalls()
+                             |> ok
+                             |> List.exists (fun (active, state) -> active.id = call.id && state = "blocked"))
+                            "cancelling observation cannot settle the action"
+
+                        Expect.isOk
+                            (store.ClaimReconciliation(call.id, "work-v1", now ()))
+                            "interruption permits another observation without repeating the action")
+                testCase "a deadline crossed after claim prevents adapter invocation"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+                        let session, call = prepareGoalCall store directory
+                        let mutable current = 99L
+                        let mutable invoked = 0
+
+                        let adapter =
+                            tool ReplayPolicy.AtMostOnce (fun _ _ -> Ok None) (fun _ _ _ ->
+                                Interlocked.Increment(&invoked) |> ignore
+                                Task.FromResult(CallOutcome.Returned None))
+
+                        let settings =
+                            { settings [ adapter ] emptyModel with
+                                clock = fun () -> Instant(Interlocked.Read(&current))
+                                notify =
+                                    function
+                                    | RuntimeEvent.CallChanged(started, Some _, CallState.Running) when
+                                        started.id = call.id
+                                        ->
+                                        Interlocked.Exchange(&current, 100L) |> ignore
+                                    | _ -> () }
+
+                        let execution = Execution(store, settings)
+
+                        execution.Step(session, CancellationToken.None).GetAwaiter().GetResult()
+                        |> ignore
+
+                        execution.Drain().GetAwaiter().GetResult()
+                        Expect.equal invoked 0 "no external action starts after the deadline")
+                testCase "scheduler candidates omit idle history and retain new and cancelled running work"
                 <| fun () ->
                     temporary (fun directory ->
                         use store = Store.openDirectory directory |> ok

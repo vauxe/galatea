@@ -40,6 +40,8 @@ let private session =
       budget_owner = "s"
       budget_limit = None
       balance = None
+      instance = "fixture"
+      revision = 0L
       tokens_charged = 0L
       blocked_calls = []
       running_calls = 0
@@ -52,7 +54,155 @@ let tests =
         "client architecture state"
         [ testList
               "unit"
-              [ testCase "typed Session filters round-trip with explicit wire defaults"
+              [ testCase "Session queries and events share version ordering across reconnect"
+                <| fun _ ->
+                    let receive snapshot state =
+                        ClientState.update (ClientEvent.Received(Notification.Session snapshot)) state
+                        |> fst
+
+                    let old =
+                        { session with
+                            revision = 7L
+                            state = "running" }
+
+                    let initial = ClientState.create "/project" "main" |> receive old
+                    let offline, _ = ClientState.update (ClientEvent.Disconnected "lost") initial
+                    let reconnect, requests = ClientState.update ClientEvent.Reconnected offline
+
+                    let id =
+                        requests
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Sessions(id, query)) when query.session_id = Some "s" ->
+                                Expect.isTrue query.include_ended "reconnect includes Sessions ended during the gap"
+                                Some id
+                            | _ -> None)
+
+                    let ended =
+                        { old with
+                            revision = 9L
+                            state = "ended" }
+
+                    let answer = JsonSerializer.SerializeToElement {| entries = [| ended |] |}
+
+                    let refreshed, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Query("sessions", id, answer))) reconnect
+
+                    let afterOldEvent = receive old refreshed
+
+                    Expect.equal
+                        afterOldEvent.sessions["s"].state
+                        "ended"
+                        "late live state cannot overwrite a newer query"
+
+                    let stillOld, _ =
+                        ClientState.update (ClientEvent.Disconnected "restart") afterOldEvent
+
+                    let replacement, _ = ClientState.update ClientEvent.Reconnected stillOld
+
+                    let restarted =
+                        { old with
+                            instance = "replacement"
+                            revision = 1L
+                            state = "idle" }
+
+                    let current = receive restarted replacement |> receive ended
+
+                    Expect.equal
+                        current.sessions["s"].instance
+                        "replacement"
+                        "old instance cannot overwrite new connection state"
+
+                    Expect.equal current.sessions["s"].state "idle" "revision restarts within a new instance"
+
+                testCase "a newer metadata response survives an older intervening live snapshot"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+
+                    let seeded, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Session session)) initial
+
+                    let offline, _ = ClientState.update (ClientEvent.Disconnected "gap") seeded
+                    let reconnect, requests = ClientState.update ClientEvent.Reconnected offline
+
+                    let id =
+                        requests
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
+                            | _ -> None)
+
+                    let live =
+                        { session with
+                            revision = 2L
+                            state = "running" }
+
+                    let withLive, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Session live)) reconnect
+
+                    let newest =
+                        { live with
+                            revision = 3L
+                            state = "ended" }
+
+                    let response = JsonSerializer.SerializeToElement {| entries = [| newest |] |}
+
+                    let updated, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Query("sessions", id, response))) withLive
+
+                    Expect.equal updated.sessions["s"].state "ended" "a live event does not cancel a fresher query"
+
+                testCase "disconnect labels provisional output as incomplete and committed text replaces it"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+
+                    let seeded, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Session session)) initial
+
+                    let streamed, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Delta("s", "turn", "attempt", false, "before")))
+                            seeded
+
+                    let offline, _ = ClientState.update (ClientEvent.Disconnected "lost") streamed
+                    let partial = offline.conversations["main"].items["stream:turn:attempt"]
+                    Expect.equal partial.availability (Some "partial") "loss is explicit"
+                    Expect.stringContains partial.label "incomplete" "the visible label identifies the gap"
+                    let online, _ = ClientState.update ClientEvent.Reconnected offline
+
+                    let late, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Delta("s", "turn", "attempt", false, "after")))
+                            online
+
+                    Expect.equal
+                        late.conversations["main"].items[partial.id].text
+                        "before"
+                        "disjoint fragments are not joined"
+
+                    let complete, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Reply(
+                                    "s",
+                                    "reply",
+                                    10L,
+                                    "before missing after",
+                                    Some "turn",
+                                    Some "attempt"
+                                )
+                            ))
+                            late
+
+                    Expect.equal
+                        complete.conversations["main"].items[partial.id].text
+                        "before missing after"
+                        "retained reply repairs the gap"
+
+                    Expect.equal
+                        complete.conversations["main"].items[partial.id].label
+                        "Agent"
+                        "incomplete warning clears with confirmation"
+
+                testCase "typed Session filters round-trip with explicit wire defaults"
                 <| fun _ ->
                     let decode raw =
                         match Protocol.decode 4096 raw with
@@ -1060,6 +1210,7 @@ let tests =
                         { session with
                             session = "archived"
                             selector = "archived"
+                            revision = 2L
                             binding =
                                 { session.binding with
                                     workdir = "/live-work" } }
@@ -1069,6 +1220,7 @@ let tests =
 
                     let stale =
                         { live with
+                            revision = 1L
                             binding =
                                 { live.binding with
                                     workdir = "/old-work" } }

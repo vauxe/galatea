@@ -217,14 +217,7 @@ module internal DelegateTool =
                                         let deadline =
                                             optional "deadline"
                                             |> Option.map deadline
-                                            |> Option.orElse (
-                                                [ parent.assignment
-                                                  |> Option.bind (fun assignment -> assignment.brief.deadline)
-                                                  store.GoalDeadline context.callId |> require ]
-                                                |> List.choose id
-                                                |> List.sort
-                                                |> List.tryHead
-                                            )
+                                            |> Option.orElse (store.CallDeadline context.callId |> require)
 
                                         let brief =
                                             { objective =

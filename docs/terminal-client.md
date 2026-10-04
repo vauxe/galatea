@@ -1,10 +1,8 @@
 # Terminal client
 
 This document defines how people compose messages, read output, inspect work,
-and control Sessions in the terminal client. It is an interaction design
-contract, not a claim that every interaction is implemented or accepted in real
-terminal windows. [Implementation status](status.md#client-architecture) records
-those boundaries.
+and control Sessions in the terminal client. It is an interaction design contract.
+[Implementation status](status.md#client-architecture) identifies implemented behavior and acceptance in real terminal windows.
 
 Start with the [user journey](#user-journey) and [screen](#screen) for the
 overall interface, or [keys and commands](#keys-and-commands) for keyboard
@@ -26,29 +24,34 @@ Choose a task to find its interaction rules:
 - Select, copy, and navigate: [selection and copying](#selection-and-copying),
   and [keys and commands](#keys-and-commands).
 
-Running `galatea` opens `Galatea.Tui`, which uses `Galatea.Protocol` for backend
-communication and `Galatea.Terminal` for terminal input, layout, and rendering.
-It uses the [default application
-directory](layout-and-config.md#application-data) and connects to the shared
-executor, starting it automatically when needed. On connection, it sends
-`initialize` with its current directory and waits for `ready` before sending
-user requests.
+Running `galatea` opens `Galatea.Tui`, using Protocol types and Terminal input, layout, and rendering.
+App supplies the [shared HTTP client](client-architecture.md#shared-communication).
+It discovers or starts the executor in the selected application directory.
+It loads the local access key and subscribes to events before submitting work that needs streamed output.
 
-New root Sessions default to that client's current directory as `workdir`,
-subject to [inbound authority checks](client.md#inbound-objects). Existing
-Sessions keep their stored binding. The executor's startup directory does not
-set a default for other clients.
+When creating a local root Session, the client supplies its selected directory in `message.workdir`.
+The backend applies [inbound authority checks](client.md#inbound-objects).
+Existing Sessions keep their saved binding.
 
-With `--request <json>`, the client sends one request, prints its matching
-receipt, query response, or `problem`, and exits. For messages and controls this
-confirms admission only, not execution completion. Scripts that need a later
-reply or Session status keep the protocol connection open and read its events.
-EOF disconnects the client. The executor continues any admitted work.
+The [script interface](client.md#one-protocol) defines single and multiple request handling and exit conditions.
+Client exit leaves admitted work running.
+
+## Scope
+
+The required workflow is local: compose, send, inspect progress and retained results, control work, and recover after interruption.
+Preserve drafts, request identities, source completeness, and explicit action targets throughout that workflow.
+Provide keyboard access, selectable conversation text, copyable diagnostics, and native clipboard access on the supported environment.
+Recovery actions can use Status, the action menu, or a direct command.
+
+Arbitrary text selection in every panel, folded-paste editing, timing-based paste detection, custom palettes, and OSC 52 clipboard delivery are optional extensions.
+Add them when an actual workflow needs them.
+Large shell-output sharing follows the bounded behavior in [user shell commands](#user-shell-commands).
+Qualify additional operating systems, terminals, and assistive technologies before claiming support.
 
 ## User journey
 
 The client helps a person direct work, inspect progress and evidence, and resume
-unfinished work. Every surface identifies the current Session/draft, directory,
+unfinished work. Work views identify the current Session/draft, directory,
 action target, input admission, recorded activity, source completeness, and
 available next actions.
 
@@ -320,8 +323,8 @@ use. Symbols remain an independent preference. All these preferences follow the
 Settings rules for preview, Apply, and persistence.
 
 When the background is unknown, Auto keeps terminal-default text and surfaces.
-It uses named ANSI cyan for accents, yellow for attention, and red for errors,
-together with cues that do not depend on color. Do not assume a dark background.
+It uses named ANSI cyan for accents, yellow for attention, and red for errors.
+It also uses cues that do not depend on color. Do not assume a dark background.
 A reported color does not describe transparency or background images, and
 painting cells may leave the terminal transparent. Offer explicit appearances
 and terminal adjustments without promising contrast on an unknown background.
@@ -364,14 +367,13 @@ tests do not establish accessible interaction.
 | connection | Show it in the status row. After disconnection, label execution information as last known. |
 | delivery | Show admission state beside the message or recovered draft: pending, rejected, or unknown. Admission is separate from execution. |
 | execution | Show recorded progress, waiting, interruption, and outcomes in activity and status views. |
-| attention | Show the target, required action, and supported recovery at the affected item or field and in the overview. |
+| attention | Identify the target and reason. Make diagnostics and supported recovery reachable from the work view or Status. |
 
 Update routine progress in place. When progress cannot be measured, show the
 reported phase or an indeterminate label. Do not derive a percentage from
 elapsed time or prose. Keep failures beside their source while preserving the
 query, choices, draft, and references. Prior results retain their original query
-and a stale label. Global announcements refer to that same condition and share
-its lifecycle.
+and a stale label. If a global announcement repeats a condition, it retains that condition's identity and resolution state.
 
 Unresolved failures and required actions take precedence over routine progress
 and success. Within that priority, show blockers of the current action first.
@@ -391,7 +393,7 @@ the selected condition and reading anchor. Offer full, copyable diagnostics and
 only recovery actions supported for that target. An admission retry preserves
 the request identity. An output-read retry never reruns a tool.
 
-When offline, offer Reconnect and explain why Retry admission is unavailable.
+When offline, make Reconnect reachable and explain why Retry admission is unavailable.
 Reconnect refreshes facts without replaying actions. After readiness, an
 explicit admission retry submits the same identity. Every action produces
 pending feedback or a refusal reason, even if its prerequisite changed after the
@@ -493,7 +495,7 @@ a click runs it.
 
 Esc suppresses suggestions until the command token changes. Unrelated edits and
 output do not reopen them. Execution removes only the prefix through the cursor
-and preserves the suffix. Paste stays literal, and unknown commands fail locally
+and preserves the suffix. Bracketed paste stays literal, and unknown commands fail locally
 rather than becoming model input.
 
 Browsers name their scope, use the available height, and show effective
@@ -673,17 +675,16 @@ A short affirmative reply is not a general permission grant. Adapters still
 check confirmation against the exact request. Model wording cannot create
 authority or an interactive approval control.
 
-Place backend-supported recovery controls beside the relevant item. Name their
-effect, such as retrying a read or resolving a blocked Call. Closing details,
+Make backend-supported recovery reachable from the work view, Status, or the action menu.
+Name the target and effect, such as retrying a read or resolving a blocked Call. Closing details,
 hiding a notice, declining a proposed action in a reply, and stopping work are
 different operations. Esc returns under the common navigation rules. It never
 submits a refusal, clears a waiting state, or cancels execution. Do not offer
 Skip or Resolve unless the corresponding operation has a defined backend effect.
 
-Put blocked-Call resolution beside that Call's state, arguments, problem, and
-retained evidence. Require the operator's resolution evidence and name Retry,
-Return result, and Mark failed distinctly. Session control forms may link here,
-but are not the only route to resolution. Recheck the target and state at
+Before blocked-Call resolution, make that Call's state, arguments, problem, and retained evidence available.
+Require the operator's resolution evidence and name Retry, Return result, and Mark failed distinctly.
+Submit the resolution through an explicit action. Recheck the target and state at
 activation. Another client's resolution removes obsolete controls. Keep the
 reader open and preserve any unsubmitted evidence draft.
 
@@ -734,8 +735,10 @@ or attachment needs another read, offer `View full content`. Use its known name
 or `Text attachment`.
 
 Do not invent a filename. Bound reads under the paging and completeness rules.
-Part indexes, MIME types, encodings, byte counts, digests, and storage IDs
-belong in diagnostics unless they explain a failure or limit. Do not generate a
+
+Unless technical metadata explains a failure or limit, keep it in diagnostics.
+This metadata includes part indexes, MIME types, encodings, byte counts, digests, and storage IDs.
+Do not generate a
 part inventory in the conversation or its first expansion. Preserve literal
 words that resemble metadata. For non-text parts, identify the attachment or
 unsupported preview accurately rather than decoding it as misleading text.
@@ -745,8 +748,9 @@ byte-range summary or `Text:` heading. Label empty, partial, truncated, and
 unavailable results, as well as retention failures. Exact ranges remain in
 Diagnostics. Omit a redundant reference prompt only if two conditions hold. The
 displayed text must cover the returned range.
+The reference must identify that same content.
 
-The reference must identify that same content. This does not establish that the
+This does not establish that the
 entire file was read. Keep actions for distinct, truncated, or unavailable
 attachments.
 
@@ -755,8 +759,8 @@ requests](memory.md#request) are composed independently from instructions,
 declarations, and selected history. Inspection, folding, older reads, and
 appearance changes do not change request context. Stored content, a loaded
 excerpt, an admitted Input, and inclusion in a particular request are separate
-facts. Compacted messages may remain readable, and full content inspected in the
-client may still appear only as a reference or preview in a request.
+facts. Compacted messages may remain readable in the client.
+A model request may include only a reference or preview of content that the client displays in full.
 
 An item's source label is neither `Model context` nor proof of delivery. Verify
 an exact request through recorded artifacts where available, rather than
@@ -779,9 +783,9 @@ completeness.
 
 Each Session keeps its own draft: text and unsent references, editable while
 output streams. Attachments show their names and can be removed before sending.
-Pasting never submits or activates input shortcuts. A long paste may fold
-visually but must not be silently truncated. Enable bracketed paste where
-available.
+Bracketed paste inserts literal text without submitting or activating input shortcuts.
+Keep pasted text editable and complete within the input limit.
+Enable bracketed paste where available.
 
 Treat the draft as one recoverable editing value. Its text, cursor, selection,
 undo history, and reference identities belong to the originating conversation
@@ -802,8 +806,8 @@ restore that snapshot on rejection or uncertain admission. If the user has
 edited since submission, leave that editor unchanged.
 
 Show the recovered message separately with explicit Restore and Copy actions.
-Restore swaps in the recovered editor and references while retaining the
-complete newer editor for an explicit Return to newer draft action. Returning
+Restore swaps in the recovered editor and references.
+It retains the complete newer editor for an explicit Return to newer draft action. Returning
 preserves edits made to the recovered message for later restoration. Finish that
 return before restoring a different recovery in the same conversation.
 
@@ -830,13 +834,14 @@ If an empty composer has recallable input, show its history key where space
 permits. Include its Session scope. A running agent does not disable editing or
 change the editor into a different submission mode.
 
-Paste is one literal, undoable insertion, including newlines and text starting
+Bracketed paste is one literal, undoable insertion, including newlines and text starting
 with `/`, `!`, or `@`. If an input limit rejects it, retain the previous draft
-and explain that nothing was inserted. If long pasted text is visually folded,
-the marker is display-only: copying, editing, undo, and submission operate on
-the original text. A bracketed paste event supplies this distinction reliably.
+and explain that nothing was inserted.
+Copying, editing, undo, and submission use the original text.
+
+A bracketed paste event supplies this distinction reliably.
 Ordinary key events do not establish whether text was typed or pasted. Do not
-claim paste protection for unsupported terminals without a qualified fallback.
+claim paste protection for terminals that omit bracketed paste markers.
 
 Before submitting, check the complete draft against the message-text byte limit.
 An oversized draft stays editable, with its references and undo history intact.
@@ -848,8 +853,10 @@ list](#keys-and-commands). At the start, `!` enters [Shell
 mode](#user-shell-commands). In a message, `@` adds a file reference. `#`
 remains ordinary text, including Markdown headings and issue numbers.
 
-In message mode, typing `@` at the start of the input or after whitespace,
-outside inline or fenced code, opens file completion. Search permitted workspace
+In message mode, typing `@` at the start of input or after whitespace opens file completion.
+Inline and fenced code do not trigger completion.
+
+Search permitted workspace
 paths for the selected Session or draft directory. Display relative paths to
 distinguish same-named files. Candidates are file names, not uploaded contents.
 Completion neither reads entire directories into context nor calls a model.
@@ -877,7 +884,7 @@ label.
 New messages guide a later model request, without changing or interrupting one
 already in flight. A receipt or running state does not prove that a message was
 processed. Rejection preserves the draft and references for editing. Uncertain
-admission follows the [reconnect rules](client.md#local-connection-handshake).
+admission follows the [reconnect rules](client.md#startup-and-reconnect).
 
 Resolve each key against one interaction owner. Check the topmost picker first,
 then the focused editor's active completion. Check editing and submit actions
@@ -930,11 +937,11 @@ to message mode. With text present, it keeps its normal editing behavior.
 Show a `Message` button beside the sharing choice with the configured dismissal
 key. Activating it returns focus to the message composer without sending or
 discarding either draft. Users can send literal text beginning with `!` in
-message mode. Pasting never executes a command. Each Session keeps its own mode
+message mode. Bracketed paste never executes a command. Each Session keeps its own mode
 and current command.
 
-The TUI runs the user's shell locally under the user's OS account, using the
-selected Session's working directory when it exists on that machine. This is a
+The TUI runs the user's shell locally under the user's OS account.
+If the selected Session's working directory exists on that machine, the TUI uses it. This is a
 client effect, separate from the agent's [Docker Sandbox tool](shell.md). It
 does not inherit the agent's file scopes or expand the agent's authority. The
 directory must exist locally and must not belong to a sandbox or remote host.
@@ -951,8 +958,8 @@ outcome, and unsuccessful sharing stay visible without expanding. A successful
 command with no output needs only its heading. Do not add an empty output block
 or routine Command/Directory/Host/Capture/Outcome preamble.
 
-The default preview body uses at most six screen rows after wrapping, including
-channel and omission labels, and can shrink with available space. While running,
+The default preview body uses at most six screen rows after wrapping, including channel and omission labels.
+It can shrink with available space. While running,
 show recent retained output. At completion, show the whole short result or a
 head/tail excerpt. Keep stdout and stderr distinguishable without implying a
 total order between them. Use known hidden-line counts, or `More output` when a
@@ -1001,8 +1008,8 @@ observed execution as one [context-only message](../ARCHITECTURE.md#inputs),
 using normal admission, content retention, and deduplication. Store the command,
 execution host, directory, outcome, and any captured output. The complete
 message text, including its descriptive prefix, must fit the 65,536-byte UTF-8
-limit. For larger output, retain content separately and include a content
-reference with a bounded preview.
+limit. If it exceeds that limit, keep the result local and mark sharing as refused.
+The user can copy an excerpt into a later message.
 
 Do not silently truncate the shared record to fit the message limit. Mark
 capture or retention limits explicitly. The record enters history after
@@ -1165,11 +1172,12 @@ date.
 
 Display the time zone and convert to UTC for the protocol. Name check
 requirements without inventing results or choices unavailable from
-configuration. If the revision changes during editing, preserve the edit. Ask
+configuration.
+
+If the revision changes during editing, preserve the edit. Ask
 the user to review the newer definition before applying. Do not overwrite the
-edit automatically. The current control has no compare-and-set revision field,
-so this local check must not promise protection against an unseen concurrent
-update.
+edit automatically. The current control has no compare-and-set revision field.
+This local check cannot protect against an unseen concurrent update.
 
 Separate Clear goal from Stop work. Clear stops automatic continuation and
 leaves admitted actions alone. Stop follows Session cancellation, including
@@ -1285,10 +1293,9 @@ references together. Adding a reference grants access to its bytes, not its
 directory. Browsing, Git queries, and directory creation are explicit client
 operations. They do not require model calls.
 
-File operations follow authenticated user access at the execution host. The UI
-does not read arbitrary server paths or gain access by naming them. A remote
-client must not treat a server path as its own. Editing in the client and Git
-write operations are outside this iteration.
+File operations enforce the configured directory and Session scopes on the user's machine.
+Naming a path grants no additional access.
+Editing in the client and Git write operations are outside this iteration.
 
 ## Client operation boundary
 
@@ -1421,17 +1428,18 @@ return preserve work under the shared navigation contract.
 
 ## Selection and copying
 
-Startup guidance, conversation text, and composer text support ordinary
+Conversation text and composer text support ordinary
 left-button selection, with visible highlighting during the gesture.
 Conversation text includes generated activity summaries, meaningful headings,
 commands, paths, attachment descriptions, and errors, even when details are
-folded. Diagnostic values are selectable in their reader. Each reading surface
-owns its selection. It uses the same rules for source-backed and generated text.
+folded. Diagnostic values are selectable in their reader.
+A view that supports text selection owns its selection and follows the rules below.
 Buttons, borders, and disclosure glyphs are controls or decorations, not text
 sources.
 
-A list's selected row is not a text selection. Inspection must expose its useful
-text for copying. The compact status row exposes full values in Status. These
+A list's selected row identifies an item for inspection or action.
+List labels can remain controls; arbitrary label selection is optional.
+The compact status row exposes full values in Status. These
 controls need no second, screen-wide application selection mode. Use the
 terminal's mouse pointer without an additional cursor following it. Pointer
 movement and wheel scrolling do not change keyboard focus.
@@ -1544,11 +1552,11 @@ the available manual alternative. While an accepted copy is pending, show
 Copying. Then show brief success or failure at its source.
 
 Do not displace an unresolved execution problem. Report success only after the
-supported clipboard mechanism confirms the write. Merely sending a request to a
-terminal, if such a mechanism is supported, warrants an unconfirmed label and a
-paste-to-verify hint. It must not be reported as a confirmed host clipboard
-write. Keep late feedback tied to the original copy and conversation. Pasting
-always enters the draft without sending.
+supported clipboard mechanism confirms the write.
+If an optional terminal clipboard transport is added, distinguish a sent request from a confirmed write.
+
+Keep late feedback tied to the original copy and conversation.
+Bracketed paste enters the draft without sending.
 
 ## Keys and commands
 
@@ -1597,8 +1605,9 @@ Help/Status/Warnings readers follow the same return rule before execution
 controls. This rule is the same whether focus is in a field, list, or button. An
 active inline edit closes before its containing view.
 
-In the conversation, Ctrl+C interrupts the selected Session's agent in message
-mode or its user command in Shell mode, preserving the draft. While interruption
+In the conversation, Ctrl+C preserves the draft.
+In message mode, it interrupts the selected Session's agent.
+In Shell mode, it interrupts that Session's user command. While interruption
 is pending, another press cannot clear input or exit. When idle, Ctrl+C clears
 the focused composer's text with undo, or exits from an empty composer.
 
@@ -1666,8 +1675,8 @@ through the action picker. `/diff` opens Changes. Stop cancels the named
 Session. `/quit` and guarded Ctrl+C/Ctrl+D exits leave this client through the
 same handler. There is no double-press exit gesture.
 
-Normal exit waits for already submitted messages to receive admission results
-and for accepted connection writes to finish, with a bounded deadline. It does
+Normal exit waits for admission results of submitted messages and completion of accepted connection writes.
+That wait has a bounded deadline. It does
 not wait for the agent's reply. Rejection or uncertain admission postpones exit,
 preserves recovered drafts and explains the failure. The user can inspect the
 draft or explicitly quit again.
@@ -1707,8 +1716,9 @@ shell commands, and applying panel actions. Update hints in the same state
 transition as that context. A retained selection in another region must not
 determine them.
 
-Use the footer's supporting row for conversation hints. In other panels, place a
-compact hint near the active control. Do not add a separate hint strip alongside
+Use the footer's supporting row for conversation hints.
+Other panels can use a local hint or the bindings listed in `/help`.
+Do not add a separate hint strip alongside
 the footer's notice row. If space is limited, prefer the primary action and the
 dismiss or interrupt action.
 
@@ -1744,13 +1754,12 @@ Common actions have these direct commands:
 | `/help` | show effective shortcuts and basic interaction guidance |
 | `/quit` | exit this client |
 
-Other actions remain searchable and available beside their relevant objects,
-without separate parameterized slash commands. Session actions offer Pause,
+Other actions remain searchable through the action menu or available in Status.
+Entries can also offer shortcuts to their relevant actions. Session actions offer Pause,
 Resume, Stop, and Close according to state. Explain that Close ends the Session,
 whereas quitting only leaves the client. Session settings links to access, goal,
 and budget controls in their owning views. Message and call details open from
-their entries, and blocked calls offer guided recovery with their target already
-selected.
+their entries. Recovery identifies the blocked Call and its evidence before an explicit action.
 
 Use pickers and labelled fields rather than requiring selectors, Call IDs, or
 JSON. Session selection is local. Execution controls still use the existing

@@ -21,7 +21,7 @@ type CompactionModel =
 
 type ToolAdapter =
     { declaration: ToolDeclaration
-      isAvailable: SessionBinding -> bool
+      isAvailable: Session -> bool
       bind: CallId -> ToolRequest -> Result<string * ReplayPolicy * string option, string>
       reconcile: (AttemptContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<AgentContent option>>) option
       execute: AttemptContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<AgentContent option>> }
@@ -38,15 +38,17 @@ module ToolPublicationPolicy =
 module ToolAdapter =
     let writable (binding: SessionBinding) = not binding.writeScope.IsEmpty
 
-    let available (binding: SessionBinding) (adapter: ToolAdapter) =
+    let available (session: Session) (adapter: ToolAdapter) =
+        let binding = session.binding
+
         (adapter.declaration.name = GoalTool.toolName
          || Set.contains adapter.declaration.name binding.tools)
-        && adapter.isAvailable binding
+        && adapter.isAvailable session
 
-    let offered policy hasGoal selection (binding: SessionBinding) (adapters: ToolAdapter list) =
+    let offered policy hasGoal selection (session: Session) (adapters: ToolAdapter list) =
         let declarations =
             adapters
-            |> List.filter (fun tool -> available binding tool)
+            |> List.filter (fun tool -> available session tool)
             |> List.map _.declaration
             |> fun declarations ->
                 if hasGoal then
@@ -289,13 +291,10 @@ type Execution(store: Store, settings: ExecutionSettings) =
             if attempt.kind = AttemptKind.Reconcile || StoreRecords.isGoalNotice call then
                 ordinary
             else
-                [ store.Session call.session
-                  |> require
-                  |> Option.bind _.assignment
-                  |> Option.bind (fun assignment -> assignment.brief.deadline)
-                  store.GoalDeadline call.id |> require ]
-                |> List.choose id
-                |> List.fold (fun due (Instant limit) -> min due limit) ordinary
+                store.CallDeadline call.id
+                |> require
+                |> Option.map (fun (Instant limit) -> min ordinary limit)
+                |> Option.defaultValue ordinary
 
         { session = call.session
           binding = attempt.request |> Option.map _.binding |> Option.defaultValue call.binding
@@ -326,15 +325,28 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
             let (Instant due) = context.deadline
             let (Instant now) = settings.clock ()
-            timeout.CancelAfter(TimeSpan.FromMilliseconds(float (max 0L (due - now))))
 
-            try
-                let pending = invoke timeout.Token
-                physicalWork <- Some(pending :> Task)
-                let! outcome = pending.WaitAsync timeout.Token
-                return outcome, physicalWork
-            with failure ->
-                return CallOutcome.Indeterminate(problem failure.Message), physicalWork
+            if now >= due || timeout.IsCancellationRequested then
+                let reason =
+                    problem "Execution was cancelled or its deadline expired before dispatch."
+
+                let outcome =
+                    if context.kind = AttemptKind.Reconcile then
+                        CallOutcome.Indeterminate(Problem.interrupted reason.detail)
+                    else
+                        CallOutcome.Refused reason
+
+                return outcome, None
+            else
+                timeout.CancelAfter(TimeSpan.FromMilliseconds(float (due - now)))
+
+                try
+                    let pending = invoke timeout.Token
+                    physicalWork <- Some(pending :> Task)
+                    let! outcome = pending.WaitAsync timeout.Token
+                    return outcome, physicalWork
+                with failure ->
+                    return CallOutcome.Indeterminate(problem failure.Message), physicalWork
         }
 
     let executeTool (call: Call) (attempt: Attempt) cancellation =
@@ -354,8 +366,8 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     if
                         attempt.kind = AttemptKind.Execute
                         && (not (
-                            ToolAdapter.available current.binding adapter
-                            && ToolAdapter.available call.binding adapter
+                            ToolAdapter.available current adapter
+                            && ToolAdapter.available { current with binding = call.binding } adapter
                         ))
                     then
                         Task.FromResult(CallOutcome.Refused(problem "Session no longer grants this tool."))
@@ -422,7 +434,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                 settings.toolPublication
                 goal.IsSome
                 (store.ToolSelection session.id |> require)
-                session.binding
+                session
                 settings.tools
 
         let prefixDigest =
@@ -573,15 +585,30 @@ type Execution(store: Store, settings: ExecutionSettings) =
                 return ToolResult(outcome, physicalWork)
         }
 
+    let expireGoal session at =
+        // Read inherited deadlines before expiry retires the open goal.
+        for pending in running.Values do
+            if
+                pending.attempt.kind = AttemptKind.Execute
+                && not pending.work.IsCompleted
+                && not pending.cancellation.IsCancellationRequested
+                && (store.CallDeadline pending.call.id
+                    |> require
+                    |> Option.exists (fun deadline -> at >= deadline))
+            then
+                pending.cancellation.Cancel()
+
+        match store.ExpireGoal(session, settings.contentLimits, at) |> require with
+        | Some call -> notify (RuntimeEvent.CallChanged(call, None, CallState.Admitted))
+        | None -> ()
+
     let commitResult (pending: RunningAttempt) result =
         let call, attempt = pending.call, pending.attempt
         let at = settings.clock ()
 
         match result with
         | ModelResult(outcome, _) ->
-            match store.ExpireGoal(call.session, settings.contentLimits, at) |> require with
-            | Some notice -> notify (RuntimeEvent.CallChanged(notice, None, CallState.Admitted))
-            | None -> ()
+            expireGoal call.session at
 
             let request =
                 attempt.request
@@ -804,12 +831,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
             notify (RuntimeEvent.Problem(session, error))
 
     let prepareSession sessionId =
-        match
-            store.ExpireGoal(sessionId, settings.contentLimits, settings.clock ())
-            |> require
-        with
-        | Some call -> notify (RuntimeEvent.CallChanged(call, None, CallState.Admitted))
-        | None -> ()
+        expireGoal sessionId (settings.clock ())
 
         store.DeliverDueTimers(sessionId, settings.clock ()) |> require |> ignore
 

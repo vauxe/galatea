@@ -76,14 +76,16 @@ Its selections supply tool contracts for subsequent requests.
 After you start a conversation, send a `goal` control with an `objective`.
 Identify the Session with its identity or root selector.
 For example, these requests create a conversation selected as `docs` and give it a goal:
+Replace `/path/to/workspace` with an existing absolute directory.
 
 ```sh
-dotnet run --project src/Galatea.App --no-build -- --request '{"kind":"message","id":"docs-start-1","session":"docs","text":"Review the README for missing setup steps."}'
-dotnet run --project src/Galatea.App --no-build -- --request '{"kind":"control","id":"docs-goal-1","session":"docs","control":"goal","objective":"Review the README and report any missing setup steps."}'
+printf '%s\n' '{"kind":"message","id":"docs-start-1","session":"docs","workdir":"/path/to/workspace","text":"Review the README for missing setup steps."}' | dotnet run --project src/Galatea.App --no-build -- open
+printf '%s\n' '{"kind":"control","id":"docs-goal-1","session":"docs","control":"goal","objective":"Review the README and report any missing setup steps."}' | dotnet run --project src/Galatea.App --no-build -- open
 ```
 
-After admission, each command returns an `accepted` receipt.
-It does not wait for the task to finish.
+Each command emits JSONL responses and events.
+Match the `accepted` receipt by request ID.
+At EOF, `open` waits for pending responses before it exits.
 Use a new `id` for each new request.
 To retrieve a receipt, send the same request with the same ID again.
 Galatea does not apply that request again.
@@ -92,7 +94,7 @@ Watch the conversation in the terminal client.
 To inspect its saved state, send this query:
 
 ```sh
-dotnet run --project src/Galatea.App --no-build -- --request '{"kind":"sessions","id":"docs-state-1","query":"docs"}'
+printf '%s\n' '{"kind":"sessions","id":"docs-state-1","query":"docs"}' | dotnet run --project src/Galatea.App --no-build -- open
 ```
 
 The response contains matching Session snapshots with goal and budget state.
@@ -140,7 +142,7 @@ Existing records remain searchable.
 A summary does not replace the original evidence.
 
 ```sh
-dotnet run --project src/Galatea.App --no-build -- --request '{"kind":"control","id":"docs-compact-1","session":"docs","control":"compact"}'
+printf '%s\n' '{"kind":"control","id":"docs-compact-1","session":"docs","control":"compact"}' | dotnet run --project src/Galatea.App --no-build -- open
 ```
 
 The receipt confirms admission.

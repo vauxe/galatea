@@ -830,6 +830,7 @@ type ClientState =
         workdir: string
         machineName: string
         conversations: Map<string, Conversation>
+        sessionInstance: string option
         sessions: Map<string, SessionSnapshot>
         calls: Map<string, CallSnapshot>
         pending: Map<string, PendingRequest>
@@ -838,6 +839,7 @@ type ClientState =
         submittedDrafts: Map<string, SubmittedDraft>
         recoveredDrafts: Map<string, RecoveredDraft>
         retainedNewerDrafts: Map<string, RetainedNewerDraft>
+        metadataRefresh: string list
         metadataRequests: Map<string, string>
         metadataFailures: Map<string, string>
         shellInputs: Map<string, string>
@@ -1127,6 +1129,7 @@ module ClientState =
           workdir = workdir
           machineName = Environment.MachineName
           conversations = Map.ofList [ selector, fresh workdir ]
+          sessionInstance = None
           sessions = Map.empty
           calls = Map.empty
           pending = Map.empty
@@ -1135,6 +1138,7 @@ module ClientState =
           submittedDrafts = Map.empty
           recoveredDrafts = Map.empty
           retainedNewerDrafts = Map.empty
+          metadataRefresh = []
           metadataRequests = Map.empty
           metadataFailures = Map.empty
           shellInputs = Map.empty
@@ -1339,6 +1343,24 @@ module ClientState =
                                 None }
                     ) },
             [ ClientEffect.Send request ]
+
+    let private requestSessionMetadata target session state =
+        let id, next = requestId state
+
+        let request =
+            Request.Sessions(
+                id,
+                { SessionsQuery.empty with
+                    session_id = Some session
+                    include_ended = true }
+            )
+
+        let sent, effects = send target "session_metadata" request next
+
+        { sent with
+            metadataRequests = sent.metadataRequests.Add(target, id)
+            metadataFailures = sent.metadataFailures.Remove target },
+        effects
 
     let private sendRequest operation request state =
         let next, effects = send state.selected operation request state
@@ -2180,6 +2202,19 @@ module ClientState =
 
     let rec update event state =
         let next, effects = updateCore event state
+
+        let rec refresh current =
+            match current.metadataRefresh with
+            | target :: rest when current.connected && current.metadataRequests.IsEmpty ->
+                let current = { current with metadataRefresh = rest }
+
+                match current.conversations.TryFind target |> Option.bind _.session with
+                | Some session -> requestSessionMetadata target session current
+                | None -> refresh current
+            | _ -> current, []
+
+        let next, refreshEffects = refresh next
+        let effects = effects @ refreshEffects
         let next = reconcileFeedback event state next effects
         reconcilePanels state event next, effects
 
@@ -2253,26 +2288,7 @@ module ClientState =
                         notice = Some "Reconnect to load Session metadata." },
                     []
                 | Some _ when state.metadataRequests.ContainsKey state.selected -> state, []
-                | Some session ->
-                    let id, next = requestId state
-
-                    let request =
-                        Request.Sessions(
-                            id,
-                            { SessionsQuery.empty with
-                                session_id = Some session
-                                include_ended = true }
-                        )
-
-                    let sent, effects = send state.selected "session_metadata" request next
-
-                    if effects.IsEmpty then
-                        sent, effects
-                    else
-                        { sent with
-                            metadataRequests = sent.metadataRequests.Add(state.selected, id)
-                            metadataFailures = sent.metadataFailures.Remove state.selected },
-                        effects
+                | Some session -> requestSessionMetadata state.selected session state
             | ClientAction.RefreshGitBranch ->
                 let view = conversation state
 
@@ -3379,6 +3395,7 @@ module ClientState =
                         pendingCopy = None
                         contentPartRequests = Map.empty
                         pending = retained
+                        metadataRefresh = []
                         metadataRequests = Map.empty
                         metadataFailures =
                             state.metadataRequests
@@ -3419,7 +3436,8 @@ module ClientState =
                                     elif item.state = "streaming" then
                                         { item with
                                             state = "interrupted"
-                                            label = "Interrupted" }
+                                            label = "Interrupted · output may be incomplete"
+                                            availability = Some "partial" }
                                     else
                                         item) })
 
@@ -3440,7 +3458,11 @@ module ClientState =
             let next =
                 { state with
                     connected = true
-                    notice = Some "Reconnected; refreshing retained history." }
+                    sessionInstance = None
+                    metadataRefresh =
+                        state.selected :: (state.conversations |> Map.keys |> Seq.toList)
+                        |> List.distinct
+                    notice = Some "Reconnected; refreshing Session state and retained history." }
 
             history next.selected None None next
         | ClientEvent.ShellOutput(target, id, text) ->
@@ -3563,6 +3585,13 @@ module ClientState =
                     effects
         | ClientEvent.Received notification ->
             match notification with
+            | Notification.Session snapshot when
+                state.sessionInstance |> Option.exists ((<>) snapshot.instance)
+                || (state.sessions.TryFind snapshot.session
+                    |> Option.exists (fun previous ->
+                        previous.instance = snapshot.instance && previous.revision > snapshot.revision))
+                ->
+                state, []
             | Notification.Session snapshot ->
                 let bindingChanged =
                     state.sessions.TryFind snapshot.session
@@ -3579,8 +3608,9 @@ module ClientState =
 
                 let next =
                     { state with
+                        sessionInstance = Some snapshot.instance
                         sessions = state.sessions.Add(snapshot.session, snapshot)
-                        metadataRequests = state.metadataRequests.Remove key
+                        metadataRefresh = state.metadataRefresh |> List.filter ((<>) key)
                         metadataFailures = state.metadataFailures.Remove key }
 
                 let next =

@@ -1,9 +1,10 @@
 # Delegation
 
-An agent can delegate work to a child Session. The child uses its parent's
-model loop and recovery rules. A task brief defines the objective and permitted
-parent resources. A review is a child task with evaluation criteria and selected
-evidence; see [Checks](tool-interface.md#checks).
+An agent can delegate work to a child Session.
+The child uses its parent's model loop and recovery rules.
+A task brief defines the objective and permitted parent resources.
+A review is a child task with evaluation criteria and selected evidence.
+[Checks](tool-interface.md#checks) defines reviews.
 
 ## Starting a child
 
@@ -40,11 +41,12 @@ Working directory, read visibility, and write permission are separate.
 Local file tools enforce allowed paths and exclusions.
 An execution adapter must enforce the granted boundary or refuse the binding.
 A shell working directory does not restrict filesystem access.
-Read-only children receive no writing tools or MCP mounts marked `writes`.
+Read-only children receive no writing tools.
+MCP mounts remain [root-only service capabilities](tool-interface.md#mcp-discovery).
 Explicit [plan-file access](memory.md#notes) remains a separate exception.
 
 A preset can select a shared workspace or isolated file copy within authorized
-parent resources. The copy captures readable files at delegation.
+parent resources. The copy captures readable files when delegation starts.
 It maps their scopes to the new directory.
 After interruption, the same start Call reuses its completed copy.
 Another Call gets a separate copy. The copy grants no new source access and
@@ -108,7 +110,7 @@ It must have no unread useful Input or owed deferred completion.
 A response with tool requests or an output-limit stop does not end the
 assignment. The child does not need a goal decision.
 
-If the child grants `check`, Runtime automatically admits the brief's required
+If the child's binding grants `check`, Runtime automatically admits the brief's required
 checks as ordinary Calls. Session or budget pauses delay admission of new checks.
 The report waits for check Calls and their deferred results.
 A blocked required check can contribute an unknown verdict.
@@ -147,13 +149,15 @@ ends the assignment. The report includes its failure reason.
 Retryable outcomes, unknown results, and context-repair refusals remain available
 for recovery. An Attempt limit does not convert them into known failures.
 
-One transaction records the terminal outcome, ends the assignment, and admits
-the parent report. Runtime refuses unstarted Calls.
+In one transaction, Runtime records the terminal outcome, ends the assignment, and admits the parent report.
+Runtime refuses unstarted Calls.
 It cancels active unrelated work where possible and reconciles it otherwise.
-No later turn commits on the ended child.
+Runtime permits no later turn to commit on the ended child.
 Reports identify unresolved effects.
+
 Durable shell workers independently observe that end and request [command termination](shell.md#session-lifetime).
 The report does not wait for worker cleanup or prove that sandbox commands stopped.
+
 A new brief can reference the child's retained history and artifacts for
 follow-up work.
 

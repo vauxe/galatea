@@ -1,10 +1,10 @@
 # Client acceptance
 
-This document defines automated checks, complete interaction journeys,
-responsiveness measurements, and acceptance in real terminal windows. It also
-records the sources used for interaction design. These are design and
-verification requirements; [Implementation status](status.md#verification)
-records completed evidence and outstanding work.
+This document defines automated checks and complete interaction journeys.
+It also defines responsiveness measurements and acceptance in real terminal windows.
+It records the sources used for interaction design.
+Verification follows the [terminal scope](terminal-client.md#scope).
+[Implementation status](status.md#verification) records completed evidence and outstanding work.
 
 Use [Client protocol](client.md) for wire contracts, [Client
 architecture](client-architecture.md) for state and rendering rules, and
@@ -12,6 +12,10 @@ architecture](client-architecture.md) for state and rendering rules, and
 commands and CI gates belong to [AGENTS.md](../AGENTS.md#build-test-and-run).
 
 ## Tests
+
+Preserve coverage for implemented behavior and failure contracts.
+Optional extensions need acceptance when they enter the supported scope.
+Record the operating system, terminal, and features covered by each real-window check.
 
 Test targets, pending states, outcomes, and recovery with pure-transition unit
 cases and fake-protocol e2e journeys. Test categories and runners follow
@@ -22,6 +26,9 @@ evidence.
 | boundary | required cases |
 |---|---|
 | protocol and host | Test duplicate admission, stale replies, request correlation, unauthorized targets, ended targets, late deltas, and slow clients. Test simultaneous startup and continuing work after client exit. Test idle exit with future work, scheduler failure, and shutdown that waits for cleanup. |
+| local HTTP access | Test missing or invalid access keys, private discovery replacement, concurrent startup, and stale endpoints. Reject non-loopback endpoints and redirects. Verify shared Session access and stable request deduplication across key changes. Test explicit directories and Session file scopes. |
+| HTTP events and lifecycle | Interleave POST responses, snapshots, and live events. Reject older Session revisions from either source. Test backend instance changes and Sessions closed during disconnection. Verify long-lived streams and incomplete-output markers after gaps. Test missed history, unknown POST admission, and idle shutdown races. Keep controls responsive with full event capacity and slow subscribers. |
+| script interface | Test one request and several requests with the same output rules. Interleave responses and events. Test EOF with pending requests, rejection, disconnection, and deadline expiry. Verify request correlation, unknown admission, and continuing backend work after exit. |
 | commit and effects | Test a batch containing a picker-dismissal key followed by text. Test blocked sends while input and events continue. Test old picker results, old connection results, and shutdown with pending effects. Verify that repeated drawing emits no actions and changes no state. |
 | admission recovery | Test rejection before and after new typing. Verify preservation of the cursor, selection, undo history, and references. Test recovered-message ownership and return to the newer draft. Test deferred admission and global capacity limits. Test reconnect after unknown admission without replay, then retry with the same identity. Verify bounded exit without waiting for model output. |
 | status and controls | Test absent estimates, absent budgets, exhausted balances, reservations, root and child scope, and disconnection. Test links and return navigation. Test complete goal revisions, deadlines, and concurrent edits. Verify the difference between Clear and Stop. Verify the distinction between effective and pending bindings. |
@@ -32,12 +39,12 @@ evidence.
 | search and request independence | Test matches in hidden reasoning, tool text, and across page boundaries. Reveal the matching source, then return to the original folds and anchor. With identical backend input, verify identical request fixtures after display, inspection, and appearance changes. |
 | Markdown and geometry | Test growing tables with widening columns, late reference definitions, open fences, open links, and changed confirmation. Test horizontal reading, cache eviction, reflow, and height-only resize. Test full parsing when an append cannot preserve the existing layout. Verify correct preservation or invalidation of source-based selections. |
 | input ownership | Test Enter during execution, pending cancellation, empty Enter, and empty Tab. Test field, list, and completion focus, plus every arrow and history boundary. Test multiline soft wraps, long-short-long rows, CJK, combining characters, emoji, and resize. Verify one action per key and validation of conflicts and aliases. |
-| paste and completion | With a menu open, paste literal multiline text containing `/`, `!`, and `@`. Verify one undo step and full refusal when the paste exceeds its limit. Test completion before a suffix, dismissal of individual occurrences, and stale token or directory results. Verify that completion does not implicitly create references, upload content, or send messages. |
+| paste and completion | With a menu open, send a bracketed paste containing multiline text, `/`, `!`, and `@`. Verify one undo step and full refusal when the paste exceeds its limit. Test completion before a suffix, dismissal of individual occurrences, and stale token or directory results. Verify that completion does not implicitly create references, upload content, or send messages. |
 | browsers and navigation | Verify full available list height in Sessions, Files, Changes, and Search. Test preservation of filters, scroll, and identity through return and refresh. Distinguish child disclosure from Right and Open. Test the guarded empty-composer Left action and one anchored menu. Test consumed outside-dismissal clicks, nested return, and removal of the origin. Verify that hidden controls receive no input. |
 | workspace and references | Test directory queries and capture before Session creation, identical filenames, changed previews, diff bases, byte limits, and redelivery. Verify that capture stays with its original draft and blocks only that draft's submission. Verify that browsing never attaches content and sending never rereads a path. |
 | settings | Test current values, candidates, defaults, complete goal fields, ISO dates, locale independence, explicit scope, and Apply. Test preview, Discard, default restoration, and preserved fields after failure. Test serialized saves, stale completions, and explicit retry. Verify that saving establishes neither authority nor connection readiness. |
-| user shell | Test EOF input, absence of a terminal, local-directory refusal, and target and sharing choices captured at launch. Test separate stderr, nonzero exits, empty results, interruption, exit, and descendants. Test output controls, screen omissions, capture limits, and incomplete pipes. Test the 64 KiB message boundary with the descriptive prefix included. Verify that delivery retry neither reruns the command nor wakes the model. Verify that local-only content stays outside backend history and application logs. |
-| selection and clipboard | Test mouse and keyboard selection across summaries, bodies, blank separators, pages, wide content, soft wraps, code, and literal formulas. Verify one copy per release or double-click, and no clipboard writes from empty clicks or redraws. Distinguish selection gestures from disclosure and control activation. Verify that right-click clears only its matching selection after success. Verify that failure and late feedback preserve newer selections. Test `/copy` with missing, referenced, and unfinished replies. |
+| user shell | Test EOF input, absence of a terminal, local-directory refusal, and target and sharing choices captured at launch. Test separate stderr, nonzero exits, empty results, interruption, exit, and descendants. Test output controls, screen omissions, capture limits, and incomplete pipes. Test the 64 KiB message boundary with the descriptive prefix included. Above that limit, verify a visible refusal and retained local output. Verify that delivery retry neither reruns the command nor wakes the model. Verify that local-only content stays outside backend history and application logs. |
+| selection and clipboard | In views that support text selection, test summaries, bodies, blank separators, pages, wide content, soft wraps, code, and literal formulas. Test pointer and keyboard paths. Verify one copy per release or double-click, and no clipboard writes from empty clicks or redraws. Distinguish selection gestures from disclosure and control activation. Verify that right-click clears only its matching selection after success. Verify that failure and late feedback preserve newer selections. Test `/copy` with missing, referenced, and unfinished replies. |
 | appearance and hints | Test dark, light, and unknown backgrounds, Color Off, and palette reduction. Verify that selection, focus, and state remain clear without color. Test theme, symbol, and binding changes, plus hints for current actions and unavailability. Test quantized contrast, grapheme clipping, CJK punctuation, and glyphs with ambiguous widths. |
 
 Exercise layout at 120×40, 80×24, 60×40, 160×16, and 40×12, plus both sides of
@@ -53,9 +60,9 @@ windows reclaim decoration before required controls. Optional telemetry cannot
 displace identity/problems/attention. Full values remain in Status, and
 fullscreen views retain inspectable conditions.
 
-Shell preview fixtures include 10/60/1,000 logical lines, long unbroken lines at
-40/80 columns, stdout/stderr and output beyond the capture cap. Its compact body
-stays within six wrapped rows. Verify that disclosure and selection do not rerun
+Shell preview fixtures include 10/60/1,000 logical lines and long unbroken lines at 40/80 columns.
+They include stdout/stderr and output beyond the capture cap.
+The compact preview stays within six wrapped rows. Verify that disclosure and selection do not rerun
 commands, change sharing, or force the latest position. Verify the same behavior
 when final output replaces live output.
 
@@ -81,9 +88,22 @@ or pointer input, verify control discovery, editing, sending, and reading
 replies and tool output. Also verify errors, return navigation, reading order,
 and streaming announcements.
 
-### Responsiveness and terminal acceptance
+### Real-terminal acceptance
+
+Start with the user's actual operating system and terminal.
+Verify editing, Chinese input, bracketed paste, sending, history, copying, resize, and interruption during streaming.
+Exercise disconnection, reconnection, rejected admission, and explicit recovery while preserving a newer draft.
+For enabled local commands, verify output, cancellation, and sharing refusal at the message limit.
+Verify copying by pasting into another application.
+
+Record the environment and each tested journey before claiming support.
+Additional platform, terminal, and screen-reader combinations require their own evidence when support is requested.
+Headless checks, screenshots, and PTY fixtures provide separate evidence from human interaction.
+
+### Responsiveness measurements
 
 Measure user-visible response separately from backend or model completion.
+Use these measurements to investigate latency or validate a performance change.
 Record these intervals under a named terminal, window size, build, and workload:
 
 | interaction | start | end |
@@ -99,21 +119,15 @@ Markdown tails, and input during sustained streaming and resize. Coalescing
 stream updates must not hide delayed input or starve the newest visible text.
 Report queueing and frame work separately when diagnosing a slow path.
 
-Automated host measurements end when output is emitted or replayed, not when
-pixels appear in a terminal window. Label that boundary explicitly. Establish
-regression budgets from a reproducible baseline on the supported environments.
+Automated host measurements end when the host emits or replays output.
+They do not measure when pixels appear in a terminal window.
+Label that boundary explicitly.
+
+For a measured performance requirement, establish regression budgets from a reproducible baseline on the supported environment.
 Record the workload, budgets, and results in [implementation status](status.md).
 A faster machine, different sample workload, or relaxed assertion does not by
 itself demonstrate an improvement. Keep network and model latency separate.
-
-Real-terminal acceptance covers Chinese input, multiline paste, wide-content
-navigation, and resize during streaming and selection. It also covers output and
-cancellation for noninteractive local commands. Verify copying by pasting into
-another application. Include native selection and copy-on-select that is
-disabled or unavailable. Drag over controls without activating them.
-
-Headless tests do not establish usability or clipboard interoperability. Test
-categories follow [AGENTS.md](../AGENTS.md#build-test-and-run).
+For transport measurements, record receipt latency, event delivery, input response during streaming, CPU use, and memory allocations.
 
 ## Design references
 

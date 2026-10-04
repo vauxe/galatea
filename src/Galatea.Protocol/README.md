@@ -1,6 +1,6 @@
 # Galatea.Protocol
 
-Protocol defines the JSON Lines messages shared by the backend in
+Protocol defines the JSON messages shared by the backend in
 [App](../Galatea.App/README.md) and the [terminal client](../Galatea.Tui/README.md).
 It depends on neither Core nor Runtime. Wire snapshots carry client data
 without exposing database records.
@@ -10,7 +10,7 @@ without exposing database records.
 | file | responsibility |
 |---|---|
 | [ClientContracts.fs](ClientContracts.fs) | Define shared Session-query filters and retained conversation item types and codecs. |
-| [Protocol.fs](Protocol.fs) | Define requests, notifications, and snapshots. Decode backend requests and encode notifications. Read UTF-8 lines within a byte limit. |
+| [Protocol.fs](Protocol.fs) | Define requests, notifications, snapshots, and the injected client communication interface. Decode requests and encode notifications. Read bounded UTF-8 lines. |
 | [ClientProtocol.fs](ClientProtocol.fs) | Encode client requests and decode notifications. |
 
 ```text

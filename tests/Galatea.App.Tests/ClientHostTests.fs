@@ -1,11 +1,7 @@
 module Galatea.App.ClientHostTests
 
 open System
-open System.IO
-open System.Reflection
-open System.Text
 open System.Threading
-open System.Threading.Channels
 open System.Threading.Tasks
 open Expecto
 open Galatea.Protocol
@@ -13,10 +9,9 @@ open Galatea.Terminal
 open Galatea.Tui
 open Galatea.App.TerminalInteractionTests
 
-/// A real Connection codec over a peer whose write side never drains.
+/// A client whose send operation can be held while input and notifications continue.
 type private BlockedPeer() =
-    inherit Stream()
-    let incoming = Channel.CreateUnbounded<byte array>()
+    let peer = new ClientConnectionFixture()
 
     let writing =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -27,88 +22,33 @@ type private BlockedPeer() =
     let releaseWrites =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-    let requests = Channel.CreateUnbounded<Request>()
-    let outgoing = StringBuilder()
-
-    let mutable pending = Array.empty<byte>
-    let mutable offset = 0
-    let mutable closed = false
-
     member _.Writing = writing.Task
     member _.Cancelled = cancelled.Task
-    member _.Requests = requests.Reader
+    member _.ReadRequest cancellation = peer.ReadRequest cancellation
     member _.ReleaseWrites() = releaseWrites.TrySetResult() |> ignore
-
-    member _.Disconnect() =
-        incoming.Writer.TryWrite Array.empty |> ignore
+    member _.Disconnect() = peer.Disconnect()
 
     member _.Notify notification =
-        incoming.Writer.TryWrite(Encoding.UTF8.GetBytes(Protocol.encode notification + "\n"))
-        |> ignore
+        peer.Notify(notification, CancellationToken.None).GetAwaiter().GetResult()
 
-    override _.CanRead = true
-    override _.CanWrite = true
-    override _.CanSeek = false
-    override _.Length = raise (NotSupportedException())
+    interface IClientConnection with
+        member _.Read cancellation = peer.Connection.Read cancellation
+        member _.Reconnect cancellation = peer.Connection.Reconnect cancellation
+        member _.Close() = peer.Connection.Close()
 
-    override _.Position
-        with get () = raise (NotSupportedException())
-        and set _ = raise (NotSupportedException())
-
-    override _.Seek(_, _) = raise (NotSupportedException())
-    override _.SetLength _ = raise (NotSupportedException())
-    override _.Flush() = ()
-    override _.Read(_, _, _) = raise (NotSupportedException())
-
-    override _.Write(_, _, _) =
-        if closed then
-            raise (ObjectDisposedException "peer")
-        else
-            raise (NotSupportedException())
-
-    override this.Dispose(disposing) =
-        closed <- true
-        base.Dispose(disposing)
-
-    override _.ReadAsync(destination: Memory<byte>, cancellation) =
-        ValueTask<int>(
-            task {
-                if offset = pending.Length then
-                    let! bytes = incoming.Reader.ReadAsync(cancellation).AsTask()
-                    pending <- bytes
-                    offset <- 0
-
-                let count = min destination.Length (pending.Length - offset)
-                pending.AsMemory(offset, count).CopyTo destination
-                offset <- offset + count
-                return count
-            }
-        )
-
-    override _.WriteAsync(source: ReadOnlyMemory<byte>, cancellation) =
-        ValueTask(
+        member _.Send(request, cancellation) =
             task {
                 writing.TrySetResult() |> ignore
 
                 try
                     do! releaseWrites.Task.WaitAsync cancellation
-                    outgoing.Append(Encoding.UTF8.GetString(source.ToArray())) |> ignore
-
-                    let mutable lineEnd = outgoing.ToString().IndexOf('\n')
-
-                    while lineEnd >= 0 do
-                        let line = outgoing.ToString(0, lineEnd).TrimEnd('\r')
-                        outgoing.Remove(0, lineEnd + 1) |> ignore
-
-                        match Galatea.Protocol.Protocol.decode 1_048_576 line with
-                        | Ok request -> requests.Writer.TryWrite request |> ignore
-                        | Error problem -> failwith problem.text
-
-                        lineEnd <- outgoing.ToString().IndexOf('\n')
+                    return! peer.Connection.Send(request, cancellation)
                 finally
                     cancelled.TrySetResult() |> ignore
             }
-        )
+
+    interface IDisposable with
+        member _.Dispose() = (peer :> IDisposable).Dispose()
 
 let tests =
     testList
@@ -118,13 +58,7 @@ let tests =
               [ testCase "explicit right-click copy clears selection only after clipboard success"
                 <| fun () ->
                     use peer = new BlockedPeer()
-                    use writer = new StreamWriter(peer, UTF8Encoding(false), 1024, true)
-
-                    let constructor =
-                        typeof<Connection>.GetConstructors(BindingFlags.Instance ||| BindingFlags.NonPublic)
-                        |> Array.find (fun candidate -> candidate.GetParameters().Length = 2)
-
-                    let connection = constructor.Invoke [| peer; writer |] :?> Connection
+                    let connection = peer :> IClientConnection
                     use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
                     let terminal = TestPresentation()
                     let copies = System.Collections.Concurrent.ConcurrentQueue<string>()
@@ -216,13 +150,7 @@ let tests =
                 testCase "blocked protocol write does not block typing, received notices or shutdown"
                 <| fun () ->
                     use peer = new BlockedPeer()
-                    use writer = new StreamWriter(peer, UTF8Encoding(false), 1024, true)
-
-                    let constructor =
-                        typeof<Connection>.GetConstructors(BindingFlags.Instance ||| BindingFlags.NonPublic)
-                        |> Array.find (fun candidate -> candidate.GetParameters().Length = 2)
-
-                    let connection = constructor.Invoke [| peer; writer |] :?> Connection
+                    let connection = peer :> IClientConnection
                     use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                     let terminal = TestPresentation()
 
@@ -267,13 +195,7 @@ let tests =
                 testCase "quit waits for blocked message write and admission before exiting"
                 <| fun () ->
                     use peer = new BlockedPeer()
-                    use writer = new StreamWriter(peer, UTF8Encoding(false), 1024, true)
-
-                    let constructor =
-                        typeof<Connection>.GetConstructors(BindingFlags.Instance ||| BindingFlags.NonPublic)
-                        |> Array.find (fun candidate -> candidate.GetParameters().Length = 2)
-
-                    let connection = constructor.Invoke [| peer; writer |] :?> Connection
+                    let connection = peer :> IClientConnection
                     use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
                     let terminal = TestPresentation()
 
@@ -317,8 +239,7 @@ let tests =
                         let mutable submitted = None
 
                         while submitted.IsNone do
-                            let request =
-                                peer.Requests.ReadAsync(lifetime.Token).AsTask().GetAwaiter().GetResult()
+                            let request = peer.ReadRequest(lifetime.Token).GetAwaiter().GetResult()
 
                             match request with
                             | Request.Message message -> submitted <- Some message
@@ -342,13 +263,7 @@ let tests =
                 testCase "keyboard exit keeps disconnected recovery drafts until explicit quit"
                 <| fun () ->
                     use peer = new BlockedPeer()
-                    use writer = new StreamWriter(peer, UTF8Encoding(false), 1024, true)
-
-                    let constructor =
-                        typeof<Connection>.GetConstructors(BindingFlags.Instance ||| BindingFlags.NonPublic)
-                        |> Array.find (fun candidate -> candidate.GetParameters().Length = 2)
-
-                    let connection = constructor.Invoke [| peer; writer |] :?> Connection
+                    let connection = peer :> IClientConnection
                     use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
                     let terminal = TestPresentation()
 
@@ -370,7 +285,7 @@ let tests =
                         let mutable sent = false
 
                         while not sent do
-                            match peer.Requests.ReadAsync(lifetime.Token).AsTask().GetAwaiter().GetResult() with
+                            match peer.ReadRequest(lifetime.Token).GetAwaiter().GetResult() with
                             | Request.Message _ -> sent <- true
                             | _ -> ()
 

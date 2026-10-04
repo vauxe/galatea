@@ -24,6 +24,7 @@ let private kind (value: JsonElement) = value.GetProperty("kind").GetString()
 
 let private run (directory: string) text =
     let selector = Guid.NewGuid().ToString("N")
+    let workdir = Path.GetDirectoryName directory |> Option.ofObj |> Option.get
 
     let text =
         (text: string).Split('\n')
@@ -32,6 +33,11 @@ let private run (directory: string) text =
                 line
             elif line.TrimStart().StartsWith("{") then
                 match Protocol.decode 1_048_576 line with
+                | Ok(Request.Message message) ->
+                    Request.Message
+                        { message with
+                            workdir = message.workdir |> Option.orElse (Some workdir) }
+                    |> ClientProtocol.encode
                 | Ok request -> request |> ClientProtocol.encode
                 | Error _ -> line
             else
@@ -40,7 +46,7 @@ let private run (directory: string) text =
                       session = Some selector
                       session_id = None
                       text = line
-                      workdir = None
+                      workdir = Some workdir
                       attachments = []
                       captures = []
                       model = None
@@ -50,11 +56,7 @@ let private run (directory: string) text =
                 |> ClientProtocol.encode)
         |> String.concat "\n"
 
-    let initialize =
-        Request.Initialize("fixture-ready", Path.GetDirectoryName directory |> Option.ofObj |> Option.get)
-        |> ClientProtocol.encode
-
-    use input = new MemoryStream(Encoding.UTF8.GetBytes(initialize + "\n" + text))
+    use input = new MemoryStream(Encoding.UTF8.GetBytes(text))
     use output = new StringWriter()
 
     AgentHost.run directory input output CancellationToken.None
@@ -296,6 +298,8 @@ let tests =
                           budget_owner = SessionId.toText id
                           budget_limit = None
                           balance = None
+                          instance = "fixture"
+                          revision = 0L
                           tokens_charged = 0L
                           blocked_calls = []
                           running_calls = 0
@@ -310,8 +314,9 @@ let tests =
                         AgentHost.sessionPublisher (obj ()) (fun _ -> Some current) published.Add
 
                     publish id
+                    current <- { current with revision = 2L }
                     publish id
-                    Expect.equal published.Count 1 "identical visible state is not broadcast again"
+                    Expect.equal published.Count 1 "a new observation alone is not broadcast again"
 
                     current <-
                         { current with
@@ -356,26 +361,22 @@ let tests =
                     Expect.isError
                         (Config.parse """{"model":{"kind":"stub"},"tools":{"inline_result_bytes":0}}""")
                         "positive bound"
-                testCase "HTTP configuration fixes non-operator identities and loopback listener"
+                testCase "configuration rejects removed input adapter settings"
                 <| fun () ->
-                    let configuration http =
-                        Config.parse ("{\"model\":{\"kind\":\"stub\"},\"inputs\":{\"http\":" + http + "}}")
+                    for inputs in
+                        [ "null"
+                          "{}"
+                          """{"http":{"listen":"http://127.0.0.1:7341/","principals":{"automation":"TOKEN_ENV"}}}""" ] do
+                        let parsed =
+                            Config.parse ("{\"model\":{\"kind\":\"stub\"},\"inputs\":" + inputs + "}")
 
-                    let valid =
-                        configuration """{"listen":"http://127.0.0.1:7341/","principals":{"automation":"TOKEN_ENV"}}"""
-                        |> ok
-
-                    Expect.equal
-                        (valid.httpInput |> Option.get).principals
-                        (Map.ofList [ "automation", "TOKEN_ENV" ])
-                        "configuration stores names only"
-
-                    for invalid in
-                        [ """{"listen":"http://0.0.0.0:7341/","principals":{"automation":"TOKEN_ENV"}}"""
-                          """{"listen":"http://127.0.0.1:7341/","principals":{"operator":"TOKEN_ENV"}}"""
-                          """{"listen":"http://127.0.0.1:7341/","principals":{}}"""
-                          """{"listen":"http://127.0.0.1:7341/","principals":{"automation":"raw token"}}""" ] do
-                        Expect.isError (configuration invalid) "invalid HTTP authority refused"
+                        match parsed with
+                        | Error reason ->
+                            Expect.stringContains
+                                reason
+                                "Unknown configuration field: inputs"
+                                "legacy fields fail explicitly"
+                        | Ok _ -> failtest "Removed input configuration was accepted."
                 testCase "bad frames drain to the next line without corrupting it"
                 <| fun () ->
                     use input =

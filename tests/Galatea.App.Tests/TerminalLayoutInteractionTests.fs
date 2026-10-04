@@ -2,8 +2,6 @@ module Galatea.App.TerminalLayoutInteractionTests
 
 open System
 open System.IO
-open System.Net.Sockets
-open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -15,28 +13,26 @@ open Galatea.App.TerminalInteractionTests
 let private await (work: Task<'a>) = work.GetAwaiter().GetResult()
 let private awaitUnit (work: Task) = work.GetAwaiter().GetResult()
 
-let private read (reader: StreamReader) cancellation =
-    let line =
-        reader.ReadLineAsync(cancellation).GetAwaiter().GetResult()
-        |> Option.ofObj
-        |> Option.defaultWith (fun () -> failtest "Client connection closed before request.")
+let private read (reader: ClientConnectionFixture) cancellation =
+    reader.ReadRequest(cancellation).GetAwaiter().GetResult()
 
-    match Protocol.decode 1_048_576 line with
-    | Ok request -> request
-    | Error problem -> failtestf "Invalid client request: %A" problem
+let private send (writer: ClientConnectionFixture) notification cancellation =
+    awaitUnit (writer.Notify(notification, cancellation))
 
-let private send (writer: StreamWriter) notification cancellation =
-    writer.WriteLineAsync((Protocol.encode notification).AsMemory(), cancellation).GetAwaiter().GetResult()
-    awaitUnit (writer.FlushAsync cancellation)
-
-let private respond (writer: StreamWriter) kind id (value: string) cancellation =
+let private respond (writer: ClientConnectionFixture) kind id (value: string) cancellation =
     use document = JsonDocument.Parse value
     send writer (Notification.Query(kind, id, document.RootElement)) cancellation
 
 let private settings =
     """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"},"model_choices":["echo"],"reasoning_choices":[],"local":{"saved_enabled":true}}"""
 
-let private next (reader: StreamReader) (writer: StreamWriter) (presentation: TestPresentation) cancellation expected =
+let private next
+    (reader: ClientConnectionFixture)
+    (writer: ClientConnectionFixture)
+    (presentation: TestPresentation)
+    cancellation
+    expected
+    =
     let rec loop () =
         let request = read reader cancellation
 
@@ -143,40 +139,15 @@ let tests =
               [ testCase "Workspace reader, picker, and draft survive layout changes"
                 <| fun _ ->
                     if not (OperatingSystem.IsWindows()) then
-                        let socketPath =
-                            Path.Combine(
-                                Path.GetTempPath(),
-                                "galatea-layout-" + Guid.NewGuid().ToString("N") + ".socket"
-                            )
-
                         let workdir = Path.GetTempPath()
                         let file = Path.Combine(workdir, "layout-note.fs")
 
-                        use listener =
-                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-
-                        listener.Bind(UnixDomainSocketEndPoint socketPath)
-                        listener.Listen 1
+                        use peer = new ClientConnectionFixture()
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
 
                         try
-                            let connecting =
-                                Connection.Connect(
-                                    socketPath,
-                                    workdir,
-                                    (fun () -> failtest "Unexpected host launch."),
-                                    cancellation.Token
-                                )
-
-                            use peer = listener.Accept()
-                            use stream = new NetworkStream(peer, false)
-                            use reader = new StreamReader(stream, Encoding.UTF8, false, 4096, true)
-                            use writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, true)
-                            writer.AutoFlush <- true
-
-                            let initialize = read reader cancellation.Token
-                            respond writer "ready" (Request.id initialize) "{}" cancellation.Token
-
+                            let reader = peer
+                            let writer = peer
                             let presentation = TestPresentation(width = 120, height = 40)
 
 
@@ -187,7 +158,7 @@ let tests =
                                     (fun _ -> Ok())
                                     workdir
                                     "main"
-                                    (await connecting)
+                                    peer.Connection
                                     cancellation.Token
 
                             let expectComposerAtBottom columns rows =
@@ -656,5 +627,4 @@ let tests =
                         finally
                             cancellation.Cancel()
 
-                            if File.Exists socketPath then
-                                File.Delete socketPath ] ]
+                            cancellation.Cancel() ] ]

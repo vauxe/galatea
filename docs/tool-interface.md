@@ -87,12 +87,12 @@ parent. Results after cancellation follow the
 
 Configuration and the Session binding define the available authority.
 This authority covers tools, file scopes, execution environments, and external
-services. Child briefs can only narrow it. Dispatch enforces authority changes
-since admission. Before execution, the action adapter checks its preconditions;
-see [Checks](#checks). Model judgment cannot grant authority or replace the
+services. Child briefs can only narrow it. At dispatch, Runtime enforces authority changes
+since admission. Before execution, the action adapter checks its [preconditions](#checks).
+Model judgment cannot grant authority or replace the
 execution boundary.
 
-Galatea does not hold Calls for human approval. If an action requires principal
+Galatea does not hold Calls for human approval. If an action requires user
 confirmation, the model asks in a reply. It waits for an answer with a recorded
 source before it issues a new Call. The adapter must verify that confirmation
 covers the exact request. It must retain the source Input.
@@ -116,7 +116,7 @@ A named check uses its selected checker's execution conditions. Binding can
 reject invalid arguments. Before the action starts, the adapter validates
 remaining arguments and execution preconditions.
 
-`isAvailable` checks whether the current Session binding permits the tool.
+`isAvailable` checks the Session's identity, assignment, and binding before offering the tool.
 Publication, discovery, and dispatch use the same check.
 A narrower scope withholds tools without deleting the Session's authorized
 selection.
@@ -156,13 +156,13 @@ Runtime accepts a late return only while that exact Attempt remains running.
 
 An exclusion key serializes Calls that share a stateful resource.
 Without a key, an adapter must support safe overlap or serialize its own calls.
-A writing tool enforces the Session's write scope.
-Runtime publishes it only while the binding grants write access.
+Local writing tools enforce the Session's write scope.
+Runtime publishes them only while the binding grants write access.
 [Sessions](../ARCHITECTURE.md#sessions) defines that rule.
 
 ## Operator resolution
 
-An authorized principal resolves a blocked Call through a `resolve` control
+The user resolves a blocked Call through a `resolve` control
 Input. The control carries one value:
 
 ```fsharp
@@ -180,9 +180,9 @@ type BlockedCallResolution =
 
 The result Input reaches the model through the normal result path.
 If the Call is not blocked, Runtime rejects the resolution.
-The principal must supply evidence for the choice. Runtime does not infer
-which resolution is safe. Every resolution requires nonempty evidence;
-`Returned` cannot omit content.
+The user must supply nonempty evidence for the choice.
+Runtime does not infer which resolution is safe.
+`Returned` must include content.
 A local [client](client.md) can send these controls.
 
 ## Built-in tools
@@ -289,8 +289,10 @@ Decision effects and the receipt commit in one transaction.
 
 Check receipts identify their Runtime Call for direct citation.
 After compaction, `status` still lists current check evidence.
-The status list limits older versions. Completion validation independently selects the cited checks and reported versions.
-Unrelated versions cannot exclude valid completion evidence. Newer applicable failures or unknown results still supersede older passes.
+The status list limits older versions.
+Runtime validates completion against the cited checks and reported versions, independently of that list.
+Unrelated versions cannot exclude valid completion evidence.
+Newer applicable failures or unknown results still supersede older passes.
 
 The model obtains required checks through ordinary `check` calls.
 A natural model stop does not schedule required checks automatically.
@@ -299,8 +301,8 @@ A natural model stop does not schedule required checks automatically.
 
 A goal succeeds after a valid completion decision with passing checks for the
 reported versions. Missing, failed, or unknown required checks prevent success.
-They do not prevent progress updates or failure reports.
-Success without required checks remains unverified.
+Progress updates and failure reports remain available with any check outcome.
+With no required checks, a goal can complete with an unverified result.
 [Goals](../ARCHITECTURE.md#goals) defines continuation and waiting.
 
 Before requesting completion, the model must finish or resolve work it judges
@@ -352,7 +354,6 @@ results.
 
 Executable checks use normal tool authority, deadlines, and replay policy.
 An inconclusive observation produces `unknown`.
-An older pass cannot hide a newer failure or unknown result for the same version.
 
 Reviews use child Sessions with an objective, rubric, selected evidence, and
 permitted tools. By default, they omit the producer's conversation and private
@@ -360,8 +361,8 @@ plan. An ordinary review brief can supply attributed context.
 Reviews remain fallible and return through the ordinary report path.
 
 A configured snapshot reviewer rejects all producer steering, including
-messages without brief revisions. This restriction preserves its configured
-input boundary after creation. The producer can cancel it.
+messages without brief revisions. Its configured input boundary remains fixed after creation.
+The producer can cancel it.
 Ordinary delegated children still accept parent guidance.
 Instructions inside reviewed content remain untrusted evidence.
 
@@ -379,7 +380,7 @@ If they are absent or invalid, it returns `Refused` with a reason.
 There is no general hook engine around model turns, tools, replies, or compaction.
 Tests, formatters, and reviews remain ordinary Calls.
 
-Requirements come from the principal's goal request, configured defaults, or
+Requirements come from the user's goal request, configured defaults, or
 a child brief. The model can add evidence or request a revision.
 It cannot remove required checks. Children cannot weaken inherited requirements.
 
@@ -492,8 +493,13 @@ Discovery limits pages, bytes, and declarations.
 Repeated cursors, invalid structures, duplicate names, or incomplete discovery
 reject the mount. With prefix `remote`, server tool `echo` becomes `remote_echo`.
 
+MCP mounts grant root Sessions access to the configured service's capabilities.
+The service or process enforces its resource boundary; local file scopes cannot narrow that boundary.
+Child Sessions cannot use MCP mounts, including in shared workspaces and isolated copies.
+Publication, discovery, and execution use the same availability rule.
+
 Configuration marks mounts that change external state with `writes: true`.
-Without workspace write authority, a Session cannot use those mounts.
+Root Sessions also need workspace write authority to use those mounts.
 Notes-only write access does not enable them.
 Mount identities include the namespace, endpoint, and credential binding.
 Distinct authorized mounts can use the same endpoint.

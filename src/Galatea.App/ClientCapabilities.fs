@@ -131,19 +131,8 @@ module ClientCapabilities =
                 |> List.map (fun plugin -> plugin.selection, plugin.name, ContentDigest.toText plugin.manifestDigest)
             ) }
 
-    let handle
-        (store: Store)
-        (tools: ToolAdapter list)
-        (catalog: Catalog)
-        (principal: string)
-        (channel: string)
-        isOperator
-        (request: JsonElement)
-        =
+    let handle (store: Store) (tools: ToolAdapter list) (catalog: Catalog) (request: JsonElement) =
         try
-            if not isOperator then
-                invalidOp "Capabilities require a local operator."
-
             let optional name =
                 match request.TryGetProperty(name: string) with
                 | true, value when value.ValueKind <> JsonValueKind.Null -> Some value
@@ -185,7 +174,7 @@ module ClientCapabilities =
             let entries =
                 [ for tool in tools do
                       let selected = Set.contains tool.declaration.name session.binding.tools
-                      let available = ToolAdapter.available session.binding tool
+                      let available = ToolAdapter.available session tool
 
                       yield
                           { id = "tool:" + tool.declaration.contractKey
@@ -225,7 +214,7 @@ module ClientCapabilities =
                 |> List.sortBy (fun entry -> entry.kind, entry.name, entry.id)
 
             let version = hash (binding, catalog.version, entries)
-            let identity = hash (principal, channel, target |> SessionId.toText, version, query)
+            let identity = hash (target |> SessionId.toText, version, query)
 
             let offset =
                 match text "cursor" with

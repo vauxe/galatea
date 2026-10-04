@@ -2,11 +2,11 @@ module Galatea.App.ClientTransportTests
 
 open System
 open System.IO
-open System.Net.Sockets
 open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open System.Threading.Channels
 open Expecto
 open Galatea.Protocol
 open Galatea.Runtime
@@ -35,12 +35,92 @@ let private requestId (item: JsonElement) =
     | true, value -> value.GetString() |> Option.ofObj
     | _ -> None
 
-let private connect path =
-    let socket =
-        new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+// Preserve the server contract scenarios while using the production HTTP client.
+type private ClientStream(connection: IClientConnection) =
+    inherit Stream()
+    let lifetime = new CancellationTokenSource()
+    let packets = Channel.CreateUnbounded<byte array>()
+    let mutable remaining = ReadOnlyMemory<byte>.Empty
 
-    socket.Connect(UnixDomainSocketEndPoint path)
-    new NetworkStream(socket, true)
+    let reader =
+        task {
+            try
+                let mutable reading = true
+
+                while reading do
+                    let! packet = connection.Read lifetime.Token
+
+                    match packet with
+                    | None -> reading <- false
+                    | Some result ->
+                        let notification = result |> ok
+
+                        do!
+                            packets.Writer.WriteAsync(
+                                Encoding.UTF8.GetBytes(Protocol.encode notification + "\n"),
+                                lifetime.Token
+                            )
+
+                packets.Writer.TryComplete() |> ignore
+            with error ->
+                packets.Writer.TryComplete error |> ignore
+        }
+
+    override _.CanRead = true
+    override _.CanWrite = true
+    override _.CanSeek = false
+    override _.Length = raise (NotSupportedException())
+
+    override _.Position
+        with get () = raise (NotSupportedException())
+        and set _ = raise (NotSupportedException())
+
+    override _.Seek(_, _) = raise (NotSupportedException())
+    override _.SetLength _ = raise (NotSupportedException())
+    override _.Flush() = ()
+    override _.Read(_, _, _) = raise (NotSupportedException())
+
+    override _.ReadAsync(buffer: Memory<byte>, cancellation) =
+        ValueTask<int>(
+            task {
+                if remaining.IsEmpty then
+                    let! next = packets.Reader.ReadAsync cancellation
+                    remaining <- ReadOnlyMemory next
+
+                let count = min remaining.Length buffer.Length
+                remaining.Slice(0, count).CopyTo buffer
+                remaining <- remaining.Slice count
+                return count
+            }
+        )
+
+    override _.Write(bytes, offset, count) =
+        let request =
+            Encoding.UTF8.GetString(bytes, offset, count).Trim()
+            |> Protocol.decode 1_048_576
+            |> ok
+
+        connection.Send(request, lifetime.Token).GetAwaiter().GetResult() |> ok
+
+    override _.Dispose disposing =
+        if disposing then
+            lifetime.Cancel()
+            connection.Close().GetAwaiter().GetResult()
+            reader.GetAwaiter().GetResult()
+            lifetime.Dispose()
+
+        base.Dispose disposing
+
+let private connect path =
+    let directory = Path.GetDirectoryName(path: string) |> Option.ofObj |> Option.get
+
+    let connection =
+        Connection
+            .Connect(directory, (fun () -> failtest "backend must already be ready"), CancellationToken.None)
+            .GetAwaiter()
+            .GetResult()
+
+    new ClientStream(connection)
 
 let private send (stream: Stream) text =
     stream.Write(Encoding.UTF8.GetBytes(text + "\n"))
@@ -68,7 +148,7 @@ let private query id items =
     items
     |> List.exists (fun item -> kind item = "sessions" && requestId item = Some id)
 
-let private waitSocket (server: Task<Result<unit, string>>) path =
+let private waitBackend (server: Task<Result<unit, string>>) path =
     let until = DateTime.UtcNow.AddSeconds 5.
 
     while not (File.Exists path) && not server.IsCompleted && DateTime.UtcNow < until do
@@ -149,7 +229,6 @@ let tests =
                             "read cancellation is attributed to this transport Run"
 
                     transport.Publish(
-                        None,
                         Notification.Problem
                             { id = None
                               text = "final drainage notice" }
@@ -186,7 +265,7 @@ let tests =
 
                 testCase "every query notification kind crosses the client codec"
                 <| fun () ->
-                    for name in [ "ready"; "sessions"; "recall"; "workspace"; "settings" ] do
+                    for name in [ "sessions"; "recall"; "workspace"; "settings" ] do
                         let payload = JsonSerializer.SerializeToElement {| value = name |}
                         let encoded = Protocol.encode (Notification.Query(name, "query-id", payload))
 
@@ -196,6 +275,16 @@ let tests =
                             Expect.equal id "query-id" "query receipt survives"
                             Expect.equal (items.GetProperty("value").GetString()) name "query body survives"
                         | other -> failtestf "query codec failed for %s: %A" name other
+
+                testCase "obsolete initialization messages are rejected"
+                <| fun () ->
+                    Expect.isError
+                        (Protocol.decode 4096 """{"kind":"initialize","id":"old","workdir":"/tmp"}""")
+                        "initialization is no longer an action"
+
+                    Expect.isError
+                        (ClientProtocol.decode 4096 """{"kind":"ready","id":"old","items":[]}""")
+                        "readiness uses a read-only query"
 
                 testCase "an oversized query returns a correlated problem within the client line limit"
                 <| fun () ->
@@ -257,16 +346,13 @@ let tests =
               [ testCase "exact sessions query reads archived metadata without creating work"
                 <| fun () ->
                     temporary (fun root ->
-                        if not Socket.OSSupportsUnixDomainSockets then
-                            skiptest "Unix domain sockets unavailable"
-
                         let directory = Path.Combine(root, "data")
-                        let path = Path.Combine(directory, "clients.socket")
+                        let path = Path.Combine(directory, "backend.json")
                         use stop = new CancellationTokenSource()
                         let server = AgentHost.serve directory stop.Token
 
                         try
-                            waitSocket server path
+                            waitBackend server path
                             use stream = connect path
                             let reader = LineReader(stream, 16_777_216)
 
@@ -366,22 +452,19 @@ let tests =
                 testCase "serve shares local Sessions but routes receipts and queries to their own connection"
                 <| fun () ->
                     temporary (fun root ->
-                        if not Socket.OSSupportsUnixDomainSockets then
-                            skiptest "Unix domain sockets unavailable"
-
                         let directory = Path.Combine(root, "data")
-                        let path = Path.Combine(directory, "clients.socket")
+                        let path = Path.Combine(directory, "backend.json")
                         use stop = new CancellationTokenSource()
                         let server = AgentHost.serve directory stop.Token
 
                         try
-                            waitSocket server path
+                            waitBackend server path
 
                             if not (OperatingSystem.IsWindows()) then
                                 Expect.equal
                                     (File.GetUnixFileMode path)
                                     (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
-                                    "socket is owner-only"
+                                    "discovery is owner-only"
 
                             let message =
                                 "{\"kind\":\"message\",\"id\":\"message-one\",\"session\":\"main\",\"text\":\"hello from A\",\"workdir\":"
@@ -480,20 +563,17 @@ let tests =
                             stop.Cancel()
                             server.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ok
 
-                        Expect.isFalse (File.Exists path) "normal shutdown removes its own socket")
+                        Expect.isFalse (File.Exists path) "normal shutdown removes its own discovery")
                 testCase "context-only admission waits for guidance and retained reply matches stream identity"
                 <| fun () ->
                     temporary (fun root ->
-                        if not Socket.OSSupportsUnixDomainSockets then
-                            skiptest "Unix domain sockets unavailable"
-
                         let directory = Path.Combine(root, "data")
-                        let path = Path.Combine(directory, "clients.socket")
+                        let path = Path.Combine(directory, "backend.json")
                         use stop = new CancellationTokenSource()
                         let server = AgentHost.serve directory stop.Token
 
                         try
-                            waitSocket server path
+                            waitBackend server path
                             use client = connect path
                             let reader = LineReader(client, 16_777_216)
 
@@ -589,17 +669,14 @@ let tests =
                 testCase "large conversation pages preserve every cursor item and offer exact text chunks"
                 <| fun () ->
                     temporary (fun root ->
-                        if not Socket.OSSupportsUnixDomainSockets then
-                            skiptest "Unix domain sockets unavailable"
-
                         let directory = Path.Combine(root, "data")
-                        let socket = Path.Combine(directory, "clients.socket")
+                        let discovery = Path.Combine(directory, "backend.json")
                         use stop = new CancellationTokenSource()
                         let server = AgentHost.serve directory stop.Token
 
                         try
-                            waitSocket server socket
-                            use client = connect socket
+                            waitBackend server discovery
+                            use client = connect discovery
                             let reader = LineReader(client, 16_777_216)
                             let body = String.replicate 18_000 "界"
 
@@ -735,17 +812,14 @@ let tests =
                 testCase "retained content bytes require Session access"
                 <| fun () ->
                     temporary (fun root ->
-                        if not Socket.OSSupportsUnixDomainSockets then
-                            skiptest "Unix domain sockets unavailable"
-
                         let directory = Path.Combine(root, "data")
-                        let socket = Path.Combine(directory, "clients.socket")
+                        let discovery = Path.Combine(directory, "backend.json")
                         use stop = new CancellationTokenSource()
                         let server = AgentHost.serve directory stop.Token
 
                         try
-                            waitSocket server socket
-                            use client = connect socket
+                            waitBackend server discovery
+                            use client = connect discovery
                             let reader = LineReader(client, 16_777_216)
 
                             let source =
@@ -1015,21 +1089,34 @@ let tests =
                         finally
                             stop.Cancel()
                             server.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ok)
-                testCase "serve refuses a regular file at the socket path without removing it"
+                testCase "a new store owner replaces stale discovery and removes its own record"
                 <| fun () ->
                     temporary (fun root ->
-                        if not Socket.OSSupportsUnixDomainSockets then
-                            skiptest "Unix domain sockets unavailable"
-
                         let directory = Path.Combine(root, "data")
                         AgentDirectory.initialize directory
-                        let path = Path.Combine(directory, "clients.socket")
-                        File.WriteAllText(path, "")
-                        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
 
-                        Expect.isError
-                            (AgentHost.serve directory timeout.Token
-                             |> fun task -> task.GetAwaiter().GetResult())
-                            "ordinary file is not treated as a stale socket"
+                        let stale =
+                            { instance = Guid.NewGuid().ToString("N")
+                              endpoint = "http://127.0.0.1:1/"
+                              accessKey = String.replicate 64 "a" }
 
-                        Expect.isTrue (File.Exists path) "original file is preserved") ] ]
+                        BackendDiscovery.publish directory stale
+                        use stop = new CancellationTokenSource()
+                        let server = AgentHost.serve directory stop.Token
+
+                        try
+                            let until = DateTime.UtcNow.AddSeconds 5.
+
+                            while (BackendDiscovery.read directory
+                                   |> Option.exists (fun record -> record.instance = stale.instance))
+                                  && DateTime.UtcNow < until do
+                                Thread.Sleep 5
+
+                            let current = BackendDiscovery.read directory |> Option.get
+                            Expect.notEqual current.instance stale.instance "the lock owner replaces stale discovery"
+                            Expect.notEqual current.accessKey stale.accessKey "a new instance generates a new key"
+                        finally
+                            stop.Cancel()
+                            server.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ok
+
+                        Expect.isNone (BackendDiscovery.read directory) "shutdown removes owned discovery") ] ]

@@ -47,6 +47,9 @@ let main argv =
                   ClientGitTests.tests
                   TuiTests.tests
                   HostProcessTests.tests
+                  LocalClientTests.tests
+                  BackendDiscoveryTests.tests
+                  ConnectionTests.tests
                   TerminalPtyTests.tests
                   ClientTransportTests.tests
                   HttpInputTests.tests

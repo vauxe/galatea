@@ -193,7 +193,7 @@ module internal ShellCommandCheck =
             }
 
         { declaration = declaration
-          isAvailable = ToolAdapter.writable
+          isAvailable = fun session -> ToolAdapter.writable session.binding
           bind =
             fun id call ->
                 try

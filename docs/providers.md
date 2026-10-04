@@ -35,7 +35,7 @@ During streaming, it sends text and displayable reasoning deltas to the sink as 
 These deltas remain provisional until the turn commits.
 Complete responses use the same commit contract without streamed deltas.
 
-Responses assembly uses completed output items and terminal metadata.
+The Responses adapter assembles completed output items and terminal metadata.
 A Codex terminal event need not repeat the output array.
 Completed item events supply the final encrypted reasoning.
 
@@ -91,7 +91,7 @@ An absent provider summary differs from summary detail removed by retention.
 ## Images
 
 The adapter reads retained PNG, JPEG, GIF, and WebP bytes through the Session's content grants.
-Before sending native image blocks, it verifies the digest.
+Before sending native image blocks, the adapter verifies the digest.
 Responses and Messages carry images within user input or tool results.
 
 Chat Completions carries tool-result images in a sourced user message.
@@ -204,7 +204,7 @@ It passes the native content unchanged to the adapter that produced it:
 Each envelope records its dialect, model, prefix digest, and neutral item span.
 `startIndex` and `itemCount` define that span.
 The envelope also records reported output-token usage.
-For the same model, Runtime uses this measurement to estimate the response replay once.
+When replay uses the same model, Runtime counts this measurement once in its estimate.
 It does not count both native and neutral representations as separate responses.
 If usage is unknown, Runtime uses a conservative content estimate.
 
@@ -216,8 +216,8 @@ This provenance distinguishes intact history from a retained tail.
 Core uses neutral items to admit actions.
 For a valid Responses envelope, original items replace their neutral spans.
 The adapter does not append duplicate messages or calls.
-If admission removes malformed or duplicate items, their positions no longer match.
-The adapter then discards that response's envelope.
+If admission removes malformed or duplicate items, the adapter discards that response's envelope.
+Its positions no longer match the neutral transcript.
 
 If an envelope exceeds its size limit, valid text, calls, and usage remain available.
 The adapter reports the continuity omission to the model.
@@ -229,7 +229,7 @@ A Session binding selects the dialect, model, and reasoning effort.
 It also specifies the working directory, tool grants, and file access scope.
 Configuration supplies defaults for new Sessions.
 A preset can select a child's settings.
-Between model requests, a principal or operator can change a Session through `bind`.
+Between model requests, the user can change a Session through `bind`.
 Existing Sessions retain their saved settings after restart.
 
 Credential rotation preserves conversation continuity.
@@ -279,7 +279,7 @@ It does not branch on provider names.
 | reasoning summary | Requests select `reasoning.summary`. The adapter streams summary deltas to the sink. | The same rules apply. | Requests select `thinking.display: summarized`. The adapter streams thinking deltas to the sink. | The adapter reads the configured displayable field from complete responses or streaming deltas. The default is `none`. |
 | prompt caching | Caching is automatic. `prompt_cache_key` is a stable hash of the Session identity. | The same rules apply. | The adapter sets explicit `cache_control` after system content and the last conversation item. | Caching is automatic where the endpoint supports it. |
 | parallel tool calls | Requests enable parallel tool calls. | Ordinary Responses enables parallel calls. Lite disables them. | Requests enable parallel tool calls. | Endpoint capabilities determine support. |
-| strict tool schema | The adapter enables strict mode only for an enabled capability and a qualifying declared schema. | The same rules apply. | The adapter enables strict mode only for an enabled capability and a qualifying declared schema. | Endpoint capabilities determine support. The default is off. |
+| strict tool schema | The adapter enables strict mode only when the capability is enabled and the declared schema qualifies. | The same rules apply. | The adapter enables strict mode only when the capability is enabled and the declared schema qualifies. | Endpoint capabilities determine support. The default is off. |
 
 Provider-managed state and compaction can optimize an adapter.
 The ledger must retain the inputs, outputs, and continuity data needed for recovery.
