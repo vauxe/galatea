@@ -70,7 +70,7 @@ let private control store validate id fields =
             + "}"
         )
 
-    ClientControl.admit limits store owner true validate id request.RootElement
+    ClientControl.admit limits store owner validate id request.RootElement
 
 let tests =
     testList
@@ -216,10 +216,16 @@ let tests =
 
                         let writer: ToolAdapter =
                             { declaration = BuiltinTools.declaration "mcp_write" "External writer" "{}"
-                              isAvailable = ClientBinding.workspaceWritable (Some local) None notesAuthority
+                              isAvailable =
+                                fun session ->
+                                    ClientBinding.workspaceWritable (Some local) None notesAuthority session.binding
                               bind = ToolAdapter.binding "writer" ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
                               execute = (fun _ _ _ -> failtest "must not execute")
                               reconcile = None }
+
+                        let snapshot binding =
+                            { (store.Session session |> ok |> Option.get) with
+                                binding = binding }
 
                         let tools = writer :: FileTools.create limits store [ local; notesAuthority ] None
 
@@ -246,21 +252,21 @@ let tests =
                         Expect.isTrue (binding.tools.Contains "mcp_write") "scope changes preserve the tool grant"
 
                         Expect.isFalse
-                            (ToolAdapter.available binding writer)
+                            (ToolAdapter.available (snapshot binding) writer)
                             "notes access does not grant external writes"
 
                         Expect.isTrue
-                            (ToolAdapter.offered BuiltinTools.publication false None binding tools
+                            (ToolAdapter.offered BuiltinTools.publication false None (snapshot binding) tools
                              |> List.exists (fun tool -> tool.name = "apply_patch"))
                             "authorized note editing remains available"
 
                         control store validate "read-only" "\"write_scope\":[]" |> ok |> ignore
                         let readOnly = (store.Session session |> ok |> Option.get).binding
                         Expect.equal readOnly.tools binding.tools "omitted tools remain unchanged"
-                        Expect.isFalse (ToolAdapter.available readOnly writer) "external writes withheld"
+                        Expect.isFalse (ToolAdapter.available (snapshot readOnly) writer) "external writes withheld"
 
                         Expect.isFalse
-                            (ToolAdapter.offered BuiltinTools.publication false None readOnly tools
+                            (ToolAdapter.offered BuiltinTools.publication false None (snapshot readOnly) tools
                              |> List.exists (fun tool -> tool.name = "apply_patch"))
                             "patch withheld"
 
@@ -272,10 +278,10 @@ let tests =
 
                         let writable = (store.Session session |> ok |> Option.get).binding
                         Expect.equal writable.tools binding.tools "scope restoration never invents grants"
-                        Expect.isTrue (ToolAdapter.available writable writer) "external writes restored"
+                        Expect.isTrue (ToolAdapter.available (snapshot writable) writer) "external writes restored"
 
                         Expect.isTrue
-                            (ToolAdapter.offered BuiltinTools.publication false None writable tools
+                            (ToolAdapter.offered BuiltinTools.publication false None (snapshot writable) tools
                              |> List.exists (fun tool -> tool.name = "apply_patch"))
                             "patch restored"
 

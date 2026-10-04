@@ -38,9 +38,12 @@ module RetentionStore =
                                     query transaction """
                                         WITH RECURSIVE
                                         boundaries AS (
-                                            SELECT i.session_id, json_extract(i.metadata, '$.coveredThrough') AS cut, i.id AS summary
-                                            FROM inputs i WHERE i.kind = 'summary'
-                                            AND i.position = (SELECT MAX(s.position) FROM inputs s WHERE s.session_id = i.session_id AND s.kind = 'summary')
+                                            SELECT s.id AS session_id, s.ended,
+                                                CASE WHEN s.ended = 1 THEN 9223372036854775807 ELSE json_extract(i.metadata, '$.coveredThrough') END AS cut,
+                                                CASE WHEN s.ended = 0 THEN i.id END AS summary
+                                            FROM sessions s LEFT JOIN inputs i ON i.session_id = s.id AND i.kind = 'summary'
+                                            AND i.position = (SELECT MAX(latest.position) FROM inputs latest WHERE latest.session_id = s.id AND latest.kind = 'summary')
+                                            WHERE s.ended = 1 OR i.id IS NOT NULL
                                         ), protected(id) AS (
                                             SELECT id FROM calls WHERE state <> 'settled'
                                             UNION
@@ -71,8 +74,8 @@ module RetentionStore =
                                             SELECT c.parent_id FROM calls c JOIN protected p ON c.id = p.id WHERE c.parent_id IS NOT NULL
                                         ), candidates AS (
                                             SELECT 'input' AS kind, i.id, i.position, length(i.payload) AS size FROM inputs i JOIN boundaries b ON b.session_id = i.session_id
-                                            WHERE i.payload IS NOT NULL AND i.position <= b.cut AND i.id <> b.summary
-                                            AND (i.consumed_by IS NOT NULL OR i.retired = 1)
+                                            WHERE i.payload IS NOT NULL AND i.position <= b.cut AND (b.summary IS NULL OR i.id <> b.summary)
+                                            AND (b.ended = 1 OR i.consumed_by IS NOT NULL OR i.retired = 1)
                                             AND NOT EXISTS (SELECT 1 FROM goals g WHERE g.source_input = i.id AND g.state IN ('active', 'waiting'))
                                             AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = i.consumed_by OR p.id = json_extract(i.metadata, '$.parent'))
                                             AND NOT EXISTS (SELECT 1 FROM check_observations r JOIN protected p ON p.id = r.call_id WHERE r.input_id = i.id)

@@ -18,7 +18,6 @@
     <Compile Include="ClientNavigation.fs" />
     <Compile Include="CommandAvailability.fs" />
     <Compile Include="ConversationView.fs" />
-    <Compile Include="Connection.fs" />
     <Compile Include="ClientEffects.fs" />
     <Compile Include="ClientChrome.fs" />
     <Compile Include="ToolPresentation.fs" />

@@ -6,6 +6,7 @@ open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
+open System.Threading.Tasks
 
 module ClientLimits =
     /// Maximum UTF-8 bytes in one message's inline text, including context-only messages.
@@ -27,7 +28,6 @@ type Message =
 [<RequireQualifiedAccess>]
 type Request =
     | Message of Message
-    | Initialize of id: string * workdir: string
     | Control of id: string * body: JsonElement
     | Sessions of id: string * query: SessionsQuery
     | Recall of id: string * body: JsonElement
@@ -39,7 +39,6 @@ module Request =
     let id =
         function
         | Request.Message message -> message.id
-        | Request.Initialize(id, _)
         | Request.Control(id, _)
         | Request.Sessions(id, _)
         | Request.Recall(id, _)
@@ -71,7 +70,9 @@ type ContextSnapshot =
       window_tokens: int64 }
 
 type SessionSnapshot =
-    { session: string
+    { instance: string
+      revision: int64
+      session: string
       selector: string
       title: string option
       preview: string
@@ -117,6 +118,12 @@ type Notification =
     | Delta of session: string * turn: string * attempt: string * reasoning: bool * text: string
     | Problem of ProtocolProblem
     | Query of kind: string * id: string * items: JsonElement
+
+type IClientConnection =
+    abstract Read: CancellationToken -> Task<Result<Notification, string> option>
+    abstract Send: Request * CancellationToken -> Task<Result<unit, ProtocolProblem>>
+    abstract Reconnect: CancellationToken -> Task<IClientConnection>
+    abstract Close: unit -> Task
 
 module Protocol =
     let private strictUtf8 = UTF8Encoding(false, true)
@@ -167,14 +174,6 @@ module Protocol =
             requestId <- Some id
 
             match requiredString root "kind" with
-            | "initialize" ->
-                if
-                    names
-                    |> List.exists (fun name -> not (Set.contains name (set [ "kind"; "id"; "workdir" ])))
-                then
-                    invalidOp "Unknown initialize field."
-
-                Ok(Request.Initialize(id, requiredString root "workdir"))
             | "message" ->
                 if
                     names

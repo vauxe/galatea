@@ -48,7 +48,7 @@ let tests =
 
                         let writer =
                             { declaration = BuiltinTools.declaration "writer" "Writer" "{}"
-                              isAvailable = ToolAdapter.writable
+                              isAvailable = fun session -> ToolAdapter.writable session.binding
                               bind = ToolAdapter.binding "writer" ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
                               reconcile = None
                               execute = fun _ _ _ -> failtest "read-only session cannot execute writer" }

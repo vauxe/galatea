@@ -232,7 +232,7 @@ let tests =
 
                             let writer =
                                 { declaration = declaration "write"
-                                  isAvailable = ToolAdapter.writable
+                                  isAvailable = fun session -> ToolAdapter.writable session.binding
                                   bind = ToolAdapter.binding "writer" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
                                   reconcile = None
                                   execute =
@@ -334,7 +334,7 @@ let tests =
 
                         let merge =
                             { declaration = declaration "merge"
-                              isAvailable = ToolAdapter.writable
+                              isAvailable = fun session -> ToolAdapter.writable session.binding
                               bind = ToolAdapter.binding "merge" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
                               reconcile = None
                               execute =

@@ -1,8 +1,7 @@
 # Evaluation
 
 Evaluate the model and runtime together. Measure task completion, elapsed time,
-and cost. Use ordinary tests to verify permissions, recovery, cancellation, and
-protocols. Better task scores do not excuse failures in those tests.
+and cost. Require passing ordinary tests for permissions, recovery, cancellation, and protocols alongside task evaluations.
 [Implementation status](status.md) records the evaluation work that remains.
 
 The repository's ordinary checks run the versioned unit, integration, and e2e
@@ -14,15 +13,14 @@ real terminal.
 Tools under `eval/` are optional local tools. These include task runners,
 usage-summary checks, terminal probes, simulators, and live scenario drivers.
 The repository does not track them or include them in the solution or CI.
-A fresh checkout does not contain them. If these tools are available, read the
-local `eval/README.md` for commands and result files.
+If these tools are available, read the local `eval/README.md` for commands and result files.
 
 ## Task set
 
 Maintain a small regression set from actual failures. Add harder tasks to
 measure capability. For each task, specify its objective, budget, environment,
-and grading method. Grade the resulting work. Do not use counts of messages,
-commits, tool calls, or agents as quality scores.
+and grading method. Grade the resulting work.
+Use counts of messages, commits, tool calls, and agents only for diagnosis.
 
 | kind | example | evidence |
 |---|---|---|
@@ -37,12 +35,11 @@ Use fake external services in local regression fixtures to make runs
 repeatable. Use separately authorized live runs for behavior that fixtures
 cannot represent. When executable graders can establish the result, use them.
 For open-ended quality, use a rubric with human review. Alternatively, use a
-model grader calibrated against human judgment. A resolvable citation does not
-prove that its source supports a claim.
+model grader calibrated against human judgment.
+For cited claims, verify that the source supports the claim.
 
-Local task directories can contain `task.json`, workspace fixtures, and
-executable checks or a grading rubric. Record source snapshots and rubric
-versions. These records distinguish task changes from agent changes.
+Local task directories can contain `task.json`, workspace fixtures, and executable checks or a grading rubric.
+Record source snapshots and rubric versions to distinguish task changes from agent changes.
 
 Local scripted fixtures and simulators use authored responses. They verify
 only the runtime, wire, and UI paths that they exercise. They do not measure
@@ -53,7 +50,7 @@ test suite.
 ## Runs
 
 Compare the candidate and baseline on the same tasks, model, and budget.
-Record the following information for each run:
+For each run:
 
 - Record the runtime revision, model, and reasoning settings.
 - Record hashes of the configuration and prompt.
@@ -69,9 +66,7 @@ Use repeated trials. Report counts with rates. Five trials per task is a
 screening default, not a statistical guarantee. Report missing costs as
 unknown.
 
-Compare parallel strategies under equal budgets. Alternatively, compare their
-costs to reach the same quality. More workers and more activity do not prove
-efficiency.
+Compare parallel strategies by task quality under equal budgets, or by cost to reach the same quality.
 
 ## Strategy comparisons
 
@@ -80,12 +75,10 @@ presentation, delegation, and review. Where possible, keep unrelated variables
 fixed. If an experiment changes multiple variables, report them together.
 A model change can make a previously useful strategy unnecessary.
 
-An experiment can use alternative configurations or temporary switches to test
-a prompt or strategy. After the decision, remove unused switches. Do not keep
-a permanent setting for every experimental variation.
+Experiments can use alternative configurations or temporary switches to test a prompt or strategy.
+After the decision, retain only settings needed by the selected strategy.
 
-If a strategy does not improve the measured results, reconsider it. That
-experiment alone cannot show that the strategy will never help.
+If a strategy does not improve the measured results, reconsider its use for the tested conditions.
 
 ## Gate
 

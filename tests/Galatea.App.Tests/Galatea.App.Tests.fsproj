@@ -49,6 +49,10 @@
     <Compile Include="ClientUserShellTests.fs" />
     <Compile Include="TranscriptTests.fs" />
     <Compile Include="ToolPresentationTests.fs" />
+    <Compile Include="ClientConnectionFixture.fs" />
+    <Compile Include="BackendDiscoveryTests.fs" />
+    <Compile Include="ConnectionTests.fs" />
+    <Compile Include="LocalClientTests.fs" />
     <Compile Include="TerminalInteractionTests.fs" />
     <Compile Include="TerminalPtyTests.fs" />
     <Compile Include="TerminalLayoutInteractionTests.fs" />

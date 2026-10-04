@@ -372,6 +372,8 @@ module ClientPresentation =
           budget_owner = store.BudgetOwner session.id |> require |> SessionId.toText
           budget_limit = controls.budget
           balance = controls.budget |> Option.map (fun budget -> max 0L (budget - charged))
+          instance = ""
+          revision = 0L
           tokens_charged = charged
           blocked_calls =
             calls

@@ -60,6 +60,7 @@
     <Compile Include="ClientControl.fs" />
     <Compile Include="ClientPresentation.fs" />
     <Compile Include="AgentContext.fs" />
+    <Compile Include="BackendDiscovery.fs" />
     <Compile Include="ClientTransport.fs" />
     <Compile Include="HttpInput.fs" />
     <Compile Include="Attachments.fs" />
@@ -69,6 +70,7 @@
     <Compile Include="AgentHost.fs" />
     <Compile Include="Maintenance.fs" />
     <Compile Include="HostProcess.fs" />
+    <Compile Include="Connection.fs" />
     <Compile Include="LocalClient.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

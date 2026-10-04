@@ -389,20 +389,6 @@ module GoalStore =
         member this.GoalDecisionContext(session, bind) =
             this.Transact(fun transaction -> GoalSnapshots.evidence transaction session bind)
 
-        member this.GoalDeadline(callId) =
-            this.Transact(fun transaction ->
-                let call, _ = callIn transaction callId
-
-                let revision =
-                    scalar
-                        transaction
-                        "SELECT goal_revision FROM calls WHERE id = @id;"
-                        [ "@id", box (CallId.toText callId) ]
-
-                GoalRecords.read transaction call.session
-                |> Option.filter (fun goal -> revision = box goal.revision)
-                |> Option.bind (fun goal -> goal.definition.deadline))
-
         member this.ExpireGoal(session, limits, (Instant now as instant)) =
             this.Transact(fun transaction ->
                 match GoalRecords.read transaction session with
@@ -411,7 +397,7 @@ module GoalStore =
                     && (goal.definition.deadline |> Option.exists (fun (Instant due) -> now >= due))
                     ->
                     GoalRecords.retireContinuation transaction session
-                    cancelCalls transaction limits session instant (Some goal.revision)
+                    cancelSessionWork transaction limits session instant
 
                     let ended =
                         { goal with

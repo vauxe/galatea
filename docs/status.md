@@ -16,7 +16,7 @@ Git history records earlier changes.
 | providers | Responses, Messages, Chat Completions, and Codex HTTP/WebSocket adapters; native replay, visible reasoning, streaming, usage, images, and context-limit recovery | [Provider boundary](providers.md) |
 | tools | Scoped files, version-checked patches, Docker Sandbox shell, installed Skills and supported plugin components, MCP, discovery, recall, timers, and configured checks | [Tool interface](tool-interface.md) |
 | delegation and goals | Child Sessions, shared or copied workspaces, steering, deferred reports, native goal decisions, bounded continuation, and evidence-bound reviews | [Delegation](subagents.md) |
-| clients | One shared backend per store, automatic startup and idle exit, JSONL stdio, Unix sockets, authenticated HTTP, and the Protocol/Terminal-based TUI | [Protocol](client.md), [terminal interactions](terminal-client.md) |
+| clients | One shared backend per store, automatic startup and idle exit, local HTTP requests and NDJSON events, script relay, and the Protocol/Terminal-based TUI | [Protocol](client.md), [terminal interactions](terminal-client.md) |
 | configuration | User configuration and data in the selected application directory; workspace model and reasoning defaults for new local Sessions | [Layout and configuration](layout-and-config.md) |
 
 The store uses record format 2.
@@ -28,6 +28,10 @@ The scheduler retains returned results after commit failures, without repeating 
 Queries include newly admitted database work and do not require scheduler ownership.
 The context display reuses a prepared estimate.
 It does not read instruction files or estimate newly pending input for each query.
+
+Ended Sessions release context protection during retention; pending effects and delivery dependencies remain protected.
+Deadline checks share one calculation across claiming, execution, delegation, and review.
+MCP availability uses Session identity and permits only root Sessions.
 
 Shutdown waits for preparation and Attempt workers before it releases adapters and the store.
 An underlying operation can continue after its Attempt times out.
@@ -51,6 +55,32 @@ These tests do not establish an improvement in task quality.
 
 ## Client architecture
 
+### Shared communication and script interface
+
+TUI and `open` share [App communication](../src/Galatea.App/Connection.fs) through local HTTP JSON requests and NDJSON events.
+The backend publishes its endpoint and per-instance access key in private `backend.json` after recovery and listener startup.
+Only the store owner publishes or removes discovery.
+Clients validate ownership, permissions, and the loopback address before sending credentials.
+
+All user requests use the fixed `operator`/`local` source.
+Parent, child, Call, and Runtime sources retain their original attribution.
+Clients supply explicit directories for new Sessions and preserve request content for redelivery.
+The TUI receives a Protocol interface; App owns discovery, startup, HTTP, and script input.
+`open` writes responses and events as JSONL and waits for pending responses at EOF.
+
+Subscription registration, initial snapshots, and live events share one publication lock.
+Queries and events carry versioned Session snapshots.
+The terminal refreshes cached Sessions after reconnection, including ended Sessions, and marks interrupted provisional output as incomplete.
+HTTP streams use keepalive lines and bounded writes.
+Separate request and stream limits preserve request capacity during streaming.
+Idle exit counts active requests and streams alongside pending execution.
+
+Discovery permission tests run on Linux.
+Windows and macOS discovery paths still require execution on those platforms.
+Transport latency and resource use have no recorded benchmark.
+
+### Terminal interaction
+
 [ClientTransition](../src/Galatea.Tui/ClientTransition.fs) combines pure state, navigation, and presentation changes.
 Effects control connections, processes, clipboard operations, and preference writes.
 Terminal input and backend notifications enter one serialized host update path.
@@ -70,24 +100,24 @@ Process tests and client tests hosted in a PTY cover Linux glibc behavior.
 The Windows detached-process path compiles, but has not passed acceptance on a Windows host.
 The user-command path does not support macOS.
 
-### Shared interaction implementation and gaps
+### Interaction limits and remaining work
 
-The [terminal client contract](terminal-client.md) defines intended interactions.
-The following gaps remain. Existing evidence does not establish acceptance of the entire interface.
+The [terminal scope](terminal-client.md#scope) defines required workflows and optional extensions.
+The table records current limits and remaining work within that scope.
 
-| area | implementation boundary or remaining work |
+| area | current boundary or remaining work |
 |---|---|
-| recovery feedback | Unresolved conditions retain operation and source identity, survive dismissal, and reject stale resolutions. Contextual recovery actions and consistent local/global error ownership are incomplete across surfaces. |
-| selection and copying | Transcript bodies, summaries, and diagnostic values have source-aware selection. Generic browser labels use control selection; arbitrary browser text copying and consistent active/retained selection across all surfaces remain incomplete. |
-| input hints | Composer and major actions use effective key bindings. Complete contextual hints and waiting feedback across every surface remain unqualified. |
-| paste | Bracketed paste remains literal and size-bounded. There is no timing-based paste fallback; folded-paste editing and target-terminal fallback behavior are not implemented or qualified. |
-| user shell sharing | Capture retains up to 128 KiB per stream, but sharing currently sends one text message. If its output and descriptive prefix exceed the 64 KiB message limit, the result remains local with a notice. The content-reference path required for larger shared output is not implemented. |
-| content inspection | Text reads retain exact source and completeness. Binary or undecoded attachment inspection shows the latest loaded byte slice, not an assembled attachment. This is not a model-request viewer. Completeness feedback across every surface remains unqualified. |
-| search | Backend recall matches decoded string values in retained history and surviving metadata. Search of external content bodies and precise UI match locations for metadata or transformed tool payloads are outside the verified path. |
-| symbols and colors | Unicode/Simple symbols and color fallback are implemented. Some generated labels and notices still contain Unicode punctuation; custom palettes, compositing, glyph widths, and font fallback need real-terminal acceptance. |
-| clipboard | Native clipboard helpers and operation ownership are implemented. OSC 52 delivery is not implemented. |
-| accessibility | No operating-system, terminal, and screen-reader combination has recorded acceptance. Keyboard and PTY tests do not establish reading order or usable status announcements. |
-| complete journeys | Deterministic tests cover drafts, source inspection, browser return state, explicit settings application, interruption, and multiple clients. Real-window setup, large Session families, IME, and cross-client recovery still need acceptance. |
+| recovery feedback | Conditions retain operation and source identity, survive dismissal, and reject stale resolutions. Consistent ownership of local and global errors remains incomplete across surfaces. Recovery journeys still need real-terminal acceptance. |
+| selection and copying | Transcript bodies, summaries, and diagnostic values have source-aware selection. Browser labels can remain controls. Consistent selection preservation across supported readers remains incomplete. |
+| input hints | Composer and major actions use effective key bindings. Panel-local hints are optional. Discoverability and pending feedback for required actions still need acceptance. |
+| paste | Bracketed paste remains literal and size-bounded. Ordinary key events carry no reliable paste identity. Timing-based detection and folded-paste editing are outside the required scope. |
+| user shell sharing | Capture retains up to 128 KiB per stream. Sharing uses one text message with a 64 KiB limit, including its descriptive prefix. An oversized result stays local with a refusal notice. |
+| content inspection | Text reads retain exact source and completeness. Binary or undecoded attachments show the latest loaded byte slice. Consistent completeness feedback across readers remains unqualified. |
+| search | Backend recall matches decoded strings in retained history and surviving metadata. External content bodies and precise UI match locations remain outside verified coverage. |
+| symbols and colors | Unicode/Simple symbols and color fallback are implemented. Some generated labels still contain Unicode punctuation. Contrast, glyph widths, and font fallback need acceptance in the selected terminal. |
+| clipboard | Native clipboard helpers and operation ownership are implemented. Interoperability still needs a real copy-and-paste check on the selected environment. |
+| accessibility | Keyboard operation has automated coverage. Real-terminal focus and readability still need acceptance. Screen-reader support requires qualification for each claimed combination. |
+| complete journeys | Deterministic tests cover drafts, source inspection, browser return state, settings, interruption, and multiple clients. Setup, IME, and recovery still need real-window acceptance. |
 
 ### Terminal rendering
 
@@ -118,9 +148,13 @@ They do not establish current end-to-end latency. Responsiveness across differen
 
 ## Verification
 
-The latest full `check` passed on 2026-10-03 for the working tree based on `e9ebd40`.
-**862 cases passed: Core 16, Runtime 173, App 570, and Terminal 103.**
-This run covers shell lifecycle behavior after termination-state consolidation and shared UTF-8 prefix handling.
+The latest full `check` passed on 2026-10-04 for the working tree based on `24e4735`.
+**889 cases passed: Core 16, Runtime 182, App 588, and Terminal 103.**
+One Windows-specific discovery test was skipped on Linux.
+This run covers MCP authority, deadlines, retention, snapshot recovery, and the shared local HTTP implementation.
+HTTP tests cover discovery, startup races, stream ordering, independent capacity, response matching, redirection refusal, disconnection, and idle exit.
+Script and PTY tests cover directory handling, EOF responses, unknown admission, and terminal interaction.
+Output-failure tests verify cancellation of blocked sends and preservation of the original error.
 The solution graph build had no warnings or errors.
 Formatting, locked restore, dependency audit, and configured analyzer error gates passed.
 Advisory analyzer warnings remained.
@@ -144,13 +178,16 @@ They are not solution or CI dependencies.
 Goal regressions cover bounded automatic continuation, waiting, wake-up, and completion evidence.
 They check that goal presentation supplies the objective without repeating it in continuation messages.
 Result-window tests cover store reopening, deadline expiry, early delivery after new guidance, and duplicate prevention.
-Model and tool Attempts share deadline handling. Evidence tests use the production goal-decision query.
+Model and tool Attempts share deadline handling.
+Regressions cover goal revision changes, inherited limits, cancelled reconciliation, and physical operations that outlive their Attempts.
+Evidence tests use the production goal-decision query.
 
 Completion tests cover valid evidence outside the status display limit and rejection after applicable failures, unknown results, or evidence changes.
 Scheduler tests cover idle Session filtering, new input, cancellation, future timers and retries, goal continuation, and child-report maintenance.
 
 Review tests cover rejection of guidance from the producing Session.
 Recall tests search decoded text across pages and retention changes.
+Retention tests cover ended Sessions with and without summaries, while preserving unresolved actions and their source Inputs.
 Compaction tests retain native envelopes across compaction, fallback, and restart.
 They also check that an independent summary model does not change the size-comparison model or prevent ordinary work from resuming.
 
@@ -162,6 +199,7 @@ Store-opening tests reject the previous record format without rewriting its data
 | Runtime and storage | [Runtime tests](../tests/Galatea.Runtime.Tests) cover admission, redelivery, concurrency, cancellation, budgets, recovery, compaction, retention, goals, checks, reviews, and backup. |
 | Model protocols | [Provider tests](../tests/Galatea.App.Tests/ProviderTests.fs) and [Codex transport tests](../tests/Galatea.App.Tests/CodexTransportTests.fs) cover native pairing, replay, malformed output, usage, transport failures, and bounded credential refresh. |
 | Backend lifecycle | [Host tests](../tests/Galatea.App.Tests/HostProcessTests.fs), [native tests](../tests/Galatea.App.Tests/NativeTests.fs), and [transport tests](../tests/Galatea.App.Tests/ClientTransportTests.fs) cover startup, multiple clients, disconnection, idle exit, failure, and shutdown. |
+| Local HTTP | [Discovery tests](../tests/Galatea.App.Tests/BackendDiscoveryTests.fs), [HTTP tests](../tests/Galatea.App.Tests/HttpInputTests.fs), and [connection tests](../tests/Galatea.App.Tests/ConnectionTests.fs) cover private discovery, authentication, bounds, subscription, response matching, and independent request completion. |
 | Client state and effects | [State tests](../tests/Galatea.App.Tests/ClientArchitectureStateTests.fs), [admission tests](../tests/Galatea.App.Tests/ClientAdmissionTests.fs), and [effect tests](../tests/Galatea.App.Tests/ClientEffectsTests.fs) cover ownership, interleavings, draft recovery, limits, and late results. |
 | Terminal behavior | [Interaction tests](../tests/Galatea.App.Tests/TerminalInteractionTests.fs), [multiple-client tests](../tests/Galatea.App.Tests/MultiClientInteractionTests.fs), and [Terminal tests](../tests/Galatea.Terminal.Tests) exercise text, selection, layout, protocol events, and incremental frames. |
 | Real client process | [Linux PTY tests](../tests/Galatea.App.Tests/TerminalPtyTests.fs) drive the actual TUI with fixtures. They establish exercised process and interaction behavior, not human visual acceptance. |
@@ -190,19 +228,24 @@ These runs predate the current code. They do not establish reliability of all pr
 
 ## Outstanding acceptance
 
+Prioritize the selected operating system, terminal, provider, and enabled execution environment.
+The [required journeys](client-acceptance.md#real-terminal-acceptance) define local acceptance.
+Broader compatibility and comparative performance work follow concrete support or performance requirements.
+
 - Broad live-provider compatibility, reliability, cost, and latency, including
   the ChatGPT Lite endpoint, remain unqualified. Further paid runs require
   separate authorization and a concrete budget.
 - Goal continuation and review strategies have not had a comparative task
   evaluation. Deterministic fixtures do not establish success-rate or cost gains.
-- Docker deployment and HTTP behind a TLS proxy remain unqualified. Shell
+- Docker deployment remains unqualified. Shell
   fixtures use real local processes with a test Docker CLI.
 - Backend detachment and full integration checks were exercised on Linux.
   macOS and Windows have CI unit jobs but lack equivalent recorded process
   qualification.
-- Startup, focus, selection, scrolling, resize during streaming, IME,
-  clipboard, colors, and accessibility need human acceptance in real terminal
-  windows. Synthetic renderings, frame replay, and PTY tests are separate evidence.
+- Startup, selection, scrolling, resize during streaming, IME,
+  clipboard, colors, focus, and readability need human acceptance in the selected terminal.
+  Screen-reader acceptance applies to each claimed combination.
+  Synthetic renderings, frame replay, and PTY tests are separate evidence.
 
 ## Deployment limits
 
@@ -219,5 +262,5 @@ Independent command execution needs a suitable execution boundary.
 
 Media adapters send native images. Audio remains a retained reference.
 Web and desktop clients are not implemented.
-The store is one trust domain. It does not isolate mutually untrusted tenants.
+The host account owns the store. Its Sessions share retained content and workspace access within their configured scopes.
 [Process and network boundary](sandbox.md) defines the deployment boundary.

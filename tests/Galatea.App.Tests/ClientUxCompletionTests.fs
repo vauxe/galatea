@@ -3,8 +3,6 @@ module Galatea.App.ClientUxCompletionTests
 open System
 open System.Collections.Concurrent
 open System.IO
-open System.Net.Sockets
-open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -14,7 +12,6 @@ open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 
-let private wait (work: Task<'a>) = work.GetAwaiter().GetResult()
 let private waitUnit (work: Task) = work.GetAwaiter().GetResult()
 
 let private eventually (presentation: TestPresentation) (cancellation: CancellationToken) description condition =
@@ -27,21 +24,13 @@ let private eventually (presentation: TestPresentation) (cancellation: Cancellat
         cancellation.ThrowIfCancellationRequested()
         waitUnit (Task.Delay(20, cancellation))
 
-let private read (reader: StreamReader) cancellation =
-    let line =
-        wait (reader.ReadLineAsync(cancellation).AsTask())
-        |> Option.ofObj
-        |> Option.defaultWith (fun () -> failtest "Client connection closed before request.")
+let private read (reader: ClientConnectionFixture) cancellation =
+    reader.ReadRequest(cancellation).GetAwaiter().GetResult()
 
-    match Protocol.decode 1_048_576 line with
-    | Ok request -> request
-    | Error problem -> failtestf "Invalid client request: %A" problem
+let private send (writer: ClientConnectionFixture) notification cancellation =
+    waitUnit (writer.Notify(notification, cancellation))
 
-let private send (writer: StreamWriter) notification cancellation =
-    waitUnit (writer.WriteLineAsync((Protocol.encode notification).AsMemory(), cancellation))
-    waitUnit (writer.FlushAsync cancellation)
-
-let private respond (writer: StreamWriter) kind id (json: string) cancellation =
+let private respond (writer: ClientConnectionFixture) kind id (json: string) cancellation =
     use document = JsonDocument.Parse json
     send writer (Notification.Query(kind, id, document.RootElement)) cancellation
 
@@ -67,6 +56,8 @@ let private sessionNotice id selector title state runningCalls =
           budget_owner = id
           budget_limit = None
           balance = None
+          instance = "fixture"
+          revision = 0L
           tokens_charged = 0L
           blocked_calls = []
           running_calls = runningCalls
@@ -111,39 +102,13 @@ let private clickText (presentation: TestPresentation) (label: string) =
 
 let private withClient check =
     if not (OperatingSystem.IsWindows()) then
-        let socketPath =
-            Path.Combine(Path.GetTempPath(), "galatea-ux-" + Guid.NewGuid().ToString("N") + ".socket")
-
-        use listener =
-            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-
-        listener.Bind(UnixDomainSocketEndPoint socketPath)
-        listener.Listen 1
+        use peer = new ClientConnectionFixture()
         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
 
         try
-            let connecting =
-                Connection.Connect(
-                    socketPath,
-                    Path.GetTempPath(),
-                    (fun () -> failtest "Unexpected backend launch."),
-                    cancellation.Token
-                )
-
-            use peer = listener.Accept()
-            use stream = new NetworkStream(peer, false)
-            use reader = new StreamReader(stream, Encoding.UTF8, false, 4096, true)
-            use writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, true)
-            writer.AutoFlush <- true
-
-            let initialize = read reader cancellation.Token
-
-            match initialize with
-            | Request.Initialize _ -> ()
-            | request -> failtestf "Expected initialization, got %A" request
-
-            respond writer "ready" (Request.id initialize) "{}" cancellation.Token
-            let connection = wait connecting
+            let reader = peer
+            let writer = peer
+            let connection = peer.Connection
             let presentation = TestPresentation(width = 110, height = 36)
             let copies = ConcurrentQueue<string>()
 
@@ -173,7 +138,7 @@ let private withClient check =
                 check presentation reader writer peer copies cancellation.Token
             finally
                 cancellation.Cancel()
-                peer.Dispose()
+                peer.Disconnect()
 
                 try
                     waitUnit running
@@ -182,8 +147,7 @@ let private withClient check =
                 | :? IOException
                 | :? AggregateException -> ()
         finally
-            if File.Exists socketPath then
-                File.Delete socketPath
+            cancellation.Cancel()
 
 let tests =
     testList
@@ -213,7 +177,7 @@ let tests =
                             (String.IsNullOrWhiteSpace idleRows[idleRows.Length - 1])
                             "idle outer row is blank"
 
-                        peer.Shutdown(SocketShutdown.Both)
+                        peer.Disconnect()
                         presentation.WaitFor("Disconnected", cancellation) |> waitUnit
                         Expect.equal (footerGeometry ()) idleGeometry "offline notice reuses the idle footer geometry"
 
@@ -658,7 +622,7 @@ let tests =
                         presentation.WaitFor("Status", cancellation) |> waitUnit
                         clickText presentation "Status"
                         presentation.WaitFor("Connection: connected", cancellation) |> waitUnit
-                        peer.Shutdown(SocketShutdown.Both)
+                        peer.Disconnect()
                         presentation.WaitFor("Connection: disconnected", cancellation) |> waitUnit
                         presentation.WaitFor("Last known execution:", cancellation) |> waitUnit
                         clickText presentation "Copy full status"
@@ -791,7 +755,7 @@ let tests =
                 testCase "status and warnings remain available after disconnection"
                 <| fun _ ->
                     withClient (fun presentation _ _ peer _ cancellation ->
-                        peer.Shutdown(SocketShutdown.Both)
+                        peer.Disconnect()
                         presentation.WaitFor("Disconnected", cancellation) |> waitUnit
                         presentation.Push("/status\r")
                         presentation.WaitFor("Connection: disconnected", cancellation) |> waitUnit
@@ -897,6 +861,8 @@ let tests =
                               budget_owner = "session-id"
                               budget_limit = None
                               balance = None
+                              instance = "fixture"
+                              revision = 0L
                               tokens_charged = 0L
                               blocked_calls = []
                               running_calls = 0

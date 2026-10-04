@@ -4,6 +4,7 @@ open System
 open System.Collections
 open System.Collections.Concurrent
 open System.IO
+open System.Net
 open System.Net.Sockets
 open System.Runtime.InteropServices
 open System.Text
@@ -237,7 +238,148 @@ let private startClient repository agentDirectory (environmentOverrides: Map<str
 
         reraise ()
 
-let private requireText (item: JsonElement) (key: string) = item.GetProperty(key).GetString()
+let private requireText (item: JsonElement) (key: string) =
+    item.GetProperty(key).GetString()
+    |> Option.ofObj
+    |> Option.defaultWith (fun () -> failtestf "Expected a string in %s" key)
+
+/// Keep real HTTP requests pending until the PTY scenario supplies their responses.
+type private PtyBackend(directory: string) =
+    let listener = new HttpListener()
+    let requests = ConcurrentQueue<JsonElement>()
+    let errors = ConcurrentQueue<string>()
+    let pending = ConcurrentDictionary<string, HttpListenerResponse>()
+
+    let events =
+        TaskCompletionSource<HttpListenerResponse>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let mutable probed = false
+
+    let endpoint =
+        use reservation = new TcpListener(IPAddress.Loopback, 0)
+        reservation.Start()
+        let port = (reservation.LocalEndpoint :?> IPEndPoint).Port
+        $"http://127.0.0.1:{port}/"
+
+    let respond (response: HttpListenerResponse) (packet: string) =
+        let bytes = Encoding.UTF8.GetBytes packet
+        response.ContentType <- "application/json"
+        response.ContentLength64 <- int64 bytes.Length
+        response.OutputStream.Write bytes
+        response.Close()
+
+    let handle (context: HttpListenerContext) =
+        task {
+            try
+                let path =
+                    context.Request.Url
+                    |> Option.ofObj
+                    |> Option.map _.AbsolutePath
+                    |> Option.defaultValue ""
+
+                if context.Request.Headers["Authorization"] <> "Bearer " + String.replicate 64 "a" then
+                    context.Response.StatusCode <- 401
+                    context.Response.Close()
+                elif context.Request.HttpMethod = "GET" && path = "/events" then
+                    context.Response.ContentType <- "application/x-ndjson"
+                    context.Response.SendChunked <- true
+                    events.TrySetResult context.Response |> ignore
+                    context.Response.OutputStream.WriteByte 10uy
+                    context.Response.OutputStream.Flush()
+                elif context.Request.HttpMethod = "POST" && path = "/request" then
+                    use reader = new StreamReader(context.Request.InputStream)
+                    let! packet = reader.ReadToEndAsync()
+                    use document = JsonDocument.Parse packet
+                    let request = document.RootElement.Clone()
+                    let id = requireText request "id"
+
+                    if not probed then
+                        Expect.equal (requireText request "kind") "sessions" "readiness uses a read-only query"
+                        Expect.equal (request.GetProperty("page_size").GetInt32()) 1 "readiness limits its result"
+                        probed <- true
+
+                        respond
+                            context.Response
+                            (JsonSerializer.Serialize
+                                {| kind = "sessions"
+                                   id = id
+                                   items =
+                                    {| entries = Array.empty<obj>
+                                       cursor = (None: string option) |} |})
+                    else
+                        Expect.isTrue (pending.TryAdd(id, context.Response)) "request IDs are unique"
+                        requests.Enqueue request
+                else
+                    context.Response.StatusCode <- 404
+                    context.Response.Close()
+            with error ->
+                errors.Enqueue(error.ToString())
+                context.Response.Abort()
+        }
+
+    do
+        listener.Prefixes.Add endpoint
+        listener.Start()
+
+        BackendDiscovery.publish
+            directory
+            { instance = "00112233445566778899aabbccddeeff"
+              endpoint = endpoint
+              accessKey = (String.replicate 64 "a") }
+
+    let accepting =
+        task {
+            try
+                while listener.IsListening do
+                    let! context = listener.GetContextAsync()
+                    handle context |> ignore
+            with error ->
+                if listener.IsListening then
+                    errors.Enqueue(error.ToString())
+        }
+
+    member _.Requests = requests
+    member _.Errors = errors
+
+    member _.Emit(packet: string) =
+        use document = JsonDocument.Parse packet
+
+        match document.RootElement.TryGetProperty "id" with
+        | true, _ ->
+            match pending.TryRemove(requireText document.RootElement "id") with
+            | true, response -> respond response packet
+            | _ -> failtestf "No HTTP request awaits response: %s" packet
+        | _ ->
+            let response =
+                events.Task.WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
+
+            let bytes = Encoding.UTF8.GetBytes(packet + "\n")
+            response.OutputStream.Write bytes
+            response.OutputStream.Flush()
+
+    member this.FinishHistoryReads() =
+        let mutable draining = true
+
+        while draining do
+            match requests.TryDequeue() with
+            | true, request ->
+                Expect.equal (requireText request "kind") "recall" "exit only leaves background history reads"
+
+                this.Emit(
+                    JsonSerializer.Serialize
+                        {| kind = "recall"
+                           id = requireText request "id"
+                           items =
+                            {| entries = Array.empty<obj>
+                               cursor = (None: string option) |} |}
+                )
+            | _ -> draining <- false
+
+    interface IDisposable with
+        member _.Dispose() =
+            listener.Close()
+            accepting.GetAwaiter().GetResult()
+            BackendDiscovery.remove directory "00112233445566778899aabbccddeeff"
 
 let private run () =
     let repository = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
@@ -248,41 +390,18 @@ let private run () =
     let agent = Path.Combine(data, "galatea")
     Directory.CreateDirectory agent |> ignore
 
-    let listener =
-        new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-
     let mutable master = -1
     let mutable pid = 0
     let mutable exitStatus: int option = None
 
     try
-        listener.Bind(UnixDomainSocketEndPoint(Path.Combine(agent, "clients.socket")))
-        listener.Listen 1
+        use backend = new PtyBackend(agent)
         let childPid, masterFd = startClient repository agent Map.empty
         pid <- childPid
         master <- masterFd
 
-        use peer =
-            listener.AcceptAsync().WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
-
-        use stream = new NetworkStream(peer, false)
-        let requests = ConcurrentQueue<JsonElement>()
-        let readerErrors = ConcurrentQueue<string>()
-
-        let reading =
-            Task.Run(fun () ->
-                try
-                    use reader = new StreamReader(stream, Encoding.UTF8, false, 4096, true)
-                    let mutable keepReading = true
-
-                    while keepReading do
-                        match reader.ReadLine() with
-                        | null -> keepReading <- false
-                        | line ->
-                            use document = JsonDocument.Parse line
-                            requests.Enqueue(document.RootElement.Clone())
-                with error ->
-                    readerErrors.Enqueue(error.ToString()))
+        let requests = backend.Requests
+        let readerErrors = backend.Errors
 
         use output = new MemoryStream()
         use screen = new PtyScreen()
@@ -367,17 +486,14 @@ let private run () =
             until (fun () -> not requests.IsEmpty || not readerErrors.IsEmpty) "request"
 
             match readerErrors.TryDequeue() with
-            | true, error -> failtestf "socket reader failed: %s" error
+            | true, error -> failtestf "HTTP backend failed: %s" error
             | _ -> ()
 
             match requests.TryDequeue() with
             | true, request -> request
-            | _ -> failtest "socket reader ended without request"
+            | _ -> failtest "HTTP backend ended without request"
 
-        let emit packet =
-            let bytes = Encoding.UTF8.GetBytes(packet + "\n")
-            stream.Write(bytes)
-            stream.Flush()
+        let emit packet = backend.Emit packet
 
         let rec nextWorkRequest () =
             let request = nextRequest ()
@@ -400,15 +516,6 @@ let private run () =
 
                 nextWorkRequest ()
             | _ -> request
-
-        let handshake = nextRequest ()
-        Expect.equal (requireText handshake "kind") "initialize" "client initializes the local connection"
-
-        emit (
-            "{\"kind\":\"ready\",\"id\":"
-            + JsonSerializer.Serialize(requireText handshake "id")
-            + ",\"items\":[]}"
-        )
 
         until
             (fun () ->
@@ -494,7 +601,7 @@ let private run () =
         )
 
         emit (
-            "{\"kind\":\"session\",\"session\":\"s\",\"selector\":"
+            "{\"kind\":\"session\",\"instance\":\"00112233445566778899aabbccddeeff\",\"revision\":1,\"session\":\"s\",\"selector\":"
             + JsonSerializer.Serialize(selected)
             + ",\"title\":\"Fix login\",\"parent\":null,\"state\":\"working\",\"goal\":null,\"binding\":{\"model\":\"fake\",\"reasoning_effort\":null,\"workdir\":"
             + JsonSerializer.Serialize(repository)
@@ -737,6 +844,13 @@ let private run () =
         Expect.equal (requireText cancelled "kind") "control" "Ctrl+C sends a control while work is active"
         Expect.equal (requireText cancelled "control") "cancel" "Ctrl+C cancels"
         Expect.equal (requireText cancelled "session") "s" "cancel targets the admitted Session ID"
+
+        emit (
+            "{\"kind\":\"accepted\",\"id\":"
+            + JsonSerializer.Serialize(requireText cancelled "id")
+            + ",\"session\":\"s\",\"input\":\"cancel-input\",\"sequence\":6}"
+        )
+
         write "/clear\r"
         shortWait ()
         write "first draft\r"
@@ -802,12 +916,12 @@ let private run () =
         let deadline = DateTime.UtcNow.AddSeconds 8.
 
         while exitStatus.IsNone && DateTime.UtcNow < deadline do
+            backend.FinishHistoryReads()
             pump true
 
         Expect.isSome exitStatus ("Ctrl+D exits the empty composer: " + tail ())
         Expect.equal exitStatus (Some 0) ("client exits cleanly: " + tail ())
         Expect.isTrue (outputText().Contains("\u001b[?1049h")) "client enters the full-screen buffer"
-        reading.Wait(TimeSpan.FromMilliseconds 100.) |> ignore
     finally
         if pid > 0 && exitStatus.IsNone then
             Linux.kill (pid, 9) |> ignore
@@ -816,8 +930,6 @@ let private run () =
 
         if master >= 0 then
             Linux.close master |> ignore
-
-        listener.Dispose()
 
         if Directory.Exists data then
             Directory.Delete(data, true)
@@ -856,41 +968,18 @@ let private runKeyboardWorkflow () =
               "DISPLAY", ""
               "GALATEA_TEST_CLIPBOARD", clipboard ]
 
-    use listener =
-        new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-
     let mutable master = -1
     let mutable pid = 0
     let mutable exitStatus: int option = None
 
     try
-        listener.Bind(UnixDomainSocketEndPoint(Path.Combine(agent, "clients.socket")))
-        listener.Listen 1
+        use backend = new PtyBackend(agent)
         let childPid, masterFd = startClient repository agent environment
         pid <- childPid
         master <- masterFd
 
-        use peer =
-            listener.AcceptAsync().WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
-
-        use stream = new NetworkStream(peer, false)
-        let requests = ConcurrentQueue<JsonElement>()
-        let readerErrors = ConcurrentQueue<string>()
-
-        let reading =
-            Task.Run(fun () ->
-                try
-                    use reader = new StreamReader(stream, Encoding.UTF8, false, 4096, true)
-                    let mutable keepReading = true
-
-                    while keepReading do
-                        match reader.ReadLine() with
-                        | null -> keepReading <- false
-                        | line ->
-                            use document = JsonDocument.Parse line
-                            requests.Enqueue(document.RootElement.Clone())
-                with error ->
-                    readerErrors.Enqueue(error.ToString()))
+        let requests = backend.Requests
+        let readerErrors = backend.Errors
 
         use output = new MemoryStream()
         use screen = new PtyScreen()
@@ -1013,17 +1102,14 @@ let private runKeyboardWorkflow () =
             until (fun () -> not requests.IsEmpty || not readerErrors.IsEmpty) "protocol request"
 
             match readerErrors.TryDequeue() with
-            | true, error -> failtestf "socket reader failed: %s" error
+            | true, error -> failtestf "HTTP backend failed: %s" error
             | _ -> ()
 
             match requests.TryDequeue() with
             | true, request -> request
-            | _ -> failtest "socket reader ended without request"
+            | _ -> failtest "HTTP backend ended without request"
 
-        let emit packet =
-            let bytes = Encoding.UTF8.GetBytes(packet + "\n")
-            stream.Write(bytes)
-            stream.Flush()
+        let emit packet = backend.Emit packet
 
         let send notification = Protocol.encode notification |> emit
 
@@ -1059,10 +1145,6 @@ let private runKeyboardWorkflow () =
                     respond "sessions" (text "id" request) sessionsResponse
                     expectRequest description matches
                 | _ -> failtestf "Expected %s, got %s. PTY: %s" description (request.GetRawText()) (tail ())
-
-        let handshake = nextRequest ()
-        Expect.equal (text "kind" handshake) "initialize" "PTY client initializes fake host"
-        respond "ready" (text "id" handshake) "{}"
 
         until
             (fun () -> screen.Contains "Describe what you want to do." && screen.Contains "/ commands")
@@ -1228,6 +1310,8 @@ let private runKeyboardWorkflow () =
               budget_owner = "workflow-session"
               budget_limit = None
               balance = None
+              instance = "00112233445566778899aabbccddeeff"
+              revision = 0L
               tokens_charged = 0L
               blocked_calls = []
               running_calls = 0
@@ -1407,6 +1491,8 @@ let private runKeyboardWorkflow () =
             JsonSerializer.Serialize
                 {| entries =
                     [| {| session = "workflow-session"
+                          instance = "00112233445566778899aabbccddeeff"
+                          revision = 1L
                           selector = selector
                           title = "Root analysis"
                           preview = ""
@@ -1417,6 +1503,8 @@ let private runKeyboardWorkflow () =
                           last_activity = 2
                           binding = {| workdir = workspace |} |}
                        {| session = "child-id"
+                          instance = "00112233445566778899aabbccddeeff"
+                          revision = 1L
                           selector = "child"
                           title = "Child analysis"
                           preview = ""
@@ -1592,10 +1680,10 @@ let private runKeyboardWorkflow () =
         let deadline = DateTime.UtcNow.AddSeconds 8.
 
         while exitStatus.IsNone && DateTime.UtcNow < deadline do
+            backend.FinishHistoryReads()
             pump true
 
         Expect.equal exitStatus (Some 0) ("PTY workflow exits cleanly: " + tail ())
-        reading.Wait(TimeSpan.FromMilliseconds 100.) |> ignore
     finally
         if pid > 0 && exitStatus.IsNone then
             Linux.kill (pid, 9) |> ignore

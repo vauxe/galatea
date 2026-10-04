@@ -15,7 +15,7 @@ commands.
 | [ClientState.fs](ClientState.fs), [ClientFeedback.fs](ClientFeedback.fs) | Define client state and event rules. Track pending request recovery, commands, and unresolved conditions. Return effects for I/O. |
 | [ClientNavigation.fs](ClientNavigation.fs) | Manage focus, nested return paths, and restoration of browser scroll positions. |
 | [ClientPresentation.fs](ClientPresentation.fs), [ClientChrome.fs](ClientChrome.fs) | Update transcript projections and prepare reader layouts. Derive shared context and status. |
-| [Connection.fs](Connection.fs), [ClientEffects.fs](ClientEffects.fs) | Connect and perform the handshake. Exchange bounded JSON Lines. Serialize sends and preference saves. Execute clipboard operations. App supplies the backend launch command. |
+| [ClientEffects.fs](ClientEffects.fs) | Use App's injected communication interface. Serialize sends and preference saves. Execute clipboard operations. |
 | [ClientGit.fs](ClientGit.fs), [UserShell.fs](UserShell.fs) | Read local branch metadata and run client-owned noninteractive commands with bounded capture and cancellation. |
 | [Transcript.fs](Transcript.fs), [CodeHighlight.fs](CodeHighlight.fs), [ToolPresentation.fs](ToolPresentation.fs) | Lay out Markdown and highlight code. Track source-based selection and reading positions. Present tool results. |
 | [ConversationView.fs](ConversationView.fs), [TerminalPanels.fs](TerminalPanels.fs) | Compose conversation, browser, reader, Settings, and preference elements and their actions. |

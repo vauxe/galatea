@@ -7,10 +7,9 @@ open System.Net.Http
 open System.Net.Sockets
 open System.Text
 open System.Text.Json
-open System.Text.Json.Nodes
 open System.Threading
+open System.Threading.Tasks
 open Expecto
-open Galatea.Core
 open Galatea.Protocol
 open Galatea.Runtime
 
@@ -21,257 +20,392 @@ let private ok =
 
 let private kind (item: JsonElement) = item.GetProperty("kind").GetString()
 
+let private ready directory (server: Task<Result<bool, string>>) =
+    let until = DateTime.UtcNow.AddSeconds 5.
+
+    while (BackendDiscovery.read directory).IsNone
+          && not server.IsCompleted
+          && DateTime.UtcNow < until do
+        Thread.Sleep 5
+
+    if server.IsCompleted then
+        server.GetAwaiter().GetResult() |> ok |> ignore
+
+    BackendDiscovery.read directory
+    |> Option.defaultWith (fun () -> failtest "backend did not publish discovery")
+
+let private withBackend maximum idle action =
+    let root =
+        Path.Combine(Path.GetTempPath(), "galatea-http-" + Guid.NewGuid().ToString("N"))
+
+    let directory = Path.Combine(root, "data")
+    Directory.CreateDirectory root |> ignore
+    AgentDirectory.initialize directory
+
+    let configPath = Path.Combine(directory, "config.json")
+
+    let configuration =
+        System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText configPath)
+        |> Option.ofObj
+        |> Option.get
+
+    configuration["limits"] <- JsonSerializer.SerializeToNode {| max_clients = maximum |}
+    File.WriteAllText(configPath, configuration.ToJsonString())
+    use stop = new CancellationTokenSource()
+    let server = AgentHost.start directory idle stop.Token
+
+    try
+        action root directory (ready directory server) server stop
+    finally
+        stop.Cancel()
+
+        server.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+        |> ok
+        |> ignore
+
+        Directory.Delete(root, true)
+
+let private client (endpoint: BackendEndpoint) key =
+    let client =
+        new HttpClient(BaseAddress = Uri endpoint.endpoint, Timeout = TimeSpan.FromSeconds 10.)
+
+    client.DefaultRequestHeaders.Authorization <- Headers.AuthenticationHeaderValue("Bearer", key)
+    client
+
+let private post (client: HttpClient) raw =
+    use body = new StringContent(raw, Encoding.UTF8, "application/json")
+    use response = client.PostAsync("request", body).GetAwaiter().GetResult()
+    let text = response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+
+    if text = "" then
+        response.StatusCode, Unchecked.defaultof<JsonElement>
+    else
+        use document = JsonDocument.Parse text
+        response.StatusCode, document.RootElement.Clone()
+
+let private events (client: HttpClient) =
+    client.GetAsync("events", HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult()
+
+let private receive (reader: LineReader) predicate =
+    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+    let items = ResizeArray<JsonElement>()
+
+    while not (items |> Seq.exists predicate) do
+        let line =
+            reader.Read(deadline.Token).GetAwaiter().GetResult()
+            |> Option.defaultWith (fun () -> failtest "event stream closed")
+            |> ok
+
+        if not (String.IsNullOrWhiteSpace line) then
+            use item = JsonDocument.Parse line
+            items.Add(item.RootElement.Clone())
+
+    List.ofSeq items
+
 let tests =
     testList
         "HTTP input"
         [ testList
               "integration"
-              [ testCase "authenticated HTTP identities isolate admission history controls and live replies"
+              [ testCase "local clients share identity and durable receipts through long streams and restart"
                 <| fun () ->
-                    if not Socket.OSSupportsUnixDomainSockets then
-                        skiptest "Unix sockets unavailable"
-
-                    let root =
-                        Path.Combine(Path.GetTempPath(), "galatea-http-input-" + Guid.NewGuid().ToString("N"))
-
-                    let directory = Path.Combine(root, "data")
-                    Directory.CreateDirectory root |> ignore
-                    AgentDirectory.initialize directory
-                    use port = new TcpListener(IPAddress.Loopback, 0)
-                    port.Start()
-
-                    let address =
-                        sprintf "http://127.0.0.1:%d/" ((port.LocalEndpoint :?> IPEndPoint).Port)
-
-                    port.Stop()
-                    let suffix = Guid.NewGuid().ToString("N")
-                    let aliceEnv, bobEnv = "GALATEA_HTTP_A_" + suffix, "GALATEA_HTTP_B_" + suffix
-                    Environment.SetEnvironmentVariable(aliceEnv, "alice-" + suffix)
-                    Environment.SetEnvironmentVariable(bobEnv, "bob-" + suffix)
-                    let path = Path.Combine(directory, "config.json")
-
-                    let configuration =
-                        JsonNode.Parse(File.ReadAllText path) |> Option.ofObj |> Option.get
-
-                    configuration["inputs"] <-
-                        JsonSerializer.SerializeToNode
-                            {| http =
-                                {| listen = address
-                                   principals = Map.ofList [ "alice", aliceEnv; "bob", bobEnv ] |} |}
-
-                    File.WriteAllText(path, configuration.ToJsonString())
-                    let project = Path.Combine(directory, ".galatea")
-                    Directory.CreateDirectory project |> ignore
-                    File.WriteAllText(Path.Combine(project, "config.json"), "{invalid project configuration")
-                    use stop = new CancellationTokenSource()
-                    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-                    let server = AgentHost.serve directory stop.Token
-
-                    let client token =
-                        let value = new HttpClient(BaseAddress = Uri address)
-                        value.DefaultRequestHeaders.Authorization <- Headers.AuthenticationHeaderValue("Bearer", token)
-                        value
-
-                    use alice = client ("alice-" + suffix)
-                    use bob = client ("bob-" + suffix)
-                    use unknown = client "unknown"
-
-                    let post (client: HttpClient) raw =
-                        use body = new StringContent(raw, Encoding.UTF8, "application/json")
-
-                        use response =
-                            client.PostAsync("request", body, deadline.Token).GetAwaiter().GetResult()
-
-                        let text =
-                            response.Content.ReadAsStringAsync(deadline.Token).GetAwaiter().GetResult()
-
-                        use document = JsonDocument.Parse text
-                        response.StatusCode, document.RootElement.Clone()
-
-                    try
-                        let until = DateTime.UtcNow.AddSeconds 5.
-
-                        while not (File.Exists(Path.Combine(directory, "clients.socket")))
-                              && not server.IsCompleted
-                              && DateTime.UtcNow < until do
-                            Thread.Sleep 5
-
-                        if server.IsCompleted then
-                            server.GetAwaiter().GetResult() |> ok
-
-                        let code, _ = post unknown """{"kind":"sessions","id":"denied"}"""
-                        Expect.equal code HttpStatusCode.Unauthorized "unknown token rejected"
-
-                        use eventsA =
-                            alice
-                                .GetAsync("events", HttpCompletionOption.ResponseHeadersRead, deadline.Token)
-                                .GetAwaiter()
-                                .GetResult()
-
-                        use eventsB =
-                            bob
-                                .GetAsync("events", HttpCompletionOption.ResponseHeadersRead, deadline.Token)
-                                .GetAwaiter()
-                                .GetResult()
-
+                    withBackend 2 false (fun root directory endpoint server stop ->
+                        Expect.equal (Uri endpoint.endpoint).Host "127.0.0.1" "listener is loopback only"
+                        use first = client endpoint endpoint.accessKey
+                        use second = client endpoint endpoint.accessKey
+                        use unknown = client endpoint "unknown"
+                        let denied, _ = post unknown """{"kind":"sessions","id":"denied"}"""
+                        Expect.equal denied HttpStatusCode.Unauthorized "unknown local key is refused"
+                        use eventsA = events first
+                        use eventsB = events second
+                        use excess = events second
+                        Expect.equal excess.StatusCode HttpStatusCode.ServiceUnavailable "event quota is bounded"
                         use streamA = eventsA.Content.ReadAsStream()
-                        use streamB = eventsB.Content.ReadAsStream()
+                        let readerA = LineReader(streamA, 1_048_576)
 
-                        let readerA, readerB =
-                            LineReader(streamA, 8_388_608), LineReader(streamB, 8_388_608)
+                        let _, missing =
+                            post first """{"kind":"message","id":"missing","session":"main","text":"hello"}"""
 
-                        let message text =
+                        Expect.equal (kind missing) "problem" "a new root requires an explicit directory"
+
+                        let message =
                             JsonSerializer.Serialize
                                 {| kind = "message"
                                    id = "same-id"
                                    session = "main"
-                                   text = text |}
+                                   workdir = root
+                                   text = "first-reply" |}
 
-                        let _, receiptA = post alice (message "alice-only")
-                        let _, receiptB = post bob (message "bob-only")
+                        let _, admitted = post first message
+                        let _, repeated = post second message
 
                         Expect.equal
-                            (kind receiptA, kind receiptB)
-                            ("accepted", "accepted")
-                            "identity is scoped by principal"
-
-                        let sessionA =
-                            receiptA.GetProperty("session").GetString() |> Option.ofObj |> Option.get
-
-                        let sessionB =
-                            receiptB.GetProperty("session").GetString() |> Option.ofObj |> Option.get
-
-                        Expect.notEqual sessionA sessionB "same selector belongs to different principals"
-
-                        let receive (reader: LineReader) expected (other: string) =
-                            let mutable complete = false
-
-                            while not complete do
-                                let line = reader.Read(deadline.Token).GetAwaiter().GetResult() |> Option.get |> ok
-
-                                if not (String.IsNullOrWhiteSpace line) then
-                                    Expect.isFalse
-                                        (line.Contains(other, StringComparison.Ordinal))
-                                        "another principal's live content is never delivered"
-
-                                    use item = JsonDocument.Parse line
-
-                                    if kind item.RootElement = "reply" then
-                                        Expect.stringContains line expected "reply goes to origin"
-                                        complete <- true
-
-                        receive readerA "alice-only" "bob-only"
-                        receive readerB "bob-only" "alice-only"
-                        let _, repeated = post alice (message "alice-only")
+                            (kind admitted)
+                            "accepted"
+                            "requests have capacity while all event slots are occupied"
 
                         Expect.equal
                             (repeated.GetProperty("input").GetString())
-                            (receiptA.GetProperty("input").GetString())
-                            "redelivery has durable identity"
+                            (admitted.GetProperty("input").GetString())
+                            "all local clients share durable identity"
 
-                        let _, sessions = post bob """{"kind":"sessions","id":"list"}"""
+                        let notices = receive readerA (fun item -> kind item = "reply")
+                        let initial = notices |> List.find (fun item -> kind item = "session")
+                        let _, sessions = post second """{"kind":"sessions","id":"list"}"""
+                        let entries = sessions.GetProperty("items").GetProperty("entries")
+                        Expect.equal (entries.GetArrayLength()) 1 "all clients see the same Session"
+                        let snapshot = entries[0]
 
                         Expect.equal
-                            (sessions.GetProperty("items").GetProperty("entries").GetArrayLength())
-                            1
-                            "session list filtered by principal"
+                            (snapshot.GetProperty("instance").GetString())
+                            endpoint.instance
+                            "discovery and snapshots identify one instance"
 
-                        let _, recall =
+                        Expect.equal
+                            (initial.GetProperty("instance").GetString())
+                            endpoint.instance
+                            "events share the query version namespace"
+
+                        Expect.isGreaterThan
+                            (snapshot.GetProperty("revision").GetInt64())
+                            (initial.GetProperty("revision").GetInt64())
+                            "later observations have later revisions"
+
+                        let _, settings =
+                            post second """{"kind":"settings","id":"settings","operation":"get"}"""
+
+                        Expect.equal (kind settings) "settings" "every client has user settings access"
+
+                        let _, paused =
+                            post second """{"kind":"control","id":"pause","session":"main","control":"pause"}"""
+
+                        Expect.equal (kind paused) "accepted" "another client can control the same Session"
+                        let malformed, _ = post first "{broken"
+
+                        Expect.equal
+                            malformed
+                            HttpStatusCode.BadRequest
+                            "malformed bodies fail at the transport boundary"
+
+                        let spoofed, _ =
                             post
-                                bob
-                                (JsonSerializer.Serialize
-                                    {| kind = "recall"
-                                       id = "steal"
-                                       session = sessionA
-                                       query = "" |})
+                                first
+                                """{"kind":"message","id":"spoof","session":"main","text":"x","principal":"other"}"""
 
-                        Expect.equal (kind recall) "problem" "foreign recall rejected"
-
-                        let _, control =
-                            post
-                                bob
-                                (JsonSerializer.Serialize
-                                    {| kind = "control"
-                                       id = "cancel-foreign"
-                                       session = sessionA
-                                       control = "cancel" |})
-
-                        Expect.equal (kind control) "problem" "HTTP has no operator authority"
-
-                        let _, attachment =
-                            post
-                                alice
-                                """{"kind":"message","id":"file","session":"main","text":"read","attachments":["/etc/passwd"]}"""
-
-                        Expect.equal (kind attachment) "problem" "remote input cannot name local attachment files"
-
-                        let _, spoof =
-                            post
-                                alice
-                                """{"kind":"message","id":"spoof","session":"main","text":"read","principal":"operator"}"""
-
-                        Expect.equal (kind spoof) "problem" "payload cannot establish identity"
+                        Expect.equal spoofed HttpStatusCode.BadRequest "request text cannot establish identity"
                         use oversized = new TcpClient()
-                        oversized.Connect(IPAddress.Loopback, (Uri address).Port)
+                        oversized.Connect(IPAddress.Loopback, (Uri endpoint.endpoint).Port)
                         use oversizedStream = oversized.GetStream()
 
                         let headers =
                             sprintf
-                                "POST /request HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nAuthorization: Bearer alice-%s\r\nContent-Length: 1048577\r\nConnection: close\r\n\r\n"
-                                (Uri address).Port
-                                suffix
+                                "POST /request HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nAuthorization: Bearer %s\r\nContent-Length: 1048577\r\nConnection: close\r\n\r\n"
+                                (Uri endpoint.endpoint).Port
+                                endpoint.accessKey
 
                         oversizedStream.Write(Encoding.ASCII.GetBytes headers)
                         use oversizedReader = new StreamReader(oversizedStream)
 
-                        let oversizedStatus =
-                            oversizedReader.ReadLineAsync(deadline.Token).GetAwaiter().GetResult()
+                        let status =
+                            oversizedReader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
                             |> Option.ofObj
-                            |> Option.defaultValue ""
+                            |> Option.get
 
-                        Expect.stringContains oversizedStatus "413" "oversized input rejected before reading body"
+                        Expect.stringContains status "413" "oversized bodies are rejected before reading their bytes"
 
-                        let malformed, _ = post alice "{broken"
-                        Expect.equal malformed HttpStatusCode.BadRequest "malformed input stays at protocol boundary"
-                        let _, stillRunning = post alice """{"kind":"sessions","id":"alive"}"""
-                        Expect.equal (kind stillRunning) "sessions" "bad requests do not stop the service"
+                        // A healthy stream outlives the former 25/30-second deadlines.
+                        // Heartbeats reclaim the other subscriber's abandoned slot.
+                        eventsB.Dispose()
+                        Thread.Sleep 31_000
+                        use replacement = events second
+
+                        Expect.equal
+                            replacement.StatusCode
+                            HttpStatusCode.OK
+                            "a disconnected idle subscriber releases capacity"
+
+                        let _, resumed =
+                            post second """{"kind":"control","id":"resume","session":"main","control":"resume"}"""
+
+                        Expect.equal (kind resumed) "accepted" "controls remain available during streaming"
+
+                        let _, continued =
+                            post first """{"kind":"message","id":"continued","session":"main","text":"after-idle"}"""
+
+                        Expect.equal (kind continued) "accepted" "the request path remains available"
+
+                        receive readerA (fun item ->
+                            kind item = "reply"
+                            && (item.GetProperty("text").GetString() |> Option.ofObj |> Option.defaultValue "")
+                                .Contains("after-idle", StringComparison.Ordinal))
+                        |> ignore
+
                         stop.Cancel()
-                        server.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ok
+
+                        server.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                        |> ok
+                        |> ignore
+
+                        Expect.isNone (BackendDiscovery.read directory) "shutdown removes only its discovery record"
+                        use restartStop = new CancellationTokenSource()
+                        let restarted = AgentHost.start directory false restartStop.Token
+
+                        try
+                            let renewed = ready directory restarted
+                            Expect.notEqual renewed.instance endpoint.instance "restart changes the instance"
+                            Expect.notEqual renewed.accessKey endpoint.accessKey "restart rotates the key"
+                            use stale = client renewed endpoint.accessKey
+                            let code, _ = post stale """{"kind":"sessions","id":"old-key"}"""
+                            Expect.equal code HttpStatusCode.Unauthorized "a prior instance key is invalid"
+                            use current = client renewed renewed.accessKey
+                            let _, recovered = post current message
+
+                            Expect.equal
+                                (recovered.GetProperty("input").GetString())
+                                (admitted.GetProperty("input").GetString())
+                                "key rotation preserves request identity"
+                        finally
+                            restartStop.Cancel()
+
+                            restarted.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                            |> ok
+                            |> ignore
+
+                        use store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
 
                         let owners =
-                            use store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
-
                             store.Sessions()
                             |> ok
                             |> List.map (fun session -> session.principal, session.channel)
                             |> Set.ofList
 
-                        Expect.equal
-                            owners
-                            (set [ "alice", "http"; "bob", "http" ])
-                            "durable records preserve remote origin"
+                        Expect.equal owners (set [ "operator", "local" ]) "user records retain one fixed source")
 
-                        use restartStop = new CancellationTokenSource()
-                        let restarted = AgentHost.serve directory restartStop.Token
+                testCase "slow POST bodies cannot consume event subscription capacity"
+                <| fun () ->
+                    withBackend 1 false (fun _ _ endpoint _ _ ->
+                        use caller = client endpoint endpoint.accessKey
+                        use slow = new TcpClient()
+                        slow.Connect(IPAddress.Loopback, (Uri endpoint.endpoint).Port)
+                        use input = slow.GetStream()
+
+                        let headers =
+                            sprintf
+                                "POST /request HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nAuthorization: Bearer %s\r\nContent-Length: 100\r\n\r\n{"
+                                (Uri endpoint.endpoint).Port
+                                endpoint.accessKey
+
+                        input.Write(Encoding.ASCII.GetBytes headers)
+                        use subscription = events caller
+
+                        Expect.equal
+                            subscription.StatusCode
+                            HttpStatusCode.OK
+                            "events use an independent admission quota"
+
+                        let status, _ = post caller """{"kind":"sessions","id":"busy"}"""
+                        Expect.equal status HttpStatusCode.ServiceUnavailable "POST capacity is bounded independently"
+                        input.Dispose()
+                        slow.Dispose()
+                        let until = DateTime.UtcNow.AddSeconds 3.
+                        let mutable status = HttpStatusCode.ServiceUnavailable
+
+                        while status = HttpStatusCode.ServiceUnavailable && DateTime.UtcNow < until do
+                            Thread.Sleep 10
+                            status <- post caller """{"kind":"sessions","id":"available"}""" |> fst
+
+                        Expect.equal status HttpStatusCode.OK "closing a body releases its request slot")
+
+                testCase "synchronous request work does not block event admission"
+                <| fun () ->
+                    let directory =
+                        Path.Combine(Path.GetTempPath(), "galatea-http-blocked-" + Guid.NewGuid().ToString("N"))
+
+                    AgentDirectory.initialize directory
+                    use entered = new ManualResetEventSlim()
+                    use release = new ManualResetEventSlim()
+                    use stop = new CancellationTokenSource()
+
+                    try
+                        use store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
+                        use transport = HttpInput.create directory 1
+
+                        let handler (connection: ClientConnection) =
+                            connection.subscribe ignore
+
+                            if not (obj.ReferenceEquals(connection.input, Stream.Null)) then
+                                entered.Set()
+
+                                if not (release.Wait(TimeSpan.FromSeconds 5.)) then
+                                    failtest "request was not released"
+
+                                connection.send (
+                                    Notification.Query(
+                                        "sessions",
+                                        "blocked",
+                                        JsonSerializer.SerializeToElement {| entries = [||] |}
+                                    )
+                                )
+
+                            Task.FromResult()
+
+                        let running = transport.Run(handler, None, stop.Token)
 
                         try
-                            let _, recovered = post alice (message "alice-only")
+                            let endpoint = BackendDiscovery.read directory |> Option.get
+                            use caller = client endpoint endpoint.accessKey
+
+                            use body =
+                                new StringContent(
+                                    """{"kind":"sessions","id":"blocked"}""",
+                                    Encoding.UTF8,
+                                    "application/json"
+                                )
+
+                            let pending = caller.PostAsync("request", body)
+
+                            Expect.isTrue
+                                (entered.Wait(TimeSpan.FromSeconds 2.))
+                                "the POST handler is executing synchronous work"
+
+                            use stream =
+                                caller
+                                    .GetAsync("events", HttpCompletionOption.ResponseHeadersRead)
+                                    .WaitAsync(TimeSpan.FromSeconds 2.)
+                                    .GetAwaiter()
+                                    .GetResult()
 
                             Expect.equal
-                                (recovered.GetProperty("input").GetString())
-                                (receiptA.GetProperty("input").GetString())
-                                "HTTP receipt survives process restart"
+                                stream.StatusCode
+                                HttpStatusCode.OK
+                                "the listener still accepts independent streams"
+
+                            release.Set()
+                            use response = pending.GetAwaiter().GetResult()
+
+                            Expect.equal
+                                response.StatusCode
+                                HttpStatusCode.OK
+                                "the held request completes once released"
                         finally
-                            restartStop.Cancel()
-                            restarted.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ok
+                            release.Set()
+                            stop.Cancel()
+                            running.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
                     finally
-                        stop.Cancel()
+                        Directory.Delete(directory, true)
 
-                        try
-                            server.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore
-                        with _ ->
-                            ()
+                testCase "idle exit ignores pooled connections and removes discovery"
+                <| fun () ->
+                    withBackend 1 true (fun _ directory endpoint server _ ->
+                        use caller = client endpoint endpoint.accessKey
+                        let status, _ = post caller """{"kind":"sessions","id":"ready"}"""
+                        Expect.equal status HttpStatusCode.OK "readiness is an ordinary read-only request"
 
-                        Environment.SetEnvironmentVariable(aliceEnv, null)
-                        Environment.SetEnvironmentVariable(bobEnv, null)
-                        Directory.Delete(root, true) ] ]
+                        let result =
+                            server.WaitAsync(TimeSpan.FromSeconds 4.).GetAwaiter().GetResult() |> ok
+
+                        Expect.isTrue result "the owner exits after its idle grace period"
+
+                        Expect.isNone
+                            (BackendDiscovery.read directory)
+                            "idle pooled HTTP connections do not retain the host") ] ]

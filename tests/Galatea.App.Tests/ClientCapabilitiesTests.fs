@@ -81,7 +81,7 @@ let private request session query cursor size =
            page_size = size |}
 
 let private inspect store tools session query cursor size =
-    ClientCapabilities.handle store tools catalog "operator" "local" true (request session query cursor size)
+    ClientCapabilities.handle store tools catalog (request session query cursor size)
 
 let private entries (response: JsonElement) =
     response.GetProperty("entries").EnumerateArray() |> Seq.toList
@@ -229,7 +229,7 @@ let tests =
                         | Notification.Session roundtrip ->
                             Expect.equal roundtrip snapshot "budget fields survive wire codecs"
                         | _ -> failtest "expected Session snapshot")
-                testCase "cursor binds availability, binding, principal and search while paging all entries"
+                testCase "cursor binds availability, binding and search while paging all entries"
                 <| fun () ->
                     fixture (fun directory store session ->
                         let permission = Path.Combine(directory, "available")
@@ -245,16 +245,6 @@ let tests =
                         Expect.notEqual (entries first).Head (entries second).Head "next page advances"
                         Expect.isError (inspect store tools session "first" cursor 1) "search identity is bound"
 
-                        Expect.isError
-                            (ClientCapabilities.handle
-                                store
-                                tools
-                                catalog
-                                "another"
-                                "local"
-                                true
-                                (request session "" cursor 1))
-                            "principal is bound"
 
                         File.Delete permission
 
@@ -320,15 +310,7 @@ let tests =
                         let catalog = ClientCapabilities.catalog skills plugins [ options, mounted ]
 
                         let result =
-                            ClientCapabilities.handle
-                                store
-                                []
-                                catalog
-                                "operator"
-                                "local"
-                                true
-                                (request session "" None 100)
-                            |> ok
+                            ClientCapabilities.handle store [] catalog (request session "" None 100) |> ok
 
                         let raw = result.GetRawText()
 
@@ -353,20 +335,12 @@ let tests =
                             "activation notices retained"
 
                         Expect.isLessThan (Utf8.byteCount raw) 524_289 "response bound")
-                testCase
-                    "inspection rejects nonoperators and absent targets, retains ended inspection, and propagates check failure"
+                testCase "inspection accepts retained Sessions, rejects absent targets, and propagates check failure"
                 <| fun () ->
                     fixture (fun _ store session ->
-                        Expect.isError
-                            (ClientCapabilities.handle
-                                store
-                                []
-                                catalog
-                                "operator"
-                                "local"
-                                false
-                                (request session "" None 30))
-                            "operator flag is authoritative"
+                        Expect.isOk
+                            (ClientCapabilities.handle store [] catalog (request session "" None 30))
+                            "the local user can inspect every retained Session"
 
                         let absent = SessionId.derive [ "absent" ] |> ok
                         Expect.isError (inspect store [] absent "" None 30) "missing Session is not created"

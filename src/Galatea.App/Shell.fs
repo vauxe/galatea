@@ -374,7 +374,7 @@ module Shell =
             }
 
         { declaration = declaration
-          isAvailable = fullScope
+          isAvailable = fun session -> fullScope session.binding
           bind =
             ToolAdapter.binding
                 (BuiltinTools.fingerprint (

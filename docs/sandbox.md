@@ -26,37 +26,22 @@ A failed activation does not reset stored work.
 
 ## Local clients
 
-The terminal client, `open`, and `--request` connect to the same socket backend.
+The terminal client and `open` use the same loopback HTTP backend.
 If necessary, they start that backend.
 `serve` runs it in the foreground.
 An automatically started backend detaches from its client and records diagnostics in `host.log`.
 
 Disconnecting the last client does not cancel admitted work.
 The idle policy requires no connected client and no work that can progress without new input.
-Configured HTTP input keeps the backend running.
 
-All local clients use the same operator identity.
-Socket filesystem permissions grant full operator authority, including controls on all Sessions.
-Request text cannot choose another identity.
-After acquiring store ownership, `serve` sets `clients.socket` to owner read/write on Unix.
-Keep the application directory private.
+All local clients act for the same user.
+The private discovery record supplies a per-instance access key for all Session controls.
+The backend records client input as `operator` on the `local` channel.
+Only the store owner publishes or removes discovery.
+The [startup contract](client.md#startup-and-reconnect) defines its access restrictions and lifecycle.
 
 Clients have bounded output queues and do not own scheduler lifetime.
 Slow or disconnected clients cannot block other clients or task work.
-
-## HTTP clients
-
-HTTP requires explicit configuration.
-The listener uses loopback, including when a local client starts the backend automatically.
-A configured bearer token establishes a principal on the `http` channel, with access to configured tools and its own Sessions.
-HTTP clients cannot become the operator, inspect another principal's history, or upload server files by path.
-
-Without `tools.local.root`, HTTP Sessions receive notes access.
-They receive no local workspace file scope.
-App filters notifications by principal and channel.
-
-For remote deployment, a reverse proxy supplies TLS.
-HTTP supplies no additional process or filesystem isolation.
 
 ## Docker Sandbox shell
 
@@ -90,6 +75,7 @@ It does not isolate the paths from changes by unrelated operating system process
 A multi-file patch can report a partial outcome.
 
 Selecting a stdio MCP command authorizes that process and its inherited environment.
+MCP mounts are root-only capabilities; their services enforce resource access independently of local file scopes.
 Plugin manifests do not activate MCP servers or grant credentials.
 Every general MCP action uses `ReplayPolicy.AtMostOnce`.
 The current MCP adapter has no reconciliation function.

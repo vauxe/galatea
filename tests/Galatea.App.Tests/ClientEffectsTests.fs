@@ -9,7 +9,8 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Tui
 
-let private request id = Request.Initialize(id, "/tmp")
+let private request id =
+    Request.Sessions(id, SessionsQuery.empty)
 
 let private await (work: Task<'a>) =
     work.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()

@@ -57,8 +57,7 @@ Runtime presents the current goal or delegation brief from records.
 The presentation includes requirements, deadline, and source references.
 It appears on the first turn, after compaction, and after relevant changes.
 Runtime retains this bounded presentation with the request.
-A summary or note cannot replace the authorized objective.
-It cannot increase that objective's authority.
+A summary or note cannot replace the authorized objective or increase its authority.
 
 Adapters render tool calls and results as native items.
 They do not replace these items with labeled text.
@@ -106,16 +105,13 @@ Runtime never splits a tool round.
 
 If `compaction.model` is unset, compaction uses the Session's model.
 Otherwise, it uses the selected compaction model.
-The request contains the latest summary and an oldest prefix of the subsequent items that fits the model's window.
+The request contains the latest summary and a prefix of subsequent items, starting with the oldest.
+Runtime limits that prefix to fit the compaction model's window.
 The portable request has no native envelopes or tools.
 Adapter-specific optimizations must preserve the same retention and fit rules.
 
-The compaction instruction asks the model to preserve these facts:
-
-- The summary retains the task and accepted changes.
-- The summary retains decisions and their reasons.
-- The summary identifies unresolved problems and failing checks.
-- The summary identifies changed artifact paths, known digests, and known omissions.
+The compaction instruction asks the model to retain the task, accepted changes, decisions, and their reasons.
+It also asks the model to identify unresolved problems, failing checks, changed artifact paths, known digests, and known omissions.
 
 Runtime separately presents recorded open Calls and pending Inputs.
 It also reconstructs the exact goal presentation from records.
@@ -136,7 +132,8 @@ Another `compact` can replace the latest summary without editing the ledger.
 ### Failure and cancellation
 
 Compaction must produce a smaller estimated context.
-The cut retains the source model. Both size estimates use that model, even when a different model produces the summary.
+The cut records the source model.
+Even if another model produces the summary, both size estimates use the source model.
 
 If no cut fits the compaction model, Runtime cannot dispatch compaction.
 For an automatic trigger, Runtime can use the request-fit rules above.
@@ -207,7 +204,7 @@ Runtime presents notes files without interpreting their contents.
 Plans and notes are optional.
 They do not replace the durable goal or cause the scheduler to continue work.
 
-The ledger retains each bounded presentation and its source file digests as transcript content.
+The ledger retains each bounded presentation and its source file digests in the transcript.
 Resume reuses the recorded presentation.
 It does not insert later file changes into old history.
 The files remain the model's working knowledge.
@@ -251,7 +248,7 @@ If a tool reads a file range, the content object can contain only that range.
 Content files reside under `store/content/<digest>`.
 Runtime enforces the byte limit.
 It verifies the saved file's digest before recording matching metadata.
-Before returning bytes, reads verify the reference, metadata, file length, and digest.
+Before returning bytes, Runtime verifies the reference, metadata, file length, and digest.
 An unavailable reference does not authorize a substitute file.
 
 ## Status and recall
@@ -294,7 +291,8 @@ It removes the oldest eligible payloads until it meets the budget or reaches its
 
 The pass protects the following records and dependencies:
 
-- Runtime protects every Session's latest summary Input and every record after its cut.
+- For unended Sessions, Runtime protects the latest summary and every record after its cut.
+  Without a summary, it protects the complete history.
 - Runtime protects unsettled Calls and their ancestry.
 - Runtime protects settled Calls that still owe delivery until delivery or cancellation.
   This protection includes destinations, due times, result data, and referenced content.
@@ -304,8 +302,11 @@ The pass protects the following records and dependencies:
 - Runtime protects that goal's latest committed model request and last recorded decision.
 - Runtime protects the latest check observations for each requirement, content version, and adapter.
   This protection covers open goals and unfinished children.
-- Runtime protects pending Inputs, their source Calls, and Inputs consumed by or derived from protected Calls.
+- Unended Sessions retain pending Inputs.
+  Runtime also protects pending Inputs' source Calls and Inputs consumed by or derived from protected Calls.
 
+Ended Sessions release their context protection, including history that was never compacted.
+The remaining dependency protections still apply.
 After consumption, earlier goal revisions and steering messages follow ordinary retention rules unless protected work still needs them.
 
 Identities, positions, principals, lifecycle, outcomes, and digests remain durable.

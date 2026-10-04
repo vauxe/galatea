@@ -2,8 +2,6 @@ module Galatea.App.MultiClientInteractionTests
 
 open System
 open System.IO
-open System.Net.Sockets
-open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -12,19 +10,11 @@ open Galatea.App.TerminalInteractionTests
 open Galatea.Protocol
 open Galatea.Tui
 
-let private readRequest (reader: StreamReader) (cancellation: CancellationToken) =
-    let line =
-        reader.ReadLineAsync(cancellation).GetAwaiter().GetResult()
-        |> Option.ofObj
-        |> Option.defaultWith (fun () -> failtest "Client connection closed before request.")
+let private readRequest (reader: ClientConnectionFixture) cancellation =
+    reader.ReadRequest(cancellation).GetAwaiter().GetResult()
 
-    match Protocol.decode 1_048_576 line with
-    | Ok request -> request
-    | Error problem -> failtestf "Invalid client request: %A" problem
-
-let private send (writer: StreamWriter) notification (cancellation: CancellationToken) =
-    writer.WriteLineAsync((Protocol.encode notification).AsMemory(), cancellation).GetAwaiter().GetResult()
-    writer.FlushAsync(cancellation).GetAwaiter().GetResult()
+let private send (writer: ClientConnectionFixture) notification cancellation =
+    writer.Notify(notification, cancellation).GetAwaiter().GetResult()
 
 let private query writer kind id (json: string) cancellation =
     use document = JsonDocument.Parse json
@@ -62,17 +52,19 @@ let private occurrenceCount (needle: string) (value: string) =
 
     count
 
-let private expectNoAutomaticMessage (socket: Socket) reader writer cancellation =
+let private expectNoAutomaticMessage (connection: ClientConnectionFixture) reader writer cancellation =
     let until = DateTime.UtcNow.AddMilliseconds 600.
 
     while DateTime.UtcNow < until do
-        if socket.Poll(50_000, SelectMode.SelectRead) then
+        if connection.PendingRequests > 0 then
             match readRequest reader cancellation with
             | Request.Settings(id, body) when ClientJson.text "operation" body = "get" ->
                 query writer "settings" id settings cancellation
             | Request.Recall(id, _) -> query writer "recall" id """{"entries":[],"cursor":null}""" cancellation
             | Request.Message message -> failtestf "Message %s was replayed without user action." message.id
             | request -> failtestf "Unexpected reconnect request: %A" request
+        else
+            Task.Delay(20, cancellation).GetAwaiter().GetResult()
 
 let private waitFor (presentation: TestPresentation) (expected: string) (cancellation: CancellationToken) =
     let mutable lastScreen = presentation.Screen
@@ -96,60 +88,17 @@ let tests =
               [ testCase "two clients keep separate drafts and one exit leaves the other usable"
                 <| fun _ ->
                     if OperatingSystem.IsLinux() then
-                        let path =
-                            Path.Combine(
-                                Path.GetTempPath(),
-                                "galatea-two-clients-" + Guid.NewGuid().ToString("N") + ".socket"
-                            )
-
-                        use listener =
-                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-
-                        listener.Bind(UnixDomainSocketEndPoint path)
-                        listener.Listen 2
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
 
                         try
-                            let connect () =
-                                Connection.Connect(
-                                    path,
-                                    Path.GetTempPath(),
-                                    (fun () -> failtest "No host launch expected."),
-                                    cancellation.Token
-                                )
-
-                            let firstConnecting = connect ()
-                            use firstPeer = listener.Accept()
-                            use firstStream = new NetworkStream(firstPeer, false)
-                            use firstReader = new StreamReader(firstStream, Encoding.UTF8, false, 4096, true)
-                            use firstWriter = new StreamWriter(firstStream, new UTF8Encoding(false), 4096, true)
-                            firstWriter.AutoFlush <- true
-                            let firstInitialize = readRequest firstReader cancellation.Token
-
-                            send
-                                firstWriter
-                                (Notification.Query("ready", Request.id firstInitialize, ClientJson.empty))
-                                cancellation.Token
-
-                            let firstConnection = firstConnecting.GetAwaiter().GetResult()
-
-                            let secondConnecting = connect ()
-                            use secondPeer = listener.Accept()
-                            use secondStream = new NetworkStream(secondPeer, false)
-                            use secondReader = new StreamReader(secondStream, Encoding.UTF8, false, 4096, true)
-
-                            use secondWriter =
-                                new StreamWriter(secondStream, new UTF8Encoding(false), 4096, true)
-
-                            secondWriter.AutoFlush <- true
-                            let secondInitialize = readRequest secondReader cancellation.Token
-
-                            send
-                                secondWriter
-                                (Notification.Query("ready", Request.id secondInitialize, ClientJson.empty))
-                                cancellation.Token
-
-                            let secondConnection = secondConnecting.GetAwaiter().GetResult()
+                            use firstPeer = new ClientConnectionFixture()
+                            let firstReader = firstPeer
+                            let firstWriter = firstPeer
+                            let firstConnection = firstPeer.Connection
+                            use secondPeer = new ClientConnectionFixture()
+                            let secondReader = secondPeer
+                            let secondWriter = secondPeer
+                            let secondConnection = secondPeer.Connection
 
                             let first = TestPresentation()
                             let second = TestPresentation()
@@ -227,6 +176,8 @@ let tests =
                                   budget_owner = "shared-session"
                                   budget_limit = None
                                   balance = None
+                                  instance = "fixture"
+                                  revision = 0L
                                   tokens_charged = 0L
                                   blocked_calls = []
                                   running_calls = 1
@@ -305,46 +256,20 @@ let tests =
                             second.Push("\u0004")
                             secondRunning.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
                         finally
-                            if File.Exists path then
-                                File.Delete path
+                            cancellation.Cancel()
                 testCase "unconfirmed admission keeps its draft and requires an explicit retry after reconnect"
                 <| fun _ ->
                     if OperatingSystem.IsLinux() then
-                        let path =
-                            Path.Combine(
-                                Path.GetTempPath(),
-                                "galatea-reconnect-" + Guid.NewGuid().ToString("N") + ".socket"
-                            )
-
-                        use listener =
-                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-
-                        listener.Bind(UnixDomainSocketEndPoint path)
-                        listener.Listen 2
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
 
                         try
-                            let connecting =
-                                Connection.Connect(
-                                    path,
-                                    Path.GetTempPath(),
-                                    (fun () -> failtest "No host launch expected."),
-                                    cancellation.Token
-                                )
+                            use secondPeer = new ClientConnectionFixture()
 
                             use firstPeer =
-                                listener.AcceptAsync(cancellation.Token).AsTask().GetAwaiter().GetResult()
+                                new ClientConnectionFixture(reconnect = fun _ -> Task.FromResult secondPeer.Connection)
 
-                            use firstStream = new NetworkStream(firstPeer, false)
-                            use firstReader = new StreamReader(firstStream, Encoding.UTF8, false, 4096, true)
-                            use firstWriter = new StreamWriter(firstStream, new UTF8Encoding(false), 4096, true)
-                            firstWriter.AutoFlush <- true
-                            let firstInitialize = readRequest firstReader cancellation.Token
-
-                            send
-                                firstWriter
-                                (Notification.Query("ready", Request.id firstInitialize, ClientJson.empty))
-                                cancellation.Token
+                            let firstReader = firstPeer
+                            let firstWriter = firstPeer
 
                             let presentation = TestPresentation()
 
@@ -356,7 +281,7 @@ let tests =
                                     (fun _ -> Ok())
                                     (Path.GetTempPath())
                                     "reconnect"
-                                    (connecting.GetAwaiter().GetResult())
+                                    firstPeer.Connection
                                     cancellation.Token
 
                             try
@@ -364,9 +289,7 @@ let tests =
                                 presentation.Push("uncertain-payload\r")
                                 let original = readMessage firstReader firstWriter cancellation.Token
                                 Expect.equal original.text "uncertain-payload" "first peer receives the submitted text"
-                                firstPeer.Shutdown SocketShutdown.Both
-                                firstStream.Dispose()
-                                firstPeer.Dispose()
+                                firstPeer.Disconnect()
 
                                 waitFor presentation "Disconnected" cancellation.Token
                                 presentation.TabToMetric("footer.details", cancellation.Token)
@@ -404,22 +327,8 @@ let tests =
                                 waitFor presentation "/reconnect —" cancellation.Token
                                 presentation.Push("\r")
 
-                                use secondPeer =
-                                    listener.AcceptAsync(cancellation.Token).AsTask().GetAwaiter().GetResult()
-
-                                use secondStream = new NetworkStream(secondPeer, false)
-                                use secondReader = new StreamReader(secondStream, Encoding.UTF8, false, 4096, true)
-
-                                use secondWriter =
-                                    new StreamWriter(secondStream, new UTF8Encoding(false), 4096, true)
-
-                                secondWriter.AutoFlush <- true
-                                let secondInitialize = readRequest secondReader cancellation.Token
-
-                                send
-                                    secondWriter
-                                    (Notification.Query("ready", Request.id secondInitialize, ClientJson.empty))
-                                    cancellation.Token
+                                let secondReader = secondPeer
+                                let secondWriter = secondPeer
 
                                 expectNoAutomaticMessage secondPeer secondReader secondWriter cancellation.Token
 
@@ -452,5 +361,4 @@ let tests =
                                 with :? OperationCanceledException ->
                                     ()
                         finally
-                            if File.Exists path then
-                                File.Delete path ] ]
+                            cancellation.Cancel() ] ]

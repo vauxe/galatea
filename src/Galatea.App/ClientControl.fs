@@ -31,7 +31,7 @@ module internal ClientControl =
         |> require
         |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
-    let admit limits (store: Store) source isOperator validateBinding id (request: JsonElement) =
+    let admit limits (store: Store) source validateBinding id (request: JsonElement) =
         try
             let control = text request "control"
 
@@ -71,7 +71,7 @@ module internal ClientControl =
                     | "failed" -> BlockedCallResolution.Failed(Problem.create evidence)
                     | _ -> invalidOp "resolution must be retry, returned, or failed."
 
-                store.Resolve(limits, call, id, source, resolution, now, isOperator = isOperator)
+                store.Resolve(limits, call, id, source, resolution, now, isOperator = true)
             else
                 let session = (resolveSession store source (text request "session")).id
 
@@ -173,7 +173,7 @@ module internal ClientControl =
                     source,
                     value,
                     now,
-                    isOperator = isOperator,
+                    isOperator = true,
                     validateBinding = validateBinding
                 )
         with failure ->

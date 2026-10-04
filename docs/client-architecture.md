@@ -1,7 +1,6 @@
 # Client architecture
 
-This document defines state ownership, event processing, effects, and terminal
-rendering. It gives contributors the client design contract.
+This document defines shared client communication, interface responsibilities, state ownership, and terminal rendering.
 [Implementation status](status.md#client-architecture) records the implementation
 and remaining gaps.
 
@@ -9,12 +8,38 @@ For transition changes, read [state ownership](#state-and-module-responsibilitie
 For new I/O, read [effects](#event-processing-and-effects).
 For frame changes, read [rendering](#rendering).
 [Client protocol](client.md) defines wire contracts.
-[Terminal client](terminal-client.md) defines user interactions.
+[Terminal client](terminal-client.md#scope) defines the required workflow and optional extensions.
 [Client acceptance](client-acceptance.md) defines verification requirements.
 
-Clients use Model–View–Update (MVU). A pure transition returns a replacement
-snapshot and effects, which describe external operations. Views read the
-snapshot. Effect results return as events. Independent I/O can run concurrently,
+## Shared communication
+
+App supplies the terminal and script interfaces with the same communication operations.
+These operations own local endpoint discovery, the access key, pooled HTTP requests, and NDJSON event subscription.
+They bound message I/O, reconnect event streams, and associate responses with pending requests.
+Protocol owns wire types, codecs, and framing.
+Tui accepts injected communication functions whose signatures use Protocol types.
+The interfaces choose requests and consume responses and events.
+
+```text
+terminal / script -> shared HTTP client -> POST /request -> backend
+                                       <- GET /events  <- backend
+both clients act for the same user on the same machine
+```
+
+The terminal interface owns interaction state, presentation, and local user actions.
+The script interface converts input, writes output, and waits for pending requests before exit.
+[Client protocol](client.md#one-protocol) defines output and exit conditions for single and multiple requests.
+Backend admission and execution use the same rules for both interfaces.
+Local editing, navigation, and rendering remain independent of network I/O.
+Responses and events can arrive in either order; state updates match their request and record identities.
+
+## Terminal state and rendering
+
+The terminal interface uses Model–View–Update (MVU). A pure transition returns a replacement
+snapshot and effects. Effects describe external operations. Views read the
+snapshot. Effect results return as events.
+
+Independent I/O can run concurrently,
 but the client commits state changes in sequence. Rendering never starts
 requests or repeats actions.
 
@@ -40,17 +65,17 @@ transition records its history and returns the process effect.
 | selected Session, active view, picker, pending requests, user processes | Each client owns its local state. |
 | drafts, references, editor cursor/selection/undo, filters, pages, details, focus, reading anchors | The originating conversation or control owns these values in the client snapshot. |
 
-Editors and readers expose immutable values. Controls keep no second
-authoritative copy. The active work view and temporary picker are independent.
+Editors and readers expose immutable values from the client snapshot.
+The active work view and temporary picker are independent.
 Opening a picker over a file preserves the file view. The client derives layout
-from size instead of storing another navigation state.
+from size.
 
 Several clients can inspect one Session with independent local state. One client
 can manage many Sessions. Switching views or quitting does not stop admitted
 execution. Accepted controls change shared facts. Selection and clipboard data
 stay local and never become agent requests.
 
-Clients use Protocol, never Runtime or its database. Notifications update their
+Clients access backend facts only through Protocol. Notifications update their
 source Session. Query replies must also match their request `id`.
 Keep the active history read separate from the latest requested jump.
 Repeated jumps replace the pending target. After the active read succeeds or
@@ -71,7 +96,7 @@ Session's interaction state.
 |---|---|
 | state transitions | Decide delivery, navigation, editing, admission display, and result acceptance. Return a snapshot and effects without device or process access. |
 | presentation | Convert transcripts, command availability, and screen composition into elements and typed actions. |
-| effect execution | Own sockets, processes, tasks, cancellation sources, clipboard, and preference I/O. Accept explicit targets and values. Return result events. |
+| effect execution | Use shared communication for backend I/O. Own user processes, tasks, cancellation sources, clipboard, and preference I/O. Accept explicit targets and values. Return result events. |
 | terminal primitives | Decode input, resolve focus, arrange controls, and draw frames. These primitives know no Session or protocol semantics. |
 | client composition | Connect startup and shutdown components. Do not define conversation or focus policy here. |
 
@@ -84,7 +109,6 @@ Tui owns semantic styles and shared compositions for pickers, activity,
 notices, and hints. Terminal owns generic editing, selection, layout, and
 drawing primitives. Add a primitive only for a concrete interaction.
 Extract reusable transitions when actual clients can share them.
-These boundaries require neither more projects nor a universal widget framework.
 
 ## Event processing and effects
 
@@ -129,22 +153,25 @@ kind. Preserve their text order. Do not combine deltas across admission,
 completion, interruption, or failure events. Never discard those events.
 
 Each asynchronous result carries its operation and original target.
-It also carries each draft, picker, selection, or connection version on which
-it depends. Reopening a picker does not make an old result valid.
+It also carries the versions of each draft, picker, selection, or connection that it uses.
+Reopening a picker does not make an old result valid.
 Stale local results can retire their operation. They cannot change another
 draft, selection, or focus. Old connection failures cannot mark a replacement
 connection as disconnected.
 
 Backend facts update their source Session even when that Session is hidden.
+Query responses and events use the same [Session snapshot versions](client.md#outbound-objects).
+After reconnection, refresh cached Sessions, including ended ones.
 A cancellation request does not confirm cancellation. Connection failure does
 not prove execution state. On disconnect, label facts as last known.
+Mark unfinished output as possibly incomplete.
 Restore unacknowledged input with an admission-unknown notice.
 Do not replay it automatically.
 
 The effect executor observes failures from local effects. During shutdown, it
 refuses new effects, cancels cancellable work, and releases owned resources.
 Noncancellable OS work must not delay terminal restoration indefinitely.
-It must not change a closed client. Cancelling I/O neither undoes admission nor
+That work must not change a closed client. Cancelling I/O neither undoes admission nor
 proves that an external action had no effect.
 
 ## View preparation
@@ -160,9 +187,8 @@ Drawing cannot repair state. Reconcile only affected conversations and controls.
 Keep reconstructible caches separate from authoritative text, source anchors,
 and selections. Cache eviction must preserve those values.
 
-Merge invalidations through the existing frame scheduler.
-Do not add a timer for each view. Set cache limits from long-history memory and
-reflow measurements.
+Use the shared frame scheduler to merge invalidations and schedule frames for all views.
+Set cache limits from long-history memory and reflow measurements.
 
 Keep stream and range-read fragments as immutable segments until needed.
 A revision can cache its full string. An append must not retain earlier complete
@@ -208,8 +234,7 @@ prose. Streaming shows output and visible reasoning without exposing live reques
 context.
 
 The client owns scrolling and selection. Paged history, source anchors, and
-visible-row drawing work independently of terminal scrollback. They do not
-require an unbounded drawing widget.
+visible-row drawing work independently of terminal scrollback.
 
 Use a Markdown parser library that reports source ranges for blocks and inline
 elements. Retain original text for Copy Markdown.
@@ -221,14 +246,16 @@ elements. Retain original text for Copy Markdown.
 | diff | Show signs, color, and aligned line numbers. |
 | table | Align columns. Provide horizontal access to all cells. |
 | LaTeX | Show literal source for inline and block formulas. Preserve that source in copies. |
-| incomplete or unsupported markup | Keep the source readable. Do not hide pending text. |
+| incomplete or unsupported markup | Keep the source and pending text readable. |
 
 The client executes neither code nor formulas. It requires no typesetting engine
 or image protocol. Completing markup preserves source selection and the reading
 anchor under the same item identity.
 
-Layout retains a stable prefix and a replaceable tail. Stability permits reuse;
-it proves neither a commit nor history authority. Cache by identity, revision,
+Layout retains a stable prefix and a replaceable tail. Stability permits reuse.
+It proves neither a commit nor history authority.
+
+Cache by identity, revision,
 and width. Apply the theme when drawing. Source dependencies, including late
 reference definitions, move the reusable boundary back. Completed items retain
 their layout until a relevant change occurs.
@@ -262,8 +289,7 @@ Combine bursts without a typewriter delay. Keep input and the newest visible
 text responsive. The client retains control of its viewport and changed-cell
 rendering.
 
-Completion reconciles an existing stream with retained source instead of adding
-a second answer. A shortened completion preview is not full text.
+Completion reconciles an existing stream with retained source under the same entry identity.
 When viewing or copying requires full content, read the retained source.
 Label unresolved completeness. Changed source replaces content under the same
 identity and invalidates its selection.
