@@ -10,7 +10,7 @@ Use [README.md](README.md) to run Galatea.
 
 ```mermaid
 flowchart LR
-    users["Users and external systems"]
+    users["User and local clients"]
     galatea["Galatea"]
     providers["Model providers"]
     tools["Tools and execution environments"]
@@ -23,11 +23,13 @@ flowchart LR
     tools -->|"execution result"| galatea
 ```
 
-Galatea receives messages and asks a model what to do. It executes the requested
-tools and returns their results to the model. This loop continues until the
-model can reply or needs more input. Galatea records work so the loop can resume
-after interruption. An optional goal authorizes continued work across model
-calls and restarts.
+Galatea serves one user on one machine. Local clients share that user's backend and saved work.
+
+It asks a model how to handle incoming messages.
+It executes the requested tools and returns their results to the model.
+The loop continues until the model can reply or needs more input.
+Galatea records work so the loop can resume after interruption.
+An optional goal authorizes continued work across model calls and restarts.
 
 ## Design principles
 
@@ -86,13 +88,14 @@ Attempts. One user task can require many turns. After a turn commits, Runtime
 executes its requested tools and delivers its replies.
 
 Runtime calculates Session state, Call state, and budget balance from committed
-records. Runtime can save these calculations in the same transaction if it can
-rebuild them. Executor capacity also includes unfinished underlying operations.
+records. If Runtime can rebuild these calculations, it can save them in the same transaction.
+Executor capacity also includes unfinished underlying operations.
 An operation can remain active after its Attempt times out.
 
-A **principal** is the identity behind a request. It can represent a user,
-an external system, or a parent Session. The **operator** runs Galatea and can
-issue every control. An operator can also be a request's principal.
+The **operator** is the single user who runs Galatea and controls its Sessions.
+A record's **principal** identifies its input source, such as that user or a parent Session.
+These source identities preserve attribution and deduplication.
+A parent Session retains its delegation scope when sending input.
 
 Runtime records its own actions, such as timer notifications, with their actual
 source. It does not attribute these actions to a user. Request text cannot
@@ -143,11 +146,10 @@ principle for other derived Inputs.
 ## Sessions
 
 A Session preserves a conversation's identity and execution settings across
-turns and restarts. Its logical properties do not prescribe a database layout:
+turns and restarts. Its logical properties are:
 
-- **Identity and access:** The Session has a stable identity and a principal
-  authorized to control it. Its binding selects a model, working directory,
-  and access scope.
+- **Identity and access:** Each Session belongs to the user and has a stable identity.
+  Its binding selects a model, working directory, and access scope.
 - **Reply destination:** The first Input establishes the root Session's principal
   and origin channel. Replies and goal updates return to that channel.
 - **Optional work:** A goal authorizes continued work. A root token budget covers
@@ -171,7 +173,7 @@ available.
 
 A goal authorizes a Session to keep working across turns and restarts.
 Ordinary conversations and delegated tasks can perform multiple steps without
-a goal. The principal uses `goal` to set, revise, or clear a root goal.
+a goal. The user uses `goal` to set, revise, or clear a root goal.
 A child brief can request continued work. Messages guide the task, but the
 model cannot weaken the objective or required checks. Plans and notes do not
 grant authority.
@@ -182,8 +184,7 @@ The decision must be the response's only tool request.
 This prevents completion from racing sibling actions that the model has not observed.
 [Goal decisions](docs/tool-interface.md#goal-decisions) defines the arguments, validation, and receipt rules.
 
-Success requires the
-[completion conditions](docs/tool-interface.md#completion-and-publication).
+Success requires the [completion conditions](docs/tool-interface.md#completion-and-publication).
 A pause or exhausted resource never counts as success.
 
 A natural stop does not automatically run required checks or start a separate model assessment.
@@ -243,9 +244,9 @@ Waiting children can report blockers. Late results never reactivate an ended goa
 
 ### Sessions and channels
 
-An input adapter maps an external conversation to a root Session.
-It saves the mapping with the first Input. The key includes a conversation
-selector. Thus, one console or webhook token can address several Sessions.
+An input adapter maps a local conversation selector to a root Session.
+It saves the mapping with the first Input.
+One local client can address several Sessions.
 
 Later Inputs with that key join the same Session. Replies and goal updates
 identify the Session and return to its origin. Call controls can address
@@ -325,17 +326,17 @@ from message text.
 
 | kind | source | consumer |
 |---|---|---|
-| message | A principal, a parent using `delegate` steer, or a child reporting progress. | The model. |
+| message | The user, a parent using `delegate` steer, or a child reporting progress. | The model. |
 | result | A Call outcome, pending acknowledgement, or deferred completion. | The model. |
 | summary | A compaction turn. | Context construction replaces the covered history in model requests. |
-| control | A principal, operator, or parent Session. | Session controls apply immediately. The model later receives a notice. |
+| control | The user or a parent Session within its delegation scope. | Session controls apply immediately. The model later receives a notice. |
 | continuation | Goal creation or revision, natural goal stops, waiting-goal wakeups, or interrupted model output. | The model. |
 
 Lifecycle controls are `pause`, `resume`, `cancel`, `close`, and `compact`.
-A Session accepts them from its principal or an operator.
+The user can issue them for any Session.
 A parent Session can issue `pause`, `resume`, `cancel`, and `compact` for its child.
 Resource and evidence controls are `goal`, `budget`, `bind`, and `resolve`.
-A Session accepts these only from its principal or an operator.
+The user controls resources and supplies resolution evidence.
 The sole parent exception permits child-goal revision within the admitted
 delegation scope.
 
@@ -388,8 +389,8 @@ If a completion transaction fails, the returned result remains in memory.
 Cleanup can retry the commit without repeating adapter I/O. Streaming text and
 observed usage use separate adapter paths.
 
-The production execution loop owns recovery, scheduling, and shutdown for its
-whole lifetime. It rejects concurrent or reentrant drivers.
+The execution loop owns recovery, scheduling, and shutdown throughout its lifetime.
+It rejects concurrent or reentrant drivers.
 Read-only work queries remain available during execution. They include newly
 admitted database work before the next scheduler round. SQLite transactions
 protect shared records and dispatch preconditions.
@@ -470,12 +471,19 @@ charge the root. A `budget` control can raise the budget.
 Work can resume when its reservation fits and no other pause reason remains.
 
 A goal or assignment deadline stops new work for that task and its descendants.
-It also requests cancellation of active work. Runtime records deadline exhaustion
+The current open goal's deadline applies across admitted Call revisions.
+Revising or clearing that goal changes its limit; assignment deadlines remain effective.
+
+Runtime checks the effective deadline when claiming work and before invoking an adapter.
+Reconciliation and terminal notices remain available after expiry.
+Running Attempts keep their original maximum wait; a shorter goal deadline can request earlier cancellation.
+
+At expiry, Runtime requests cancellation of active work. It records deadline exhaustion
 and reports partial results. It does not claim success or confirm that external
 work stopped. Uncertain effects still require reconciliation.
 
 A child's deadline can be earlier than its parent's, but not later.
-Extending a root deadline requires a `goal` control from the principal or operator.
+Extending a root deadline requires a `goal` control from the user.
 
 Configuration limits concurrent model turns and running Calls per store.
 It also limits root Sessions per store and pending Inputs per Session.
@@ -491,37 +499,29 @@ the total number of tasks Galatea can complete over its lifetime.
 
 ## Local executor and clients
 
-Each application data store has one executor process. The executor holds the
-exclusive store lock and runs recovery and scheduling. Local clients share its
-Unix socket.
+Each application data store has one executor process.
+The executor holds the exclusive store lock and runs recovery and scheduling.
 
-If no ready executor exists, a client can start a candidate process.
-The lock owner handles the socket and readiness. Contenders connect to that
-owner. Only the lock owner can remove a stale socket.
-The [client protocol](docs/client.md) defines the startup handshake and bounded
-failure behavior.
+The terminal interface and script interface share one client protocol and communication implementation.
+The terminal interface owns editing, navigation, and rendering.
+The script interface exchanges structured messages through standard input and output.
+One request and a sequence of requests use the same script interface.
 
-Connections do not own work. A client disconnect does not cancel admitted Inputs
-or interrupt Calls. An HTTP event stream ending also does not cancel admitted
-work.
+All clients send JSON requests over HTTP and receive notifications through an NDJSON event stream.
+This matches independent commands and queries alongside continuing backend work.
+HTTP associates each request with its response. Events report Session state and execution output.
+All clients act for the same user and can manage that user's Sessions.
+An automatically managed [local access key](docs/client.md#local-access) protects both endpoints.
 
-With idle exit enabled, the executor requires all local clients to disconnect
-before it can exit. It also waits for runnable work, running work, future
-retries, timers, and deferred work that still requires execution.
-Paused, blocked, or user-waiting Sessions alone do not keep it alive.
-A configured HTTP listener or explicit persistent hosting keeps it alive.
+Local clients discover or start the loopback backend under the store lock.
+[Startup and reconnect](docs/client.md#startup-and-reconnect) defines readiness, working directories, and idle exit.
+`serve` provides explicit foreground hosting.
 
-`open` is a stdio JSON Lines client of the same executor. Plain lines become
-messages in that client's selected Session. A new local Session uses the
-originating client's working directory unless the client supplies another
-allowed `workdir`. An existing Session keeps its saved binding.
-The backend's startup directory does not set every client's default.
-`serve` provides explicit foreground hosting for persistent use.
-
-Local clients carry operator authority. Remote principals enter through the
-HTTP input adapter. The [client protocol](docs/client.md) defines wire objects.
-The [terminal client contract](docs/terminal-client.md) defines stream presentation
-and terminal interactions.
+Admitted work outlives client requests and event streams.
+Reconnection retrieves saved state and history while preserving unknown admission when a receipt is missing.
+The [client protocol](docs/client.md#http-input) defines endpoints, limits, and event delivery.
+The [terminal client contract](docs/terminal-client.md) defines presentation and interaction.
+Its [scope](docs/terminal-client.md#scope) separates required local workflows from optional interface extensions.
 
 Monitoring tools can read history to produce metrics, logs, and alerts.
 Deployment configuration controls those tools.
@@ -532,7 +532,7 @@ Deployment configuration controls those tools.
 |---|---|
 | [Galatea.Core](src/Galatea.Core/README.md) | Record types, bounded content, pure admission and transcript rules, model-item validation, requested Calls, and goal evidence. |
 | [Galatea.Runtime](src/Galatea.Runtime/README.md) | SQLite records, durable order, goal continuation, scheduling, Attempts, recovery, budgets, retention, and backup. |
-| [Galatea.App](src/Galatea.App/README.md) | Configuration, credentials, model/call/input adapters, packages, backend processes and networks, automatic initialization, and shared host lifecycle. |
+| [Galatea.App](src/Galatea.App/README.md) | Configuration, credentials, model/call/input adapters, packages, processes and networks, automatic initialization, shared client communication, and host lifecycle. |
 | [Galatea.Protocol](src/Galatea.Protocol/README.md) | Client wire types, codecs, and bounded line framing. |
 | [Galatea.Terminal](src/Galatea.Terminal/README.md) | Terminal input, text editing, layout, cell frames, output changes, and command-process primitives. It has no Galatea dependencies. |
 | [Galatea.Tui](src/Galatea.Tui/README.md) | Terminal rendering and interaction, client state, local commands, and local Git queries. |
@@ -565,7 +565,7 @@ App connects external systems through adapters. It loads extensions from package
 
 | direction | contract | examples |
 |---|---|---|
-| principal to agent | Input adapters produce sourced, bounded, deduplicated Inputs with a return channel. | Client protocol over stdio or socket, HTTP webhook. |
+| user to agent | Local client requests become sourced, bounded, deduplicated Inputs. | HTTP JSON requests and NDJSON events; stdio script interface. |
 | agent to world | Call adapters execute recorded Calls with typed outcomes and a replay policy. | Files, shell, MCP, reply delivery. |
 | agent to model | Model adapters handle one request and response with declared capabilities. | Responses, Messages, Chat Completions. |
 | packages | Packages supply instructions and resources. | Skills and selected plugin Skills. |
@@ -586,17 +586,13 @@ Calls retain their adapter fingerprint. A fingerprint mismatch blocks recovery.
 Between turns, Session controls can narrow permissions or change bindings among
 loaded capabilities.
 
-Systems that coordinate independent agents integrate through adapters.
-Inbound work enters through an input adapter. Outbound work uses a call adapter.
-The protocol and lifecycle belong to App, not Core or another agent's store.
-
 SQLite remains the durable authority for records. This applies to adapters
 that run in process or communicate through MCP, HTTP, WebSocket, subprocesses,
 or message brokers.
 
 One application data directory forms one trust domain. Its Sessions share the
 content store and `recall`. They can also access shared workspaces.
-Separate tenants use separate OS accounts or isolated deployments.
+The host account owns this data and keeps the application directory private.
 
 Secrets in tool results enter the database. Secrets in notes remain in files
 and can enter model requests. Restrict access through tool configuration and

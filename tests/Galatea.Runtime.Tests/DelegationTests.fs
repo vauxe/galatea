@@ -1480,6 +1480,79 @@ let tests =
                              |> ok
                              |> List.exists (fun input -> input.source.origin = InputOrigin.Session child))
                             "old child cannot wake the new objective")
+                testCase "revised parent deadlines constrain old children and clearing retains assignments"
+                <| fun () ->
+                    for expire in [ false; true ] do
+                        temporary (fun root ->
+                            use store = Store.openDirectory root |> ok
+
+                            let parent, calls =
+                                prepareWithGoal
+                                    store
+                                    root
+                                    1
+                                    (Some
+                                        { objective = exact "Original goal"
+                                          requiredChecks = Set.empty
+                                          deadline = Some(Instant 100L) })
+
+                            let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
+
+                            let brief =
+                                { objective = exact "Child work"
+                                  inputs = body "context"
+                                  binding = calls.Head.binding
+                                  requiredChecks = Set.empty
+                                  goal = false
+                                  deadline = Some(Instant 90L) }
+
+                            let child = store.StartChild(limits, calls.Head.id, brief) |> ok
+
+                            store.CompleteCall(
+                                limits,
+                                attempt.id,
+                                CallOutcome.Returned(Some(body "pending")),
+                                Instant 4L
+                            )
+                            |> ok
+                            |> ignore
+
+                            let definition =
+                                if expire then
+                                    Some
+                                        { objective = exact "Revised goal"
+                                          requiredChecks = Set.empty
+                                          deadline = Some(Instant 50L) }
+                                else
+                                    None
+
+                            store.ApplyControl(
+                                limits,
+                                parent,
+                                "revise",
+                                owner,
+                                SessionControl.Goal definition,
+                                Instant 5L
+                            )
+                            |> ok
+                            |> ignore
+
+                            let childRequest = request store child
+
+                            Expect.isError
+                                (store.ClaimTurn(childRequest, "model", Instant(if expire then 50L else 90L)))
+                                "the inherited or assignment deadline rejects a new child turn"
+
+                            if expire then
+                                store.ExpireGoal(parent, limits, Instant 50L) |> ok |> Option.get |> ignore
+
+                                Expect.isTrue
+                                    (store.Controls child |> ok).ended
+                                    "parent expiry retires a delegate from the earlier revision"
+                            else
+                                Expect.isOk
+                                    (store.ClaimTurn(childRequest, "model", Instant 89L))
+                                    "clearing the parent goal retains the independent assignment limit")
                 testCase "parent cancellation and child deadlines produce durable terminal reports"
                 <| fun () ->
                     temporary (fun root ->

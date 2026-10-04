@@ -259,6 +259,9 @@ module CallStore =
 
                 completed, admitted)
 
+        member this.CallDeadline(callId) =
+            this.Transact(fun transaction -> callIn transaction callId |> fst |> callDeadlineIn transaction)
+
         member this.EligibleCalls(session, Instant now) =
             this.Transact(fun transaction ->
                 query

@@ -66,7 +66,7 @@ module internal BuiltinTools =
                                   publication
                                   (goal |> Option.exists Goals.isOpen)
                                   (store.ToolSelection context.session |> require)
-                                  session.binding
+                                  session
                                   (catalog ())
 
                           let evidence =

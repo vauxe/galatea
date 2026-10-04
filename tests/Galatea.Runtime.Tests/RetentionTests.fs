@@ -141,7 +141,106 @@ let tests =
         "retention"
         [ testList
               "integration"
-              [ testCase "bounded cleanup removes old detail but preserves receipts outcomes and current context"
+              [ testCase "ended Sessions release history without requiring compaction"
+                <| fun () ->
+                    for hasSummary in [ false; true ] do
+                        temporary (fun _ store binding admit ->
+                            let bytes = Utf8.encode "finished task artifact"
+                            let reference = store.RetainContent(4096L, "text/plain", None, bytes) |> ok
+
+                            let content =
+                                AgentContent.tryCreate
+                                    limits
+                                    [ ContentPart.Reference reference
+                                      ContentPart.Text(
+                                          ExactText.tryCreate 65536L (String.replicate 4000 "history") |> ok
+                                      ) ]
+                                |> ok
+
+                            let first = admit "first" content
+                            turn store binding first.session [] [] |> ignore
+
+                            if hasSummary then
+                                compact store binding first.session
+
+                            let tail = admit "tail" (body "Finished task details.")
+                            turn store binding first.session [] [] |> ignore
+                            store.CleanHistory(0L, 1024) |> ok |> ignore
+
+                            Expect.isTrue
+                                (recall store first.session (InputId.toText tail.input)).available
+                                "open context stays protected"
+
+                            store.ApplyControl(
+                                limits,
+                                first.session,
+                                "close",
+                                source,
+                                SessionControl.Close,
+                                Instant 5L
+                            )
+                            |> ok
+                            |> ignore
+
+                            let report = store.CleanHistory(0L, 1024) |> ok
+                            Expect.isTrue report.budgetMet "ended history has no permanently protected context"
+
+                            Expect.isFalse
+                                (recall store first.session (InputId.toText tail.input)).available
+                                "the final tail is eligible"
+
+                            Expect.isError
+                                (store.ReadContent(reference, 0L, bytes.Length, 4096))
+                                "finished artifacts lose their last reference"
+
+                            Expect.equal (store.CleanHistory(0L, 1024) |> ok).removedRecords 0 "cleanup is repeatable")
+                testCase "ending a Session preserves unresolved work and its original input"
+                <| fun () ->
+                    temporary (fun _ store binding admit ->
+                        let first = admit "first" (body "Evidence needed to resolve the external action.")
+
+                        let declaration =
+                            { name = "work"
+                              description = "work"
+                              inputSchema = ExactText.tryCreate 4096L "{}" |> ok
+                              contractKey = "work" }
+
+                        let tool =
+                            { providerCallId = "unknown"
+                              name = "work"
+                              arguments = ExactText.tryCreate 4096L "{}" |> ok }
+
+                        let parent, calls =
+                            turn store binding first.session [ declaration ] [ ModelItem.ToolCall tool ]
+
+                        let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
+
+                        store.CompleteCall(
+                            limits,
+                            attempt.id,
+                            CallOutcome.Indeterminate(Problem.create (body "Unknown effect.")),
+                            Instant 4L
+                        )
+                        |> ok
+                        |> ignore
+
+                        store.ApplyControl(limits, first.session, "close", source, SessionControl.Close, Instant 5L)
+                        |> ok
+                        |> ignore
+
+                        store.CleanHistory(0L, 1024) |> ok |> ignore
+
+                        Expect.isTrue
+                            (recall store first.session (InputId.toText first.input)).available
+                            "unresolved action protects its authorizing input"
+
+                        Expect.equal (store.Call parent.id |> ok) parent "model ancestry remains recoverable"
+
+                        Expect.equal
+                            (store.Call calls.Head.id |> ok)
+                            calls.Head
+                            "the blocked action remains recoverable")
+                testCase "bounded cleanup removes old detail but preserves receipts outcomes and current context"
                 <| fun () ->
                     temporary (fun root store binding admit ->
                         let bytes = Utf8.encode "obsolete exact content"

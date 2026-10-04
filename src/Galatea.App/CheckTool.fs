@@ -223,8 +223,11 @@ module internal CheckTool =
 
                             if
                                 not (
-                                    ToolAdapter.available context.binding adapter
-                                    && ToolAdapter.available current.binding adapter
+                                    ToolAdapter.available
+                                        { current with
+                                            binding = context.binding }
+                                        adapter
+                                    && ToolAdapter.available current adapter
                                 )
                             then
                                 invalidOp "The Session does not grant the configured checker's authority."

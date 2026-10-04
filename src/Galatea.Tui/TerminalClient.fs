@@ -33,7 +33,7 @@ module TerminalClient =
         preferencesPath
         workdir
         selector
-        (initialConnection: Connection)
+        (initialConnection: IClientConnection)
         (cancellation: CancellationToken)
         =
         task {
@@ -390,7 +390,7 @@ module TerminalClient =
                                 |> ignore
                     | _ -> ()
 
-            let mutable sender: OrderedConnectionSender<Connection> option = None
+            let mutable sender: OrderedConnectionSender<IClientConnection> option = None
             let mutable copySequence = 0L
             let mutable pendingCopy: (string * string * ClientEvent option) option = None
 
@@ -455,7 +455,7 @@ module TerminalClient =
                 if state.interaction.preferences.mouseAutoCopy then
                     copy text
 
-            let disconnected (source: Connection) detail =
+            let disconnected (source: IClientConnection) detail =
                 lock gate (fun () ->
                     if not stopped && obj.ReferenceEquals(source, connection) && state.connected then
                         sender |> Option.iter _.Close()
@@ -465,7 +465,7 @@ module TerminalClient =
 
             let createSender source =
                 let writer =
-                    new OrderedConnectionSender<Connection>(
+                    new OrderedConnectionSender<IClientConnection>(
                         source,
                         (fun source request cancellation -> source.Send(request, cancellation)),
                         (fun source _request result ->
@@ -2263,37 +2263,3 @@ module TerminalClient =
                 selector
                 connection
                 cancellation
-
-    let request (connection: Connection) maximumBytes json cancellation =
-        task {
-            match Protocol.decode maximumBytes json with
-            | Error problem -> return Error problem.text
-            | Ok request ->
-                let id = Request.id request
-
-                let! sent = connection.Send(request, cancellation)
-
-                let mutable answer =
-                    match sent with
-                    | Ok() -> None
-                    | Error problem -> Some(Ok(Protocol.encode (Notification.Problem problem)))
-
-                while answer.IsNone do
-                    let! packet = connection.Read cancellation
-
-                    match packet with
-                    | None -> answer <- Some(Error "Agent disconnected before acknowledging the request.")
-                    | Some(Error detail) -> answer <- Some(Error detail)
-                    | Some(Ok notification) ->
-                        let matches =
-                            match notification with
-                            | Notification.Accepted(received, _, _, _)
-                            | Notification.Query(_, received, _) -> received = id
-                            | Notification.Problem problem -> problem.id = Some id
-                            | _ -> false
-
-                        if matches then
-                            answer <- Some(Ok(Protocol.encode notification))
-
-                return answer.Value
-        }

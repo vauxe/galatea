@@ -7,33 +7,20 @@ open System.Runtime.InteropServices
 open Galatea.Tui
 open Galatea.App
 
-let private client request relay =
+let private client relay =
     task {
         let directory = AgentDirectory.defaultPath ()
         let workdir = Directory.GetCurrentDirectory()
 
-        let! connection =
-            Connection.Connect(
-                Path.Combine(directory, "clients.socket"),
-                workdir,
-                HostProcess.startInfo,
-                CancellationToken.None
-            )
+        let! connection = Connection.Connect(directory, HostProcess.startInfo, CancellationToken.None)
 
         let mutable failure = None
 
         try
-            match request, relay with
-            | Some json, _ ->
-                let! result = TerminalClient.request connection 1_048_576 json CancellationToken.None
-
-                match result with
-                | Ok response -> printfn "%s" response
-                | Error detail -> failure <- Some detail
-            | None, true ->
+            if relay then
                 use input = Console.OpenStandardInput()
-                do! LocalClient.relay connection input Console.Out CancellationToken.None
-            | None, false ->
+                do! LocalClient.relay workdir connection input Console.Out CancellationToken.None
+            else
                 do!
                     TerminalClient.run
                         (Path.Combine(directory, "tui.json"))
@@ -115,18 +102,14 @@ let private run arguments =
     | [| "backup"; destination |] -> Maintenance.backup (AgentDirectory.defaultPath ()) destination |> complete
     | [| "restore"; source |] -> Maintenance.restore (AgentDirectory.defaultPath ()) source |> complete
     | [||] when Console.IsInputRedirected || Console.IsOutputRedirected ->
-        complete (Error "The terminal client needs an interactive terminal. Use open for JSONL or --request <json>.")
-    | [||] -> client None false |> fun task -> task.GetAwaiter().GetResult() |> complete
-    | [| "open" |] -> client None true |> fun task -> task.GetAwaiter().GetResult() |> complete
-    | [| "--request"; json |] ->
-        client (Some json) false
-        |> fun task -> task.GetAwaiter().GetResult() |> complete
+        complete (Error "The terminal client needs an interactive terminal. Use open for JSONL.")
+    | [||] -> client false |> fun task -> task.GetAwaiter().GetResult() |> complete
+    | [| "open" |] -> client true |> fun task -> task.GetAwaiter().GetResult() |> complete
     | [| "serve" |] -> serve false false
     | [| "serve"; "--idle-exit" |] -> serve true false
     | [| "serve"; "--idle-exit"; "--detach" |] -> serve true true
     | _ ->
-        eprintfn
-            "Usage: galatea [open | serve [--idle-exit] | --request <json> | backup <destination> | restore <source>]"
+        eprintfn "Usage: galatea [open | serve [--idle-exit] | backup <destination> | restore <source>]"
 
         1
 

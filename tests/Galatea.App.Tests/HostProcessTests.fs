@@ -106,16 +106,19 @@ type private Client(data, work) =
 
         found.Value
 
-    member this.Message id selector message =
+    member this.MessageIn id selector message directory =
         this.Send
             {| kind = "message"
                id = id
                session = selector
+               workdir = directory
                text = message |}
 
         let receipt = this.Until(hasId id)
         Expect.equal (text "kind" receipt) "accepted" (receipt.GetRawText())
         receipt
+
+    member this.Message id selector message = this.MessageIn id selector message work
 
     member this.Sessions id =
         this.Send {| kind = "sessions"; id = id |}
@@ -288,7 +291,7 @@ let tests =
               [ testCase "clients share work, survive disconnect, and release idle ownership"
                 <| fun () ->
                     if not (OperatingSystem.IsLinux()) then
-                        skiptest "Linux process and Unix socket regression"
+                        skiptest "Linux process regression"
 
                     let root =
                         Path.Combine(Path.GetTempPath(), "galatea-host-" + Guid.NewGuid().ToString("N"))
@@ -311,7 +314,7 @@ let tests =
                     let remember value =
                         hostChildren value |> Array.iter (hosts.Add >> ignore)
 
-                    let path = Path.Combine(data, "clients.socket")
+                    let path = Path.Combine(data, "backend.json")
                     let database = Path.Combine(data, "store", "agent.sqlite")
 
                     let modelCalls () =
@@ -396,7 +399,7 @@ let tests =
                         Expect.isTrue (alive host) "running model work prevents idle exit"
                         provider.Release()
                         waitUntil "work completes and host exits" (fun () -> not (alive host))
-                        Expect.isFalse (File.Exists path) "shutdown removed its socket"
+                        Expect.isFalse (File.Exists path) "shutdown removed discovery"
 
                         Expect.equal
                             (count database "SELECT COUNT(*) FROM calls WHERE state <> 'settled';")
@@ -407,7 +410,7 @@ let tests =
                         Expect.equal provider.RequestCount 2 "session naming and renaming make no provider requests"
 
                         let reopened = client secondWork
-                        reopened.Message "a" "a" "hold-response" |> ignore
+                        reopened.MessageIn "a" "a" "hold-response" firstWork |> ignore
 
                         let savedTitle =
                             reopened.Sessions "saved-title"
@@ -430,7 +433,15 @@ let tests =
 
                         for index, delay in [ 0, 850; 1, 1000; 2, 1100 ] do
                             let racing = client secondWork
-                            racing.Message ($"race-%d{index}") "a" "ordinary-followup" |> ignore
+
+                            racing.Send
+                                {| kind = "message"
+                                   id = $"race-%d{index}"
+                                   session = "a"
+                                   text = "ordinary-followup" |}
+
+                            let receipt = racing.Until(hasId $"race-%d{index}")
+                            Expect.equal (text "kind" receipt) "accepted" (receipt.GetRawText())
                             remember racing
                             racing.Close()
                             Thread.Sleep delay
@@ -494,23 +505,17 @@ let tests =
                         waitUntil "explicit serve listens" (fun () -> File.Exists path)
 
                         try
-                            use peer =
-                                new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+                            let probe = client firstWork
 
-                            peer.ReceiveTimeout <- 5000
-                            peer.Connect(UnixDomainSocketEndPoint path)
-                            use stream = new NetworkStream(peer, false)
-                            stream.Write(Encoding.UTF8.GetBytes "{\"kind\":\"sessions\",\"id\":\"half-close\"}\n")
-                            peer.Shutdown SocketShutdown.Send
-                            use reader = new StreamReader(stream)
+                            probe.Send
+                                {| kind = "sessions"
+                                   id = "eof-query" |}
 
-                            let packets =
-                                reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                                |> Array.map parse
+                            probe.Close()
 
                             Expect.isTrue
-                                (packets |> Array.exists (hasId "half-close"))
-                                "half-close receives durable reply"
+                                (probe.Remaining() |> List.exists (hasId "eof-query"))
+                                "EOF receives the pending query response"
 
                             Thread.Sleep 1300
                             Expect.isFalse foreground.HasExited "explicit serve persists while idle"

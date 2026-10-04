@@ -129,23 +129,51 @@ module McpTools =
         (store: Store)
         (client: McpClient)
         (options: McpMountOptions)
+        (workspaceWritable: SessionBinding -> bool)
         (declaration: McpDiscovery.MountedDeclaration)
         =
         let definition =
             BuiltinTools.declaration declaration.publicName declaration.description declaration.schema
 
+        let available (session: Session) =
+            session.assignment.IsNone
+            && (not options.writes || workspaceWritable session.binding)
+
         { declaration = definition
-          isAvailable = fun binding -> not options.writes || ToolAdapter.writable binding
+          isAvailable = available
           bind =
             ToolAdapter.binding
-                (BuiltinTools.fingerprint (definition.contractKey :: declaration.serverName :: mountIdentity options))
+                (BuiltinTools.fingerprint (
+                    "root-service-v1"
+                    :: definition.contractKey
+                    :: declaration.serverName
+                    :: mountIdentity options
+                ))
                 ReplayPolicy.AtMostOnce
                 (fun _ _ -> Ok None)
           reconcile = None
           execute =
-            fun _ call cancellation ->
+            fun context call cancellation ->
                 task {
-                    match MachineJson.parseObject "MCP tool arguments" (ExactText.value call.arguments) with
+                    let authorized =
+                        store.Session context.session
+                        |> Result.toOption
+                        |> Option.flatten
+                        |> Option.exists (fun current ->
+                            Set.contains definition.name current.binding.tools
+                            && Set.contains definition.name context.binding.tools
+                            && available current
+                            && available
+                                { current with
+                                    binding = context.binding })
+
+                    let arguments =
+                        if authorized then
+                            MachineJson.parseObject "MCP tool arguments" (ExactText.value call.arguments)
+                        else
+                            Error "MCP requires a root Session with the configured service authority."
+
+                    match arguments with
                     | Error reason -> return CallOutcome.Refused(diagnostic limits reason)
                     | Ok arguments ->
                         cancellation.ThrowIfCancellationRequested()
@@ -216,11 +244,13 @@ module McpTools =
                             return CallOutcome.Refused(diagnostic limits failure.Message)
                 } }
 
-    let internal mountClient limits store (options: McpMountOptions) (connected: McpClient) =
+    let internal mountClient limits store workspaceWritable (options: McpMountOptions) (connected: McpClient) =
         task {
             let! declarations, mounted = McpDiscovery.discoverClient options.prefix options.discoveryTimeout connected
 
-            let registrations = declarations |> List.map (handler limits store mounted options)
+            let registrations =
+                declarations
+                |> List.map (handler limits store mounted options workspaceWritable)
 
             let mutable closed = 0
 
@@ -232,7 +262,7 @@ module McpTools =
                             mounted.dispose () }
         }
 
-    let mount limits store (options: McpMountOptions) : Task<Result<MountedTools, string>> =
+    let mount limits store workspaceWritable (options: McpMountOptions) : Task<Result<MountedTools, string>> =
         task {
             let mutable client: McpClient option = None
 
@@ -255,7 +285,7 @@ module McpTools =
                                     BoundedIO.readFile 16_384 "MCP credential file" path |> Utf8.decode |> _.Trim()))
 
                 client <- Some connected
-                let! mounted = mountClient limits store options connected
+                let! mounted = mountClient limits store workspaceWritable options connected
                 return Ok mounted
             with failure ->
                 client

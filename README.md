@@ -1,6 +1,6 @@
 # Galatea
 
-Galatea is a self-hosted AI agent that uses tools to complete tasks.
+Galatea is a single-user AI agent that runs on your machine and uses tools to complete tasks.
 It saves conversations and action history so it can recover work after a restart.
 The execution loop records native model tool calls and their results.
 [Implementation status](docs/status.md) lists verified capabilities and deployment limits.
@@ -43,13 +43,14 @@ The displayed sharing choice controls whether the captured result enters the mod
 
 The client connects to the shared backend or starts it automatically.
 Closing the client does not cancel work that the backend has accepted.
-For scripts, use `open` for a JSONL connection.
-Use `--request '<json>'` for one admission receipt or query response.
+For scripts, pipe plain text or JSONL requests into `open`.
+It emits responses and events as JSONL, then waits for pending request responses before exit.
+JSONL requests that create a conversation must include an absolute `workdir`.
 The [client protocol](docs/client.md) defines these interfaces.
 
 Use `dotnet run --project src/Galatea.App -- serve` to run the backend in the foreground.
 With `serve --idle-exit`, the backend can stop when idle.
-The [client protocol](docs/client.md#local-connection-handshake) defines the idle-exit conditions.
+The [client protocol](docs/client.md#startup-and-reconnect) defines the idle-exit conditions.
 
 A Session is a conversation with its own history and permissions.
 New local Sessions use the client's current directory for file tools by default.

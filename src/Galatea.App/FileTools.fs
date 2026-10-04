@@ -222,7 +222,7 @@ module internal FileTools =
                 |> ContentDigest.toText
 
             { declaration = declaration
-              isAvailable = fun binding -> name <> "apply_patch" || ToolAdapter.writable binding
+              isAvailable = fun session -> name <> "apply_patch" || ToolAdapter.writable session.binding
               bind = ToolAdapter.binding (identity) policy ((fun _ _ -> Ok None))
               reconcile = None
               execute =

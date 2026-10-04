@@ -574,18 +574,38 @@ module internal StoreRecords =
         then
             invalidOp "Request must end with its exact ready Inputs, with native results first."
 
+    let rec callDeadlineIn transaction (call: Call) =
+        if isGoalNotice call then
+            None
+        else
+            let assignment = sessionIn transaction call.session |> Option.bind _.assignment
+
+            let goal =
+                query
+                    transaction
+                    "SELECT payload FROM goals WHERE session_id = @session AND state IN ('active', 'waiting');"
+                    [ "@session", box (SessionId.toText call.session) ]
+                    (fun reader -> Serialization.decode<Goal> (reader.GetFieldValue<byte[]> 0))
+                |> List.tryHead
+                |> Option.bind (fun goal -> goal.definition.deadline)
+
+            [ goal
+              assignment |> Option.bind (fun value -> value.brief.deadline)
+              assignment
+              |> Option.bind (fun value -> callIn transaction value.call |> fst |> callDeadlineIn transaction) ]
+            |> List.choose id
+            |> List.sort
+            |> List.tryHead
+
     let claimIn transaction (call: Call) request now =
         let controls = dispatchControlsIn transaction call.session
         let (Instant current) = now
 
         if
-            not (isGoalNotice call)
-            && (sessionIn transaction call.session
-                |> Option.bind _.assignment
-                |> Option.bind (fun assignment -> assignment.brief.deadline)
-                |> Option.exists (fun (Instant deadline) -> current >= deadline))
+            callDeadlineIn transaction call
+            |> Option.exists (fun (Instant deadline) -> current >= deadline)
         then
-            invalidOp "The child assignment deadline has expired."
+            invalidOp "The task deadline has expired."
 
         if (controls.paused && not (isGoalNotice call)) || callCancelled transaction call then
             invalidOp "Session does not permit dispatch."

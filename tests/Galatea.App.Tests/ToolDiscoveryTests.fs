@@ -59,7 +59,17 @@ let tests =
                           discoveryTool = Some "catalog" }
 
                     let offered hasGoal selection binding =
-                        ToolAdapter.offered policy hasGoal selection binding adapters
+                        let session =
+                            { id = SessionId.derive [ "publication" ] |> ok
+                              principal = "owner"
+                              channel = "test"
+                              selector = "main"
+                              title = None
+                              preview = None
+                              binding = binding
+                              assignment = None }
+
+                        ToolAdapter.offered policy hasGoal selection session adapters
                         |> List.map _.name
                         |> Set.ofList
 

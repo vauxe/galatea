@@ -5,7 +5,7 @@ open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 
-/// The client side of the same wire protocol used by stdio and local sockets.
+/// Client encoding and notification decoding for the shared HTTP protocol.
 module ClientProtocol =
     let encode request =
         match request with
@@ -15,11 +15,6 @@ module ClientProtocol =
         | Request.Settings(_, body) -> body.GetRawText()
         | Request.Rename(_, body) -> body.GetRawText()
         | Request.Sessions(id, query) -> (SessionsQuery.toJson id query).GetRawText()
-        | Request.Initialize(id, workdir) ->
-            JsonSerializer.Serialize
-                {| kind = "initialize"
-                   id = id
-                   workdir = workdir |}
         | Request.Message message ->
             let root =
                 (JsonSerializer.SerializeToNode(message) |> Option.ofObj |> Option.get).AsObject()
@@ -112,7 +107,6 @@ module ClientProtocol =
                     { id = optional "id"
                       text = text "text" }
             | "sessions"
-            | "ready"
             | "recall"
             | "workspace"
             | "settings" as kind -> Notification.Query(kind, text "id", root.GetProperty("items").Clone())

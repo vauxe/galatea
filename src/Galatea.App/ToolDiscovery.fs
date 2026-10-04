@@ -53,8 +53,11 @@ module internal ToolDiscovery =
                         let authorized =
                             tools
                             |> List.filter (fun tool ->
-                                ToolAdapter.available context.binding tool
-                                && ToolAdapter.available current.binding tool)
+                                ToolAdapter.available
+                                    { current with
+                                        binding = context.binding }
+                                    tool
+                                && ToolAdapter.available current tool)
                             |> List.map _.declaration
 
                         let query =

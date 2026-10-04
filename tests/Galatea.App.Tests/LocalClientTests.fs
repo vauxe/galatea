@@ -1,0 +1,206 @@
+module Galatea.App.LocalClientTests
+
+open System
+open System.IO
+open System.Text
+open System.Threading
+open System.Threading.Tasks
+open Expecto
+open Galatea.Protocol
+
+let private input (text: string) =
+    new MemoryStream(Encoding.UTF8.GetBytes text)
+
+let private wait (work: Task<'a>) =
+    work.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+
+let private waitUnit (work: Task) =
+    work.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+
+let tests =
+    testList
+        "local client/integration"
+        [ testCase "relay creates one plain input Session and preserves structured message payloads"
+          <| fun () ->
+              use peer = new ClientConnectionFixture()
+
+              use source =
+                  input
+                      "hello\nagain\n{\"kind\":\"message\",\"id\":\"explicit\",\"session\":\"other\",\"text\":\"world\",\"workdir\":\"/explicit\"}\n{\"kind\":\"message\",\"id\":\"existing\",\"session_id\":\"saved-session\",\"text\":\"continue\"}\n{\"kind\":\"message\",\"id\":\"selector\",\"session\":\"saved-selector\",\"text\":\"continue\"}\n"
+
+              use output = new StringWriter()
+              use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+              let running = LocalClient.relay "/selected" peer.Connection source output stop.Token
+
+              let plainRequests =
+                  [ for _ in 1..2 do
+                        let request = peer.ReadRequest stop.Token |> wait
+
+                        peer.Notify(Notification.Accepted(Request.id request, "s", "i", 1L), stop.Token)
+                        |> waitUnit
+
+                        yield request ]
+
+              let structuredRequests = [ for _ in 1..3 -> peer.ReadRequest stop.Token |> wait ]
+              let requests = plainRequests @ structuredRequests
+
+              match requests with
+              | [ Request.Message first
+                  Request.Message second
+                  Request.Message explicit
+                  Request.Message existing
+                  Request.Message selector ] ->
+                  Expect.equal
+                      first.workdir
+                      (Some "/selected")
+                      "first plain input creates the Session in the selected directory"
+
+                  Expect.equal second.workdir None "later plain input does not rebind the existing Session"
+                  Expect.equal first.session second.session "plain lines share one Session selector"
+                  Expect.equal explicit.workdir (Some "/explicit") "structured creation keeps its directory"
+                  Expect.equal existing.workdir None "existing Session ID does not acquire a creation-only directory"
+                  Expect.equal existing.session_id (Some "saved-session") "existing target is preserved"
+                  Expect.equal selector.workdir None "structured selector content is preserved for redelivery"
+              | requests -> failtestf "Expected messages, got %A" requests
+
+              Expect.isFalse running.IsCompleted "EOF waits for admissions"
+
+              for request in structuredRequests do
+                  peer.Notify(Notification.Accepted(Request.id request, "s", "i", 1L), stop.Token)
+                  |> waitUnit
+
+              running |> waitUnit
+
+              Expect.equal
+                  (output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Length)
+                  5
+                  "all receipts reach stdout"
+          testCase "plain input keeps its creation directory after a refused first message"
+          <| fun () ->
+              use peer = new ClientConnectionFixture()
+              use source = input "first\nsecond\n"
+              use output = new StringWriter()
+              use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+              let running = LocalClient.relay "/selected" peer.Connection source output stop.Token
+              let first = peer.ReadRequest stop.Token |> wait
+
+              peer.Notify(
+                  Notification.Problem
+                      { id = Some(Request.id first)
+                        text = "capacity full" },
+                  stop.Token
+              )
+              |> waitUnit
+
+              let second = peer.ReadRequest stop.Token |> wait
+
+              match first, second with
+              | Request.Message first, Request.Message second ->
+                  Expect.equal first.workdir (Some "/selected") "initial creation has a directory"
+                  Expect.equal second.workdir first.workdir "refusal does not establish an existing Session"
+                  Expect.equal second.session first.session "the same intended Session is retained"
+              | requests -> failtestf "Expected messages, got %A" requests
+
+              peer.Notify(Notification.Accepted(Request.id second, "s", "i", 1L), stop.Token)
+              |> waitUnit
+
+              running |> waitUnit
+          testCase "mismatched response types and identities leave a query unconfirmed"
+          <| fun () ->
+              for notification in
+                  [ Notification.Accepted("query", "s", "i", 1L)
+                    Notification.Query("sessions", "other", SessionsQuery.toJson "unused" SessionsQuery.empty) ] do
+                  use peer = new ClientConnectionFixture()
+                  use source = input "{\"kind\":\"sessions\",\"id\":\"query\"}\n"
+                  use output = new StringWriter()
+                  use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                  let running = LocalClient.relay "/selected" peer.Connection source output stop.Token
+                  peer.ReadRequest stop.Token |> wait |> ignore
+                  peer.Notify(notification, stop.Token) |> waitUnit
+                  peer.Disconnect()
+
+                  let failure =
+                      try
+                          running |> waitUnit
+                          None
+                      with error ->
+                          Some error.Message
+
+                  Expect.isSome failure "only the matching query response can complete admission before disconnect"
+          testCase "relay cancels a blocked send when writing or flushing output fails"
+          <| fun () ->
+              for failOnFlush in [ false; true ] do
+                  use peer = new ClientConnectionFixture()
+                  use source = input "work\n"
+                  use stop = new CancellationTokenSource()
+                  let failure = IOException "Script output closed."
+
+                  let cancelled =
+                      TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  use output =
+                      { new StringWriter() with
+                          override _.WriteLineAsync(_: ReadOnlyMemory<char>, _: CancellationToken) =
+                              if failOnFlush then
+                                  Task.CompletedTask
+                              else
+                                  Task.FromException failure
+
+                          override _.FlushAsync(_: CancellationToken) = Task.FromException failure }
+
+                  let connection =
+                      { new IClientConnection with
+                          member _.Read token = peer.Connection.Read token
+
+                          member _.Send(request, token) =
+                              task {
+                                  let! sent = peer.Connection.Send(request, token)
+
+                                  try
+                                      do! Task.Delay(Timeout.Infinite, token)
+                                      return sent
+                                  finally
+                                      cancelled.TrySetResult token.IsCancellationRequested |> ignore
+                              }
+
+                          member _.Reconnect token = peer.Connection.Reconnect token
+                          member _.Close() = peer.Connection.Close() }
+
+                  try
+                      let running = LocalClient.relay "/selected" connection source output stop.Token
+                      peer.ReadRequest stop.Token |> wait |> ignore
+
+                      peer.Notify(Notification.Problem { id = None; text = "status" }, stop.Token)
+                      |> waitUnit
+
+                      let reported =
+                          try
+                              running |> waitUnit
+                              None
+                          with error ->
+                              Some error.Message
+
+                      Expect.equal reported (Some failure.Message) "output failure remains the reported cause"
+                      Expect.isTrue (cancelled.Task |> wait) "the blocked send is cancelled before relay exits"
+                      Expect.equal peer.PendingRequests 0 "output failure does not resend the request"
+                  finally
+                      stop.Cancel()
+          testCase "relay reports unknown admission after disconnect without resending"
+          <| fun () ->
+              use peer = new ClientConnectionFixture()
+              use source = input "work\n"
+              use output = new StringWriter()
+              use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+              let running = LocalClient.relay "/selected" peer.Connection source output stop.Token
+              peer.ReadRequest stop.Token |> wait |> ignore
+              peer.Disconnect()
+
+              let failure =
+                  try
+                      running |> waitUnit
+                      None
+                  with error ->
+                      Some error.Message
+
+              Expect.isSome failure "EOF cannot confirm a missing admission"
+              Expect.equal peer.PendingRequests 0 "the client never resent the action" ]

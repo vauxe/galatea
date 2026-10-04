@@ -23,7 +23,7 @@ notes/
 skills/<skill>/SKILL.md
 plugins/<package>/plugin.json
 plugins/<package>/skills/<skill>/SKILL.md
-clients.socket
+backend.json              # private endpoint, instance, and access key
 host.log
 store/agent.sqlite
 store/agent.lock
@@ -85,12 +85,11 @@ The [tool authority contract](tool-interface.md#authority) defines that executio
 ## Commands
 
 With no arguments, Galatea opens the terminal client and requires interactive stdin and stdout.
-If you redirect either stream, use `open` or `--request`.
+If you redirect either stream, use `open`.
 `open` reads plain lines or JSONL requests from stdin.
-`--request '<json>'` sends one request.
-It prints the correlated admission receipt or query response.
+It prints JSONL responses and events. Match responses by type and request ID.
 
-All three connect to the shared backend at `clients.socket`.
+Both clients use the shared local HTTP communication in App.
 If necessary, they start the backend automatically.
 The started backend detaches from the client's terminal and writes diagnostics to `host.log` using an internal `serve --idle-exit --detach` invocation.
 
@@ -106,30 +105,35 @@ Client exit leaves admitted work running, including shell work.
 Future timers, retries, deadlines, and ready deferred completions keep the backend running.
 Paused or waiting-for-user Sessions alone do not keep it running.
 An automatically started backend uses this idle policy.
-Configured HTTP input keeps the backend running even when it was started automatically.
 
 Clients can reconnect to saved Session snapshots.
 
-`limits.max_clients` defaults to 32.
-On Unix, only the owner can access the socket.
-Keep its application directory private.
-Startup holds the store lock before replacing a stale socket and refuses ordinary files or links at that path.
-Normal shutdown removes its socket.
+`limits.max_clients` defaults to 32 for requests and separately for event streams.
+The backend listens on a loopback address with an automatically selected port.
+It publishes `backend.json` after recovery and listener readiness, while holding the store lock.
+The record contains its endpoint, instance identity, and generated access key.
+Publication restricts the application directory and discovery file to the current user.
+Clients validate ownership, access restrictions, and the loopback endpoint before connecting.
 
-Each connection has an 8 MiB output queue, including the current write.
+Normal shutdown removes that instance's discovery record.
+The [client protocol](client.md#startup-and-reconnect) defines startup races and recovery.
+
+Each event stream has an 8 MiB output queue, including the current write.
 A full queue or a write that takes more than ten seconds disconnects that client.
 Receipts and queries go only to the requesting connection.
 Live notifications go to connected local clients.
 No connection replays provisional output.
 
 Plain input starts a new conversation on each `open` invocation.
+Its first message includes the client's current directory.
+JSON requests must include `workdir` when creating a root Session.
 JSON messages with the same `session` selector resume its stored working directory.
 
-Each local connection initializes its default working directory from that client's current directory.
+Clients set the working directory on each new-Session message before saving or sending it.
 When it creates a Session, a message can supply a different absolute `workdir`.
 An existing Session keeps its binding.
 When local workspace access is enabled with `tools.local.root`, the selected directory must fit that root.
-See the [client protocol](client.md#local-connection-handshake).
+See the [client protocol](client.md#startup-and-reconnect).
 
 ## Top-level configuration
 
@@ -147,7 +151,7 @@ Changing a Session binding takes effect for that Session without restarting the 
 `config.json` is a UTF-8 JSON object with a 1 MiB limit.
 App rejects duplicate and unknown fields.
 `model` is required.
-`limits`, `tools`, `sandbox`, `mcp`, `plugins`, `presets`, `compaction`, and `inputs` are optional.
+`limits`, `tools`, `sandbox`, `mcp`, `plugins`, `presets`, and `compaction` are optional.
 After you change configuration, restart the backend.
 
 ```json
@@ -303,7 +307,6 @@ File tools refuse path traversal and links.
 
 A `bind` control can change a local Session's scope within configured authority.
 Child Sessions can only narrow that scope.
-When no root is configured, HTTP Sessions receive notes access only.
 
 ```json
 {
@@ -629,7 +632,9 @@ At most 32 mounts activate.
 
 `writes` defaults to `true`.
 For a read-only service, set `writes` to `false`.
-If a Session has no write scope, App withholds writing mounts.
+Mounts are available only to root Sessions.
+Writing mounts also require workspace write authority.
+The [MCP contract](tool-interface.md#mcp-discovery) defines their service boundary.
 
 HTTP mounts accept `auth: {"env":"TOKEN_ENV"}` or `auth: {"file":"/absolute/token-file"}`.
 An HTTP mount permits exactly one auth source.
@@ -746,31 +751,3 @@ Pausing still permits adapter reconciliation of existing effects.
 Runtime callers can use `Backup.create` and `Backup.restore` directly.
 The App command additionally enforces the shell preconditions.
 Neither backup path replaces a filesystem backup of the workspace.
-
-## HTTP input
-
-If `inputs.http` is configured, the shared backend enables HTTP.
-This applies to both `serve` and automatic startup by a local client:
-
-```json
-{"inputs":{"http":{"listen":"http://127.0.0.1:7341/","principals":{"automation":"GALATEA_AUTOMATION_TOKEN"}}}}
-```
-
-`principals` maps 1–64 identity names to environment variable names, never raw tokens.
-Principal names contain 1–256 UTF-8 bytes and cannot be blank or `operator`.
-Environment variable names must be nonempty and contain only ASCII letters, digits, and underscores.
-Token values must be distinct, nonblank, and at most 4,096 UTF-8 bytes.
-After you rotate credentials, restart the backend.
-
-These principals may use the configured tools and control their own Sessions.
-They have no operator authority.
-
-The listener accepts only a loopback IP and root path.
-Its HTTP URL cannot contain embedded credentials, a query, or a fragment.
-For remote access, place a TLS reverse proxy in front of the listener.
-
-Requests have limits of 1 MiB and 10 seconds.
-Responses and event queues have an 8 MiB limit.
-`limits.max_clients` also bounds concurrent HTTP requests and event streams, independently of local socket clients.
-With no `tools.local.root`, new HTTP Sessions can use notes but receive no local workspace file scope.
-The [HTTP protocol](client.md#http-input) uses the same durable admission and history as local clients.

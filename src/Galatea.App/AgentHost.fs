@@ -40,7 +40,7 @@ module internal AgentHost =
                 | None -> ()
                 | Some current ->
                     match presented.TryGetValue id with
-                    | true, prior when prior = current -> ()
+                    | true, prior when { prior with revision = 0L } = { current with revision = 0L } -> ()
                     | _ ->
                         if current.state = "ended" then
                             presented.Remove id |> ignore
@@ -167,26 +167,7 @@ module internal AgentHost =
         =
         task {
             try
-                let publish notification =
-                    let identity =
-                        match notification with
-                        | Notification.Session value -> Some value.session
-                        | Notification.Call value -> Some value.session
-                        | Notification.Reply(session, _, _, _, _, _)
-                        | Notification.Goal(session, _, _)
-                        | Notification.Delta(session, _, _, _, _) -> Some session
-                        | _ -> None
-
-                    let source =
-                        identity
-                        |> Option.bind (fun value -> SessionId.tryParse value |> Result.toOption)
-                        |> Option.bind (fun id -> store.Session id |> require)
-                        |> Option.map (fun session ->
-                            { principal = session.principal
-                              channel = session.channel
-                              origin = InputOrigin.Principal })
-
-                    transport.Publish(source, notification)
+                let publish notification = transport.Publish notification
 
                 store.AbandonRunning(limits, Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
                 |> require
@@ -210,16 +191,7 @@ module internal AgentHost =
                 let notify =
                     function
                     | RuntimeEvent.SessionChanged session -> publishSession session
-                    | RuntimeEvent.Problem(session, detail) ->
-                        let source =
-                            store.Session session
-                            |> require
-                            |> Option.map (fun value ->
-                                { principal = value.principal
-                                  channel = value.channel
-                                  origin = InputOrigin.Principal })
-
-                        transport.Publish(source, Notification.Problem { id = None; text = detail })
+                    | RuntimeEvent.Problem(_, detail) -> publish (Notification.Problem { id = None; text = detail })
                     | RuntimeEvent.GoalChanged(session, position, goal) ->
                         publish (Notification.Goal(SessionId.toText session, position, GoalPresentation.snapshot goal))
                     | RuntimeEvent.Delta delta ->
@@ -324,24 +296,14 @@ module internal AgentHost =
                                 mount.close () }
 
                 for options in config.mcp do
-                    let! result = McpTools.mount limits store options
-                    let mount = require result
+                    let! result =
+                        McpTools.mount
+                            limits
+                            store
+                            (ClientBinding.workspaceWritable localAuthority dynamicExcluded notes)
+                            options
 
-                    mounted.Add(
-                        { mount with
-                            registrations =
-                                mount.registrations
-                                |> List.map (fun tool ->
-                                    { tool with
-                                        isAvailable =
-                                            fun binding ->
-                                                not options.writes
-                                                || ClientBinding.workspaceWritable
-                                                    localAuthority
-                                                    dynamicExcluded
-                                                    notes
-                                                    binding }) }
-                    )
+                    mounted.Add(require result)
 
                 let shell =
                     config.sandbox
@@ -410,13 +372,8 @@ module internal AgentHost =
                 let capabilities =
                     ClientCapabilities.catalog skills plugins (List.zip config.mcp (Seq.toList mounted))
 
-                let validateBinding isOperator =
-                    ClientBinding.validate
-                        config.model
-                        localAuthority
-                        fileAuthorities
-                        (if isOperator then dynamicExcluded else None)
-                        tools
+                let validateBinding =
+                    ClientBinding.validate config.model localAuthority fileAuthorities dynamicExcluded tools
 
                 let execution =
                     Execution(
@@ -483,15 +440,25 @@ module internal AgentHost =
                                 digest
                             | _ -> invalidOp "Captured reference is unavailable for this message target."))
 
-                let snapshot session =
-                    let basic = ClientPresentation.session store config.context.windowTokens session
+                let publicationGate = transport.PublicationGate
+                let instance = transport.Instance
+                let mutable snapshotRevision = 0L
 
-                    { basic with
-                        context =
-                            { basic.context with
-                                estimated_tokens = execution.EstimateContext session.id } }
+                let snapshot (session: Session) =
+                    lock publicationGate (fun () ->
+                        // List queries may have sampled this Session before another
+                        // client changed it. Read the current projection before stamping it.
+                        let current = store.Session session.id |> require |> Option.get
+                        let basic = ClientPresentation.session store config.context.windowTokens current
+                        let estimate = execution.EstimateContext current.id
+                        snapshotRevision <- snapshotRevision + 1L
 
-                let publicationGate = obj ()
+                        { basic with
+                            instance = instance
+                            revision = snapshotRevision
+                            context =
+                                { basic.context with
+                                    estimated_tokens = estimate } })
 
                 publishSession <-
                     sessionPublisher
@@ -513,8 +480,7 @@ module internal AgentHost =
 
                 let processInput (connection: ClientConnection) =
                     task {
-                        let source = connection.source
-                        let mutable defaultWorkdir: string option = None
+                        let source = ClientTransports.operatorSource
 
                         let optionalText (request: JsonElement) name =
                             match request.TryGetProperty(name: string) with
@@ -530,15 +496,9 @@ module internal AgentHost =
                             | true, value -> value.GetInt32()
                             | _ -> fallback
 
-                        let visible (session: Session) =
-                            connection.isOperator
-                            || (session.principal = source.principal && session.channel = source.channel)
-
-                        for session in store.Sessions() |> require |> List.filter visible do
-                            lock publicationGate (fun () ->
-                                store.Session session.id
-                                |> require
-                                |> Option.iter (snapshot >> Notification.Session >> connection.send))
+                        connection.subscribe (fun () ->
+                            for session in store.Sessions() |> require do
+                                connection.send (Notification.Session(snapshot session)))
 
                         let reader = LineReader(connection.input, 1_048_576)
                         let mutable reading = true
@@ -554,37 +514,9 @@ module internal AgentHost =
 
                                 match request with
                                 | Error problem -> connection.send (Notification.Problem problem)
-                                | Ok(Request.Initialize(id, workdir)) ->
-                                    try
-                                        if not connection.isOperator then
-                                            invalidOp "Only a local client may initialize its workdir."
-
-                                        if defaultWorkdir.IsSome then
-                                            invalidOp "This connection is already initialized."
-
-                                        if
-                                            not (Path.IsPathFullyQualified workdir) || not (Directory.Exists workdir)
-                                        then
-                                            invalidOp "workdir must be an existing absolute directory."
-
-                                        let selected = Path.GetFullPath workdir
-                                        defaultWorkdir <- Some selected
-
-                                        connection.send (
-                                            Notification.Query(
-                                                "ready",
-                                                id,
-                                                JsonSerializer.SerializeToElement([||]: string array)
-                                            )
-                                        )
-                                    with failure ->
-                                        connection.send (Notification.Problem { id = Some id; text = failure.Message })
                                 | Ok(Request.Message message) ->
                                     let admitted =
                                         try
-                                            if not connection.isOperator && not message.attachments.IsEmpty then
-                                                invalidOp "HTTP input cannot upload local file paths."
-
                                             let target =
                                                 match message.session_id, message.session with
                                                 | Some text, None ->
@@ -599,35 +531,29 @@ module internal AgentHost =
 
                                             if message.session_id.IsSome then
                                                 match existing with
-                                                | Some session when visible session -> ()
+                                                | Some _ -> ()
                                                 | _ -> invalidOp "Session is unavailable."
 
                                             let workingDirectory =
                                                 match existing with
                                                 | Some session -> session.binding.workingDirectory
-                                                | None when connection.isOperator ->
+                                                | None ->
                                                     message.workdir
-                                                    |> Option.orElse defaultWorkdir
                                                     |> Option.defaultWith (fun () ->
-                                                        invalidOp "New local Sessions require the client's workdir.")
-                                                | None -> config.localRoot |> Option.defaultValue directory
+                                                        invalidOp "New Sessions require an explicit workdir.")
 
                                             let workspaceScope =
-                                                if not config.localEnabled then
-                                                    []
-                                                elif connection.isOperator then
+                                                if config.localEnabled then
                                                     [ Path.GetFullPath workingDirectory ]
                                                 else
-                                                    localAuthority
-                                                    |> Option.map (LocalAuthority.root >> List.singleton)
-                                                    |> Option.defaultValue []
+                                                    []
 
                                             let scope = workspaceScope @ [ LocalAuthority.root notes ]
 
                                             let body = Content.text limits message.text |> require
 
                                             let defaults =
-                                                if existing.IsNone && connection.isOperator then
+                                                if existing.IsNone then
                                                     Config.projectModel directory workingDirectory config.model
                                                     |> require
                                                 else
@@ -694,9 +620,7 @@ module internal AgentHost =
                                                                 invalidOp
                                                                     "workdir must be an existing absolute directory."
 
-                                                            validateBinding connection.isOperator selectedBinding
-                                                            |> require
-                                                            |> ignore
+                                                            validateBinding selectedBinding |> require |> ignore
 
                                                         let attachmentDirectory =
                                                             current
@@ -754,14 +678,6 @@ module internal AgentHost =
                                             |> Result.mapError (sprintf "%A")
                                             |> require
 
-                                        let session =
-                                            store.Session target
-                                            |> require
-                                            |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
-
-                                        if not (visible session) then
-                                            invalidOp "Session is unavailable."
-
                                         store.SetSessionTitle(target, ProviderJson.stringField request "title")
                                         |> require
                                         |> ignore
@@ -779,16 +695,7 @@ module internal AgentHost =
                                     with failure ->
                                         connection.send (Notification.Problem { id = Some id; text = failure.Message })
                                 | Ok(Request.Control(id, request)) ->
-                                    match
-                                        ClientControl.admit
-                                            limits
-                                            store
-                                            source
-                                            connection.isOperator
-                                            (validateBinding connection.isOperator)
-                                            id
-                                            request
-                                    with
+                                    match ClientControl.admit limits store source validateBinding id request with
                                     | Error detail ->
                                         connection.send (Notification.Problem { id = Some id; text = detail })
                                     | Ok receipt ->
@@ -821,7 +728,7 @@ module internal AgentHost =
                                             store.ListSessions(
                                                 source.principal,
                                                 source.channel,
-                                                connection.isOperator,
+                                                true,
                                                 request.include_ended,
                                                 request.query,
                                                 request.directory,
@@ -851,7 +758,6 @@ module internal AgentHost =
 
                                                         let item = node :?> JsonObject
 
-                                                        item["state"] <- JsonValue.Create(entry.state)
                                                         item["activity"] <- JsonValue.Create(entry.activity)
                                                         item["priority"] <- JsonValue.Create(entry.priority)
                                                         item["last_activity"] <- JsonValue.Create(entry.lastActivity)
@@ -879,8 +785,6 @@ module internal AgentHost =
                                                     |> Option.defaultWith (fun () ->
                                                         invalidOp "Session is unavailable.")
 
-                                                if not (visible session) then
-                                                    invalidOp "Session is unavailable."
 
                                                 let digest =
                                                     optionalText request "digest"
@@ -960,8 +864,6 @@ module internal AgentHost =
                                                     |> Option.defaultWith (fun () ->
                                                         invalidOp "Session is unavailable.")
 
-                                                if not (visible session) then
-                                                    invalidOp "Session is unavailable."
 
                                                 let identity =
                                                     optionalText request "record"
@@ -1055,8 +957,6 @@ module internal AgentHost =
                                                     |> Option.defaultWith (fun () ->
                                                         invalidOp "Session is unavailable.")
 
-                                                if not (visible session) then
-                                                    invalidOp "Session is unavailable."
 
                                                 let page =
                                                     let anchor =
@@ -1150,8 +1050,6 @@ module internal AgentHost =
                                                 let selected = ProviderJson.stringField request "session"
                                                 let session = ClientControl.resolveSession store source selected
 
-                                                if not (visible session) then
-                                                    invalidOp "Session is unavailable."
 
                                                 RecallTool.query store session.id request
                                         with failure ->
@@ -1164,9 +1062,6 @@ module internal AgentHost =
                                 | Ok(Request.Workspace(id, request)) ->
                                     let result =
                                         try
-                                            if not connection.isOperator then
-                                                invalidOp "Workspace requires a local operator."
-
                                             let textCapture =
                                                 optionalText request "operation" = Some "capture"
                                                 && fst (request.TryGetProperty "text")
@@ -1188,8 +1083,6 @@ module internal AgentHost =
                                                         |> Option.defaultWith (fun () ->
                                                             invalidOp "Session is unavailable.")
 
-                                                    if not (visible found) then
-                                                        invalidOp "Session is unavailable."
 
                                                     found)
 
@@ -1197,10 +1090,13 @@ module internal AgentHost =
                                                 session
                                                 |> Option.map _.binding.workingDirectory
                                                 |> Option.orElse (optionalText request "workdir")
-                                                |> Option.orElse defaultWorkdir
                                                 |> Option.defaultWith (fun () ->
                                                     invalidOp "Workspace requires a Session or draft workdir.")
-                                                |> Path.GetFullPath
+                                                |> fun value ->
+                                                    if not (Path.IsPathFullyQualified value) then
+                                                        invalidOp "Workspace workdir must be absolute."
+
+                                                    Path.GetFullPath value
 
                                             if not (Directory.Exists workdir) then
                                                 invalidOp "Workspace directory is unavailable."
@@ -1259,17 +1155,8 @@ module internal AgentHost =
                                 | Ok(Request.Settings(id, request)) ->
                                     let result =
                                         try
-                                            if not connection.isOperator then
-                                                Error "Settings require a local operator."
-                                            elif optionalText request "operation" = Some "capabilities" then
-                                                ClientCapabilities.handle
-                                                    store
-                                                    tools
-                                                    capabilities
-                                                    source.principal
-                                                    source.channel
-                                                    connection.isOperator
-                                                    request
+                                            if optionalText request "operation" = Some "capabilities" then
+                                                ClientCapabilities.handle store tools capabilities request
                                             else
                                                 ClientSettings.handle directory config request
                                         with failure ->
@@ -1343,21 +1230,7 @@ module internal AgentHost =
         }
 
     let start directory idleExit cancellation =
-        withTransport
-            directory
-            idleExit
-            (fun config ->
-                let local = ClientTransports.socket directory config.maxClients
-
-                match config.httpInput with
-                | None -> local
-                | Some http ->
-                    try
-                        HttpInput.combine local (HttpInput.create http config.maxClients)
-                    with failure ->
-                        local.Dispose()
-                        raise failure)
-            cancellation
+        withTransport directory idleExit (fun config -> HttpInput.create directory config.maxClients) cancellation
 
     let serve directory cancellation =
         task {
