@@ -5,7 +5,7 @@ open System.Text
 open Galatea.Core
 
 module internal ContentMedia =
-    let detect (bytes: byte[]) =
+    let private classify fallback (bytes: byte[]) =
         let starts (prefix: byte[]) =
             bytes.AsSpan().StartsWith(prefix.AsSpan())
 
@@ -25,8 +25,23 @@ module internal ContentMedia =
         then
             "image/webp"
         else
-            try
-                Utf8.decode bytes |> ignore
-                "text/plain; charset=utf-8"
-            with :? DecoderFallbackException ->
-                "application/octet-stream"
+            fallback ()
+
+    let detect bytes =
+        classify
+            (fun () ->
+                try
+                    Utf8.decode bytes |> ignore
+                    "text/plain; charset=utf-8"
+                with :? DecoderFallbackException ->
+                    "application/octet-stream")
+            bytes
+
+    let detectWithText bytes text =
+        classify
+            (fun () ->
+                if Option.isSome text then
+                    "text/plain; charset=utf-8"
+                else
+                    "application/octet-stream")
+            bytes

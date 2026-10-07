@@ -107,7 +107,39 @@ let tests =
         "HTTP input"
         [ testList
               "integration"
-              [ testCase "local clients share identity and durable receipts through long streams and restart"
+              [ testCase "Unicode requests within the HTTP byte limit reach the handler intact"
+                <| fun () ->
+                    withBackend 2 false (fun root _ endpoint _ _ ->
+                        use caller = client endpoint endpoint.accessKey
+                        let text = String.replicate 180_000 "汉"
+
+                        let raw =
+                            "{\"kind\":\"workspace\",\"id\":\"unicode\",\"operation\":\"capture\",\"workdir\":"
+                            + JsonSerializer.Serialize root
+                            + ",\"text\":\""
+                            + text
+                            + "\",\"source\":{\"kind\":\"text\",\"id\":\"selection\"}}"
+
+                        Expect.isLessThan
+                            (Encoding.UTF8.GetByteCount raw)
+                            ClientLimits.maxObjectUtf8Bytes
+                            "wire request fits"
+
+                        let status, response = post caller raw
+                        Expect.equal status HttpStatusCode.OK "request is accepted"
+                        Expect.equal (kind response) "workspace" "capture reached the handler"
+                        let captured = response.GetProperty "items"
+
+                        Expect.equal
+                            (captured.GetProperty("byte_length").GetInt64())
+                            (int64 (Encoding.UTF8.GetByteCount text))
+                            "exact text was retained"
+
+                        Expect.isFalse
+                            (System.String.IsNullOrEmpty(captured.GetProperty("token").GetString()))
+                            "capture token was issued")
+
+                testCase "local clients share identity and durable receipts through long streams and restart"
                 <| fun () ->
                     withBackend 2 false (fun root directory endpoint server stop ->
                         Expect.equal (Uri endpoint.endpoint).Host "127.0.0.1" "listener is loopback only"
@@ -330,24 +362,20 @@ let tests =
                         use store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
                         use transport = HttpInput.create directory 1
 
-                        let handler (connection: ClientConnection) =
-                            connection.subscribe ignore
+                        let handler =
+                            { snapshots = fun () -> []
+                              request =
+                                fun _ ->
+                                    entered.Set()
 
-                            if not (obj.ReferenceEquals(connection.input, Stream.Null)) then
-                                entered.Set()
+                                    if not (release.Wait(TimeSpan.FromSeconds 5.)) then
+                                        failtest "request was not released"
 
-                                if not (release.Wait(TimeSpan.FromSeconds 5.)) then
-                                    failtest "request was not released"
-
-                                connection.send (
                                     Notification.Query(
                                         "sessions",
                                         "blocked",
                                         JsonSerializer.SerializeToElement {| entries = [||] |}
-                                    )
-                                )
-
-                            Task.FromResult()
+                                    ) }
 
                         let running = transport.Run(handler, None, stop.Token)
 

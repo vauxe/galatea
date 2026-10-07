@@ -147,7 +147,7 @@ let tests =
               let request =
                   effects
                   |> List.pick (function
-                      | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                      | ClientEffect.Send(RecallRequest(id, _)) -> Some id
                       | _ -> None)
 
               let entries =

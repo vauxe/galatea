@@ -15,22 +15,34 @@ Git history records earlier changes.
 | context | Native history, recorded goal and notes presentations, compaction, recall, retention, and conservative token estimates | [Context and memory](memory.md) |
 | providers | Responses, Messages, Chat Completions, and Codex HTTP/WebSocket adapters; native replay, visible reasoning, streaming, usage, images, and context-limit recovery | [Provider boundary](providers.md) |
 | tools | Scoped files, version-checked patches, Docker Sandbox shell, installed Skills and supported plugin components, MCP, discovery, recall, timers, and configured checks | [Tool interface](tool-interface.md) |
-| delegation and goals | Child Sessions, shared or copied workspaces, steering, deferred reports, native goal decisions, bounded continuation, and evidence-bound reviews | [Delegation](subagents.md) |
+| delegation and goals | Child Sessions, shared workspaces, steering, deferred reports, native goal decisions, bounded continuation, and evidence-bound reviews | [Delegation](subagents.md) |
 | clients | One shared backend per store, automatic startup and idle exit, local HTTP requests and NDJSON events, script relay, and the Protocol/Terminal-based TUI | [Protocol](client.md), [terminal interactions](terminal-client.md) |
 | configuration | User configuration and data in the selected application directory; workspace model and reasoning defaults for new local Sessions | [Layout and configuration](layout-and-config.md) |
 
-The store uses record format 2.
+The store uses record format 1.
 A fixed constraint in the metadata table and an exact schema comparison enforce this format.
-Runtime rejects older formats before reading records or writing application data.
+Runtime rejects incompatible formats before reading records or writing application data.
 It does not migrate or reset them. Restart and backup recovery require the current format.
+
+Model requests share immutable prefixes, tool declarations, conversation entries, and native envelopes.
+Reconstruction preserves exact requests for recovery, history queries, and recall byte ranges.
+Retention counts shared payloads and removes entries after their last retained owner.
+
+The host scheduler waits for committed changes, worker completion, or the nearest scheduled transition.
+Timer and command results keep their successful outcome when their content exceeds presentation limits.
+Ledger failures inside adapters propagate to host shutdown.
 
 The scheduler retains returned results after commit failures, without repeating adapter I/O.
 Queries include newly admitted database work and do not require scheduler ownership.
-The context display reuses a prepared estimate.
+Scheduling and the context display reuse the estimate calculated during request preparation.
 It does not read instruction files or estimate newly pending input for each query.
 
 Ended Sessions release context protection during retention; pending effects and delivery dependencies remain protected.
 Deadline checks share one calculation across claiming, execution, delegation, and review.
+Timer due times and goal deadlines share strict UTC parsing.
+Tool discovery and automatic publication share count and byte limits.
+Range reads reuse one verified content object up to 64 MiB per Store, with file-metadata checks and copied output ranges.
+Text search stops at the hit limit. File previews align UTF-8 boundaries and report the actual range for capture.
 MCP availability uses Session identity and permits only root Sessions.
 
 Shutdown waits for preparation and Attempt workers before it releases adapters and the store.
@@ -63,9 +75,28 @@ Only the store owner publishes or removes discovery.
 Clients validate ownership, permissions, and the loopback address before sending credentials.
 
 All user requests use the fixed `operator`/`local` source.
+The host rejects stores with other Session sources before recovery and transport creation.
 Parent, child, Call, and Runtime sources retain their original attribution.
 Clients supply explicit directories for new Sessions and preserve request content for redelivery.
 The TUI receives a Protocol interface; App owns discovery, startup, HTTP, and script input.
+Protocol supplies typed request operations, shared request construction, and a typed rename payload.
+Fixed operation types reach backend handlers directly. HTTP request handling and initial event snapshots use separate callbacks.
+One request boundary converts handler failures into correlated problem responses.
+Client history reads share Session validation, content authorization, and record decoding.
+Response sizing trims captured pages without another database query. Anchored first pages retain the requested position.
+Protocol owns response matching and the 1 MiB object limit.
+Clients encode outgoing requests once. Tui preserves pending state when a response has the wrong type.
+Tui renders typed history parts directly and keeps content-read positions in pending requests.
+Content responses match the current record and digest. Failed text reads retire the matching copy action.
+Transitions update feedback directly; notices are display projections.
+Response validation failures survive routine progress and remain attached to their originating request and Session.
+Capture and content-read feedback distinguishes source objects. Local validation has action-specific ownership.
+Pending requests own supersession for feedback, metadata, capabilities, and draft defaults.
+These paths no longer synchronize separate current-request tables.
+Metadata views and notices share one failure condition. An accepted Session snapshot resolves it.
+History reads reuse content conversion when selecting ordinary or detailed entries.
+The HTTP idle monitor runs only when automatic exit is enabled.
+Stdio backend and virtual-terminal fixtures reside in test code.
 `open` writes responses and events as JSONL and waits for pending responses at EOF.
 
 Subscription registration, initial snapshots, and live events share one publication lock.
@@ -148,16 +179,48 @@ They do not establish current end-to-end latency. Responsiveness across differen
 
 ## Verification
 
-The latest full `check` passed on 2026-10-04 for the working tree based on `24e4735`.
-**889 cases passed: Core 16, Runtime 182, App 588, and Terminal 103.**
+Lint, build, unit, integration, and e2e checks passed on 2026-10-07 on the working tree based on `381f469`.
+**931 cases passed: Core 17, Runtime 195, App 616, and Terminal 103.**
+The complete `check` target passed.
+New regressions cover shared context recovery, search, range reads, retention, scheduler wakeups, adapter store failures, and result presentation limits.
 One Windows-specific discovery test was skipped on Linux.
+New regressions cover strict UTC parsing, timer format refusal, and tool publication count and UTF-8 byte boundaries.
+This run covers shared-workspace delegation and rejection of the removed `isolated` preset option.
+It also covers legacy-source startup refusal, request identity encoding, and the relocated terminal fixtures.
+Client regressions cover direct Unicode request handling, typed operation decoding, and preservation of pending state after wrong-type responses.
+Content-read tests cover duplicate suppression, retries after rejection, chunk progression, and late responses after disconnection.
+They also cover replaced sources, out-of-order replies, and viewing text after an output-copy failure.
+History tests also cover detailed and ordinary tool-result identities.
+Feedback tests cover validation failures across navigation and progress, successful retries, and late response suppression.
+They also cover independent capture failures, refreshed source versions, and action-specific validation recovery.
+Content tests cover copied ranges, cache replacement, corruption outside the requested range, and deleted files.
+File tests cover bounded search allocation, UTF-8 preview paging, exact capture ranges, and malformed UTF-8.
+Provider tests cover malformed response objects and stream indexes, token-count overflow, null usage, and HTTP success with invalid response structures.
 This run covers MCP authority, deadlines, retention, snapshot recovery, and the shared local HTTP implementation.
+MCP HTTP regressions cover result preservation, session recovery, and reverse-response cleanup after failures and timeouts.
+Attachment tests cover early size rejection, allocation bounds, text previews, and shared byte limits.
 HTTP tests cover discovery, startup races, stream ordering, independent capacity, response matching, redirection refusal, disconnection, and idle exit.
 Script and PTY tests cover directory handling, EOF responses, unknown admission, and terminal interaction.
 Output-failure tests verify cancellation of blocked sends and preservation of the original error.
 The solution graph build had no warnings or errors.
 Formatting, locked restore, dependency audit, and configured analyzer error gates passed.
 Advisory analyzer warnings remained.
+
+Skill tests cover replaced directory links, invalid pagination parameters, and byte-bounded catalog pages.
+Scheduler tests cover shared readiness rules, future retries, pauses, and claims before worker registration.
+They also distinguish future timers from immediate work.
+Recall tests cover serialized response limits, detached-page trimming, unchanged snapshots, and complete pagination.
+Conversation regressions cover anchored trimming, frozen snapshots, continuation identity, and byte-bounded jump results.
+Cursor regressions cover invalid Base64, malformed JSON, and invalid record shapes across all three pagination APIs.
+Persisted JSON corruption remains a fatal store failure.
+Retention regressions cover byte-budget stopping, shared-context ownership, preserved newer requests, and mutation bounds.
+Client tests cover read-response ownership, range validation, and goal review after concurrent revisions.
+They also cover superseded replies, disconnect cleanup, and metadata recovery that clears both view errors and notices.
+Session status tests exercise concurrent claims and commits.
+Goal regressions cover revision conflicts, clearing, cancellation, redelivery, protocol rejection, and draft preservation with state refresh.
+Fault injection verifies claim rollback and scheduler exit before provider I/O.
+The PTY workflow waits for loaded model choices before sending selection keys.
+Native host redelivery and the PTY workflow passed in the full check.
 
 These tests use local fixtures.
 They do not establish real-provider or Docker acceptance, or an improvement in task quality.
@@ -255,10 +318,9 @@ Projects cannot activate their own providers or tools.
 Skills load from installed directories.
 Plugin support covers only the components in the [tool contract](tool-interface.md).
 
-Isolated delegation copies authorized files.
-It is not a process sandbox and does not merge changes back automatically.
-Galatea withholds the whole-workspace Docker shell because that adapter cannot enforce the copy's narrower scope.
-Independent command execution needs a suitable execution boundary.
+Delegation uses shared workspace directories and preserves inherited file scopes.
+The parent coordinates concurrent edits.
+The Docker shell requires full workspace authority, so narrower child scopes can make it unavailable.
 
 Media adapters send native images. Audio remains a retained reference.
 Web and desktop clients are not implemented.

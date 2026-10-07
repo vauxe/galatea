@@ -1,7 +1,6 @@
 namespace Galatea.App
 
 open System
-open System.Globalization
 open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
@@ -48,21 +47,7 @@ module internal TimerTool =
                         let result =
                             match operation with
                             | "schedule" ->
-                                let raw = text "due"
-
-                                if not (raw.EndsWith("Z", StringComparison.Ordinal)) then
-                                    invalidOp "Timer due must be an ISO 8601 UTC instant ending in Z."
-
-                                let due =
-                                    match
-                                        DateTimeOffset.TryParse(
-                                            raw,
-                                            CultureInfo.InvariantCulture,
-                                            DateTimeStyles.AssumeUniversal ||| DateTimeStyles.AdjustToUniversal
-                                        )
-                                    with
-                                    | true, value -> value.ToUnixTimeMilliseconds()
-                                    | _ -> invalidOp "Invalid timer due instant."
+                                let (Instant due) = text "due" |> Instant.tryParseUtc |> require
 
                                 let body = Content.text limits (text "text") |> require
                                 store.ScheduleTimer(limits, context.callId, Instant due, body) |> require
@@ -80,7 +65,9 @@ module internal TimerTool =
                                        handle = CallId.toText handle |}
                             | _ -> invalidOp "Unknown timer operation."
 
-                        return CallOutcome.Returned(Some(Content.text limits result |> require))
-                    with failure ->
+                        return CallOutcome.Returned(Some(Content.resultText result))
+                    with
+                    | :? StoreFailure as failure -> return raise failure
+                    | failure ->
                         return CallOutcome.Refused(Problem.create (Content.text limits failure.Message |> require))
                 } }

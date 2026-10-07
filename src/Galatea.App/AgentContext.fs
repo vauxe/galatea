@@ -95,7 +95,7 @@ module internal AgentContext =
 
         FileTools.authorityFor
             (Option.toList workspace)
-            (if session.channel = "http" then None else dynamicExcluded)
+            dynamicExcluded
             session.binding
             session.binding.workingDirectory
         |> Option.iter (fun authority ->

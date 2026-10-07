@@ -13,7 +13,7 @@ open Galatea.Core
 open Galatea.Protocol
 
 module internal HttpInput =
-    let private maximumInput = 1_048_576
+    let private maximumInput = ClientLimits.maxObjectUtf8Bytes
 
     let create directory maximumClients =
         let instance = Guid.NewGuid().ToString("N")
@@ -83,13 +83,7 @@ module internal HttpInput =
         let problem context status detail cancellation =
             write context status (Notification.Problem { id = None; text = detail }) cancellation
 
-        let handle
-            (handleClient: ClientConnection -> Task<unit>)
-            (context: HttpListenerContext)
-            cancellation
-            id
-            isEvent
-            =
+        let handle (handlers: ClientHandlers) (context: HttpListenerContext) cancellation id isEvent =
             task {
                 use timeout =
                     CancellationTokenSource.CreateLinkedTokenSource(cancellation, shutdown.Token)
@@ -136,25 +130,8 @@ module internal HttpInput =
                                     match Protocol.decode maximumInput raw with
                                     | Error error -> do! write context 400 (Notification.Problem error) timeout.Token
                                     | Ok request ->
-                                        use input = new MemoryStream(Utf8.encode (ClientProtocol.encode request + "\n"))
-                                        let mutable response = None
-
-                                        do!
-                                            handleClient
-                                                { input = input
-                                                  send =
-                                                    (fun notification ->
-                                                        match notification with
-                                                        | Notification.Accepted _
-                                                        | Notification.Query _
-                                                        | Notification.Problem _ -> response <- Some notification
-                                                        | _ -> ())
-                                                  cancellation = timeout.Token
-                                                  subscribe = ignore }
-
-                                        match response with
-                                        | Some value -> do! write context 200 value timeout.Token
-                                        | None -> do! problem context 500 "Request produced no response." timeout.Token
+                                        timeout.Token.ThrowIfCancellationRequested()
+                                        do! write context 200 (handlers.request request) timeout.Token
                             | "GET", "/events" ->
                                 context.Response.ContentType <- "application/x-ndjson; charset=utf-8"
                                 context.Response.SendChunked <- true
@@ -170,18 +147,11 @@ module internal HttpInput =
                                         timeout.Token
                                     )
 
-                                do!
-                                    handleClient
-                                        { input = Stream.Null
-                                          send = writer.Send
-                                          cancellation = writer.Cancellation
-                                          subscribe =
-                                            fun initial ->
-                                                lock publicationGate (fun () ->
-                                                    clients[id] <- writer
-                                                    initial ()
-                                                    // Flush headers even when the initial Session set is empty.
-                                                    writer.Heartbeat()) }
+                                lock publicationGate (fun () ->
+                                    clients[id] <- writer
+                                    handlers.snapshots () |> List.iter writer.Send
+                                    // Flush headers even when the initial Session set is empty.
+                                    writer.Heartbeat())
 
                                 try
                                     while not writer.Cancellation.IsCancellationRequested do
@@ -243,7 +213,7 @@ module internal HttpInput =
                     for writer in clients.Values do
                         writer.Send notification)
 
-            member _.Run(handleClient, canExit, cancellation) =
+            member _.Run(handlers, canExit, cancellation) =
                 task {
                     use linked =
                         CancellationTokenSource.CreateLinkedTokenSource(cancellation, shutdown.Token)
@@ -278,36 +248,36 @@ module internal HttpInput =
                     use _stop = linked.Token.Register(fun () -> listener.Stop())
 
                     let idleMonitor =
-                        task {
-                            let mutable idleSince = Diagnostics.Stopwatch.GetTimestamp()
+                        match canExit with
+                        | None -> Task.CompletedTask
+                        | Some canExit ->
+                            task {
+                                let mutable idleSince = Diagnostics.Stopwatch.GetTimestamp()
 
-                            try
-                                while not linked.IsCancellationRequested do
-                                    do! Task.Delay(100, linked.Token)
+                                try
+                                    while not linked.IsCancellationRequested do
+                                        do! Task.Delay(100, linked.Token)
 
-                                    let exit =
-                                        lock admissionGate (fun () ->
-                                            if
-                                                requests > 0
-                                                || streams > 0
-                                                || not (canExit |> Option.exists (fun check -> check ()))
-                                            then
-                                                idleSince <- Diagnostics.Stopwatch.GetTimestamp()
-                                                false
-                                            elif
-                                                Diagnostics.Stopwatch.GetElapsedTime(idleSince)
-                                                >= TimeSpan.FromSeconds 1.
-                                            then
-                                                closing <- true
-                                                true
-                                            else
-                                                false)
+                                        let exit =
+                                            lock admissionGate (fun () ->
+                                                if requests > 0 || streams > 0 || not (canExit ()) then
+                                                    idleSince <- Diagnostics.Stopwatch.GetTimestamp()
+                                                    false
+                                                elif
+                                                    Diagnostics.Stopwatch.GetElapsedTime(idleSince)
+                                                    >= TimeSpan.FromSeconds 1.
+                                                then
+                                                    closing <- true
+                                                    true
+                                                else
+                                                    false)
 
-                                    if exit then
-                                        linked.Cancel()
-                            with :? OperationCanceledException ->
-                                ()
-                        }
+                                        if exit then
+                                            linked.Cancel()
+                                with :? OperationCanceledException ->
+                                    ()
+                            }
+                            :> Task
 
                     let! failure =
                         task {
@@ -346,7 +316,7 @@ module internal HttpInput =
                                         active[id] <-
                                             Task.Run(
                                                 Func<Task>(fun () ->
-                                                    handle handleClient context linked.Token id isEvent :> Task)
+                                                    handle handlers context linked.Token id isEvent :> Task)
                                             )
                                     else
                                         context.Response.StatusCode <- 503

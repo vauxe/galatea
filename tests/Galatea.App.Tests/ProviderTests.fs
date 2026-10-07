@@ -384,7 +384,101 @@ let tests =
         "providers"
         [ testList
               "unit"
-              [ testCase "configured provider kinds preserve names, dialects, defaults, and credential sources"
+              [ testCase "response structure errors become Failed while null usage remains unknown"
+                <| fun () ->
+                    let check decode kind dialect payload =
+                        ProviderHttp.captureOutcome limits CancellationToken.None (fun () ->
+                            task { return decode limits (configuration kind) (request dialect) (json payload) })
+                        |> fun task -> task.GetAwaiter().GetResult()
+
+                    for kind, dialect, decode, malformed, valid in
+                        [ "openai-chat",
+                          "chat",
+                          ChatCodec.decode,
+                          [ "{}"
+                            """{"choices":[{}]}"""
+                            """{"choices":[{"message":42,"finish_reason":"stop"}]}""" ],
+                          """{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":null}"""
+                          "anthropic",
+                          "messages",
+                          MessagesCodec.decode,
+                          [ "{}"
+                            """{"content":42,"stop_reason":"end_turn"}"""
+                            """{"content":[],"stop_reason":"end_turn","usage":{"input_tokens":9223372036854775807,"cache_read_input_tokens":1}}""" ],
+                          """{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":null}"""
+                          "openai-responses",
+                          "responses",
+                          ResponsesCodec.decode,
+                          [ "{}"
+                            """{"output":42,"status":"completed"}"""
+                            """{"output":[],"status":"completed","usage":42}""" ],
+                          """{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"status":"completed","usage":null}""" ] do
+                        for payload in "[]" :: malformed do
+                            match check decode kind dialect payload with
+                            | CallOutcome.Failed _ -> ()
+                            | outcome -> failtestf "%s accepted malformed structure: %A" kind outcome
+
+                        let response = check decode kind dialect valid |> returned
+                        Expect.equal response.usage ModelUsage.unknown "null usage stays unknown"
+                        Expect.isNonEmpty response.items "valid content is preserved"
+                testCase "malformed stream objects and indexes become Failed"
+                <| fun () ->
+                    let start =
+                        """{"type":"message_start","message":{"content":[],"stop_reason":null}}"""
+
+                    for kind, events in
+                        [ "chat", [ """{"choices":[{"index":"0","delta":{}}]}""" ]
+                          "chat", [ """{"choices":[{"index":2147483648,"delta":{}}]}""" ]
+                          "chat", [ """{"choices":[{"index":0,"delta":42}]}""" ]
+                          "messages", [ """{"type":"message_start","message":42}""" ]
+                          "messages", [ start; """{"type":"content_block_start","content_block":{"type":"text"}}""" ]
+                          "messages", [ start; """{"type":"content_block_start","index":0,"content_block":null}""" ]
+                          "messages", [ start; """{"type":"message_delta","delta":42}""" ]
+                          "messages",
+                          [ start
+                            """{"type":"content_block_start","index":0,"content_block":{"type":"text","text":42}}"""
+                            """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}""" ]
+                          "responses",
+                          [ """{"type":"response.output_item.done","output_index":2147483648,"item":{}}""" ]
+                          "responses", [ """{"type":"response.completed","response":42}""" ] ] do
+                        let receive =
+                            match kind with
+                            | "chat" ->
+                                ChatCodec
+                                    .Stream(limits, configuration "openai-chat", request kind, context ignore ignore)
+                                    .Receive
+                            | "messages" ->
+                                MessagesCodec
+                                    .Stream(limits, configuration "anthropic", request kind, context ignore ignore)
+                                    .Receive
+                            | _ ->
+                                ResponsesCodec
+                                    .Stream(
+                                        limits,
+                                        configuration "openai-responses",
+                                        request kind,
+                                        context ignore ignore
+                                    )
+                                    .Receive
+
+                        let outcome =
+                            ProviderHttp.captureOutcome limits CancellationToken.None (fun () ->
+                                task {
+                                    events |> List.iter (fun event -> receive event |> ignore)
+
+                                    return
+                                        { items = []
+                                          envelope = None
+                                          visibleReasoning = None
+                                          stopReason = StopReason.Natural
+                                          usage = ModelUsage.unknown }
+                                })
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                        match outcome with
+                        | CallOutcome.Failed _ -> ()
+                        | other -> failtestf "%s accepted malformed events: %A" kind other
+                testCase "configured provider kinds preserve names, dialects, defaults, and credential sources"
                 <| fun () ->
                     for name, expectedKind, dialect, endpoint, apiKey in
                         [ "stub", ProviderKind.Stub, "stub", "https://api.openai.com/v1", false
@@ -1531,7 +1625,27 @@ let tests =
                     | _ -> failtest "Expected one native tool call" ]
           testList
               "integration"
-              [ testCase "Responses JSON and SSE content-filter stops observe usage and retain completed output"
+              [ testCase "HTTP success with malformed provider structure returns Failed"
+                <| fun () ->
+                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                    try
+                        for kind, dialect, payload in
+                            [ "openai-chat", "chat", """{"object":"chat.completion","choices":[{}]}"""
+                              "openai-chat",
+                              "chat",
+                              """{"object":"chat.completion","choices":[{"message":42,"finish_reason":"stop"}]}"""
+                              "anthropic", "messages", """{"type":"message","stop_reason":"end_turn"}"""
+                              "openai-responses", "responses", """{"status":"completed","output":42}""" ] do
+                            let outcome, _, _, _ = invoke (configuration kind) (request dialect) payload
+
+                            match outcome with
+                            | CallOutcome.Failed _ -> ()
+                            | other -> failtestf "%s malformed HTTP body produced %A" kind other
+                    finally
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                testCase "Responses JSON and SSE content-filter stops observe usage and retain completed output"
                 <| fun () ->
                     let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
                     Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")

@@ -15,7 +15,7 @@ let private sentId effects =
         | _ -> None)
 
 let private workspace operation path state =
-    ClientState.query "workspace" operation [ "path", ClientJson.value path ] state
+    ClientState.query operation (Request.operationName operation) [ "path", ClientJson.value path ] state
 
 let private reply kind id data state =
     ClientState.update (ClientEvent.Received(Notification.Query(kind, id, data))) state
@@ -71,7 +71,12 @@ let tests =
               [ testCase "picker dismissal preserves a reader and ignores its late reply"
                 <| fun _ ->
                     let initial = ClientState.create "/project" "first"
-                    let requested, effects = act (workspace "preview" "src/One.fs" initial) initial
+
+                    let requested, effects =
+                        act
+                            (workspace (RequestOperation.Workspace WorkspaceOperation.Preview) "src/One.fs" initial)
+                            initial
+
                     let firstId = sentId effects
 
                     Expect.isNone requested.panel "the file picker closes when selection starts"
@@ -103,10 +108,20 @@ let tests =
                 testCase "responses stay with the originating Session and request"
                 <| fun _ ->
                     let initial = ClientState.create "/project" "first"
-                    let first, firstEffects = act (workspace "preview" "src/One.fs" initial) initial
+
+                    let first, firstEffects =
+                        act
+                            (workspace (RequestOperation.Workspace WorkspaceOperation.Preview) "src/One.fs" initial)
+                            initial
+
                     let firstId = sentId firstEffects
                     let second, _ = act (ClientAction.NewSession "second") first
-                    let second, secondEffects = act (workspace "preview" "src/Two.fs" second) second
+
+                    let second, secondEffects =
+                        act
+                            (workspace (RequestOperation.Workspace WorkspaceOperation.Preview) "src/Two.fs" second)
+                            second
+
                     let secondId = sentId secondEffects
 
                     let stale =
@@ -146,8 +161,14 @@ let tests =
                 testCase "an obsolete reader failure does not cover the current reader"
                 <| fun _ ->
                     let initial = ClientState.create "/project" "first"
-                    let first, firstEffects = act (workspace "preview" "src/One.fs" initial) initial
-                    let second, secondEffects = act (workspace "preview" "src/Two.fs" first) first
+
+                    let first, firstEffects =
+                        act
+                            (workspace (RequestOperation.Workspace WorkspaceOperation.Preview) "src/One.fs" initial)
+                            initial
+
+                    let second, secondEffects =
+                        act (workspace (RequestOperation.Workspace WorkspaceOperation.Preview) "src/Two.fs" first) first
 
                     let failed, _ =
                         ClientState.update
@@ -168,7 +189,12 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create "/project" "first"
                     let opened, _ = act (ClientAction.OpenPanel "reference") initial
-                    let preview, effects = act (workspace "preview" "src/One.fs" opened) opened
+
+                    let preview, effects =
+                        act
+                            (workspace (RequestOperation.Workspace WorkspaceOperation.Preview) "src/One.fs" opened)
+                            opened
+
                     let id = sentId effects
 
                     Expect.equal preview.panel.Value.name "reference" "attachment picker remains open"
@@ -214,7 +240,7 @@ let tests =
 
                     let apply =
                         ClientState.query
-                            "settings"
+                            (RequestOperation.Settings SettingsOperation.SetDefaults)
                             "set_defaults"
                             [ "values", ClientJson.objectValue [ "model", ClientJson.value "new" ] ]
                             loaded
@@ -255,7 +281,11 @@ let tests =
                     let initial = ClientState.create "/project" "first"
 
                     let request =
-                        ClientState.query "workspace" "capture" [ "path", ClientJson.value "src/One.fs" ] initial
+                        ClientState.query
+                            (RequestOperation.Workspace WorkspaceOperation.Capture)
+                            "capture"
+                            [ "path", ClientJson.value "src/One.fs" ]
+                            initial
 
                     let first, effects = act request initial
                     let second, _ = act (ClientAction.NewSession "second") first

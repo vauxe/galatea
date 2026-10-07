@@ -78,6 +78,10 @@ position and enters history. In that transaction, a model response precedes its
 requested tool Calls. A tool outcome precedes the result Input delivered to
 the model.
 
+Model requests share immutable context entries in SQLite.
+Each Attempt retains the references needed to reconstruct its exact request.
+[Context storage](docs/memory.md#request) defines sharing and retention.
+
 A retry keeps the original Call identity and creates another Attempt.
 This links the request to all its execution results. The
 [adapter contract](docs/tool-interface.md#adapter-contract) determines whether a
@@ -143,6 +147,10 @@ repairs have a limit. At that limit, Runtime pauses work with a problem report.
 Recovery deduplicates these continuations by source turn. It uses the same
 principle for other derived Inputs.
 
+The scheduler wakes after a committed change, worker completion, or the nearest scheduled transition.
+Scheduled transitions include timers, retries, goal deadlines, child deadlines, and pending-result windows.
+It finishes bounded maintenance batches before waiting again.
+
 ## Sessions
 
 A Session preserves a conversation's identity and execution settings across
@@ -157,7 +165,7 @@ turns and restarts. Its logical properties are:
 
 Delegation creates a child Session with the same execution loop. The child
 identity derives from the `delegate` Call. The child inherits the root principal
-and reports to its parent. [Delegation](docs/subagents.md) defines child access
+and reports to its parent. Children use shared workspace files under inherited permissions. [Delegation](docs/subagents.md) defines child access
 and coordination.
 
 `bind` changes execution settings between turns without changing Session
@@ -201,6 +209,10 @@ A finished goal leaves its root Session open. A child returns its
 [report](docs/subagents.md#report). Ordinary children report without a goal decision.
 
 #### Updates and recovery
+
+Client goal changes include the revision that the user reviewed.
+Runtime checks it within the update transaction. A conflict preserves the current goal.
+The [client protocol](docs/client.md) defines revision and redelivery rules.
 
 Each goal retains its objective, authorizing Input, revision, required checks,
 and optional UTC deadline. It also retains its state, reason, evidence, and

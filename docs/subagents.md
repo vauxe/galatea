@@ -19,10 +19,10 @@ The `start` operation accepts a **delegation brief**:
 | `workdir` | An optional working directory. The default uses the preset or parent directory. |
 | `read_scope` | Optional readable paths within inherited authority. The default uses the preset or parent scope. |
 | `write_scope` | Optional writable paths within inherited authority. The default uses the preset or parent scope. |
-| `preset` | Configured defaults for the model, reasoning effort, tools, directory, scopes, and workspace-copy isolation. |
+| `preset` | Configured defaults for the model, reasoning effort, tools, directory, and scopes. |
 | `requirements` | Optional checks for returned work. Their verdicts accompany the report. |
 | `goal` | `true` enables continued work under [Goals](../ARCHITECTURE.md#goals). The default is `false`. |
-| `deadline` | An optional deadline no later than the parent's deadline. |
+| `deadline` | An optional deadline in the [shared UTC time format](tool-interface.md#built-in-tools), no later than the parent's deadline. |
 
 The `start` Call identity is the child's handle. It determines the child
 Session identity and first Input. A retry of that Call finds the existing
@@ -45,30 +45,20 @@ Read-only children receive no writing tools.
 MCP mounts remain [root-only service capabilities](tool-interface.md#mcp-discovery).
 Explicit [plan-file access](memory.md#notes) remains a separate exception.
 
-A preset can select a shared workspace or isolated file copy within authorized
-parent resources. The copy captures readable files when delegation starts.
-It maps their scopes to the new directory.
-After interruption, the same start Call reuses its completed copy.
-Another Call gets a separate copy. The copy grants no new source access and
-never merges edits automatically.
+Children use the parent's working directory by default.
+A brief or preset can select another directory within inherited authority.
+Galatea uses that directory directly, and changes affect the shared files.
+The parent assigns write ownership to prevent overlapping edits.
+File and process adapters enforce each child's scope.
+The shell requires authority over its full configured workspace.
 
-An independent directory is not a security boundary.
-Tool and process adapters must still enforce the child's scope.
-If a whole-workspace shell cannot enforce the narrower copy, that shell remains
-unavailable. [Delegation configuration](layout-and-config.md#delegation)
-defines copy paths, bounds, and cleanup.
-
-For shared work, the parent assigns write ownership to prevent overlapping
-edits. This coordination does not create a directory lease.
-For isolated work, the child returns patches or artifact references for parent
-integration. Integration is a separate action that can require new validation.
 The parent can read returned content references.
-A path inside the child's copy does not itself transfer content.
+[Delegation configuration](layout-and-config.md#delegation) defines presets and limits.
 
 Notes follow inherited scope and any narrowing in the brief.
-An ordinary reviewer can use a read-only or isolated preset.
+An ordinary reviewer can use a read-only preset.
 A [configured snapshot review](layout-and-config.md#named-checks) reads saved
-content without live filesystem access. It rejects workspace isolation settings.
+content without live filesystem access.
 After creation, its producer cannot add steering messages or revise the brief.
 The producer can still cancel it.
 

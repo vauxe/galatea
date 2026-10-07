@@ -9,6 +9,7 @@ open System.Text
 open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Protocol
 open Galatea.Runtime
 
 /// Operator workspace operations. The host supplies the authority and the
@@ -619,7 +620,7 @@ module internal ClientWorkspace =
             if expected <> "" && expected <> version then
                 invalidOp "The selected file changed since preview; refresh before capture."
 
-            let media = ContentMedia.detect bytes
+            let media = LocalOpen.mediaType opened
 
             let reference =
                 store.RetainContent(limits.maxReferencedBytes, media, None, bytes) |> require
@@ -705,17 +706,25 @@ module internal ClientWorkspace =
                 invalidOp "Requested line is beyond the 16 MiB preview scan limit."
             | None -> invalidOp "Requested line is beyond the end of the file."
 
-    let handle limits (store: Store) authority workdir readScope writeScope (request: JsonElement) =
+    let handle
+        limits
+        (store: Store)
+        authority
+        workdir
+        readScope
+        writeScope
+        (operation: WorkspaceOperation)
+        (request: JsonElement)
+        =
         try
             if request.ValueKind <> JsonValueKind.Object then
                 invalidOp "Workspace request must be an object."
 
-            let operation = string "operation" "" request
             let path = string "path" "." request
 
             let output =
                 match operation with
-                | "list" ->
+                | WorkspaceOperation.List ->
                     let directory = resolve authority workdir readScope path
 
                     if not (Directory.Exists directory) then
@@ -845,7 +854,7 @@ module internal ClientWorkspace =
                            cursor = cursor
                            complete = cursor.IsNone
                            repository = repository |}
-                | "search" ->
+                | WorkspaceOperation.Search ->
                     let directory = resolve authority workdir readScope path
 
                     let mode =
@@ -888,7 +897,7 @@ module internal ClientWorkspace =
                            skipped_links = LocalSearchPage.skippedLinks page
                            skipped_binary = LocalSearchPage.skippedBinary page
                            skipped_oversized = LocalSearchPage.skippedOversized page |}
-                | "preview" ->
+                | WorkspaceOperation.Preview ->
                     let full = resolve authority workdir readScope path
                     let requestedLine = optional "line" request |> Option.map _.GetInt32()
 
@@ -903,7 +912,7 @@ module internal ClientWorkspace =
                         | None -> int64 (integer "offset" 0 request), None
 
                     let opened =
-                        LocalFiles.openPath
+                        LocalFiles.previewPath
                             FileTools.limits
                             authority
                             workdir
@@ -927,8 +936,8 @@ module internal ClientWorkspace =
                            line_start = requestedLine
                            complete = LocalOpen.complete opened
                            text = LocalOpen.text opened
-                           media_type = ContentMedia.detect (LocalOpen.bytes opened) |}
-                | "git_status" ->
+                           media_type = LocalOpen.mediaType opened |}
+                | WorkspaceOperation.GitStatus ->
                     let directory = resolve authority workdir readScope path
 
                     if not (Directory.Exists directory) then
@@ -1002,7 +1011,7 @@ module internal ClientWorkspace =
                            complete = cursor.IsNone
                            total_entries = entries.Length
                            source_version = version |}
-                | "git_diff" ->
+                | WorkspaceOperation.GitDiff ->
                     let full = resolve authority workdir readScope path
 
                     if Directory.Exists full then
@@ -1069,7 +1078,7 @@ module internal ClientWorkspace =
                            total_bytes = bytes.LongLength
                            source_version = version
                            complete = ending = bytes.LongLength |}
-                | "mkdir" ->
+                | WorkspaceOperation.Mkdir ->
                     let full = resolve authority workdir writeScope path
 
                     let mutable parent = Path.GetDirectoryName full |> Option.ofObj
@@ -1085,8 +1094,7 @@ module internal ClientWorkspace =
                     let existed = Directory.Exists full
                     Directory.CreateDirectory full |> ignore
                     result {| path = full; created = not existed |}
-                | "capture" -> captured limits store authority workdir readScope request
-                | _ -> invalidOp "Unknown workspace operation."
+                | WorkspaceOperation.Capture -> captured limits store authority workdir readScope request
 
             Ok output
         with failure ->

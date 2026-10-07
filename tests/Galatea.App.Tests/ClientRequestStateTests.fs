@@ -18,7 +18,44 @@ let tests =
         "client request allocation"
         [ testList
               "unit"
-              [ testCase "replaying a transition emits identical request IDs and bodies"
+              [ testCase "mismatched responses preserve requests, feedback, and navigation"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "draft"
+
+                    let waiting, effects =
+                        apply
+                            (ClientState.query (RequestOperation.Workspace WorkspaceOperation.List) "list" [] initial)
+                            initial
+
+                    let id = requests effects |> List.exactlyOne |> Request.id
+
+                    let data =
+                        ClientJson.objectValue [ "items", System.Text.Json.JsonSerializer.SerializeToElement [||] ]
+
+                    for notification in
+                        [ Notification.Query("settings", id, data)
+                          Notification.Accepted(id, "unexpected-session", "unexpected-input", 1L)
+                          Notification.Query("workspace", "another-id", data) ] do
+                        for update in [ ClientState.update; ClientTransition.update 100 30 ] do
+                            let after, effects = update (ClientEvent.Received notification) waiting
+                            Expect.isTrue (after.pending.ContainsKey id) "request remains pending"
+                            Expect.equal after.feedback waiting.feedback "feedback is unchanged"
+                            Expect.equal after.interaction.terminal waiting.interaction.terminal "focus is unchanged"
+                            Expect.isEmpty effects "no effects follow a mismatched response"
+
+                    let completed, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Query("workspace", id, data))) waiting
+
+                    Expect.isFalse (completed.pending.ContainsKey id) "matching response completes the request"
+
+                    let failed, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Problem { id = Some id; text = "refused" }))
+                            waiting
+
+                    Expect.isFalse (failed.pending.ContainsKey id) "matching problem completes the request"
+
+                testCase "replaying a transition emits identical request IDs and bodies"
                 <| fun _ ->
                     let state = ClientState.create "/project" "draft"
                     let action = ClientAction.OpenPanel "sessions"
@@ -38,7 +75,10 @@ let tests =
                 testCase "sequential identical queries remain distinct and keep pending ownership"
                 <| fun _ ->
                     let initial = ClientState.create "/project" "first"
-                    let action = ClientState.query "workspace" "list" [] initial
+
+                    let action =
+                        ClientState.query (RequestOperation.Workspace WorkspaceOperation.List) "list" [] initial
+
                     let first, a = apply action initial
                     let second, b = apply action first
                     let firstId = requests a |> List.exactlyOne |> Request.id

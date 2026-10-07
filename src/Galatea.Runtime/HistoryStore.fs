@@ -19,25 +19,88 @@ type ConversationRecord =
       call: Call option
       payload: ConversationPayload }
 
-type ConversationPage =
-    { snapshot: int64
-      entries: ConversationRecord list
-      continuation: string option }
-
-type private ConversationCursor =
+type internal ConversationCursor =
     { filter: string
       snapshot: int64
       before: int64 }
 
+/// A detached history page. Trimming retains its original snapshot and query.
+type ConversationPage
+    internal
+    (cursor: ConversationCursor, anchor: int64 option, entries: ConversationRecord list, continuation: string option) =
+    member _.snapshot = cursor.snapshot
+    member _.entries = entries
+    member _.continuation = continuation
+
+    /// First pages stay centered on their anchor; continuation pages retain their newest records.
+    member this.Take(count) =
+        if count < 1 then
+            invalidArg "count" "A conversation page must retain at least one record."
+
+        if count >= entries.Length then
+            this
+        else
+            let skip =
+                anchor
+                |> Option.map (fun position ->
+                    let newer =
+                        entries
+                        |> List.takeWhile (fun entry -> entry.position > position)
+                        |> List.length
+
+                    max 0 (min (entries.Length - count) (newer - count / 2)))
+                |> Option.defaultValue 0
+
+            let retained = entries |> List.skip skip |> List.take count
+
+            let next =
+                { cursor with
+                    before = (List.last retained).position }
+
+            let continuation =
+                if skip + count = entries.Length then
+                    continuation
+                else
+                    Some(Serialization.encode next |> Convert.ToBase64String)
+
+            ConversationPage(cursor, anchor, retained, continuation)
+
 [<AutoOpen>]
 module HistoryStore =
+    let private readRecord transaction (reader: Microsoft.Data.Sqlite.SqliteDataReader) =
+        let kind = reader.GetString 0
+
+        let payload =
+            if reader.IsDBNull 4 then
+                ConversationPayload.Unavailable
+            else
+                let bytes = reader.GetFieldValue<byte[]> 4
+
+                match kind with
+                | "input" -> ConversationPayload.Input(Serialization.decode<Input> bytes)
+                | "call" -> ConversationPayload.Call(Serialization.decode<Call> bytes, reader.GetString 5)
+                | _ -> ConversationPayload.Attempt(decodeAttempt transaction bytes)
+
+        { kind = kind
+          id = reader.GetString 1
+          position = reader.GetInt64 2
+          recordedAt = reader.GetInt64 3
+          call =
+            if reader.IsDBNull 6 then
+                None
+            else
+                Some(Serialization.decode<Call> (reader.GetFieldValue<byte[]> 6))
+          payload = payload }
+
     type Store with
         member this.ConversationRecord(session: SessionId, identity: string) =
             this.Transact(fun transaction ->
                 if String.IsNullOrWhiteSpace identity || identity.Length > 256 then
                     invalidOp "Conversation record identity is invalid."
 
-                query transaction """
+                query
+                    transaction
+                    """
                     SELECT kind, id, position, recorded_at, payload, state, call_payload FROM (
                         SELECT 'input' AS kind, i.id, i.position, i.recorded_at, i.payload, '' AS state, NULL AS call_payload FROM inputs i WHERE i.session_id = @session
                         UNION ALL
@@ -45,30 +108,9 @@ module HistoryStore =
                         UNION ALL
                         SELECT 'attempt', a.id, a.position, a.recorded_at, a.payload, '', c.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.completed = 1
                     ) WHERE id = @id LIMIT 1;
-                    """ [ "@session", box (SessionId.toText session); "@id", box identity ] (fun reader ->
-                    let kind = reader.GetString 0
-
-                    let payload =
-                        if reader.IsDBNull 4 then
-                            ConversationPayload.Unavailable
-                        else
-                            let bytes = reader.GetFieldValue<byte[]> 4
-
-                            match kind with
-                            | "input" -> ConversationPayload.Input(Serialization.decode<Input> bytes)
-                            | "call" -> ConversationPayload.Call(Serialization.decode<Call> bytes, reader.GetString 5)
-                            | _ -> ConversationPayload.Attempt(Serialization.decode<Attempt> bytes)
-
-                    { kind = kind
-                      id = reader.GetString 1
-                      position = reader.GetInt64 2
-                      recordedAt = reader.GetInt64 3
-                      call =
-                        if reader.IsDBNull 6 then
-                            None
-                        else
-                            Some(Serialization.decode<Call> (reader.GetFieldValue<byte[]> 6))
-                      payload = payload })
+                    """
+                    [ "@session", box (SessionId.toText session); "@id", box identity ]
+                    (readRecord transaction)
                 |> List.tryHead)
 
         member this.ConversationPage
@@ -99,14 +141,7 @@ module HistoryStore =
                 let parsed =
                     cursorText
                     |> Option.map (fun value ->
-                        if value.Length > 2048 then
-                            invalidOp "Conversation cursor is too large."
-
-                        let cursor =
-                            try
-                                Convert.FromBase64String value |> Serialization.decode<ConversationCursor>
-                            with :? FormatException ->
-                                invalidOp "Conversation cursor is malformed."
+                        let cursor = Serialization.decodeCursor<ConversationCursor> "Conversation" value
 
                         if
                             cursor.filter <> filter
@@ -121,10 +156,10 @@ module HistoryStore =
 
                 let snapshot = parsed |> Option.map _.snapshot |> Option.defaultValue maximum
 
-                let before =
+                let before, anchorPosition =
                     match parsed, anchor with
-                    | Some value, _ -> value.before
-                    | None, None -> snapshot + 1L
+                    | Some value, _ -> value.before, None
+                    | None, None -> snapshot + 1L, None
                     | None, Some identity ->
                         let found =
                             query
@@ -155,7 +190,7 @@ module HistoryStore =
                         newer
                         |> List.tryLast
                         |> Option.defaultValue found
-                        |> fun position -> position + 1L
+                        |> fun position -> position + 1L, Some found
 
                 let sql =
                     """
@@ -169,11 +204,10 @@ module HistoryStore =
                     SELECT kind, id, position, recorded_at, payload, state, call_payload FROM records
                     WHERE position < @before AND position <= @snapshot
                       AND (@id IS NULL OR id = @id OR owner = @id)
-                      AND (@search IS NULL OR instr(CAST(payload AS TEXT), @search) > 0)
                     ORDER BY position DESC LIMIT @limit;
                     """
 
-                let entries =
+                let readPage before =
                     query
                         transaction
                         sql
@@ -181,33 +215,39 @@ module HistoryStore =
                           "@before", box before
                           "@snapshot", box snapshot
                           "@id", Database.optionalText identity
-                          "@search", Database.optionalText queryText
-                          "@limit", box (pageSize + 1) ]
-                        (fun reader ->
-                            let kind = reader.GetString 0
+                          "@limit", box (if queryText.IsSome then 128 else pageSize + 1) ]
+                        (readRecord transaction)
 
-                            let payload =
-                                if reader.IsDBNull 4 then
-                                    ConversationPayload.Unavailable
-                                else
-                                    let bytes = reader.GetFieldValue<byte[]> 4
+                let entries =
+                    match queryText with
+                    | None -> readPage before
+                    | Some text ->
+                        let found = ResizeArray<ConversationRecord>()
+                        let mutable before = before
+                        let mutable more = true
 
-                                    match kind with
-                                    | "input" -> ConversationPayload.Input(Serialization.decode<Input> bytes)
-                                    | "call" ->
-                                        ConversationPayload.Call(Serialization.decode<Call> bytes, reader.GetString 5)
-                                    | _ -> ConversationPayload.Attempt(Serialization.decode<Attempt> bytes)
+                        while more && found.Count <= pageSize do
+                            let batch = readPage before
 
-                            { kind = kind
-                              id = reader.GetString 1
-                              position = reader.GetInt64 2
-                              recordedAt = reader.GetInt64 3
-                              call =
-                                if reader.IsDBNull 6 then
-                                    None
-                                else
-                                    Some(Serialization.decode<Call> (reader.GetFieldValue<byte[]> 6))
-                              payload = payload })
+                            for entry in batch do
+                                let bytes =
+                                    match entry.payload with
+                                    | ConversationPayload.Input value -> Some(Serialization.encode value)
+                                    | ConversationPayload.Call(value, _) -> Some(Serialization.encode value)
+                                    | ConversationPayload.Attempt value -> Some(Serialization.encode value)
+                                    | ConversationPayload.Unavailable -> None
+
+                                if
+                                    bytes
+                                    |> Option.exists (fun bytes ->
+                                        (Utf8.decode bytes).Contains(text, StringComparison.Ordinal))
+                                then
+                                    found.Add entry
+
+                            more <- batch.Length = 128
+                            batch |> List.tryLast |> Option.iter (fun entry -> before <- entry.position)
+
+                        List.ofSeq found
 
                 let page = entries |> List.truncate pageSize
 
@@ -225,9 +265,14 @@ module HistoryStore =
                     else
                         None
 
-                { snapshot = snapshot
-                  entries = page
-                  continuation = continuation })
+                ConversationPage(
+                    { filter = filter
+                      snapshot = snapshot
+                      before = before },
+                    anchorPosition,
+                    page,
+                    continuation
+                ))
 
         member this.ToolSelection(session: SessionId) =
             this.Transact(fun transaction ->
@@ -284,7 +329,7 @@ module HistoryStore =
                         transaction
                         "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.kind = 'model' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
                         [ "@session", box (SessionId.toText session) ]
-                        (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                        (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
                     |> List.tryFind (fun attempt -> attempt.request.IsSome)
 
                 match latest with
@@ -326,21 +371,11 @@ module HistoryStore =
                 | _ -> [], [])
 
         member this.BudgetUsage(session) =
-            this.Transact(fun transaction ->
-                scalar
-                    transaction
-                    "SELECT COALESCE(SUM(a.charge), 0) FROM attempts a JOIN calls c ON c.id = a.call_id JOIN sessions s ON s.id = c.session_id WHERE s.root_id = @session;"
-                    [ "@session", box (SessionId.toText (rootSessionIn transaction session)) ]
-                |> unbox<int64>)
+            this.Transact(fun transaction -> budgetUsageIn transaction session)
 
         member this.Resources(session) =
             this.Transact(fun transaction ->
-                let charged =
-                    scalar
-                        transaction
-                        "SELECT COALESCE(SUM(a.charge), 0) FROM attempts a JOIN calls c ON c.id = a.call_id JOIN sessions s ON s.id = c.session_id WHERE s.root_id = @root;"
-                        [ "@root", box (SessionId.toText (rootSessionIn transaction session)) ]
-                    |> unbox<int64>
+                let charged = budgetUsageIn transaction session
 
                 let capacity sql limit =
                     let used = scalar transaction sql [] |> unbox<int64>
@@ -373,7 +408,7 @@ module HistoryStore =
                     transaction
                     "SELECT payload FROM attempts WHERE payload IS NOT NULL ORDER BY position;"
                     []
-                    (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0)))
+                    (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0)))
 
         member this.Calls() =
             this.Transact(fun transaction ->

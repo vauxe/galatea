@@ -20,7 +20,6 @@ on other Galatea projects. It defines no client-protocol or conversation policy.
 | [CommandProcessContracts.fs](CommandProcessContracts.fs), [CommandProcess.fs](CommandProcess.fs) | Define owned noninteractive command I/O and select its platform implementation. |
 | [UnixCommandProcess.fs](UnixCommandProcess.fs), [WindowsCommandProcess.fs](WindowsCommandProcess.fs) | Start and stop commands with EOF input, separate output pipes, and no controlling terminal. |
 | [TerminalOutputCapture.fs](TerminalOutputCapture.fs) | Convert output into bounded readable text and report omitted or partial capture. |
-| [VirtualTerminal.fs](VirtualTerminal.fs) | Provide an in-memory terminal device for deterministic rendering and interaction tests. |
 
 ```text
 TUI view -> UiElement tree -> UiLayout -> CellBuffer + cursor
@@ -43,5 +42,6 @@ describes terminal behavior and its use in the client. [Implementation
 status](../../docs/status.md) records verification and limits. [Terminal
 tests](../../tests/Galatea.Terminal.Tests) cover text, input, layout, frame
 replay, event handling, and process capture.
+Shared virtual terminals and test devices live in [test support](../../tests/TerminalSupport).
 [Galatea.Terminal.fsproj](Galatea.Terminal.fsproj) lists compilation order and
 dependencies.

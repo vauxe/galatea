@@ -4,7 +4,6 @@ open System
 open System.Collections.Generic
 open System.Text.Json
 open System.Text.Json.Serialization
-open Galatea.Core
 
 module internal JsonValue =
 
@@ -69,13 +68,6 @@ module MachineJson =
             | :? JsonException
             | :? ArgumentException
             | :? InvalidOperationException -> Error(kind + " must be valid JSON")
-
-module ToolJson =
-
-    let singleText inputName input =
-        match AgentContent.parts input with
-        | [ ContentPart.Text text ] -> Ok(ExactText.value text)
-        | _ -> Error(sprintf "%s input must be one JSON text value" inputName)
 
 module Json =
 

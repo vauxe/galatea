@@ -71,14 +71,57 @@ let tests =
         "recall"
         [ testList
               "integration"
-              [ testCase "cursor preserves the snapshot and rejects changed filters"
+              [ testCase "malformed cursors are rejected without poisoning the store"
+                <| fun () ->
+                    temporary (fun store admit ->
+                        let receipt = admit "main" "1" (body "retained")
+
+                        let cursors =
+                            [ "not-base64!"
+                              String.replicate 2049 "A"
+                              for raw in [ "x"; "null"; "[]"; "{}"; "{\"filter\":42}" ] do
+                                  Convert.ToBase64String(Utf8.encode raw) ]
+
+                        for cursor in cursors do
+                            Expect.isError
+                                (store.Recall(receipt.session, filter, Some cursor, 1, 0L, 4096))
+                                "recall rejects external cursor data"
+
+                            Expect.isError
+                                (store.ConversationPage(receipt.session, None, None, None, Some cursor, 1))
+                                "conversation paging rejects external cursor data"
+
+                            Expect.isError
+                                (store.ListSessions("owner", "test", false, true, None, None, None, Some cursor, 1))
+                                "Session paging rejects external cursor data"
+
+                        let page = store.Recall(receipt.session, filter, None, 1, 0L, 4096) |> ok
+                        Expect.equal page.entries.Head.id (InputId.toText receipt.input) "valid reads still work")
+                testCase "malformed persisted records still raise a store failure"
+                <| fun () ->
+                    temporary (fun store admit ->
+                        let receipt = admit "main" "1" (body "retained")
+
+                        store.Transact(fun transaction ->
+                            StoreRecords.execute transaction "UPDATE sessions SET payload = X'78';" []
+                            |> ignore)
+                        |> ok
+
+                        Expect.throwsT<StoreFailure>
+                            (fun () -> store.Session receipt.session |> ignore)
+                            "persisted JSON corruption remains fatal")
+                testCase "cursor preserves the snapshot and rejects changed filters"
                 <| fun () ->
                     temporary (fun store admit ->
                         let first = admit "main" "1" (body "first")
                         let second = admit "main" "2" (body "second")
-                        let page = store.Recall(first.session, filter, None, 1, 0L, 4096) |> ok
-                        Expect.equal page.entries.Head.id (InputId.toText first.input) "first record"
+
+                        let captured = store.Recall(first.session, filter, None, 32, 0L, 4096) |> ok
                         admit "main" "3" (body "later") |> ignore
+                        let page = captured.Take 1
+                        Expect.equal captured.entries.Length 2 "trimming preserves the captured page"
+                        Expect.throws (fun () -> captured.Take 0 |> ignore) "an empty trim cannot advance past records"
+                        Expect.equal page.entries.Head.id (InputId.toText first.input) "first record"
                         let next = store.Recall(first.session, filter, page.continuation, 1, 0L, 4096) |> ok
                         Expect.equal next.entries.Head.id (InputId.toText second.input) "original second record"
                         Expect.isNone next.continuation "later admission is outside the frozen snapshot"
@@ -93,6 +136,45 @@ let tests =
                                 4096
                             ))
                             "cursor cannot silently change its filters")
+                testCase "conversation trimming preserves anchored records and the frozen snapshot"
+                <| fun () ->
+                    temporary (fun store admit ->
+                        let receipts =
+                            [ for index in 1..9 -> admit "main" (string index) (body ("record " + string index)) ]
+
+                        let session = receipts.Head.session
+                        let anchor = Some(InputId.toText receipts[2].input)
+                        let captured = store.ConversationPage(session, None, anchor, None, None, 4) |> ok
+                        let full = store.ConversationPage(session, None, None, None, None, 32) |> ok
+                        admit "main" "later" (body "later") |> ignore
+
+                        let trimmed = captured.Take 1
+                        Expect.equal trimmed.entries.Head.id anchor.Value "trimming keeps the requested anchor visible"
+                        Expect.equal trimmed.snapshot captured.snapshot "trimming retains the captured snapshot"
+                        Expect.equal captured.entries.Length 4 "the captured page is immutable"
+                        Expect.throws (fun () -> captured.Take 0 |> ignore) "a trim must retain a record"
+
+                        let next =
+                            store.ConversationPage(session, None, anchor, None, trimmed.continuation, 3)
+                            |> ok
+
+                        Expect.equal
+                            (next.entries |> List.map _.id)
+                            [ InputId.toText receipts[1].input; InputId.toText receipts[0].input ]
+                            "continuation resumes after the emitted anchor"
+
+                        Expect.isNone next.continuation "anchored paging reaches the oldest record"
+
+                        Expect.isError
+                            (store.ConversationPage(session, None, None, None, trimmed.continuation, 3))
+                            "the continuation retains its anchor identity"
+
+                        let rest =
+                            store.ConversationPage(session, None, None, None, (full.Take 1).continuation, 32)
+                            |> ok
+
+                        Expect.equal rest.entries full.entries.Tail "later admissions stay outside the frozen page"
+                        Expect.isNone rest.continuation "the original snapshot is exhausted")
                 testCase "text queries match decoded values rather than JSON escape sequences"
                 <| fun () ->
                     temporary (fun store admit ->

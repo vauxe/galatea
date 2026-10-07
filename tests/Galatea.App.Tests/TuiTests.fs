@@ -110,13 +110,13 @@ let private sentMessage effects =
 let private sentRecall effects =
     effects
     |> List.pick (function
-        | ClientEffect.Send(Request.Recall(_, body)) -> Some body
+        | ClientEffect.Send(RecallRequest(_, body)) -> Some body
         | _ -> None)
 
 let private sentSettings effects =
     effects
     |> List.pick (function
-        | ClientEffect.Send(Request.Settings(id, body)) -> Some(id, body)
+        | ClientEffect.Send(SettingsRequest(id, body)) -> Some(id, body)
         | _ -> None)
 
 let private projectDefaults workdir model effort =
@@ -162,9 +162,8 @@ let tests =
                             | _ -> None)
 
                     let id, body = request
-                    Expect.equal (ClientJson.text "session_id" body) "s" "route by ID"
-                    Expect.equal (ClientJson.text "title" body) "中文标题 🌟" "preserve Unicode"
-                    Expect.isNone (ClientJson.field "session" body) "selector is not sent"
+                    Expect.equal body.session_id "s" "route by ID"
+                    Expect.equal body.title "中文标题 🌟" "preserve Unicode"
 
                     Expect.equal
                         (ClientCommands.parse "/rename")
@@ -176,7 +175,7 @@ let tests =
                     match Protocol.decode 4096 wire with
                     | Ok(Request.Rename(decodedId, decodedBody)) ->
                         Expect.equal decodedId id "request ID survives wire"
-                        Expect.equal (ClientJson.text "title" decodedBody) "中文标题 🌟" "wire keeps Unicode"
+                        Expect.equal decodedBody.title "中文标题 🌟" "wire keeps Unicode"
                     | other -> failtestf "Unexpected decoded request: %A" other
 
                     use receipt = JsonDocument.Parse "{\"session_id\":\"s\",\"title\":\"中文标题 🌟\"}"
@@ -548,7 +547,7 @@ let tests =
                     let firstId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
                             | _ -> None)
 
                     let loaded, _ =
@@ -561,7 +560,7 @@ let tests =
                     let refreshId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use newest = JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
@@ -581,7 +580,7 @@ let tests =
                     let pageId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
                             | _ -> None)
 
                     let exhausted, _ =
@@ -605,7 +604,7 @@ let tests =
                     let payload =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Control(_, body)) -> Some body
+                            | ClientEffect.Send(ControlRequest(_, body)) -> Some body
                             | _ -> None)
 
                     Expect.isNone (ClientJson.field "reasoning_effort" payload) "omitted override stays omitted"
@@ -617,29 +616,34 @@ let tests =
                     let bound, _ =
                         ClientState.update (ClientEvent.Received(Notification.Session session)) initial
 
-                    let workspace = ClientState.query "workspace" "list" [] bound
+                    let workspace =
+                        ClientState.query (RequestOperation.Workspace WorkspaceOperation.List) "list" [] bound
+
                     let _, effects = act workspace bound
 
                     let payload =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Workspace(_, body)) -> Some body
+                            | ClientEffect.Send(WorkspaceRequest(_, body)) -> Some body
                             | _ -> None)
 
                     Expect.equal (ClientJson.text "session_id" payload) "s" "workspace uses ID"
-                    let settings = ClientState.query "settings" "get" [] bound
+
+                    let settings =
+                        ClientState.query (RequestOperation.Settings SettingsOperation.Get) "get" [] bound
+
                     let _, effects = act settings bound
 
                     let payload =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Settings(_, body)) -> Some body
+                            | ClientEffect.Send(SettingsRequest(_, body)) -> Some body
                             | _ -> None)
 
                     Expect.isNone (ClientJson.field "session_id" payload) "settings query has no Session target"
 
                     let detail =
-                        ClientState.query "recall" "detail" [ "record", ClientJson.value "c" ] bound
+                        ClientState.query RequestOperation.Recall "detail" [ "record", ClientJson.value "c" ] bound
 
                     let _, effects = act detail bound
                     Expect.equal (ClientJson.text "session_id" (sentRecall effects)) "s" "detail uses ID"
@@ -678,7 +682,7 @@ let tests =
                     let id =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use page =
@@ -726,7 +730,7 @@ let tests =
                     let requestId, _ =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, body)) -> Some(id, body)
+                            | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
                     let copying, duplicate = act (ClientAction.CopyItem(entry.id, "text")) confirming
@@ -778,7 +782,7 @@ let tests =
                     let request =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use page =
@@ -806,7 +810,10 @@ let tests =
 
                     let requesting, effects =
                         act
-                            (ClientState.control "bind" [ "tools", JsonSerializer.SerializeToElement [ "open" ] ] opened)
+                            (ClientState.control
+                                (RequestOperation.Control ControlOperation.Bind)
+                                [ "tools", JsonSerializer.SerializeToElement [ "open" ] ]
+                                opened)
                             opened
 
                     let id =
@@ -837,7 +844,7 @@ let tests =
                     let requestId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Workspace(id, _)) -> Some id
+                            | ClientEffect.Send(WorkspaceRequest(id, _)) -> Some id
                             | _ -> None)
 
                     let dismissed, _ = act ClientAction.ClosePanel opened
@@ -898,7 +905,7 @@ let tests =
                     let id =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Settings(id, _)) -> Some id
+                            | ClientEffect.Send(SettingsRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use response =
@@ -1208,7 +1215,7 @@ let tests =
                     let id =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use page =
@@ -1266,7 +1273,7 @@ let tests =
                     let request =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use full =
@@ -1312,7 +1319,7 @@ let tests =
                     let id =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
                             | _ -> None)
 
                     let metadata =
@@ -1404,7 +1411,7 @@ let tests =
                     let id =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use page =
@@ -1509,7 +1516,7 @@ let tests =
                     let recallId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use page =
@@ -1640,7 +1647,7 @@ let tests =
                     let historyId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use page =
@@ -1670,7 +1677,7 @@ let tests =
                                                 "stream:turn:a",
                                                 { view.items["stream:turn:a"] with
                                                     availability = Some "exact"
-                                                    parts = [ reference ] }
+                                                    parts = [ reference.Deserialize<HistoryPart>() |> nonNull ] }
                                             ) }
                                 ) }
 
@@ -1696,7 +1703,7 @@ let tests =
                     let firstId, firstBody =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, body)) -> Some(id, body)
+                            | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
                     Expect.equal (ClientJson.text "record" firstBody) "attempt-raw" "query uses raw record"
@@ -1715,7 +1722,7 @@ let tests =
                     let secondId, secondBody =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, body)) -> Some(id, body)
+                            | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
                     Expect.equal (ClientJson.number "offset" secondBody) 3L "next chunk starts at byte boundary"
@@ -1821,7 +1828,7 @@ let tests =
                     let historyId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, _)) -> Some id
+                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
                             | _ -> None)
 
                     let digest = String.replicate 64 "a"
@@ -1843,13 +1850,39 @@ let tests =
                     let firstId, firstBody =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, body)) -> Some(id, body)
+                            | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
                     Expect.equal (ClientJson.text "view" firstBody) "content_bytes" "authorized content endpoint"
                     Expect.equal (ClientJson.text "session_id" firstBody) "s" "read scoped to Session"
                     Expect.equal (ClientJson.text "digest" firstBody) digest "retained part identity"
                     Expect.equal (ClientJson.number "maximum_bytes" firstBody) 16384L "bounded chunk"
+
+                    let _, duplicate = act (ClientAction.LoadContentPart("input:1", 0)) requesting
+                    Expect.isEmpty duplicate "one pending read per content part"
+
+                    let failed, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some firstId
+                                      text = "Read failed." }
+                            ))
+                            requesting
+
+                    let _, retry = act (ClientAction.LoadContentPart("input:1", 0)) failed
+                    Expect.hasLength retry 1 "a rejected read releases its pending content position"
+
+                    let disconnected, _ =
+                        ClientState.update (ClientEvent.Disconnected "closed") requesting
+
+                    let late, lateEffects =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("recall", firstId, ClientJson.empty)))
+                            disconnected
+
+                    Expect.isEmpty lateEffects "a disconnected request cannot produce effects"
+                    Expect.isEmpty late.conversations["main"].items["input:1"].contentSlices "late data stays unapplied"
 
                     use firstChunk =
                         JsonDocument.Parse(
@@ -1873,7 +1906,7 @@ let tests =
                     let secondId, secondBody =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, body)) -> Some(id, body)
+                            | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
                     Expect.equal (ClientJson.number "offset" secondBody) 3L "More advances by exact byte range"
@@ -1898,7 +1931,11 @@ let tests =
                     let id = "capture-request"
 
                     let request =
-                        Request.Workspace(id, ClientJson.objectValue [ "kind", ClientJson.value "workspace" ])
+                        Request.Execute(
+                            id,
+                            RequestOperation.Workspace WorkspaceOperation.Capture,
+                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                        )
 
                     let panel =
                         { name = "files"

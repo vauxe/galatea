@@ -279,11 +279,11 @@ let private expectRequest
             request
         else
             match request with
-            | Request.Settings(id, body) when ClientJson.text "operation" body = "get" ->
+            | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
                 sendQuery writer "settings" id testSettings cancellation
 
                 loop ()
-            | Request.Recall(id, _) ->
+            | RecallRequest(id, _) ->
                 sendQuery writer "recall" id """{"entries":[],"cursor":null}""" cancellation
                 loop ()
             | other -> failtestf "Expected %s, got %A. Screen: %s" expected other presentation.Screen
@@ -481,7 +481,7 @@ let tests =
 
                             let initial =
                                 expectRequest reader writer presentation cancellation.Token "initial settings" (function
-                                    | Request.Settings _ -> true
+                                    | SettingsRequest _ -> true
                                     | _ -> false)
 
                             sendQuery writer "settings" (Request.id initial) projectSettings cancellation.Token
@@ -495,7 +495,7 @@ let tests =
 
                             let settings =
                                 expectRequest reader writer presentation cancellation.Token "Settings" (function
-                                    | Request.Settings(_, body) when ClientJson.text "operation" body = "get" -> true
+                                    | SettingsRequest(_, body) when ClientJson.text "operation" body = "get" -> true
                                     | _ -> false)
 
                             sendQuery writer "settings" (Request.id settings) projectSettings cancellation.Token
@@ -743,7 +743,7 @@ let tests =
 
                             let workspace =
                                 expectRequest reader writer presentation cancellation.Token "workspace" (function
-                                    | Request.Workspace _ -> true
+                                    | WorkspaceRequest _ -> true
                                     | _ -> false)
 
                             presentation.WaitForFocusedRegion("panel", cancellation.Token).GetAwaiter().GetResult()
@@ -791,7 +791,7 @@ let tests =
                                     cancellation.Token
                                     "workspace at narrow width"
                                     (function
-                                     | Request.Workspace _ -> true
+                                     | WorkspaceRequest _ -> true
                                      | _ -> false)
 
                             presentation.WaitForFocusedRegion("panel", cancellation.Token).GetAwaiter().GetResult()
@@ -994,7 +994,7 @@ let tests =
                                 |> fun work -> work.GetAwaiter().GetResult()
 
                             match settingsRequest with
-                            | Request.Settings(id, _) -> sendQuery writer "settings" id testSettings cancellation.Token
+                            | SettingsRequest(id, _) -> sendQuery writer "settings" id testSettings cancellation.Token
                             | other -> failtestf "Expected startup settings, got %A" other
 
                             presentation
@@ -1640,7 +1640,7 @@ let tests =
 
                                 match request with
                                 | Request.Message value -> message <- Some value
-                                | Request.Settings(id, _) ->
+                                | SettingsRequest(id, _) ->
                                     use settings =
                                         System.Text.Json.JsonDocument.Parse(
                                             "{\"effective\":{\"kind\":\"stub\",\"model\":\"echo\"},\"saved\":{\"model\":\"echo\"}}"
@@ -1869,7 +1869,7 @@ let tests =
                                     cancellation.Token
                                     "accepted message history"
                                     (function
-                                     | Request.Recall _ -> true
+                                     | RecallRequest _ -> true
                                      | _ -> false)
 
                             sendQuery
@@ -2139,7 +2139,7 @@ let tests =
                                     |> fun work -> work.GetAwaiter().GetResult()
                                 | Request.Message value ->
                                     failtestf "Shell text was sent as an agent message: %s" value.text
-                                | Request.Recall(id, _) ->
+                                | RecallRequest(id, _) ->
                                     use empty = System.Text.Json.JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
 
                                     send writer (Notification.Query("recall", id, empty.RootElement)) cancellation.Token
@@ -2200,9 +2200,9 @@ let tests =
                                             (rendered.Substring(max 0 (rendered.Length - 1000)))
 
                                 match request with
-                                | Request.Workspace(id, body) when ClientJson.text "operation" body = "search" ->
+                                | WorkspaceRequest(id, body) when ClientJson.text "operation" body = "search" ->
                                     referenceSearch <- Some(id, body)
-                                | Request.Recall(id, _) ->
+                                | RecallRequest(id, _) ->
                                     use empty = System.Text.Json.JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
 
                                     send writer (Notification.Query("recall", id, empty.RootElement)) cancellation.Token
@@ -2316,7 +2316,7 @@ let tests =
 
                             let initial =
                                 expectRequest reader writer presentation cancellation.Token "initial settings" (function
-                                    | Request.Settings _ -> true
+                                    | SettingsRequest _ -> true
                                     | _ -> false)
 
                             sendQuery writer "settings" (Request.id initial) testSettings cancellation.Token
@@ -2332,7 +2332,7 @@ let tests =
 
                             let modelRequest =
                                 expectRequest reader writer presentation cancellation.Token "model settings" (function
-                                    | Request.Settings(_, body) when
+                                    | SettingsRequest(_, body) when
                                         ClientJson.text "operation" body = "get"
                                         && (ClientJson.field "workdir" body |> Option.isNone)
                                         ->
@@ -2384,7 +2384,7 @@ let tests =
 
                             let files =
                                 expectRequest reader writer presentation cancellation.Token "draft files" (function
-                                    | Request.Workspace(_, body) when ClientJson.text "operation" body = "list" -> true
+                                    | WorkspaceRequest(_, body) when ClientJson.text "operation" body = "list" -> true
                                     | _ -> false)
 
                             sendQuery
@@ -2428,8 +2428,7 @@ let tests =
 
                             let search =
                                 expectRequest reader writer presentation cancellation.Token "file search" (function
-                                    | Request.Workspace(_, body) when ClientJson.text "operation" body = "search" ->
-                                        true
+                                    | WorkspaceRequest(_, body) when ClientJson.text "operation" body = "search" -> true
                                     | _ -> false)
 
                             let file = Path.Combine(Path.GetTempPath(), "review-note.txt")
@@ -2454,12 +2453,12 @@ let tests =
 
                             let captured =
                                 expectRequest reader writer presentation cancellation.Token "file capture" (function
-                                    | Request.Workspace(_, body) when ClientJson.text "operation" body = "capture" ->
+                                    | WorkspaceRequest(_, body) when ClientJson.text "operation" body = "capture" ->
                                         true
                                     | _ -> false)
 
                             match captured with
-                            | Request.Workspace(_, body) ->
+                            | WorkspaceRequest(_, body) ->
                                 Expect.equal (ClientJson.text "path" body) file "chosen file is captured"
                             | _ -> failtest "Expected capture."
 
@@ -2552,11 +2551,11 @@ let tests =
                                     cancellation.Token
                                     "conversation search"
                                     (function
-                                     | Request.Recall(_, body) when ClientJson.text "query" body = "review" -> true
+                                     | RecallRequest(_, body) when ClientJson.text "query" body = "review" -> true
                                      | _ -> false)
 
                             match searchHistory with
-                            | Request.Recall(_, body) ->
+                            | RecallRequest(_, body) ->
                                 Expect.equal
                                     (ClientJson.text "session_id" body)
                                     "session-id"
@@ -2582,11 +2581,11 @@ let tests =
 
                             let copyRead =
                                 expectRequest reader writer presentation cancellation.Token "copy exact reply" (function
-                                    | Request.Recall(_, body) when ClientJson.text "view" body = "record_text" -> true
+                                    | RecallRequest(_, body) when ClientJson.text "view" body = "record_text" -> true
                                     | _ -> false)
 
                             match copyRead with
-                            | Request.Recall(_, body) ->
+                            | RecallRequest(_, body) ->
                                 Expect.equal
                                     (ClientJson.text "session_id" body)
                                     "session-id"
@@ -2611,7 +2610,7 @@ let tests =
 
                             let changes =
                                 expectRequest reader writer presentation cancellation.Token "git status" (function
-                                    | Request.Workspace(_, body) when ClientJson.text "operation" body = "git_status" ->
+                                    | WorkspaceRequest(_, body) when ClientJson.text "operation" body = "git_status" ->
                                         true
                                     | _ -> false)
 
@@ -2666,12 +2665,12 @@ let tests =
 
                             let diff =
                                 expectRequest reader writer presentation cancellation.Token "git diff" (function
-                                    | Request.Workspace(_, body) when ClientJson.text "operation" body = "git_diff" ->
+                                    | WorkspaceRequest(_, body) when ClientJson.text "operation" body = "git_diff" ->
                                         true
                                     | _ -> false)
 
                             match diff with
-                            | Request.Workspace(_, body) ->
+                            | WorkspaceRequest(_, body) ->
                                 Expect.equal (ClientJson.text "path" body) file "selected changed file opens diff"
                             | _ -> failtest "Expected Git diff."
 
@@ -2706,7 +2705,7 @@ let tests =
                                     cancellation.Token
                                     "second file search"
                                     (function
-                                     | Request.Workspace(_, body) when ClientJson.text "operation" body = "search" ->
+                                     | WorkspaceRequest(_, body) when ClientJson.text "operation" body = "search" ->
                                          true
                                      | _ -> false)
 
@@ -2729,7 +2728,7 @@ let tests =
                                     cancellation.Token
                                     "second file capture"
                                     (function
-                                     | Request.Workspace(_, body) when ClientJson.text "operation" body = "capture" ->
+                                     | WorkspaceRequest(_, body) when ClientJson.text "operation" body = "capture" ->
                                          true
                                      | _ -> false)
 
@@ -2784,7 +2783,7 @@ let tests =
                                     cancellation.Token
                                     "reopened model settings"
                                     (function
-                                     | Request.Settings(_, body) when
+                                     | SettingsRequest(_, body) when
                                          ClientJson.text "operation" body = "get"
                                          && (ClientJson.field "workdir" body |> Option.isNone)
                                          ->
@@ -2896,8 +2895,7 @@ let tests =
 
                             let childHistory =
                                 expectRequest reader writer presentation cancellation.Token "child history" (function
-                                    | Request.Recall(_, body) when ClientJson.text "session_id" body = "child-id" ->
-                                        true
+                                    | RecallRequest(_, body) when ClientJson.text "session_id" body = "child-id" -> true
                                     | _ -> false)
 
                             sendQuery
@@ -2934,7 +2932,7 @@ let tests =
 
                             let toolDetail =
                                 expectRequest reader writer presentation cancellation.Token "tool detail" (function
-                                    | Request.Recall(_, body) when ClientJson.text "record" body = "tool-call" -> true
+                                    | RecallRequest(_, body) when ClientJson.text "record" body = "tool-call" -> true
                                     | _ -> false)
 
                             sendQuery

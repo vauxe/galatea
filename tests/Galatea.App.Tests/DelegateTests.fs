@@ -27,8 +27,7 @@ let tests =
                         use store = Store.openDirectory root |> ok
                         let work = Path.Combine(root, "work")
                         Directory.CreateDirectory work |> ignore
-                        File.WriteAllText(Path.Combine(work, "source.txt"), "snapshot input")
-                        let authority = LocalAuthority.tryCreate work [] |> ok
+                        File.WriteAllText(Path.Combine(work, "source.txt"), "shared input")
 
                         let limits =
                             { maxParts = 32
@@ -41,15 +40,14 @@ let tests =
                         let presets: Map<string, DelegationPreset> =
                             Map.ofList
                                 [ "review",
-                                  { isolated = true
-                                    model = Some "review-model"
+                                  { model = Some "review-model"
                                     reasoningEffort = None
                                     tools = None
                                     workingDirectory = None
                                     readScope = None
                                     writeScope = Some [] } ]
 
-                        let delegateTool = DelegateTool.create limits store [] presets (Some authority) None
+                        let delegateTool = DelegateTool.create limits store [] presets
 
                         let receipt =
                             store.AdmitMessage(
@@ -217,17 +215,19 @@ let tests =
 
                             for child in children do
                                 let binding = (store.Session child |> ok |> Option.get).binding
-                                Expect.notEqual binding.workingDirectory work "each child has an independent workspace"
+                                Expect.equal binding.workingDirectory work "children share the parent workspace"
 
                                 Expect.equal
                                     (File.ReadAllText(Path.Combine(binding.workingDirectory, "source.txt")))
-                                    "snapshot input"
-                                    "child receives captured files"
+                                    "shared input"
+                                    "child reads the shared file"
 
                                 Expect.equal
                                     binding.readScope
                                     [ binding.workingDirectory ]
-                                    "child scope stays on its copy"
+                                    "child retains the inherited read scope"
+
+                                Expect.isEmpty binding.writeScope "read-only presets retain their restriction"
 
                                 Expect.equal binding.model "review-model" "configured preset selected the child model"
 

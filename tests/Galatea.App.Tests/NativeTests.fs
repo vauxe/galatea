@@ -59,7 +59,7 @@ let private run (directory: string) text =
     use input = new MemoryStream(Encoding.UTF8.GetBytes(text))
     use output = new StringWriter()
 
-    AgentHost.run directory input output CancellationToken.None
+    BackendFixture.run directory input output CancellationToken.None
     |> fun work -> work.GetAwaiter().GetResult() |> ok
 
     parseLines (output.ToString())
@@ -418,10 +418,9 @@ let tests =
                 <| fun () ->
                     let config =
                         Config.parse
-                            """{"model":{"kind":"openai-responses","model":"main","key_env":"TEST_KEY"},"presets":{"review":{"model":"review","tools":["open"],"write_scope":[],"isolated":true}}}"""
+                            """{"model":{"kind":"openai-responses","model":"main","key_env":"TEST_KEY"},"presets":{"review":{"model":"review","tools":["open"],"write_scope":[]}}}"""
                         |> ok
 
-                    Expect.isTrue config.presets["review"].isolated "workspace copy is explicit"
                     Expect.equal config.presets["review"].model (Some "review") "model default"
                     Expect.equal config.presets["review"].writeScope (Some []) "empty is explicitly read only"
 
@@ -429,7 +428,9 @@ let tests =
                         [ """{"workdir":"relative"}"""
                           """{"read_scope":["relative"]}"""
                           """{"model":""}"""
-                          """{"provider":"another"}""" ] do
+                          """{"provider":"another"}"""
+                          """{"isolated":true}"""
+                          """{"isolated":false}""" ] do
                         Expect.isError
                             (Config.parse ("{\"model\":{\"kind\":\"stub\"},\"presets\":{\"review\":" + preset + "}}"))
                             "bad preset refused"
@@ -463,6 +464,96 @@ let tests =
                     Expect.isError
                         (Protocol.decode 1024 "{\"kind\":\"sessions\",\"id\":\"a\",\"extra\":0}")
                         "unknown fields are rejected" ]
+          testList
+              "integration"
+              [ testCase "raw recall pages fit the wire limit and preserve the snapshot"
+                <| fun () ->
+                    let directory =
+                        Path.Combine(Path.GetTempPath(), "galatea-recall-page-" + Guid.NewGuid().ToString("N"))
+
+                    let limits =
+                        { maxParts = 32
+                          maxInlineUtf8Bytes = 65536L
+                          maxReferencedBytes = 1048576L
+                          maxPreviewUtf8Bytes = 4096L }
+
+                    try
+                        use store = Store.openDirectory directory |> ok
+
+                        let admit id value =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = id
+                                  selector = "main"
+                                  requestedWorkdir = None
+                                  source =
+                                    { principal = "operator"
+                                      channel = "local"
+                                      origin = InputOrigin.Principal }
+                                  binding =
+                                    { model = "fixture"
+                                      dialect = "test"
+                                      reasoningEffort = None
+                                      workingDirectory = directory
+                                      tools = Set.empty
+                                      readScope = []
+                                      writeScope = [] }
+                                  content = Content.text limits value |> ok }
+                            )
+                            |> ok
+
+                        let receipts = [ for i in 1..32 -> admit (string i) (String('\\', 32000)) ]
+                        let mutable cursor: string option = None
+                        let mutable reading = true
+                        let mutable pages = 0
+                        let ids = ResizeArray<string>()
+                        let mutable snapshot = None
+
+                        while reading do
+                            Expect.isLessThan pages 32 "each page advances"
+
+                            let request =
+                                JsonSerializer.SerializeToElement
+                                    {| id = "recall-page"
+                                       page_size = 32
+                                       max_bytes = 16384
+                                       record_kind = "input"
+                                       cursor = cursor |> Option.toObj |}
+
+                            let page = RecallTool.query store receipts.Head.session request |> ok
+                            let wire = Protocol.encode (Notification.Query("recall", "recall-page", page))
+
+                            Expect.isLessThanOrEqual
+                                (Utf8.byteCount wire)
+                                ClientLimits.maxObjectUtf8Bytes
+                                "encoded notification fits"
+
+                            let entries = page.GetProperty("entries").EnumerateArray() |> Seq.toList
+                            Expect.isNonEmpty entries "byte limiting never skips a matching record"
+                            let currentSnapshot = page.GetProperty("snapshot").GetInt64()
+
+                            if pages = 0 then
+                                Expect.isLessThan entries.Length 32 "escaping forces a smaller page"
+                                snapshot <- Some currentSnapshot
+                                admit "later" "outside the snapshot" |> ignore
+                            else
+                                Expect.equal (Some currentSnapshot) snapshot "pagination keeps the initial snapshot"
+
+                            entries
+                            |> List.iter (fun entry ->
+                                ids.Add(entry.GetProperty("id").GetString() |> Option.ofObj |> Option.get))
+
+                            cursor <- page.GetProperty("cursor").GetString() |> Option.ofObj
+                            reading <- cursor.IsSome
+                            pages <- pages + 1
+
+                        Expect.equal
+                            (Seq.toList ids)
+                            (receipts |> List.map (fun receipt -> InputId.toText receipt.input))
+                            "pages return each original record once"
+                    finally
+                        if Directory.Exists directory then
+                            Directory.Delete(directory, true) ]
           testList
               "e2e"
               [ testCase "host fixture drains concurrent replies before closing the store"
@@ -520,6 +611,7 @@ let tests =
                                    id = "goal"
                                    session = session
                                    control = "goal"
+                                   expected_revision = 0L
                                    objective = "Finish the task"
                                    deadline = "2000-01-01T00:00:00Z" |}
                             + "\n"
@@ -545,12 +637,22 @@ let tests =
                             (repeated |> Array.exists (fun item -> kind item = "goal"))
                             "redelivery does not resend outcome"
 
+                        let stale = goal.Replace("\"id\":\"goal\"", "\"id\":\"stale-goal\"")
+                        let conflict = run directory stale
+
+                        Expect.isTrue
+                            (conflict
+                             |> Array.exists (fun item ->
+                                 kind item = "problem" && item.GetProperty("id").GetString() = "stale-goal"))
+                            "an unseen revision is refused through the client protocol"
+
                         let invalid =
                             JsonSerializer.Serialize
                                 {| kind = "control"
                                    id = "bad"
                                    session = session
                                    control = "goal"
+                                   expected_revision = 0L
                                    clear = true
                                    objective = "Cannot coexist" |}
                             + "\n"

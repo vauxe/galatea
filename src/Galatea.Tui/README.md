@@ -22,7 +22,7 @@ commands.
 | [CommandAvailability.fs](CommandAvailability.fs), [CommandCompletion.fs](CommandCompletion.fs), [ConversationLinks.fs](ConversationLinks.fs) | Define command prerequisites and suggestions. Interpret external and workspace links. |
 | [TerminalLayout.fs](TerminalLayout.fs), [TerminalTheme.fs](TerminalTheme.fs), [ElementExtensions.fs](ElementExtensions.fs) | Define screen geometry, styles, and fluent element configuration. |
 | [ClientPreferences.fs](ClientPreferences.fs), [TerminalKeys.fs](TerminalKeys.fs), [TerminalInput.fs](TerminalInput.fs) | Manage preferences, clipboard helpers, and editing bindings. Normalize terminal key aliases. |
-| [TerminalClient.fs](TerminalClient.fs) | Own the current snapshot and host resources. Compose and prepare frames. Commit transitions and execute effects. Provide the single-request client. |
+| [TerminalClient.fs](TerminalClient.fs) | Own the current snapshot and host resources. Compose and prepare frames. Commit transitions and execute effects. |
 
 ```text
 User action / backend notification

@@ -12,7 +12,6 @@
     <Compile Include="FrameOutput.fs" />
     <Compile Include="Keys.fs" />
     <Compile Include="InputDecoder.fs" />
-    <Compile Include="VirtualTerminal.fs" />
     <Compile Include="TextEditor.fs" />
     <Compile Include="UiElement.fs" />
     <Compile Include="UiLayout.fs" />

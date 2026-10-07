@@ -3,6 +3,7 @@ namespace Galatea.App
 open System
 open System.Text.Json
 open Galatea.Core
+open Galatea.Protocol
 open Galatea.Runtime
 
 module internal ClientControl =
@@ -31,15 +32,36 @@ module internal ClientControl =
         |> require
         |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
-    let admit limits (store: Store) source validateBinding id (request: JsonElement) =
+    let admitGoal limits (store: Store) source id (request: GoalRequest) =
         try
-            let control = text request "control"
+            let session = (resolveSession store source request.session).id
 
+            let definition =
+                request.definition
+                |> Option.map (fun definition ->
+                    { objective = ExactText.tryCreate limits.maxInlineUtf8Bytes definition.objective |> require
+                      requiredChecks = Set.ofList definition.requirements
+                      deadline = definition.deadline |> Option.map (Instant.tryParseUtc >> require) })
+
+            store.ApplyControl(
+                limits,
+                session,
+                id,
+                source,
+                SessionControl.Goal(request.expected_revision, definition),
+                Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                isOperator = true
+            )
+        with failure ->
+            Error failure.Message
+
+    let admit limits (store: Store) source validateBinding id (control: ControlOperation) (request: JsonElement) =
+        try
             let fields =
                 match control with
-                | "resolve" -> [ "call"; "resolution"; "text" ]
-                | "budget" -> [ "session"; "tokens" ]
-                | "bind" ->
+                | ControlOperation.Resolve -> [ "call"; "resolution"; "text" ]
+                | ControlOperation.Budget -> [ "session"; "tokens" ]
+                | ControlOperation.Bind ->
                     [ "session"
                       "model"
                       "reasoning_effort"
@@ -47,10 +69,9 @@ module internal ClientControl =
                       "tools"
                       "read_scope"
                       "write_scope" ]
-                | "goal" -> [ "session"; "objective"; "requirements"; "deadline"; "clear" ]
                 | _ -> [ "session" ]
 
-            let allowed = set ([ "kind"; "id"; "control" ] @ fields)
+            let allowed = set fields
 
             if
                 request.EnumerateObject()
@@ -60,7 +81,7 @@ module internal ClientControl =
 
             let now = Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
 
-            if control = "resolve" then
+            if control = ControlOperation.Resolve then
                 let call = text request "call" |> CallId.tryParse |> require
                 let evidence = text request "text" |> Content.text limits |> require
 
@@ -77,70 +98,13 @@ module internal ClientControl =
 
                 let value =
                     match control with
-                    | "compact" -> SessionControl.Compact
-                    | "pause" -> SessionControl.Pause
-                    | "resume" -> SessionControl.Resume
-                    | "cancel" -> SessionControl.Cancel
-                    | "close" -> SessionControl.Close
-                    | "goal" ->
-                        match request.TryGetProperty "clear" with
-                        | true, clear ->
-                            if
-                                clear.ValueKind <> JsonValueKind.True
-                                || [ "objective"; "requirements"; "deadline" ]
-                                   |> List.exists (fun name -> fst (request.TryGetProperty name))
-                            then
-                                invalidOp
-                                    "Clearing a goal requires clear:true and no objective, requirements, or deadline."
-
-                            SessionControl.Goal None
-                        | _ ->
-                            let objective =
-                                text request "objective"
-                                |> ExactText.tryCreate limits.maxInlineUtf8Bytes
-                                |> require
-
-                            let requiredChecks =
-                                match request.TryGetProperty "requirements" with
-                                | false, _ -> Set.empty
-                                | true, value when value.ValueKind = JsonValueKind.Array ->
-                                    value.EnumerateArray()
-                                    |> Seq.map (fun item ->
-                                        if item.ValueKind <> JsonValueKind.String then
-                                            invalidOp "A requirement must be text."
-
-                                        let name = item.GetString() |> Option.ofObj |> Option.defaultValue ""
-
-                                        if String.IsNullOrWhiteSpace name || Utf8.byteCount name > 256 then
-                                            invalidOp "A requirement must be nonempty and at most 256 UTF-8 bytes."
-
-                                        name)
-                                    |> Set.ofSeq
-                                | _ -> invalidOp "requirements must be an array."
-
-                            let deadline =
-                                match request.TryGetProperty "deadline" with
-                                | false, _ -> None
-                                | true, _ ->
-                                    match
-                                        DateTimeOffset.TryParseExact(
-                                            text request "deadline",
-                                            [| "yyyy-MM-dd'T'HH:mm:ss'Z'"; "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'" |],
-                                            Globalization.CultureInfo.InvariantCulture,
-                                            Globalization.DateTimeStyles.AssumeUniversal
-                                            ||| Globalization.DateTimeStyles.AdjustToUniversal
-                                        )
-                                    with
-                                    | true, instant -> Some(Instant(instant.ToUnixTimeMilliseconds()))
-                                    | _ -> invalidOp "deadline must be an ISO 8601 UTC instant ending in Z."
-
-                            SessionControl.Goal(
-                                Some
-                                    { objective = objective
-                                      requiredChecks = requiredChecks
-                                      deadline = deadline }
-                            )
-                    | "bind" ->
+                    | ControlOperation.Compact -> SessionControl.Compact
+                    | ControlOperation.Pause -> SessionControl.Pause
+                    | ControlOperation.Resume -> SessionControl.Resume
+                    | ControlOperation.Cancel -> SessionControl.Cancel
+                    | ControlOperation.Close -> SessionControl.Close
+                    | ControlOperation.Goal -> invalidOp "Goal changes require a typed goal request."
+                    | ControlOperation.Bind ->
                         let strings name =
                             ProviderJson.field request name
                             |> Option.map (ProviderJson.items >> List.map ProviderJson.asString)
@@ -163,8 +127,8 @@ module internal ClientControl =
                             invalidOp "bind requires an execution setting to change."
 
                         SessionControl.Bind change
-                    | "budget" -> SessionControl.Budget(request.GetProperty("tokens").GetInt64())
-                    | _ -> invalidOp "Unsupported control."
+                    | ControlOperation.Budget -> SessionControl.Budget(request.GetProperty("tokens").GetInt64())
+                    | ControlOperation.Resolve -> invalidOp "Resolution requires a Call."
 
                 store.ApplyControl(
                     limits,

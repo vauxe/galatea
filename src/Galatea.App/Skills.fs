@@ -45,12 +45,8 @@ module Skills =
     let private invalidSkill source reason =
         Error(SkillsFailure.InvalidSkill(sprintf "%s: %s" source reason))
 
-    let private isLink (path: string) =
-        try
-            File.GetAttributes(path).HasFlag FileAttributes.ReparsePoint
-        with
-        | :? FileNotFoundException
-        | :? DirectoryNotFoundException -> false
+    let private containsLink path =
+        Path.GetFullPath path |> LocalAuthority.containsLink
 
     let private validName (value: string) =
         value.Length > 0
@@ -174,8 +170,8 @@ module Skills =
 
     let private readInstructions maximumBytes source =
         try
-            if isLink source then
-                invalidSkill source "SKILL.md must not be a link"
+            if containsLink source then
+                invalidSkill source "SKILL.md path must not contain links"
             else
                 let bytes = BoundedIO.readDirectFile maximumBytes "skill instructions" source
                 let body = UTF8Encoding(false, true).GetString bytes
@@ -199,8 +195,8 @@ module Skills =
             Error SkillsFailure.InvalidLimit
         elif not (Directory.Exists directory) then
             Ok([], [])
-        elif isLink directory then
-            Error(SkillsFailure.InvalidDirectory "the skills directory must not be a link")
+        elif containsLink directory then
+            Error(SkillsFailure.InvalidDirectory "the skills path must not contain links")
         else
             try
                 let directories =
@@ -211,7 +207,7 @@ module Skills =
                 let rec collect activated notices =
                     function
                     | [] -> Ok(List.rev activated, List.rev notices)
-                    | skillDirectory :: tail when isLink skillDirectory ->
+                    | skillDirectory :: tail when containsLink skillDirectory ->
                         collect
                             activated
                             ({ source = skillDirectory
@@ -289,7 +285,12 @@ module Skills =
         | true, value ->
             let mutable parsed = 0
 
-            if value.TryGetInt32(&parsed) && parsed >= minimum && parsed <= maximum then
+            if
+                value.ValueKind = JsonValueKind.Number
+                && value.TryGetInt32(&parsed)
+                && parsed >= minimum
+                && parsed <= maximum
+            then
                 Ok parsed
             else
                 Error(sprintf "skill %s must be from %d through %d" name minimum maximum)
@@ -312,12 +313,26 @@ module Skills =
                 let result = JsonObject()
                 result["status"] <- JsonValue.Create "ok"
                 result["skills"] <- items
-                let next = offset + page.Length
 
-                if next < skills.Length then
-                    result["next_offset"] <- JsonValue.Create next
+                let rec fit () =
+                    let next = offset + items.Count
 
-                result.ToJsonString() |> content limits
+                    if next < skills.Length then
+                        result["next_offset"] <- JsonValue.Create next
+                    else
+                        result.Remove "next_offset" |> ignore
+
+                    let encoded = result.ToJsonString()
+
+                    if int64 (Utf8.byteCount encoded) <= limits.maxInlineUtf8Bytes then
+                        content limits encoded
+                    elif items.Count > 1 then
+                        items.RemoveAt(items.Count - 1)
+                        fit ()
+                    else
+                        Error "A skill catalog entry exceeds the response byte limit."
+
+                fit ()
             | Error failure, _
             | _, Error failure -> Error failure
 
@@ -349,29 +364,32 @@ module Skills =
                         |> content limits))
 
     let private resourcePath (skill: ActivatedSkill) requested =
-        if String.IsNullOrWhiteSpace requested || Path.IsPathFullyQualified requested then
-            Error "skill resource path must be relative"
-        else
-            let segments = requested.Replace('\\', '/').Split('/', StringSplitOptions.None)
-
-            if
-                segments
-                |> Array.exists (fun segment -> segment = "" || segment = "." || segment = "..")
-            then
-                Error "skill resource path must stay within the skill directory"
+        try
+            if String.IsNullOrWhiteSpace requested || Path.IsPathRooted requested then
+                Error "skill resource path must be relative"
             else
-                let rec resolve parent index =
-                    if index = segments.Length then
-                        Ok parent
+                let segments = requested.Replace('\\', '/').Split('/', StringSplitOptions.None)
+
+                if
+                    segments
+                    |> Array.exists (fun segment -> segment = "" || segment = "." || segment = "..")
+                then
+                    Error "skill resource path must stay within the skill directory"
+                else
+                    let root = Path.GetFullPath skill.directory
+                    let path = Path.Combine(Array.append [| root |] segments) |> Path.GetFullPath
+
+                    if not (LocalFilePath.within root path) then
+                        Error "skill resource path must stay within the skill directory"
+                    elif containsLink path then
+                        Error "skill resource path must not contain links"
                     else
-                        let next = Path.Combine(parent, segments[index])
-
-                        if isLink next then
-                            Error "skill resource path must not contain links"
-                        else
-                            resolve next (index + 1)
-
-                resolve skill.directory 0
+                        Ok path
+        with
+        | :? ArgumentException as failure -> Error failure.Message
+        | :? NotSupportedException as failure -> Error failure.Message
+        | :? IOException as failure -> Error failure.Message
+        | :? UnauthorizedAccessException as failure -> Error failure.Message
 
     let private mediaType (path: string) =
         match

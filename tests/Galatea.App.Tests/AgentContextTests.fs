@@ -72,7 +72,76 @@ let tests =
         "agent context"
         [ testList
               "integration"
-              [ testCase "prefix combines defaults, optional user instructions, and scoped workspace instructions"
+              [ testCase "backend rejects legacy sources before opening a transport or recovering work"
+                <| fun () ->
+                    for principal, channel in [ "remote", "http"; "operator", "http"; "remote", "local" ] do
+                        for ended in [ false; true ] do
+                            temporary (fun data work _ _ ->
+                                let sessionId =
+                                    use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
+
+                                    let receipt =
+                                        store.AdmitMessage(
+                                            limits,
+                                            { requestId = "legacy"
+                                              selector = "legacy"
+                                              requestedWorkdir = None
+                                              source =
+                                                { principal = principal
+                                                  channel = channel
+                                                  origin = InputOrigin.Principal }
+                                              binding =
+                                                { model = "stub"
+                                                  dialect = "stub"
+                                                  reasoningEffort = None
+                                                  workingDirectory = work
+                                                  tools = Set.empty
+                                                  readScope = [ work ]
+                                                  writeScope = [ work ] }
+                                              content = body "Retained task" }
+                                        )
+                                        |> ok
+
+                                    if ended then
+                                        store.ApplyControl(
+                                            limits,
+                                            receipt.session,
+                                            "close",
+                                            ClientTransports.operatorSource,
+                                            SessionControl.Close,
+                                            Instant 1L,
+                                            isOperator = true
+                                        )
+                                        |> ok
+                                        |> ignore
+
+                                    receipt.session
+
+                                let mutable opened = false
+
+                                let result =
+                                    AgentHost.withTransport
+                                        data
+                                        false
+                                        (fun _ ->
+                                            opened <- true
+                                            failwith "The transport must not be created.")
+                                        CancellationToken.None
+                                    |> _.GetAwaiter().GetResult()
+
+                                Expect.isFalse opened "reject before creating a listener"
+
+                                match result with
+                                | Error error ->
+                                    Expect.stringContains error "unsupported Session sources" "explicit failure"
+                                | Ok value -> failtestf "Legacy store started: %A" value
+
+                                use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
+                                let retained = store.Session sessionId |> ok |> Option.get
+                                Expect.equal retained.principal principal "preserve saved source"
+                                Expect.equal ((store.Sessions() |> ok).IsEmpty) ended "preserve ended state"
+                                Expect.isEmpty (store.Attempts() |> ok) "no recovered execution")
+                testCase "prefix combines defaults, optional user instructions, and scoped workspace instructions"
                 <| fun () ->
                     temporary (fun data work workspace notes ->
                         use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
@@ -221,27 +290,6 @@ let tests =
                         match openPath context note with
                         | CallOutcome.Returned _ -> ()
                         | outcome -> failtestf "shared notes read was refused: %A" outcome
-
-                        let http =
-                            store.AdmitMessage(
-                                limits,
-                                { requestId = "old-http"
-                                  selector = "old-http"
-                                  requestedWorkdir = None
-                                  source =
-                                    { principal = "remote"
-                                      channel = "http"
-                                      origin = InputOrigin.Principal }
-                                  binding = binding
-                                  content = body "Task" }
-                            )
-                            |> ok
-
-                        let httpContext = { context with session = http.session }
-
-                        match openPath httpContext secondFile with
-                        | CallOutcome.Refused _ -> ()
-                        | outcome -> failtestf "HTTP gained dynamic workspace authority: %A" outcome
 
                         Expect.notEqual first.session second.session "the roots are independent")
                 testCase "recorded notes survive restart and refresh after compaction"

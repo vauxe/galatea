@@ -156,6 +156,7 @@ let tests =
                                 "goal",
                                 owner,
                                 SessionControl.Goal(
+                                    0L,
                                     Some
                                         { objective = exact "Produce total.txt with the verified total."
                                           requiredChecks = set [ "total" ]

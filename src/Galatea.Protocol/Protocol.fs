@@ -12,6 +12,8 @@ module ClientLimits =
     /// Maximum UTF-8 bytes in one message's inline text, including context-only messages.
     let maxMessageUtf8Bytes = 65_536L
 
+    let maxObjectUtf8Bytes = 1_048_576
+
 type Message =
     { id: string
       session: string option
@@ -26,25 +28,151 @@ type Message =
       capture: JsonElement option }
 
 [<RequireQualifiedAccess>]
+type WorkspaceOperation =
+    | List
+    | Search
+    | Preview
+    | GitStatus
+    | GitDiff
+    | Mkdir
+    | Capture
+
+[<RequireQualifiedAccess>]
+type SettingsOperation =
+    | Get
+    | SetDefaults
+    | Capabilities
+
+[<RequireQualifiedAccess>]
+type ControlOperation =
+    | Pause
+    | Resume
+    | Cancel
+    | Close
+    | Compact
+    | Goal
+    | Budget
+    | Bind
+    | Resolve
+
+/// The decoded operation is shared by clients and backend handlers.
+[<RequireQualifiedAccess>]
+type RequestOperation =
+    | Workspace of WorkspaceOperation
+    | Settings of SettingsOperation
+    | Control of ControlOperation
+    | Recall
+
+module RequestOperation =
+    let wire operation =
+        match operation with
+        | RequestOperation.Workspace WorkspaceOperation.List -> "workspace", Some "operation", "list"
+        | RequestOperation.Workspace WorkspaceOperation.Search -> "workspace", Some "operation", "search"
+        | RequestOperation.Workspace WorkspaceOperation.Preview -> "workspace", Some "operation", "preview"
+        | RequestOperation.Workspace WorkspaceOperation.GitStatus -> "workspace", Some "operation", "git_status"
+        | RequestOperation.Workspace WorkspaceOperation.GitDiff -> "workspace", Some "operation", "git_diff"
+        | RequestOperation.Workspace WorkspaceOperation.Mkdir -> "workspace", Some "operation", "mkdir"
+        | RequestOperation.Workspace WorkspaceOperation.Capture -> "workspace", Some "operation", "capture"
+        | RequestOperation.Settings SettingsOperation.Get -> "settings", Some "operation", "get"
+        | RequestOperation.Settings SettingsOperation.SetDefaults -> "settings", Some "operation", "set_defaults"
+        | RequestOperation.Settings SettingsOperation.Capabilities -> "settings", Some "operation", "capabilities"
+        | RequestOperation.Control ControlOperation.Pause -> "control", Some "control", "pause"
+        | RequestOperation.Control ControlOperation.Resume -> "control", Some "control", "resume"
+        | RequestOperation.Control ControlOperation.Cancel -> "control", Some "control", "cancel"
+        | RequestOperation.Control ControlOperation.Close -> "control", Some "control", "close"
+        | RequestOperation.Control ControlOperation.Compact -> "control", Some "control", "compact"
+        | RequestOperation.Control ControlOperation.Goal -> "control", Some "control", "goal"
+        | RequestOperation.Control ControlOperation.Budget -> "control", Some "control", "budget"
+        | RequestOperation.Control ControlOperation.Bind -> "control", Some "control", "bind"
+        | RequestOperation.Control ControlOperation.Resolve -> "control", Some "control", "resolve"
+        | RequestOperation.Recall -> "recall", None, "recall"
+
+    let parse kind name =
+        match kind, name with
+        | "workspace", "list" -> RequestOperation.Workspace WorkspaceOperation.List
+        | "workspace", "search" -> RequestOperation.Workspace WorkspaceOperation.Search
+        | "workspace", "preview" -> RequestOperation.Workspace WorkspaceOperation.Preview
+        | "workspace", "git_status" -> RequestOperation.Workspace WorkspaceOperation.GitStatus
+        | "workspace", "git_diff" -> RequestOperation.Workspace WorkspaceOperation.GitDiff
+        | "workspace", "mkdir" -> RequestOperation.Workspace WorkspaceOperation.Mkdir
+        | "workspace", "capture" -> RequestOperation.Workspace WorkspaceOperation.Capture
+        | "settings", "get" -> RequestOperation.Settings SettingsOperation.Get
+        | "settings", "set_defaults" -> RequestOperation.Settings SettingsOperation.SetDefaults
+        | "settings", "capabilities" -> RequestOperation.Settings SettingsOperation.Capabilities
+        | "control", "pause" -> RequestOperation.Control ControlOperation.Pause
+        | "control", "resume" -> RequestOperation.Control ControlOperation.Resume
+        | "control", "cancel" -> RequestOperation.Control ControlOperation.Cancel
+        | "control", "close" -> RequestOperation.Control ControlOperation.Close
+        | "control", "compact" -> RequestOperation.Control ControlOperation.Compact
+        | "control", "goal" -> RequestOperation.Control ControlOperation.Goal
+        | "control", "budget" -> RequestOperation.Control ControlOperation.Budget
+        | "control", "bind" -> RequestOperation.Control ControlOperation.Bind
+        | "control", "resolve" -> RequestOperation.Control ControlOperation.Resolve
+        | "recall", _ -> RequestOperation.Recall
+        | _ -> invalidOp "Unknown request operation."
+
+type RenameRequest = { session_id: string; title: string }
+
+[<RequireQualifiedAccess>]
 type Request =
     | Message of Message
-    | Control of id: string * body: JsonElement
+    | Execute of id: string * operation: RequestOperation * arguments: JsonElement
     | Sessions of id: string * query: SessionsQuery
-    | Recall of id: string * body: JsonElement
-    | Workspace of id: string * body: JsonElement
-    | Settings of id: string * body: JsonElement
-    | Rename of id: string * body: JsonElement
+    | Rename of id: string * request: RenameRequest
+    | Goal of id: string * request: GoalRequest
 
 module Request =
     let id =
         function
         | Request.Message message -> message.id
-        | Request.Control(id, _)
+        | Request.Execute(id, _, _)
         | Request.Sessions(id, _)
-        | Request.Recall(id, _)
-        | Request.Workspace(id, _)
-        | Request.Settings(id, _)
-        | Request.Rename(id, _) -> id
+        | Request.Rename(id, _)
+        | Request.Goal(id, _) -> id
+
+    /// Payloads contain operation data only. The encoder owns kind and id.
+    let payload operation (value: JsonElement) =
+        let _, operationField, _ = RequestOperation.wire operation
+        let root = JsonObject()
+
+        for field in value.EnumerateObject() do
+            if field.Name <> "kind" && field.Name <> "id" && Some field.Name <> operationField then
+                root.Add(field.Name, JsonNode.Parse(field.Value.GetRawText()))
+
+        JsonSerializer.SerializeToElement root
+
+    let operationName request =
+        let _, _, name = RequestOperation.wire request
+        name
+
+    let isSettings =
+        function
+        | RequestOperation.Settings _ -> true
+        | _ -> false
+
+    let create id request fields =
+        let root = JsonObject()
+
+        for name, value: JsonElement in fields do
+            if List.contains name [ "kind"; "id"; "operation"; "control" ] then
+                invalidArg "fields" "Request headers and operation are supplied separately."
+
+            root.Add(name, JsonNode.Parse(value.GetRawText()))
+
+        let payload = JsonSerializer.SerializeToElement root
+
+        match request with
+        | RequestOperation.Control ControlOperation.Goal -> Request.Goal(id, GoalRequest.ofJson payload)
+        | _ -> Request.Execute(id, request, payload)
+
+    let responseKind =
+        function
+        | Request.Goal _
+        | Request.Message _
+        | Request.Execute(_, RequestOperation.Control _, _) -> "accepted"
+        | Request.Execute(_, operation, _) -> let kind, _, _ = RequestOperation.wire operation in kind
+        | Request.Sessions _ -> "sessions"
+        | Request.Rename _ -> "renamed"
 
 type GoalSnapshot =
     { revision: int64
@@ -118,6 +246,21 @@ type Notification =
     | Delta of session: string * turn: string * attempt: string * reasoning: bool * text: string
     | Problem of ProtocolProblem
     | Query of kind: string * id: string * items: JsonElement
+
+module Response =
+    let key =
+        function
+        | Notification.Accepted(id, _, _, _) -> Some(id, Some "accepted")
+        | Notification.Query(kind, id, _) -> Some(id, Some kind)
+        | Notification.Problem { id = Some id } -> Some(id, None)
+        | _ -> None
+
+    let matches request notification =
+        match key notification with
+        | Some(id, kind) ->
+            id = Request.id request
+            && (kind.IsNone || kind = Some(Request.responseKind request))
+        | None -> false
 
 type IClientConnection =
     abstract Read: CancellationToken -> Task<Result<Notification, string> option>
@@ -264,11 +407,22 @@ module Protocol =
                           context_only = contextOnly
                           capture = capture }
                 )
-            | "control" -> Ok(Request.Control(id, root.Clone()))
             | "sessions" -> Ok(Request.Sessions(id, SessionsQuery.ofJson root))
-            | "recall" -> Ok(Request.Recall(id, root.Clone()))
-            | "workspace" -> Ok(Request.Workspace(id, root.Clone()))
-            | "settings" -> Ok(Request.Settings(id, root.Clone()))
+            | "control"
+            | "workspace"
+            | "settings"
+            | "recall" as kind ->
+                let name =
+                    match kind with
+                    | "control" -> requiredString root "control"
+                    | "recall" -> "recall"
+                    | _ -> requiredString root "operation"
+
+                let operation = RequestOperation.parse kind name
+
+                match operation with
+                | RequestOperation.Control ControlOperation.Goal -> Ok(Request.Goal(id, GoalRequest.ofJson root))
+                | _ -> Ok(Request.Execute(id, operation, Request.payload operation root))
             | "rename" ->
                 if
                     names
@@ -276,9 +430,13 @@ module Protocol =
                 then
                     invalidOp "Unknown rename field."
 
-                identity root "session_id" |> ignore
-                requiredString root "title" |> ignore
-                Ok(Request.Rename(id, root.Clone()))
+                Ok(
+                    Request.Rename(
+                        id,
+                        { session_id = identity root "session_id"
+                          title = requiredString root "title" }
+                    )
+                )
             | _ -> invalidOp "Unknown request kind."
         with
         | :? JsonException as failure ->

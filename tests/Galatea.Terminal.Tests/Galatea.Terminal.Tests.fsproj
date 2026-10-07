@@ -6,6 +6,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\TerminalSupport\VirtualTerminal.fs"><Link>VirtualTerminal.fs</Link></Compile>
+    <Compile Include="..\TerminalSupport\TestTerminalDevice.fs"><Link>TestTerminalDevice.fs</Link></Compile>
     <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
     <Compile Include="TerminalScreen.fs" />
     <Compile Include="CellTests.fs" />

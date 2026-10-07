@@ -89,7 +89,14 @@ let private prepareWithGoal (store: Store) root count goal =
 
     goal
     |> Option.iter (fun definition ->
-        store.ApplyControl(limits, receipt.session, "goal", owner, SessionControl.Goal(Some definition), Instant 0L)
+        store.ApplyControl(
+            limits,
+            receipt.session,
+            "goal",
+            owner,
+            SessionControl.Goal(0L, Some definition),
+            Instant 0L
+        )
         |> ok
         |> ignore)
 
@@ -1444,6 +1451,7 @@ let tests =
                             "new-goal",
                             owner,
                             SessionControl.Goal(
+                                1L,
                                 Some
                                     { goal with
                                         objective = exact "New objective" }
@@ -1531,7 +1539,7 @@ let tests =
                                 parent,
                                 "revise",
                                 owner,
-                                SessionControl.Goal definition,
+                                SessionControl.Goal(1L, definition),
                                 Instant 5L
                             )
                             |> ok

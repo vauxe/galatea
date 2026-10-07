@@ -31,6 +31,18 @@ type ToolPublicationPolicy =
       discoveryTool: string option }
 
 module ToolPublicationPolicy =
+    [<Literal>]
+    let maximumTools = 32
+
+    [<Literal>]
+    let maximumBytes = 65_536L
+
+    let byteSize (declarations: ToolDeclaration list) =
+        declarations
+        |> List.sumBy (fun tool ->
+            ExactText.utf8ByteLength tool.inputSchema
+            + int64 (Utf8.byteCount tool.description))
+
     let empty =
         { alwaysOffered = Set.empty
           discoveryTool = None }
@@ -66,11 +78,8 @@ module ToolAdapter =
             declarations
             |> List.filter (fun tool -> mandatory tool.name || List.contains tool.contractKey selected)
         | None when
-            declarations.Length > 32
-            || declarations
-               |> List.sumBy (fun tool ->
-                   ExactText.utf8ByteLength tool.inputSchema
-                   + int64 (Utf8.byteCount tool.description)) > 65_536L
+            declarations.Length > ToolPublicationPolicy.maximumTools
+            || ToolPublicationPolicy.byteSize declarations > ToolPublicationPolicy.maximumBytes
             ->
             if declarations |> List.exists (fun tool -> policy.discoveryTool = Some tool.name) then
                 declarations |> List.filter (fun tool -> mandatory tool.name)
@@ -121,6 +130,23 @@ module Content =
         |> Result.bind (fun text -> Ok(ContentPart.Text text))
         |> Result.mapError (sprintf "%A")
         |> Result.bind (fun part -> AgentContent.tryCreate limits [ part ] |> Result.mapError (sprintf "%A"))
+
+    // Adapter results are bounded after execution, without changing the outcome.
+    let result parts =
+        AgentContent.tryCreate
+            { maxParts = Int32.MaxValue
+              maxInlineUtf8Bytes = Int64.MaxValue
+              maxReferencedBytes = Int64.MaxValue
+              maxPreviewUtf8Bytes = Int64.MaxValue }
+            parts
+        |> Database.require
+
+    let resultText value =
+        ExactText.tryCreate Int64.MaxValue value
+        |> Database.require
+        |> ContentPart.Text
+        |> List.singleton
+        |> result
 
     let preview content =
         AgentContent.parts content
@@ -274,8 +300,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
     let notify value =
         try
             settings.notify value
-        with _ ->
-            ()
+        with
+        | :? StoreFailure -> reraise ()
+        | _ -> ()
 
     let toolBinding id (call: ToolRequest) =
         match Map.tryFind call.name tools with
@@ -345,8 +372,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     physicalWork <- Some(pending :> Task)
                     let! outcome = pending.WaitAsync timeout.Token
                     return outcome, physicalWork
-                with failure ->
-                    return CallOutcome.Indeterminate(problem failure.Message), physicalWork
+                with
+                | :? StoreFailure as failure -> return raise failure
+                | failure -> return CallOutcome.Indeterminate(problem failure.Message), physicalWork
         }
 
     let executeTool (call: Call) (attempt: Attempt) cancellation =
@@ -487,11 +515,14 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
             let request = composeRequest session sources.prefix
 
-            estimates[session.id] <-
-                { key = preparationKey session
-                  tokens = Context.estimate request }
+            let estimateKey = preparationKey session
+            let estimated = Context.estimate request
 
-            Some(request, key.cancelPosition)
+            estimates[session.id] <-
+                { key = estimateKey
+                  tokens = estimated }
+
+            Some(request, estimated, key.cancelPosition)
         | _ ->
             let work =
                 Task.Run(fun () ->
@@ -505,6 +536,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                     None }
                     with
                     | :? DispatchException as failure -> Error failure.Error
+                    | :? StoreFailure -> reraise ()
                     | failure -> Error(DispatchError.Rejected failure.Message))
 
             preparations[session.id] <- { key = key; work = work }
@@ -729,6 +761,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
         |> Option.iter (fun work ->
             if not work.IsCompleted then
                 physical[pending.call.id] <- pending.call, work
+                work.ContinueWith((fun (_: Task) -> wake ()), TaskScheduler.Default) |> ignore
             elif work.IsFaulted then
                 work.Exception |> ignore)
 
@@ -835,6 +868,49 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
         store.DeliverDueTimers(sessionId, settings.clock ()) |> require |> ignore
 
+    let hasWork includeDeferred =
+        let hasWorkers () =
+            Volatile.Read(&completionNeedsScan)
+            || not preparations.IsEmpty
+            || not running.IsEmpty
+            || (includeDeferred
+                && physical.Values |> Seq.exists (fun (_, work) -> not work.IsCompleted))
+
+        hasWorkers ()
+        || store.WithConnection(fun _ ->
+            // Read committed work under one store lock, including claims awaiting worker registration.
+            (store.ActiveCalls()
+             |> require
+             |> List.exists (fun (call, _) ->
+                 match store.CallReadiness(call, settings.clock ()) |> require with
+                 | CallReadiness.Ready
+                 | CallReadiness.Running -> true
+                 | CallReadiness.Scheduled _ -> includeDeferred
+                 | CallReadiness.Blocked _
+                 | CallReadiness.Settled -> false))
+            || (store.SchedulingSessions()
+                |> require
+                |> List.exists (fun session ->
+                    let state = store.SessionState session |> require
+                    let controls = store.Controls session |> require
+
+                    state = "runnable"
+                    || state = "running"
+                    || (not controls.ended
+                        && ((not controls.paused
+                             && not controls.budgetPaused
+                             && (store.HasGoalWork session |> require))
+                            || (includeDeferred
+                                && (store.Goal session
+                                    |> require
+                                    |> Option.exists (fun goal ->
+                                        Goals.isOpen goal && goal.definition.deadline.IsSome)))))))
+            || (includeDeferred
+                && ((store.HasPendingTimer() |> require)
+                    || not (reconciliationCalls None).IsEmpty
+                    || (store.HasPendingChildReport(settings.clock ()) |> require))))
+        || hasWorkers ()
+
     member _.Wake() = wake ()
 
     member private _.RecoverCore() =
@@ -927,14 +1003,13 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     | Ok(call, attempt) ->
                         start call attempt cancellation
                         started <- true
-                    | Error _ -> ()
+                    | Error reason -> reportDispatch sessionId (DispatchError.Rejected reason)
 
             for call in store.EligibleCalls(sessionId, settings.clock ()) |> require do
                 if
                     StoreRecords.isGoalNotice call
                     && hasCapacity call.target
                     && physicallyEligible call
-                    && (store.CanDeliverReply call.session |> require)
                 then
                     match store.ClaimCallForDispatch(settings.contentLimits, call.id, settings.clock ()) with
                     | Ok(call, attempt) ->
@@ -955,13 +1030,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                 "Recorded adapter fingerprint does not match the loaded adapter."
                             )
                         )
-                    elif
-                        hasCapacity call.target
-                        && physicallyEligible call
-                        && (match call.target with
-                            | CallTarget.Reply _ -> store.CanDeliverReply call.session |> require
-                            | _ -> true)
-                    then
+                    elif hasCapacity call.target && physicallyEligible call then
                         let prepared =
                             try
                                 if call.target = CallTarget.Model then
@@ -985,9 +1054,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                         | None ->
                                             started <- true
                                             None
-                                        | Some(request, cancelPosition) ->
+                                        | Some(request, estimated, cancelPosition) ->
                                             if
-                                                Context.estimate request + settings.limits.maxOutputTokens > settings.context.windowTokens
+                                                estimated + settings.limits.maxOutputTokens > settings.context.windowTokens
                                             then
                                                 store.WaitForContext call.id |> require
                                                 None
@@ -999,6 +1068,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                             | :? DispatchException as failure when failure.Error = DispatchError.StaleRequest ->
                                 started <- true
                                 None
+                            | :? StoreFailure -> reraise ()
                             | failure ->
                                 store.PauseContext(settings.contentLimits, sessionId, failure.Message)
                                 |> require
@@ -1058,8 +1128,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                 | None ->
                                     started <- true
                                     Ok None
-                                | Some(request, cancelPosition) ->
-                                    let estimated = Context.estimate request
+                                | Some(request, estimated, cancelPosition) ->
                                     let rejected = waitingForContext.IsSome
 
                                     if
@@ -1139,6 +1208,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                         Ok(Some(request, cancelPosition))
                             with
                             | :? DispatchException as failure -> Error failure.Error
+                            | :? StoreFailure -> reraise ()
                             | failure -> Error(DispatchError.Rejected failure.Message)
 
                         match prepared with
@@ -1234,11 +1304,15 @@ type Execution(store: Store, settings: ExecutionSettings) =
         task {
             use _owner = ownScheduler ()
             // A rejected recovery must not drain work owned by an earlier test driver.
+            use _changes = store.Changed.Subscribe(fun () -> wake ())
             this.RecoverCore()
             let mutable schedulerFailure: exn option = None
 
             try
+                let mutable scanStarted = settings.clock ()
+
                 while not cancellation.IsCancellationRequested do
+
                     let sessions =
                         [ yield! store.SchedulingSessions() |> require
                           yield! preparations.Keys
@@ -1254,8 +1328,21 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     for session in sessions do
                         this.StepSession(session, cancellation) |> ignore
 
-                    let! _ = pulse.WaitAsync(20, cancellation)
-                    ()
+                    let after, through = store.ChildReportCursor
+                    // Keep wake signals until the whole maintenance scan finishes.
+                    // Its start also catches deadlines crossed by an earlier batch.
+                    if after >= through then
+                        let (Instant now) = settings.clock ()
+
+                        let delay =
+                            store.NextWake(scanStarted, settings.resultWindow)
+                            |> require
+                            |> Option.map (fun (Instant due) -> int (min (int64 Int32.MaxValue) (max 0L (due - now))))
+                            |> Option.defaultValue Timeout.Infinite
+
+                        let! _ = pulse.WaitAsync(delay, cancellation)
+                        ()
+                        scanStarted <- settings.clock ()
             with
             | :? OperationCanceledException as failure when
                 cancellation.IsCancellationRequested && failure.CancellationToken = cancellation
@@ -1290,73 +1377,15 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     ->
                     Some estimate.tokens
                 | _ -> None
-            with _ ->
-                None
+            with
+            | :? StoreFailure -> reraise ()
+            | _ -> None
         | _ -> None
 
-    member _.IsBusy =
-        Volatile.Read(&completionNeedsScan)
-        || not preparations.IsEmpty
-        || not running.IsEmpty
-        || (store.Sessions()
-            |> require
-            |> List.exists (fun session ->
-                let state = store.SessionState session.id |> require
-                let controls = store.Controls session.id |> require
+    member _.IsBusy = hasWork false
 
-                (store.EligibleCalls(session.id, settings.clock ())
-                 |> require
-                 |> List.exists (fun call ->
-                     StoreRecords.isGoalNotice call && (store.CanDeliverReply session.id |> require)))
-                || state = "runnable"
-                || state = "running"
-                || (not controls.paused
-                    && not controls.budgetPaused
-                    && not controls.ended
-                    && ((store.HasGoalWork session.id |> require)
-                        || (store.ActiveCalls(session = session.id)
-                            |> require
-                            |> List.exists (fun (_, state) -> state = "admitted"))))))
-        || Volatile.Read(&completionNeedsScan)
-        || not preparations.IsEmpty
-        || not running.IsEmpty
-
-    /// Work that can progress without another client request, including future retries,
-    /// deadlines, and deferred completions. This also covers startup before the first scan.
-    member this.HasPendingWork =
-        Volatile.Read(&completionNeedsScan)
-        || not preparations.IsEmpty
-        || not running.IsEmpty
-        || (physical.Values |> Seq.exists (fun (_, work) -> not work.IsCompleted))
-        || (store.HasPendingTimer() |> require)
-        || (store.Sessions()
-            |> require
-            |> List.exists (fun session ->
-                store.Goal session.id
-                |> require
-                |> Option.exists (fun goal -> Goals.isOpen goal && goal.definition.deadline.IsSome)))
-        || not (reconciliationCalls None).IsEmpty
-        || (store.ActiveCalls()
-            |> require
-            |> List.exists (fun (call, state) ->
-                if state = "running" then
-                    true
-                elif state = "admitted" && not (store.CallCancelled call.id |> require) then
-                    let controls = store.Controls call.session |> require
-
-                    (StoreRecords.isGoalNotice call
-                     && (store.CanDeliverReply call.session |> require))
-                    || (not controls.ended
-                        && not controls.paused
-                        && not controls.budgetPaused
-                        && (match call.target with
-                            | CallTarget.Reply _ -> store.CanDeliverReply call.session |> require
-                            | _ -> true))
-                else
-                    false))
-        || (store.HasPendingChildReport(settings.clock ()) |> require)
-        || this.IsBusy
-        || (physical.Values |> Seq.exists (fun (_, work) -> not work.IsCompleted))
+    /// Includes future timers, deadlines, deferred completions, and unfinished operations.
+    member _.HasPendingWork = hasWork true
 
     member private _.DrainCore() =
         task {

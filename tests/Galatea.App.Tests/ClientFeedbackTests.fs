@@ -12,7 +12,11 @@ let private event notification state =
 
 let private query text state =
     let action =
-        ClientState.query "workspace" "search" [ "query", ClientJson.value text ] state
+        ClientState.query
+            (RequestOperation.Workspace WorkspaceOperation.Search)
+            "search"
+            [ "query", ClientJson.value text ]
+            state
 
     let state, effects = ClientState.update (ClientEvent.Act action) state
 
@@ -24,12 +28,154 @@ let private query text state =
 
     state, id
 
+let private capture id state =
+    let request =
+        Request.create id (RequestOperation.Workspace WorkspaceOperation.Capture) []
+
+    act (ClientAction.SendRequest("capture", request)) state
+
+let private captured id token state =
+    event (Notification.Query("workspace", id, ClientJson.objectValue [ "token", ClientJson.value token ])) state
+
 let tests =
     testList
         "client feedback"
         [ testList
               "unit"
-              [ testCase "copy completion cannot erase disconnect and dismissed details stay inspectable"
+              [ testCase "capture validation failure retains its target through progress and resolves on retry"
+                <| fun _ ->
+                    let requested = ClientState.create "/project" "main" |> capture "capture-first"
+                    let elsewhere = requested |> act (ClientAction.NewSession "other")
+                    let failed = elsewhere |> captured "capture-first" ""
+                    let condition = failed.feedback.conditions |> Map.toList |> List.exactlyOne |> snd
+                    Expect.equal condition.target (Some "main") "failure belongs to the requesting Session"
+                    Expect.stringContains condition.text "no capture token" "validation failure remains inspectable"
+                    let progressed = failed |> act (ClientAction.Progress "Loading another view")
+                    Expect.equal progressed.notice failed.notice "routine progress cannot erase validation failure"
+
+                    let retried =
+                        progressed |> act (ClientAction.SelectSession "main") |> capture "capture-retry"
+
+                    let resolved = retried |> captured "capture-retry" "retained-token"
+                    Expect.isEmpty resolved.feedback.conditions "successful retry resolves the owning condition"
+                    Expect.hasLength resolved.conversations["main"].references 1 "retry adds the captured reference"
+
+                testCase "obsolete invalid capture response cannot replace a newer validation failure"
+                <| fun _ ->
+                    let requested =
+                        ClientState.create "/project" "main" |> capture "old" |> capture "current"
+
+                    let failed = requested |> captured "current" ""
+                    let late = failed |> captured "old" ""
+
+                    Expect.equal
+                        late.feedback.conditions
+                        failed.feedback.conditions
+                        "late response preserves current failure"
+
+                    Expect.equal
+                        late.feedback.sequence
+                        failed.feedback.sequence
+                        "late response creates no new condition"
+
+                testCase "independent captures retain both failures and retry resolves only its source"
+                <| fun _ ->
+                    let captureFile id path state =
+                        let request =
+                            Request.create
+                                id
+                                (RequestOperation.Workspace WorkspaceOperation.Capture)
+                                [ "path", ClientJson.value path; "expected_version", ClientJson.value id ]
+
+                        act (ClientAction.SendRequest("capture", request)) state
+
+                    let requested =
+                        ClientState.create "/project" "main"
+                        |> captureFile "a" "a.txt"
+                        |> captureFile "b" "b.txt"
+
+                    let failed =
+                        requested
+                        |> event (Notification.Problem { id = Some "a"; text = "A failed" })
+                        |> captured "b" ""
+
+                    Expect.equal failed.feedback.conditions.Count 2 "each source keeps its own failure"
+
+                    let retried =
+                        failed |> captureFile "a-retry" "a.txt" |> captured "a-retry" "token-a"
+
+                    Expect.equal retried.feedback.conditions.Count 1 "retry resolves only A"
+                    Expect.stringContains retried.notice.Value "no capture token" "B remains unresolved"
+
+                    let captureText id version reversed state =
+                        let fields =
+                            [ "kind", ClientJson.value "text"
+                              "id", ClientJson.value "c.txt"
+                              "version", ClientJson.value version ]
+
+                        let source = ClientJson.objectValue (if reversed then List.rev fields else fields)
+
+                        let request =
+                            Request.create
+                                id
+                                (RequestOperation.Workspace WorkspaceOperation.Capture)
+                                [ "text", ClientJson.value version; "source", source ]
+
+                        act (ClientAction.SendRequest("capture", request)) state
+
+                    let textFailed = retried |> captureText "c" "v1" false |> captured "c" ""
+                    Expect.equal textFailed.feedback.conditions.Count 2 "text source has independent feedback"
+
+                    let textRetried =
+                        textFailed |> captureText "c-retry" "v2" true |> captured "c-retry" "token-c"
+
+                    Expect.equal
+                        textRetried.feedback.conditions.Count
+                        1
+                        "changed text and source version retain retry ownership"
+
+                    Expect.stringContains textRetried.notice.Value "no capture token" "B remains after C retry"
+
+                testCase "successful rename clears its validation without clearing unrelated feedback"
+                <| fun _ ->
+                    let initial =
+                        ClientState.create "/project" "main"
+                        |> act (ClientAction.Notice "unrelated issue")
+
+                    let invalid = initial |> act (ClientAction.RenameSession "title")
+                    Expect.stringContains invalid.notice.Value "Send a message" "draft cannot be renamed"
+
+                    let created =
+                        invalid
+                        |> act (ClientAction.SendMessage("first", "hello"))
+                        |> event (Notification.Accepted("first", "session-real", "input-real", 1L))
+
+                    Expect.isFalse
+                        ((ClientState.noticeDetails created).Contains "Send a message")
+                        "Session admission satisfies the prerequisite"
+
+                    let emptyTitle = created |> act (ClientAction.RenameSession "")
+                    Expect.stringContains emptyTitle.notice.Value "Enter a Session title" "empty title is rejected"
+
+                    let requested, effects =
+                        ClientState.update (ClientEvent.Act(ClientAction.RenameSession "Title")) emptyTitle
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Rename(id, _)) -> Some id
+                            | _ -> None)
+
+                    let renamed =
+                        requested |> event (Notification.Query("renamed", id, ClientJson.empty))
+
+                    Expect.isFalse
+                        ((ClientState.noticeDetails renamed).Contains "Enter a Session title")
+                        "valid retry removes its validation"
+
+                    Expect.equal renamed.notice (Some "unrelated issue") "unrelated condition remains"
+
+                testCase "copy completion cannot erase disconnect and dismissed details stay inspectable"
                 <| fun _ ->
                     let initial = ClientState.create "/project" "main"
 
@@ -80,7 +226,10 @@ let tests =
                         event (Notification.Query("workspace", thirdId, ClientJson.objectValue [])) stillFailed
 
                     Expect.isEmpty resolved.feedback.conditions "successful current retry resolves owned condition"
-                    Expect.isEmpty resolved.feedback.operations "completed operations do not accumulate"
+
+                    Expect.isFalse
+                        (resolved.pending |> Map.exists (fun _ request -> request.current))
+                        "completed operations do not accumulate"
 
                 testCase "feedback prioritizes selected Session while retaining other conditions"
                 <| fun _ ->
@@ -130,13 +279,15 @@ let tests =
                 testCase "disconnect retires tracking for queries removed from pending state"
                 <| fun _ ->
                     let requested, _ = query "alpha" (ClientState.create "/project" "main")
-                    Expect.isNonEmpty requested.feedback.operations "active query is tracked"
+
+                    Expect.isTrue
+                        (requested.pending |> Map.exists (fun _ request -> request.current))
+                        "active query is tracked"
 
                     let offline =
                         ClientState.update (ClientEvent.Disconnected "wire lost") requested |> fst
 
                     Expect.isEmpty offline.pending "query no longer awaits a reply"
-                    Expect.isEmpty offline.feedback.operations "retired operations cannot accumulate"
 
                 testCase "repeated condition does not reannounce until a new operation"
                 <| fun _ ->

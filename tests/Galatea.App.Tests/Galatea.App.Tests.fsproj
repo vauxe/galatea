@@ -6,7 +6,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\TerminalSupport\VirtualTerminal.fs"><Link>VirtualTerminal.fs</Link></Compile>
+    <Compile Include="..\TerminalSupport\TestTerminalDevice.fs"><Link>TestTerminalDevice.fs</Link></Compile>
     <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
+    <Compile Include="BackendFixture.fs" />
     <Compile Include="NativeTests.fs" />
     <Compile Include="AgentDirectoryTests.fs" />
     <Compile Include="ProjectConfigurationTests.fs" />
@@ -24,7 +27,6 @@
     <Compile Include="AgentContextTests.fs" />
     <Compile Include="MaintenanceTests.fs" />
     <Compile Include="TimerTests.fs" />
-    <Compile Include="WorkspaceCopyTests.fs" />
     <Compile Include="DelegateTests.fs" />
     <Compile Include="CheckTests.fs" />
     <Compile Include="CommandCheckTests.fs" />

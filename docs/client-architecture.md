@@ -16,7 +16,18 @@ For frame changes, read [rendering](#rendering).
 App supplies the terminal and script interfaces with the same communication operations.
 These operations own local endpoint discovery, the access key, pooled HTTP requests, and NDJSON event subscription.
 They bound message I/O, reconnect event streams, and associate responses with pending requests.
-Protocol owns wire types, codecs, and framing.
+Protocol owns wire types, request construction, codecs, and framing.
+Tui selects a typed `RequestOperation` and supplies its data.
+The decoded request retains its operation type through backend dispatch.
+The encoder writes the request kind, identity, and operation field.
+Goal requests carry a typed definition and an expected revision through backend dispatch.
+Other operation handlers validate their data fields.
+HTTP passes decoded requests directly to the backend handler, which returns one response.
+One backend request boundary converts handler failures into responses with the original request identity.
+Event subscription has a separate initial-snapshot callback.
+Protocol defines response matching by request identity and response kind.
+HTTP, the script relay, and Tui use those shared rules.
+Tui ignores mismatched responses before updating requests, feedback, or navigation.
 Tui accepts injected communication functions whose signatures use Protocol types.
 The interfaces choose requests and consume responses and events.
 
@@ -91,6 +102,26 @@ Keep one snapshot with received facts, history, conversation interactions,
 client navigation, and pending-operation identities. Group these values by
 lifetime. Switching a Session changes navigation without rebuilding that
 Session's interaction state.
+
+History parts retain the shared `HistoryPart` type through presentation.
+Each pending read has a typed purpose that owns its display item, source identity, and requested byte offset.
+Result handling uses those captured values. The saved wire request supports transport and retry.
+Pending requests also own supersession within each operation and source.
+Session metadata, capability queries, draft defaults, and request feedback use that ownership instead of separate request tables.
+Superseded receipts still retire their requests. They cannot replace current query results or feedback.
+Feedback stores unresolved conditions. Metadata views derive failures from those conditions; an accepted Session snapshot resolves the corresponding failure.
+Goal editing stores its mode and base revision. The current Session snapshot determines whether that draft needs review.
+Submission sends the reviewed revision. A server conflict preserves the draft for review.
+Panel responses update their originating state when the matching pending request retires.
+Request identity prevents duplicate application.
+
+Transitions record failures and progress explicitly. Displayed notices are derived from that feedback.
+
+Response validation failures retain the request identity and originating Session until a successful retry resolves them.
+Capture sources and content fields own separate feedback, so independent failures remain visible.
+Repeated requests for the same source share retry ownership; superseded responses cannot clear newer failures.
+Preview versions and captured text do not change that ownership.
+Local validation belongs to its action. Retrying that action replaces its validation without clearing unrelated conditions.
 
 | responsibility | boundary |
 |---|---|
@@ -290,9 +321,13 @@ text responsive. The client retains control of its viewport and changed-cell
 rendering.
 
 Completion reconciles an existing stream with retained source under the same entry identity.
-When viewing or copying requires full content, read the retained source.
 Label unresolved completeness. Changed source replaces content under the same
 identity and invalidates its selection.
+
+When viewing or copying requires full content, read the retained source.
+Content reads retain the record identity and digest; apply bytes only while both match the displayed source.
+If a read fails, retire its pending copy action.
+A later text view requires a new copy action to change the clipboard.
 
 Interrupted text stays local and readable with its reason. It never becomes
 model history. Retries use new identities.

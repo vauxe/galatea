@@ -88,6 +88,7 @@ module internal GoalRecords =
 
             let ended =
                 { goal with
+                    revision = goal.revision + 1L
                     state = GoalState.Cancelled
                     reason = ExactText.tryCreate limits.maxInlineUtf8Bytes reason |> Database.require }
 

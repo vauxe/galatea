@@ -281,19 +281,29 @@ module internal LocalFileSearch =
 
                             try
                                 let text = Utf8.decode bytes
-                                let lines = text.Replace("\r\n", "\n").Split('\n')
+                                let mutable start = 0
+                                let mutable lineNumber = 0
 
-                                lines
-                                |> Array.iteri (fun index line ->
-                                    let line =
-                                        if line.EndsWith("\r", StringComparison.Ordinal) then
-                                            line.Substring(0, line.Length - 1)
+                                while start < text.Length && failure.IsNone do
+                                    let newline = text.IndexOf('\n', start)
+                                    let ending = if newline < 0 then text.Length else newline
+                                    let length = ending - start
+
+                                    let length =
+                                        if length > 0 && text[ending - 1] = '\r' then
+                                            length - 1
                                         else
-                                            line
+                                            length
+
+                                    let line = text.Substring(start, length)
+                                    start <- ending + 1
+                                    lineNumber <- lineNumber + 1
 
                                     let found = line.IndexOf(query, StringComparison.Ordinal)
 
-                                    if found >= 0 then
+                                    if found >= 0 && hits.Count = LocalFileLimits.maximumSearchHits limits then
+                                        failure <- Some LocalFileFailure.LimitExceeded
+                                    elif found >= 0 then
                                         let value, truncated =
                                             preview (LocalFileLimits.maximumPreviewUtf8Bytes limits) line
 
@@ -302,10 +312,10 @@ module internal LocalFileSearch =
                                         hits.Add
                                             { pathValue = entry.relativePath
                                               kindValue = LocalSearchHitKind.Text
-                                              lineValue = Some(index + 1)
+                                              lineValue = Some lineNumber
                                               byteColumnValue = Some(int64 (Utf8.byteCount prefix) + 1L)
                                               previewValue = Some value
-                                              previewTruncatedValue = truncated })
+                                              previewTruncatedValue = truncated }
                             with :? DecoderFallbackException ->
                                 skippedBinary <- skippedBinary + 1
                     with
@@ -318,7 +328,6 @@ module internal LocalFileSearch =
 
         match failure with
         | Some reason -> Error reason
-        | None when hits.Count > LocalFileLimits.maximumSearchHits limits -> Error LocalFileFailure.LimitExceeded
         | None ->
             Ok
                 { hits = List.ofSeq hits

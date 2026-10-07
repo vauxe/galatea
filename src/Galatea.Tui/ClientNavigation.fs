@@ -1,5 +1,7 @@
 namespace Galatea.Tui
 
+open Galatea.Protocol
+
 open Galatea.Terminal
 
 /// Pure focus policy. UiApp resolves the requested key or region against the next frame.
@@ -182,7 +184,7 @@ module ClientNavigation =
                     && savedPanels |> List.exists (fun panel -> panel.request = Some id)
                     ->
                     match pending.request with
-                    | Galatea.Protocol.Request.Workspace(_, payload) ->
+                    | Galatea.Protocol.Request.Execute(_, RequestOperation.Workspace _, payload) ->
                         let model =
                             next.panelModels.TryFind pending.target
                             |> Option.defaultValue TerminalPanelModel.empty

@@ -4,6 +4,7 @@ open System
 open System.Text.Json
 open Expecto
 open Galatea.Tui
+open Galatea.Protocol
 
 let private contains expected actual description =
     Expect.stringContains actual expected description
@@ -136,7 +137,7 @@ let tests =
                     contains "future_hit" shown "new hit fields are not lost"
                     contains "future_skip" shown "new skipped fields are not lost"
                     contains "future_root" shown "new root fields are not lost"
-                testCase "readable parts keep literal text, duplicate parts and named attachments"
+                testCase "readable parts keep literal text, duplicate parts and attachments"
                 <| fun _ ->
                     use first =
                         JsonDocument.Parse("""{"kind":"text","text":"Retained content part 1"}""")
@@ -146,21 +147,21 @@ let tests =
 
                     use attachment =
                         JsonDocument.Parse(
-                            """{"kind":"image","name":"diagram.png","media_type":"image/png","byte_length":42,"digest":"sha256:abc"}"""
+                            """{"kind":"image","media_type":"image/png","byte_length":42,"digest":"sha256:abc"}"""
                         )
 
                     let value =
                         { item "parts" "user" 1L "complete" "" with
                             parts =
-                                [ first.RootElement.Clone()
-                                  second.RootElement.Clone()
-                                  attachment.RootElement.Clone() ] }
+                                [ first.RootElement.Deserialize<HistoryPart>() |> nonNull
+                                  second.RootElement.Deserialize<HistoryPart>() |> nonNull
+                                  attachment.RootElement.Deserialize<HistoryPart>() |> nonNull ] }
 
                     let shown = ToolPresentation.readableParts (fun _ text -> text) value
 
                     Expect.equal
                         shown
-                        "Retained content part 1\n\nRetained content part 1\n\ndiagram.png · View full content"
+                        "Retained content part 1\n\nRetained content part 1\n\nAttachment · View full content"
                         "distinct matching parts and literal words remain in order without technical inventory"
 
                     Expect.isFalse (shown.Contains("image/png", StringComparison.Ordinal)) "MIME remains in diagnostics"
@@ -199,7 +200,9 @@ let tests =
 
                     let value =
                         { item "read" "attempt" 1L "returned" raw with
-                            parts = [ metadata; reference; extra ] }
+                            parts =
+                                [ metadata; reference; extra ]
+                                |> List.map (fun part -> part.Deserialize<HistoryPart>() |> nonNull) }
 
                     Expect.equal
                         (ToolPresentation.readableToolParts
@@ -232,7 +235,9 @@ let tests =
                         let metadata = JsonSerializer.SerializeToElement {| kind = "text"; text = raw |}
 
                         { item "read" "attempt" 1L "returned" raw with
-                            parts = [ metadata; referencePart ] }
+                            parts =
+                                [ metadata; referencePart ]
+                                |> List.map (fun part -> part.Deserialize<HistoryPart>() |> nonNull) }
                         |> ToolPresentation.readableToolParts "open" (fun index value ->
                             if index = 0 then
                                 ToolPresentation.readableOutput "open" value

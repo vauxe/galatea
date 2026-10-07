@@ -677,6 +677,178 @@ let tests =
                     Expect.isFalse
                         (isMaterialized reconciled)
                         "hidden unread reconciliation does not project the 5000-item source"
+                testCase "content reads follow their record and digest across replacement and out-of-order replies"
+                <| fun _ ->
+                    let oldDigest = String.replicate 64 "a"
+
+                    let part digest : HistoryPart =
+                        { kind = "reference"
+                          text = None
+                          digest = Some digest
+                          media_type = Some "text/plain"
+                          byte_length = Some 3L
+                          preview = None }
+
+                    for newRecord, newDigest in
+                        [ "attempt:new", oldDigest
+                          "attempt:new", String.replicate 64 "b"
+                          "attempt:old", String.replicate 64 "b" ] do
+                        let oldItem =
+                            { toolItem "call:tool" "tool" 10L "returned" "preview" with
+                                record = Some "attempt:old"
+                                parts = [ part oldDigest ] }
+
+                        let initial = ClientState.create "/project" "main"
+
+                        let replace (item: ClientItem) (state: ClientState) =
+                            { state with
+                                conversations =
+                                    state.conversations.Add(
+                                        "main",
+                                        { state.conversations["main"] with
+                                            session = Some "session"
+                                            items = Map.ofList [ item.id, item ] }
+                                    ) }
+
+                        let load state =
+                            ClientState.update (ClientEvent.Act(ClientAction.LoadContentPart(oldItem.id, 0))) state
+
+                        let request effects =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
+                                | _ -> None)
+
+                        let reply id digest state =
+                            ClientState.update
+                                (ClientEvent.Received(
+                                    Notification.Query(
+                                        "recall",
+                                        id,
+                                        JsonSerializer.SerializeToElement
+                                            {| digest = digest
+                                               range_start = 0L
+                                               range_end = 3L
+                                               byte_length = 3L
+                                               complete = true
+                                               base64 = "YWJj" |}
+                                    )
+                                ))
+                                state
+                            |> fst
+
+                        let readingOld, effects = initial |> replace oldItem |> load
+                        let oldId, _ = request effects
+                        let _, duplicate = load readingOld
+                        Expect.isEmpty duplicate "the same source shares its pending read"
+
+                        let updated =
+                            replace
+                                { oldItem with
+                                    record = Some newRecord
+                                    source = ClientItemSource.Record 20L
+                                    parts = [ part newDigest ] }
+                                readingOld
+
+                        let afterOld = reply oldId oldDigest updated
+
+                        Expect.isEmpty
+                            afterOld.conversations["main"].items[oldItem.id].contentSlices
+                            "stale bytes are discarded"
+
+                        Expect.isFalse (afterOld.pending.ContainsKey oldId) "stale request is retired"
+
+                        let readingNew, effects = load afterOld
+                        let newId, body = request effects
+                        Expect.equal (ClientJson.text "digest" body) newDigest "new read uses the current source"
+                        Expect.equal (ClientJson.number "offset" body) 0L "replacement starts at zero"
+                        let loaded = reply newId newDigest readingNew
+                        let slice = loaded.conversations["main"].items[oldItem.id].contentSlices[0]
+                        Expect.equal (ClientJson.text "digest" slice) newDigest "current content is retained"
+
+                        if newRecord <> "attempt:old" then
+                            let concurrent, effects = load updated
+                            let concurrentId, _ = request effects
+                            let loaded = reply concurrentId newDigest concurrent
+                            let afterLate = reply oldId oldDigest loaded
+
+                            Expect.equal
+                                (ClientJson.text
+                                    "digest"
+                                    afterLate.conversations["main"].items[oldItem.id].contentSlices[0])
+                                newDigest
+                                "late old response preserves the completed new read"
+                testCase "failed output copy retires its intent before a later text view"
+                <| fun _ ->
+                    let item =
+                        { toolItem "call:tool" "tool" 10L "returned" "preview" with
+                            availability = Some "chunked"
+                            metadata =
+                                Some(
+                                    JsonSerializer.SerializeToElement
+                                        {| output_offset = 1
+                                           output_length = 2 |}
+                                ) }
+
+                    let initial = ClientState.create "/project" "main"
+
+                    let initial =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    { initial.conversations["main"] with
+                                        session = Some "session"
+                                        items = Map.ofList [ item.id, item ] }
+                                ) }
+
+                    let request effects =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | _ -> None)
+
+                    let copying, effects =
+                        ClientState.update (ClientEvent.Act(ClientAction.CopyItem(item.id, "output"))) initial
+
+                    let failed, _ =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some(request effects)
+                                      text = "Read failed." }
+                            ))
+                            copying
+
+                    Expect.isNone failed.pendingCopy "read failure retires the output copy intent"
+
+                    let viewing, effects =
+                        ClientState.update (ClientEvent.Act(ClientAction.LoadRecordText(item.id, "text"))) failed
+
+                    let loaded, effects =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Query(
+                                    "recall",
+                                    request effects,
+                                    JsonSerializer.SerializeToElement
+                                        {| entry = item.id
+                                           field = "text"
+                                           range_start = 0L
+                                           range_end = 3L
+                                           total_bytes = 3L
+                                           complete = true
+                                           text = "abc" |}
+                                )
+                            ))
+                            viewing
+
+                    Expect.isEmpty effects "viewing text does not resume the failed copy"
+
+                    let _, effects =
+                        ClientState.update (ClientEvent.Act(ClientAction.CopyItem(item.id, "output"))) loaded
+
+                    Expect.equal effects [ ClientEffect.Copy "bc" ] "explicit retry copies only the output"
                 testCase "stale record text read cannot overwrite a newer tool Attempt"
                 <| fun _ ->
                     let oldItem =
@@ -700,7 +872,7 @@ let tests =
                     let request effects =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, body)) when
+                            | ClientEffect.Send(RecallRequest(id, body)) when
                                 ClientJson.text "view" body = "record_text"
                                 ->
                                 Some(id, body)

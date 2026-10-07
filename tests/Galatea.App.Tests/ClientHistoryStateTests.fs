@@ -18,7 +18,7 @@ let private seeded key session =
 let private sentHistory effects =
     effects
     |> List.pick (function
-        | ClientEffect.Send(Request.Recall(id, body)) -> Some(id, ClientJson.text "around" body)
+        | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, ClientJson.text "around" body)
         | _ -> None)
 
 let private answer id state =
@@ -309,7 +309,7 @@ let tests =
                     let readId, readBody =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, body)) -> Some(id, body)
+                            | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
                     Expect.equal (ClientJson.text "view" readBody) "record_text" "short reply preview starts exact read"
@@ -455,7 +455,7 @@ let tests =
                     let request, body =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Recall(id, body)) -> Some(id, body)
+                            | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
                     Expect.equal (ClientJson.text "field" body) "arguments" "the read targets tool arguments"

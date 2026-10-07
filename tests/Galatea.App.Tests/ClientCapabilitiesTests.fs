@@ -124,7 +124,7 @@ let tests =
 
                         use output = new StringWriter()
 
-                        AgentHost.run data input output CancellationToken.None
+                        BackendFixture.run data input output CancellationToken.None
                         |> fun task -> task.GetAwaiter().GetResult() |> ok
 
                         let notifications =
@@ -203,7 +203,7 @@ let tests =
                         Expect.equal (store.ActiveCalls() |> ok) [] "inspection records no Calls"
 
                         let snapshot =
-                            ClientPresentation.session store 4096L (store.Session session |> ok |> Option.get)
+                            ClientPresentation.session 4096L (store.SessionStatus session |> ok |> Option.get)
 
                         Expect.equal
                             snapshot.budget_owner
@@ -217,7 +217,7 @@ let tests =
                         |> ignore
 
                         let snapshot =
-                            ClientPresentation.session store 4096L (store.Session session |> ok |> Option.get)
+                            ClientPresentation.session 4096L (store.SessionStatus session |> ok |> Option.get)
 
                         Expect.equal snapshot.budget_limit (Some 100L) "configured total is explicit"
 
