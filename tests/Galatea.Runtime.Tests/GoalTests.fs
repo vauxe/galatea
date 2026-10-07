@@ -44,7 +44,7 @@ let private goalForChecks (store: Store) session instant =
         session,
         "completion-goal",
         owner,
-        SessionControl.Goal(Some(definition "Finish checked output")),
+        SessionControl.Goal(0L, Some(definition "Finish checked output")),
         instant
     )
     |> ok
@@ -139,7 +139,70 @@ let tests =
         "goals"
         [ testList
               "integration"
-              [ testCase "cancelling a goal revision stops only its work and retains late outcomes"
+              [ testCase "goal updates reject stale revisions and preserve duplicate receipts"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = prepare store root
+
+                        let change id revision value =
+                            store.ApplyControl(
+                                limits,
+                                session,
+                                id,
+                                owner,
+                                SessionControl.Goal(revision, value),
+                                Instant 1L
+                            )
+
+                        let first = change "create" 0L (Some(definition "original")) |> ok
+                        change "other" 1L (Some(definition "newer")) |> ok |> ignore
+                        let before = store.PendingInputs session |> ok
+
+                        Expect.isError
+                            (change "stale" 1L (Some(definition "stale draft")))
+                            "unseen concurrent edit is rejected"
+
+                        Expect.equal
+                            (store.PendingInputs session |> ok)
+                            before
+                            "conflict admits no input or continuation"
+
+                        Expect.equal
+                            (store.Goal session |> ok |> Option.get).definition.objective
+                            (text "newer")
+                            "newer definition survives"
+
+                        let duplicate = change "create" 0L (Some(definition "original")) |> ok
+                        Expect.equal duplicate.input first.input "redelivery keeps its receipt after revision changes"
+                        Expect.isTrue duplicate.duplicate "revision guard runs after deduplication"
+
+                        Expect.isError
+                            (change "create" 1L (Some(definition "original")))
+                            "precondition belongs to request identity"
+
+                        Expect.isError (change "clear-stale" 1L None) "stale clear cannot cancel newer work"
+                        change "clear" 2L None |> ok |> ignore
+
+                        Expect.equal
+                            (store.Goal session |> ok |> Option.get).revision
+                            3L
+                            "clearing invalidates old drafts"
+
+                        Expect.isError
+                            (change "after-clear" 2L (Some(definition "stale")))
+                            "cleared goal cannot be revived by an old draft"
+
+                        change "fresh" 3L (Some(definition "fresh")) |> ok |> ignore
+
+                        store.ApplyControl(limits, session, "cancel", owner, SessionControl.Cancel, Instant 2L)
+                        |> ok
+                        |> ignore
+
+                        Expect.isError
+                            (change "after-cancel" 4L (Some(definition "stale")))
+                            "cancelled goal cannot be revived by an old draft")
+                testCase "cancelling a goal revision stops only its work and retains late outcomes"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
@@ -170,7 +233,7 @@ let tests =
                             session,
                             "goal1",
                             owner,
-                            SessionControl.Goal(Some(definition "First objective")),
+                            SessionControl.Goal(0L, Some(definition "First objective")),
                             Instant 1L
                         )
                         |> ok
@@ -199,7 +262,7 @@ let tests =
                             session,
                             "goal2",
                             owner,
-                            SessionControl.Goal(Some(definition "New objective")),
+                            SessionControl.Goal(1L, Some(definition "New objective")),
                             Instant 4L
                         )
                         |> ok
@@ -324,7 +387,7 @@ let tests =
                             session,
                             "goal",
                             owner,
-                            SessionControl.Goal(Some(definition "Work")),
+                            SessionControl.Goal(0L, Some(definition "Work")),
                             Instant 2L
                         )
                         |> ok
@@ -513,7 +576,7 @@ let tests =
                                     session,
                                     "goal1",
                                     owner,
-                                    SessionControl.Goal(Some(definition "Original task")),
+                                    SessionControl.Goal(0L, Some(definition "Original task")),
                                     Instant 1L
                                 )
                                 |> ok
@@ -524,7 +587,7 @@ let tests =
                                     session,
                                     "goal1",
                                     owner,
-                                    SessionControl.Goal(Some(definition "Original task")),
+                                    SessionControl.Goal(0L, Some(definition "Original task")),
                                     Instant 2L
                                 )
                                 |> ok
@@ -547,7 +610,7 @@ let tests =
                                     session,
                                     "goal1",
                                     owner,
-                                    SessionControl.Goal(Some(definition "Changed meaning")),
+                                    SessionControl.Goal(0L, Some(definition "Changed meaning")),
                                     Instant 3L
                                 ))
                                 "request identity cannot change its goal"
@@ -558,7 +621,7 @@ let tests =
                                     session,
                                     "goal2",
                                     owner,
-                                    SessionControl.Goal(Some(definition "Revised task")),
+                                    SessionControl.Goal(1L, Some(definition "Revised task")),
                                     Instant 4L
                                 )
                                 |> ok
@@ -610,7 +673,7 @@ let tests =
                             session,
                             "goal1",
                             owner,
-                            SessionControl.Goal(Some(definition "First task")),
+                            SessionControl.Goal(0L, Some(definition "First task")),
                             Instant 1L
                         )
                         |> ok
@@ -642,7 +705,7 @@ let tests =
                             session,
                             "goal2",
                             owner,
-                            SessionControl.Goal(Some(definition "Revised task")),
+                            SessionControl.Goal(1L, Some(definition "Revised task")),
                             Instant 3L
                         )
                         |> ok
@@ -703,7 +766,7 @@ let tests =
                                 session,
                                 "invalid",
                                 owner,
-                                SessionControl.Goal(Some unknown),
+                                SessionControl.Goal(0L, Some unknown),
                                 Instant 1L
                             ))
                             "missing check refused"
@@ -714,7 +777,7 @@ let tests =
                                 session,
                                 "foreign",
                                 { owner with principal = "another" },
-                                SessionControl.Goal(Some(definition "Work")),
+                                SessionControl.Goal(0L, Some(definition "Work")),
                                 Instant 2L
                             ))
                             "source cannot grant a goal"
@@ -727,7 +790,7 @@ let tests =
                             session,
                             "invalid",
                             owner,
-                            SessionControl.Goal(Some(definition "Valid now")),
+                            SessionControl.Goal(0L, Some(definition "Valid now")),
                             Instant 3L
                         )
                         |> ok
@@ -748,13 +811,13 @@ let tests =
                             session,
                             "goal",
                             owner,
-                            SessionControl.Goal(Some(definition "Work")),
+                            SessionControl.Goal(0L, Some(definition "Work")),
                             Instant 1L
                         )
                         |> ok
                         |> ignore
 
-                        store.ApplyControl(limits, session, "clear", owner, SessionControl.Goal None, Instant 2L)
+                        store.ApplyControl(limits, session, "clear", owner, SessionControl.Goal(1L, None), Instant 2L)
                         |> ok
                         |> ignore
 
@@ -776,7 +839,7 @@ let tests =
                             session,
                             "next",
                             owner,
-                            SessionControl.Goal(Some(definition "Another task")),
+                            SessionControl.Goal(2L, Some(definition "Another task")),
                             Instant 3L
                         )
                         |> ok
@@ -875,7 +938,7 @@ let tests =
                                     session,
                                     "goal",
                                     owner,
-                                    SessionControl.Goal(Some(definition "Finish the report")),
+                                    SessionControl.Goal(0L, Some(definition "Finish the report")),
                                     Instant 5L
                                 )
                                 |> ok

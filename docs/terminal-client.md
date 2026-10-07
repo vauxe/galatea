@@ -1176,8 +1176,8 @@ configuration.
 
 If the revision changes during editing, preserve the edit. Ask
 the user to review the newer definition before applying. Do not overwrite the
-edit automatically. The current control has no compare-and-set revision field.
-This local check cannot protect against an unseen concurrent update.
+edit automatically. Send the reviewed goal revision as `expected_revision` when applying or clearing a goal.
+The backend atomically rejects a stale revision. Preserve the draft after rejection and refresh the current goal before review.
 
 Separate Clear goal from Stop work. Clear stops automatic continuation and
 leaves admitted actions alone. Stop follows Session cancellation, including
@@ -1210,9 +1210,9 @@ reason or guarantee that work has resumed.
 
 ## Workspace and review
 
-Workspace follows the viewed Session's actual directory, including an isolated
-child directory. Files and Changes open two filters of the same fullscreen
-browser, keeping its path query, selected row, and expanded directories. Enter
+Workspace follows the viewed Session's actual directory.
+Files and Changes open two filters of the same fullscreen browser.
+The browser keeps its path query, selected row, and expanded directories. Enter
 or a row click opens the selected file or diff in one reader. It also closes the
 picker. Highlighting a row does not replace an open document.
 

@@ -9,11 +9,25 @@ open System.Text.Json.Nodes
 module ClientProtocol =
     let encode request =
         match request with
-        | Request.Control(_, body)
-        | Request.Recall(_, body)
-        | Request.Workspace(_, body)
-        | Request.Settings(_, body) -> body.GetRawText()
-        | Request.Rename(_, body) -> body.GetRawText()
+        | Request.Execute(id, operation, body) ->
+            let kind, field, name = RequestOperation.wire operation
+            let root = JsonObject()
+
+            for property in body.EnumerateObject() do
+                if property.Name <> "kind" && property.Name <> "id" && Some property.Name <> field then
+                    root.Add(property.Name, JsonNode.Parse(property.Value.GetRawText()))
+
+            root.Add("kind", JsonValue.Create kind)
+            root.Add("id", JsonValue.Create id)
+            field |> Option.iter (fun field -> root.Add(field, JsonValue.Create name))
+            root.ToJsonString()
+        | Request.Goal(id, request) -> (GoalRequest.toJson id request).GetRawText()
+        | Request.Rename(id, request) ->
+            JsonSerializer.Serialize
+                {| kind = "rename"
+                   id = id
+                   session_id = request.session_id
+                   title = request.title |}
         | Request.Sessions(id, query) -> (SessionsQuery.toJson id query).GetRawText()
         | Request.Message message ->
             let root =

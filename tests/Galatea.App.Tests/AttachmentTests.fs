@@ -144,4 +144,81 @@ let tests =
                             (Attachments.capture { limits with maxReferencedBytes = 4L } store root body [ path ])
                             "partial file is not admitted as whole attachment"
                     finally
+                        Directory.Delete(root, true)
+                testCase "oversized attachments are refused before allocating their contents"
+                <| fun _ ->
+                    let root =
+                        Path.Combine(Path.GetTempPath(), "galatea-attachment-bound-" + Guid.NewGuid().ToString("N"))
+
+                    Directory.CreateDirectory root |> ignore
+
+                    try
+                        use store = Store.openDirectory (Path.Combine(root, "store")) |> ok
+                        let path = Path.Combine(root, "oversized")
+
+                        let bounded =
+                            { limits with
+                                maxReferencedBytes = 16L * 1024L * 1024L }
+
+                        do
+                            use file = new FileStream(path, FileMode.CreateNew)
+                            file.SetLength(bounded.maxReferencedBytes + 1L)
+
+                        let body = Content.text limits "read" |> ok
+                        let before = GC.GetAllocatedBytesForCurrentThread()
+                        let result = Attachments.capture bounded store root body [ path ]
+                        let allocated = GC.GetAllocatedBytesForCurrentThread() - before
+                        Expect.isError result "complete attachment exceeds the bound"
+                        Expect.isLessThan allocated (1024L * 1024L) "rejection does not allocate the rejected payload"
+                    finally
+                        Directory.Delete(root, true)
+                testCase "attachment previews preserve text and shared byte limits"
+                <| fun _ ->
+                    let root =
+                        Path.Combine(Path.GetTempPath(), "galatea-attachment-text-" + Guid.NewGuid().ToString("N"))
+
+                    Directory.CreateDirectory root |> ignore
+
+                    try
+                        use store = Store.openDirectory (Path.Combine(root, "store")) |> ok
+                        let textPath = Path.Combine(root, "text.bin")
+                        let binaryPath = Path.Combine(root, "binary.txt")
+                        let bytes = Utf8.encode "猫和树"
+                        File.WriteAllBytes(textPath, bytes)
+                        File.WriteAllBytes(binaryPath, [| 255uy; 0uy |])
+                        let body = Content.text limits "read" |> ok
+
+                        let captured =
+                            Attachments.capture limits store root body [ textPath; binaryPath ] |> ok
+
+                        let references = AgentContent.references captured
+
+                        Expect.equal
+                            (references |> List.map ExactContentRef.mediaType)
+                            [ "text/plain; charset=utf-8"; "application/octet-stream" ]
+                            "types follow content"
+
+                        Expect.equal
+                            (store.ReadContent(references[0], 0L, 100, 100) |> ok)
+                            bytes
+                            "exact text is retained"
+
+                        let previews =
+                            references |> List.map (ExactContentRef.preview >> Option.map ExactText.value)
+
+                        Expect.equal
+                            previews
+                            [ Some "text.bin\n猫和树"; Some "binary.txt" ]
+                            "text is decoded once and binary uses its filename"
+
+                        Expect.isError
+                            (Attachments.capture
+                                { limits with
+                                    maxReferencedBytes = bytes.LongLength + 1L }
+                                store
+                                root
+                                body
+                                [ textPath; binaryPath ])
+                            "attachments share one byte budget"
+                    finally
                         Directory.Delete(root, true) ] ]

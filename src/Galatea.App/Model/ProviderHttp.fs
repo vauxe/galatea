@@ -211,11 +211,7 @@ module ProviderHttp =
             if String.IsNullOrWhiteSpace details then
                 sprintf "provider HTTP %d" code
             else
-                let bounded =
-                    if UnicodeText.scalarCount details > 300 then
-                        UnicodeText.prefixScalars 300 details
-                    else
-                        details
+                let bounded = UnicodeText.prefixScalars 300 details
 
                 sprintf "provider HTTP %d: %s" code bounded
 

@@ -20,7 +20,7 @@ module internal GoalSnapshots =
                     if reader.GetString 0 = "input" then
                         [ (Serialization.decode<Input> bytes).content ]
                     else
-                        match (Serialization.decode<Attempt> bytes).outcome with
+                        match (decodeAttempt transaction bytes).outcome with
                         | Some(CallOutcome.Returned(AttemptOutput.Content(Some body))) -> [ body ]
                         | Some(CallOutcome.Returned(AttemptOutput.Model response)) ->
                             response.items
@@ -119,7 +119,7 @@ module internal GoalSnapshots =
             transaction
             "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.goal_revision = @revision AND c.cancelled = 0 AND a.purpose = 'respond' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
             [ "@session", box (SessionId.toText session); "@revision", box goal.revision ]
-            (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+            (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
         |> Option.filter (fun attempt ->
             match attempt.outcome with
@@ -172,7 +172,7 @@ module internal GoalTransitions =
                 transaction
                 "SELECT payload FROM attempts WHERE call_id = @id AND context_committed = 1 ORDER BY number DESC LIMIT 1;"
                 [ "@id", box (CallId.toText parentId) ]
-                (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
             |> List.tryHead
             |> Option.defaultWith (fun () -> invalidOp "The parent response is not committed.")
 
@@ -370,7 +370,7 @@ module internal GoalTransitions =
             try
                 let _, parent, requestPosition, _ = source transaction call
                 Some(currentGoal transaction call parent requestPosition now)
-            with _ ->
+            with :? InvalidOperationException ->
                 None
 
         match current with

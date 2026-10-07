@@ -180,7 +180,7 @@ module CompactionStore =
                     transaction
                     "SELECT payload FROM attempts WHERE call_id = @call AND purpose IS NOT NULL ORDER BY number DESC LIMIT 1;"
                     [ "@call", box (CallId.toText call) ]
-                    (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                    (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
                 |> List.tryPick _.request)
 
         member this.WaitingForContext(session) =

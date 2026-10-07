@@ -16,9 +16,24 @@ module RetentionStore =
     let private retainedBytes transaction =
         scalar
             transaction
-            "SELECT COALESCE(SUM(size), 0) FROM (SELECT length(payload) AS size FROM inputs UNION ALL SELECT length(payload) FROM calls UNION ALL SELECT length(payload) FROM attempts);"
+            "SELECT COALESCE(SUM(size), 0) FROM (SELECT length(payload) AS size FROM inputs UNION ALL SELECT length(payload) FROM calls UNION ALL SELECT length(payload) FROM attempts UNION ALL SELECT length(payload) FROM request_context);"
             []
         |> unbox<int64>
+
+    // Return the bytes actually freed; shared entries remain until their last owner is removed.
+    let private pruneContext transaction =
+        query transaction """
+            WITH RECURSIVE retained(id) AS (
+                SELECT json_extract(payload, '$.request.prefix') FROM attempts WHERE payload IS NOT NULL
+                UNION SELECT json_extract(payload, '$.request.tools') FROM attempts WHERE payload IS NOT NULL
+                UNION SELECT json_extract(payload, '$.request.conversation') FROM attempts WHERE payload IS NOT NULL
+                UNION SELECT json_extract(payload, '$.request.envelopes') FROM attempts WHERE payload IS NOT NULL
+                UNION SELECT n.parent FROM request_context n JOIN retained r ON n.id = r.id WHERE n.parent IS NOT NULL
+            )
+            DELETE FROM request_context WHERE id NOT IN (SELECT id FROM retained WHERE id IS NOT NULL)
+            RETURNING length(payload);
+            """ [] (fun reader -> reader.GetInt64 0)
+        |> List.sum
 
     type Store with
         member this.CleanHistory(maximumBytes: int64, maximumRecords: int) =
@@ -29,7 +44,7 @@ module RetentionStore =
                             if maximumBytes < 0L || maximumRecords < 1 || maximumRecords > 1024 then
                                 invalidOp "Retention bounds are invalid."
 
-                            let mutable retained = retainedBytes transaction
+                            let mutable retained = retainedBytes transaction - pruneContext transaction
 
                             let candidates =
                                 if retained <= maximumBytes then
@@ -111,7 +126,8 @@ module RetentionStore =
                                         [ "@kind", box kind; "@id", box id ]
                                     |> ignore
 
-                                    retained <- retained - size
+                                    let sharedBytes = if kind = "attempt" then pruneContext transaction else 0L
+                                    retained <- retained - size - sharedBytes
                                     removed <- removed + 1
 
                             // Content can be retained before the result Input commits. At a
@@ -204,5 +220,6 @@ module RetentionStore =
                             | :? UnauthorizedAccessException -> ()
 
                         { report with removedContent = removed })
-                with failure ->
-                    Error failure.Message)
+                with
+                | :? StoreFailure -> reraise ()
+                | failure -> Error failure.Message)

@@ -1,24 +1,16 @@
 namespace Galatea.App
 
 open System
-open System.Globalization
 open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
 
 module internal DelegateTool =
-    let create
-        limits
-        (store: Store)
-        (tools: ToolAdapter list)
-        (presets: Map<string, DelegationPreset>)
-        (workspace: LocalAuthority option)
-        (dynamicExcluded: string list option)
-        =
+    let create limits (store: Store) (tools: ToolAdapter list) (presets: Map<string, DelegationPreset>) =
         let declaration =
             BuiltinTools.declaration
                 "delegate"
-                ("Start a child task, steer it, or cancel it. Give a clear objective and selected context. The handle identifies the start Call; progress and a final report arrive later. Children share the root budget and can only narrow inherited access. Configured presets: "
+                ("Start a child task, steer it, or cancel it. Give a clear objective and selected context. The handle identifies the start Call; progress and a final report arrive later. Children share workspace files and the root budget, and can only narrow inherited access. Assign separate write ownership for concurrent edits. Configured presets: "
                  + (presets |> Map.toList |> List.map fst |> String.concat ", "))
                 """{"type":"object","properties":{"operation":{"type":"string","enum":["start","steer","cancel"]},"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"preset":{"type":"string"},"requirements":{"type":"array","items":{"type":"string"}},"goal":{"type":"boolean"},"deadline":{"type":"string"},"handle":{"type":"string"},"message":{"type":"string"},"brief":{"type":"object","properties":{"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"requirements":{"type":"array","items":{"type":"string"}},"goal":{"type":"boolean"},"deadline":{"type":"string"}},"additionalProperties":false}},"required":["operation"],"additionalProperties":false}"""
 
@@ -60,33 +52,13 @@ module internal DelegateTool =
             | _ -> invalidOp "inputs must be text or an object containing text and references."
 
 
-        let deadline (raw: string) =
-            match
-                DateTimeOffset.TryParseExact(
-                    raw,
-                    [| "yyyy-MM-dd'T'HH:mm:ss'Z'"; "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'" |],
-                    CultureInfo.InvariantCulture,
-                    DateTimeStyles.AssumeUniversal ||| DateTimeStyles.AdjustToUniversal
-                )
-            with
-            | true, value -> Instant(value.ToUnixTimeMilliseconds())
-            | _ -> invalidOp "deadline must be an ISO 8601 UTC instant ending in Z."
-
         let fingerprint =
             [ declaration.contractKey
-              workspace
-              |> Option.map (fun authority ->
-                  Canonical.encodeFields (LocalAuthority.root authority :: LocalAuthority.excluded authority))
-              |> Option.defaultValue ""
-              dynamicExcluded
-              |> Option.map Canonical.encodeFields
-              |> Canonical.encodeOptionalString
               presets
               |> Map.toList
               |> List.map (fun (name, preset) ->
                   Canonical.encodeFields
                       [ name
-                        (if preset.isolated then "copy-v1" else "shared")
                         Canonical.encodeOptionalString preset.model
                         Canonical.encodeOptionalString preset.reasoningEffort
                         Canonical.encodeOptionalString (preset.tools |> Option.map Canonical.encodeFields)
@@ -102,7 +74,7 @@ module internal DelegateTool =
           bind = ToolAdapter.binding (fingerprint) ReplayPolicy.Repeatable (fun _ _ -> Ok None)
           reconcile = None
           execute =
-            fun context call cancellation ->
+            fun context call _ ->
                 task {
                     do! System.Threading.Tasks.Task.Yield()
 
@@ -188,27 +160,6 @@ module internal DelegateTool =
                                                     strings "read_scope" (defaults _.readScope parent.binding.readScope)
                                                 writeScope = write }
 
-                                        let binding =
-                                            if preset |> Option.exists _.isolated then
-                                                let authority =
-                                                    FileTools.authorityFor
-                                                        (Option.toList workspace)
-                                                        (if parent.channel = "http" then None else dynamicExcluded)
-                                                        parent.binding
-                                                        binding.workingDirectory
-                                                    |> Option.defaultWith (fun () ->
-                                                        invalidOp
-                                                            "Isolated delegation needs local workspace authority.")
-
-                                                WorkspaceCopy.create
-                                                    authority
-                                                    context
-                                                    parent.binding
-                                                    binding
-                                                    cancellation
-                                            else
-                                                binding
-
                                         let inputs =
                                             ProviderJson.field arguments "inputs"
                                             |> Option.map (inputs parent.id)
@@ -216,7 +167,7 @@ module internal DelegateTool =
 
                                         let deadline =
                                             optional "deadline"
-                                            |> Option.map deadline
+                                            |> Option.map (Instant.tryParseUtc >> require)
                                             |> Option.orElse (store.CallDeadline context.callId |> require)
 
                                         let brief =
@@ -291,7 +242,8 @@ module internal DelegateTool =
                                                 ProviderJson.field value "goal"
                                                 |> Option.map (fun item -> item.GetBoolean())
                                               deadline =
-                                                ProviderJson.optionalString value "deadline" |> Option.map deadline })
+                                                ProviderJson.optionalString value "deadline"
+                                                |> Option.map (Instant.tryParseUtc >> require) })
 
                                     store.SteerChild(
                                         limits,
@@ -328,7 +280,9 @@ module internal DelegateTool =
                                     {| status = "cancelled"
                                        handle = CallId.toText handle |}
 
-                        return CallOutcome.Returned(Some(Content.text limits result |> require))
-                    with failure ->
+                        return CallOutcome.Returned(Some(Content.resultText result))
+                    with
+                    | :? StoreFailure as failure -> return raise failure
+                    | failure ->
                         return CallOutcome.Refused(Problem.create (Content.text limits failure.Message |> require))
                 } }

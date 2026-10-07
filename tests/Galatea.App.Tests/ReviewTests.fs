@@ -174,15 +174,14 @@ let tests =
               [ testCase "snapshot review presets preserve model settings and refuse workspace options"
                 <| fun () ->
                     let selected: DelegationPreset =
-                        { isolated = false
-                          model = Some "review-model"
+                        { model = Some "review-model"
                           reasoningEffort = Some "high"
                           tools = Some [ "open" ]
                           workingDirectory = None
                           readScope = Some []
                           writeScope = Some [] }
 
-                    for name in [ "model"; "isolated"; "workdir"; "read"; "write"; "tool" ] do
+                    for name in [ "model"; "workdir"; "read"; "write"; "tool" ] do
                         temporary (fun root ->
                             File.WriteAllText(Path.Combine(root, "subject.txt"), "ORIGINAL")
                             use store = Store.openDirectory (Path.Combine(root, "data")) |> ok
@@ -191,7 +190,6 @@ let tests =
 
                             let preset =
                                 match name with
-                                | "isolated" -> { selected with isolated = true }
                                 | "workdir" ->
                                     { selected with
                                         workingDirectory = Some root }
@@ -333,6 +331,7 @@ let tests =
                             "goal",
                             owner,
                             SessionControl.Goal(
+                                0L,
                                 Some
                                     { objective = text "Produce reviewed output"
                                       requiredChecks = set [ "correctness"; "quality" ]
@@ -530,10 +529,7 @@ let tests =
                         File.WriteAllText(Path.Combine(root, "subject.txt"), "ORIGINAL")
                         use store = Store.openDirectory (Path.Combine(root, "data")) |> ok
                         let _, tools = activate store root [ "quality" ]
-                        let authority = LocalAuthority.tryCreate root [] |> ok
-
-                        let delegateTool =
-                            DelegateTool.create limits store tools Map.empty (Some authority) None
+                        let delegateTool = DelegateTool.create limits store tools Map.empty
 
                         let tools = delegateTool :: tools
                         let parent = admit store root

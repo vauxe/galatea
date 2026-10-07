@@ -343,7 +343,7 @@ type SessionControl =
     | Close
     | Budget of int64
     | Bind of BindingChange
-    | Goal of GoalDefinition option
+    | Goal of expectedRevision: int64 * definition: GoalDefinition option
 
 type ControlState =
     { compactRequested: bool

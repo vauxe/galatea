@@ -167,6 +167,7 @@ let private prepareGoalCall (store: Store) directory =
         "goal",
         source,
         SessionControl.Goal(
+            0L,
             Some
                 { objective = exact "Finish work"
                   requiredChecks = Set.empty
@@ -206,7 +207,134 @@ let tests =
         "scheduling"
         [ testList
               "e2e"
-              [ testCase "goal deadlines reject claims while permitting reconciliation and outcome delivery"
+              [ testCase "storage failure inside a tool stops dispatch without recording a refusal"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let _, calls =
+                            prepare store directory [ toolCall "failure" ] ReplayPolicy.AtMostOnce None
+
+                        let adapter =
+                            tool ReplayPolicy.AtMostOnce (fun _ _ -> Ok None) (fun _ _ _ ->
+                                task {
+                                    store.Transact(fun transaction ->
+                                        StoreRecords.scalar transaction "SELECT * FROM missing_table;" [] |> ignore)
+                                    |> ok
+
+                                    return CallOutcome.Returned None
+                                })
+
+                        let execution = Execution(store, settings [ adapter ] emptyModel)
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 3.)
+                        let mutable failure = false
+
+                        try
+                            execution.Run(stop.Token).GetAwaiter().GetResult()
+                        with
+                        | :? StoreFailure -> failure <- true
+                        | :? AggregateException as errors ->
+                            failure <-
+                                errors.Flatten().InnerExceptions
+                                |> Seq.exists (fun error -> error :? StoreFailure)
+
+                        Expect.isTrue failure "the host observes the infrastructure failure"
+
+                        let attempts =
+                            store.Attempts()
+                            |> ok
+                            |> List.filter (fun attempt -> attempt.call = calls.Head.id)
+
+                        Expect.all attempts (fun attempt -> attempt.outcome.IsNone) "no false tool outcome commits")
+                testCase "Session status remains coherent while model work commits"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let first =
+                            store.AdmitMessage(contentLimits, message directory "initial" "work") |> ok
+
+                        use start = new ManualResetEventSlim(false)
+
+                        let writer =
+                            Task.Run(fun () ->
+                                start.Wait()
+
+                                for index in 1..300 do
+                                    let receipt =
+                                        if index = 1 then
+                                            first
+                                        else
+                                            store.AdmitMessage(contentLimits, message directory (string index) "work")
+                                            |> ok
+
+                                    let _, attempt =
+                                        store.ClaimTurn(request store directory receipt, "model-v1", now ()) |> ok
+
+                                    Thread.Yield() |> ignore
+
+                                    store.CommitTurn(
+                                        contentLimits,
+                                        attempt.id,
+                                        response [],
+                                        (fun _ _ -> Error "No tools"),
+                                        now ()
+                                    )
+                                    |> ok
+                                    |> ignore)
+
+                        let mutable mixed = false
+                        let mutable samples = 0
+                        start.Set()
+
+                        while not writer.IsCompleted do
+                            let status = store.SessionStatus first.session |> ok |> Option.get
+                            mixed <- mixed || ((status.state = "running") <> (status.runningCalls = 1))
+                            samples <- samples + 1
+
+                        writer.GetAwaiter().GetResult()
+                        Expect.isGreaterThan samples 0 "reader overlaps the writer"
+                        Expect.isFalse mixed "a status contains facts from one committed state")
+                testCase "storage failure during claim stops execution without provider IO or a context pause"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let receipt =
+                            store.AdmitMessage(contentLimits, message directory "work" "work") |> ok
+
+                        store.Transact(fun transaction ->
+                            StoreRecords.execute
+                                transaction
+                                "CREATE TEMP TRIGGER refuse_claim BEFORE INSERT ON attempts BEGIN SELECT RAISE(ABORT, 'injected claim failure'); END;"
+                                []
+                            |> ignore)
+                        |> ok
+
+                        let mutable calls = 0
+
+                        let model =
+                            { emptyModel with
+                                turn =
+                                    fun _ _ _ ->
+                                        calls <- calls + 1
+                                        Task.FromResult(CallOutcome.Returned(response [])) }
+
+                        let execution = Execution(store, settings [] model)
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                        Expect.throwsT<StoreFailure>
+                            (fun () -> execution.Run(stop.Token).GetAwaiter().GetResult())
+                            "claim storage failure exits the scheduler"
+
+                        Expect.equal calls 0 "no adapter ran"
+
+                        Expect.isFalse
+                            (store.Controls receipt.session |> ok).paused
+                            "failure was not relabelled as a context problem"
+
+                        Expect.isEmpty (store.ActiveCalls() |> ok) "failed claim rolled back")
+                testCase "goal deadlines reject claims while permitting reconciliation and outcome delivery"
                 <| fun () ->
                     temporary (fun directory ->
                         use store = Store.openDirectory directory |> ok
@@ -270,7 +398,7 @@ let tests =
                                 session,
                                 "revise",
                                 source,
-                                SessionControl.Goal definition,
+                                SessionControl.Goal(1L, definition),
                                 Instant 3L
                             )
                             |> ok
@@ -297,6 +425,7 @@ let tests =
                             "revise",
                             source,
                             SessionControl.Goal(
+                                1L,
                                 Some
                                     { objective = exact "Updated objective"
                                       requiredChecks = Set.empty
@@ -349,6 +478,7 @@ let tests =
                                 id,
                                 source,
                                 SessionControl.Goal(
+                                    (store.Goal session |> ok |> Option.get).revision,
                                     Some
                                         { objective = exact "Keep working"
                                           requiredChecks = Set.empty
@@ -684,6 +814,7 @@ let tests =
                             "set-goal",
                             source,
                             SessionControl.Goal(
+                                0L,
                                 Some
                                     { objective = exact "Finish work"
                                       requiredChecks = Set.empty
@@ -740,7 +871,20 @@ let tests =
 
                         Expect.isTrue execution.HasPendingWork "admitted tool can run without another client"
 
+                        Expect.equal
+                            (store.CallReadiness(calls.Head, now ()) |> ok)
+                            CallReadiness.Ready
+                            "queued work is ready"
+
+                        Expect.isTrue execution.IsBusy "ready work keeps EOF waiting"
+
                         let _, attempt = store.ClaimCall(contentLimits, calls.Head.id, now ()) |> ok
+
+                        Expect.equal
+                            (store.CallReadiness(calls.Head, now ()) |> ok)
+                            CallReadiness.Running
+                            "claim changes readiness atomically"
+
                         let (Instant current) = now ()
 
                         store.CompleteCall(
@@ -753,6 +897,18 @@ let tests =
                         |> ignore
 
                         Expect.isTrue execution.HasPendingWork "a future retry still requires the host"
+                        Expect.isFalse execution.IsBusy "a future retry is distinct from immediate work"
+
+                        Expect.equal
+                            (store.CallReadiness(calls.Head, now ()) |> ok)
+                            (CallReadiness.Scheduled(Instant(current + 60000L)))
+                            "retry keeps its due time"
+
+                        Expect.isEmpty (store.EligibleCalls(session, now ()) |> ok) "dispatch uses the same readiness"
+
+                        Expect.isError
+                            (store.ClaimCall(contentLimits, calls.Head.id, now ()))
+                            "claim rechecks retry timing"
 
                         Expect.equal
                             (store.SchedulingSessions() |> ok)
@@ -765,10 +921,51 @@ let tests =
 
                         Expect.isFalse execution.HasPendingWork "paused retry cannot advance"
 
+                        match store.CallReadiness(calls.Head, now ()) |> ok with
+                        | CallReadiness.Blocked _ -> ()
+                        | other -> failtestf "Paused work must be blocked, got %A" other
+
                         Expect.equal
                             (store.SchedulingSessions() |> ok)
                             [ session ]
                             "dispatch retains authority over paused candidates")
+                testCase "claimed tools and replies stay busy before worker registration"
+                <| fun () ->
+                    for item in [ toolCall "queued"; ModelItem.Text(body "reply") ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+                            let session, calls = prepare store directory [ item ] ReplayPolicy.Repeatable None
+                            let mutable current: Execution option = None
+                            let observed = ResizeArray<string * bool * bool>()
+
+                            let configuration =
+                                { settings
+                                      [ tool ReplayPolicy.Repeatable (fun _ _ -> Ok None) (fun _ _ _ ->
+                                            Task.FromResult(CallOutcome.Returned None)) ]
+                                      emptyModel with
+                                    notify =
+                                        function
+                                        | RuntimeEvent.CallChanged(call, _, CallState.Running) when
+                                            call.id = calls.Head.id
+                                            ->
+                                            observed.Add(
+                                                store.CallState call.id |> ok,
+                                                current.Value.IsBusy,
+                                                current.Value.HasPendingWork
+                                            )
+                                        | _ -> () }
+
+                            let execution = Execution(store, configuration)
+                            current <- Some execution
+                            execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                (Seq.toList observed)
+                                [ "running", true, true ]
+                                "a committed claim keeps both host work queries active"
+
+                            Expect.isFalse execution.IsBusy "completed work releases the host"
+                            Expect.isFalse execution.HasPendingWork "no future work remains")
                 testCase "a running scheduler rejects another driver and permits live state queries"
                 <| fun () ->
                     temporary (fun directory ->
@@ -911,6 +1108,7 @@ let tests =
                                 TaskCreationOptions.RunContinuationsAsynchronously
                             )
 
+                        let entered = gates ()
                         let mutable failClock = 0
                         let primary = InvalidOperationException("scheduler failed")
 
@@ -922,6 +1120,7 @@ let tests =
                                         |> ignore
 
                                         Volatile.Write(&failClock, 1)
+                                        entered.TrySetResult() |> ignore
                                         pending.Task }
 
                         let configuration =
@@ -937,7 +1136,10 @@ let tests =
                         let mutable observed: AggregateException option = None
 
                         try
-                            execution.Run(stop.Token).WaitAsync(TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
+                            let host = execution.Run(stop.Token)
+                            entered.Task.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+                            execution.Wake()
+                            host.WaitAsync(TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
                         with :? AggregateException as error ->
                             observed <- Some error
 

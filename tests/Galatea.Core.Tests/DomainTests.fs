@@ -108,12 +108,34 @@ let ``content validation rejects invalid limits`` () =
     for invalid, limit in invalidConfigurations do
         expectContentError (ContentError.InvalidLimit limit) (ContentPart.validateAll invalid [])
 
+let ``UTC instants accept exact timestamps and reject ambiguous dates`` () =
+    for value, expected in
+        [ "1970-01-01T00:00:00Z", 0L
+          "1970-01-01T00:00:00.1234567Z", 123L
+          "1969-12-31T23:59:59Z", -1000L
+          "2000-02-29T12:30:00Z", 951827400000L ] do
+        Expect.equal (Instant.tryParseUtc value) (Ok(Instant expected)) "UTC milliseconds are preserved"
+
+    for value in
+        [ ""
+          "01/02/2030 03:04:05Z"
+          "January 2, 2030 03:04:05Z"
+          "2030-01-02 03:04:05Z"
+          "2030-01-02T03:04:05+00:00"
+          "2030-01-02T03:04Z"
+          "2030-01-02T03:04:05"
+          "2030-02-29T03:04:05Z" ] do
+        Expect.isError (Instant.tryParseUtc value) ("invalid UTC instant: " + value)
+
 let tests =
     testList
         "Galatea.Core.DomainTests"
         [ testList
               "unit"
               [ testCase
+                    "UTC instants accept exact timestamps and reject ambiguous dates"
+                    ``UTC instants accept exact timestamps and reject ambiguous dates``
+                testCase
                     "content digests use canonical lower-case SHA-256"
                     ``content digests use canonical lower-case SHA-256``
                 testCase

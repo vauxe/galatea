@@ -47,7 +47,6 @@
     <Compile Include="Shell.fs" />
     <Compile Include="Config.fs" />
     <Compile Include="FileTools.fs" />
-    <Compile Include="WorkspaceCopy.fs" />
     <Compile Include="DelegateTool.fs" />
     <Compile Include="AgentPlugins.fs" />
     <Compile Include="Skills.fs" />
@@ -59,6 +58,7 @@
     <Compile Include="ClientBinding.fs" />
     <Compile Include="ClientControl.fs" />
     <Compile Include="ClientPresentation.fs" />
+    <Compile Include="ClientRecall.fs" />
     <Compile Include="AgentContext.fs" />
     <Compile Include="BackendDiscovery.fs" />
     <Compile Include="ClientTransport.fs" />

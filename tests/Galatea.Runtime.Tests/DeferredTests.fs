@@ -134,7 +134,102 @@ let tests =
         "deferred results"
         [ testList
               "integration"
-              [ testCase "host liveness includes an owed timer even when its Session is paused"
+              [ testCase "host sleeps until a commit or timer deadline"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session, call, attempt = timer store "main" "start"
+
+                        let now () =
+                            Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+
+                        let due = Instant(DateTimeOffset.UtcNow.AddSeconds(1.).ToUnixTimeMilliseconds())
+                        store.ScheduleTimer(limits, call.id, due, body "wake probe") |> ok
+                        settle store attempt.id
+
+                        let gate () =
+                            System.Threading.Tasks.TaskCompletionSource<unit>(
+                                System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously
+                            )
+
+                        let visited, admitted, delivered = gate (), gate (), gate ()
+                        let mutable notices = 0
+
+                        let model =
+                            { adapter = "model"
+                              turn =
+                                fun _ request _ ->
+                                    for item in request.conversation do
+                                        match item with
+                                        | TranscriptItem.Input(_, content) ->
+                                            let text = Content.preview content
+
+                                            if text.Contains "new input" then
+                                                admitted.TrySetResult() |> ignore
+
+                                            if text.Contains "is due." then
+                                                delivered.TrySetResult() |> ignore
+                                        | _ -> ()
+
+                                    System.Threading.Tasks.Task.FromResult(
+                                        CallOutcome.Returned
+                                            { items = []
+                                              envelope = None
+                                              visibleReasoning = None
+                                              stopReason = StopReason.Natural
+                                              usage = ModelUsage.unknown }
+                                    ) }
+
+                        let configuration =
+                            { executionSettings with
+                                clock = now
+                                model = fun _ -> model
+                                notify =
+                                    fun event ->
+                                        match event with
+                                        | RuntimeEvent.SessionChanged _ ->
+                                            System.Threading.Interlocked.Increment(&notices) |> ignore
+                                            visited.TrySetResult() |> ignore
+                                        | _ -> () }
+
+                        let execution = Execution(store, configuration)
+                        use cancel = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                        let running = execution.Run cancel.Token
+
+                        let await (work: System.Threading.Tasks.Task) =
+                            work.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+
+                        try
+                            await visited.Task
+                            System.Threading.Thread.Sleep 100
+                            let before = System.Threading.Volatile.Read(&notices)
+                            System.Threading.Thread.Sleep 100
+
+                            Expect.equal
+                                (System.Threading.Volatile.Read(&notices))
+                                before
+                                "waiting has no polling notifications"
+
+                            let binding = (store.Session session |> ok |> Option.get).binding
+
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = "new"
+                                  selector = "main"
+                                  requestedWorkdir = None
+                                  source = source
+                                  binding = binding
+                                  content = body "new input" }
+                            )
+                            |> ok
+                            |> ignore
+
+                            await admitted.Task
+                            await delivered.Task
+                        finally
+                            cancel.Cancel()
+                            await running)
+                testCase "host liveness includes an owed timer even when its Session is paused"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
@@ -144,6 +239,7 @@ let tests =
 
                         let execution = Execution(store, executionSettings)
                         Expect.isTrue execution.HasPendingWork "future timer completion remains owed"
+                        Expect.isFalse execution.IsBusy "a future timer has no immediate work"
 
                         store.ApplyControl(limits, session, "pause", source, SessionControl.Pause, Instant 5L)
                         |> ok

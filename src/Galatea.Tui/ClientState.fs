@@ -170,7 +170,7 @@ type ClientItem =
       attempt: string option
       record: string option
       arguments: string option
-      parts: JsonElement list
+      parts: HistoryPart list
       availability: string option
       partCount: int64 option
       fullText: Map<string, string>
@@ -231,7 +231,6 @@ type Conversation =
       gitBranchRequest: (string * string * string option) option
       modelChoice: BindingChoice
       effortChoice: BindingChoice
-      defaultsRequest: (string * string) option
       items: Map<string, ClientItem>
       displayOrder: string list
       toolDetails: Map<string, ClientItem list>
@@ -330,6 +329,24 @@ type ClientPanel =
       data: JsonElement option
       notice: string option }
 
+[<RequireQualifiedAccess>]
+type GoalEdit =
+    | Viewing
+    | Editing of baseRevision: int64 option
+
+    member this.isEditing =
+        match this with
+        | GoalEdit.Editing _ -> true
+        | _ -> false
+
+    member this.baseRevision =
+        match this with
+        | GoalEdit.Editing revision -> revision
+        | _ -> None
+
+    member this.NeedsReview(revision) =
+        this.isEditing && this.baseRevision <> revision
+
 /// Local panel interaction state. The keyed model belongs to the client, not to a rendered widget.
 type TerminalPanelModel =
     { fields: Map<string, string>
@@ -348,12 +365,9 @@ type TerminalPanelModel =
       directoryRequestPath: string
       directoryAppend: bool
       directoryRequests: Map<string, string>
-      lastPanelResponse: string
       sessionAppendPage: bool
       focusedSessionId: string option
-      gitStatusResponse: string
       gitStatusCursor: string
-      gitDiffResponse: string
       gitDiffPath: string
       gitDiffVersion: string
       gitDiffText: string
@@ -383,9 +397,7 @@ type TerminalPanelModel =
       selectedCall: string
       settingsScope: string
       settingsVersion: string
-      goalEditing: bool
-      goalBaseRevision: int64 option
-      goalReviewRevision: int64 option
+      goalEdit: GoalEdit
       previewSource: JsonElement }
 
 [<RequireQualifiedAccess>]
@@ -408,8 +420,7 @@ type TerminalPanelAction =
     | SetSettingsScope of string
     | SetSelectedField of (string * string * string * string) * string * string
     | SetSettingsVersion of string
-    | SetGoalEditing of bool * int64 option
-    | SetGoalReview of int64 option
+    | CancelGoalEdit
     | SetStaged of bool
     | SetWorkspaceOptions of bool
     | SetShowIgnored of bool
@@ -445,12 +456,9 @@ module TerminalPanelModel =
           directoryRequestPath = ""
           directoryAppend = false
           directoryRequests = Map.empty
-          lastPanelResponse = ""
           sessionAppendPage = false
           focusedSessionId = None
-          gitStatusResponse = ""
           gitStatusCursor = ""
-          gitDiffResponse = ""
           gitDiffPath = ""
           gitDiffVersion = ""
           gitDiffText = ""
@@ -480,9 +488,7 @@ module TerminalPanelModel =
           selectedCall = ""
           settingsScope = "Session"
           settingsVersion = ""
-          goalEditing = false
-          goalBaseRevision = None
-          goalReviewRevision = None
+          goalEdit = GoalEdit.Viewing
           previewSource = ClientJson.empty }
 
     let update action model =
@@ -527,14 +533,9 @@ module TerminalPanelModel =
                 selectedField = name
                 fieldDrafts = model.fieldDrafts.Add(key, value) }
         | TerminalPanelAction.SetSettingsVersion value -> { model with settingsVersion = value }
-        | TerminalPanelAction.SetGoalEditing(editing, revision) ->
+        | TerminalPanelAction.CancelGoalEdit ->
             { model with
-                goalEditing = editing
-                goalBaseRevision = revision
-                goalReviewRevision = None }
-        | TerminalPanelAction.SetGoalReview revision ->
-            { model with
-                goalReviewRevision = revision }
+                goalEdit = GoalEdit.Viewing }
         | TerminalPanelAction.SetStaged value -> { model with staged = value }
         | TerminalPanelAction.SetWorkspaceOptions value -> { model with workspaceOptions = value }
         | TerminalPanelAction.SetShowIgnored value -> { model with showIgnored = value }
@@ -549,14 +550,12 @@ module TerminalPanelModel =
         | TerminalPanelAction.PrepareSessions append ->
             { model with
                 sessionAppendPage = append
-                lastPanelResponse = ""
                 sessionRows = if append then model.sessionRows else Map.empty }
         | TerminalPanelAction.ClearSessions -> { model with sessionRows = Map.empty }
         | TerminalPanelAction.PrepareDirectory(path, append) ->
             { model with
                 directoryRequestPath = path
-                directoryAppend = append
-                lastPanelResponse = "" }
+                directoryAppend = append }
         | TerminalPanelAction.ExpandDirectory path ->
             { model with
                 expandedDirectories = model.expandedDirectories.Add path
@@ -569,7 +568,6 @@ module TerminalPanelModel =
         | TerminalPanelAction.PrepareGitStatus ->
             { model with
                 gitStatusAppend = false
-                gitStatusResponse = ""
                 gitStatusCursor = "" }
         | TerminalPanelAction.PrepareGitStatusPage -> { model with gitStatusAppend = true }
         | TerminalPanelAction.PrepareGitDiff file ->
@@ -578,8 +576,7 @@ module TerminalPanelModel =
                 gitDiffVersion = ""
                 gitDiffText = ""
                 gitDiffEnd = 0L
-                gitDiffTotal = 0L
-                gitDiffResponse = "" }
+                gitDiffTotal = 0L }
         | TerminalPanelAction.SetFileSearch(query, directory) ->
             { model with
                 fileSearch = query
@@ -599,10 +596,7 @@ module TerminalPanelModel =
             directoryRequestPath = ""
             directoryAppend = false
             directoryRequests = Map.empty
-            lastPanelResponse = ""
-            gitStatusResponse = ""
             gitStatusCursor = ""
-            gitDiffResponse = ""
             gitDiffPath = ""
             gitDiffVersion = ""
             gitDiffText = ""
@@ -626,7 +620,6 @@ module TerminalPanelModel =
         | Some panel when panel.request.IsSome || panel.data.IsNone -> model
         | Some panel ->
             let data = panel.data.Value
-            let signature = panel.name + ":" + data.GetRawText()
 
             let model =
                 if
@@ -640,9 +633,7 @@ module TerminalPanelModel =
                 else
                     model
 
-            if signature = model.lastPanelResponse && panel.name <> "changes" then
-                model
-            elif panel.name = "sessions" then
+            if panel.name = "sessions" then
                 let rows =
                     if model.sessionAppendPage then
                         model.sessionRows
@@ -655,8 +646,7 @@ module TerminalPanelModel =
 
                 { model with
                     sessionRows = rows
-                    sessionAppendPage = false
-                    lastPanelResponse = signature }
+                    sessionAppendPage = false }
             elif ClientJson.field "items" data |> Option.isSome then
                 let listed = ClientJson.text "path" data
 
@@ -676,8 +666,7 @@ module TerminalPanelModel =
                         else
                             model.directoryRoot
                     directories = model.directories.Add(listed, (merged, ClientJson.text "cursor" data))
-                    directoryAppend = false
-                    lastPanelResponse = signature }
+                    directoryAppend = false }
             elif ClientJson.field "diff" data |> Option.isSome then
                 let file = ClientJson.text "path" data
                 let version = ClientJson.text "source_version" data
@@ -704,10 +693,7 @@ module TerminalPanelModel =
                     else
                         model
 
-                { next with
-                    gitDiffResponse = data.GetRawText()
-                    previewSource = data
-                    lastPanelResponse = signature }
+                { next with previewSource = data }
             elif ClientJson.field "repository" data |> Option.isSome then
                 let previous =
                     if model.gitStatusAppend then
@@ -722,27 +708,67 @@ module TerminalPanelModel =
                 { model with
                     gitStatusEntries = entries
                     gitStatusAppend = false
-                    gitStatusCursor = ClientJson.text "cursor" data
-                    gitStatusResponse = data.GetRawText()
-                    lastPanelResponse = signature }
-            elif ClientJson.field "hits" data |> Option.isSome then
-                { model with
-                    lastPanelResponse = signature }
+                    gitStatusCursor = ClientJson.text "cursor" data }
             elif ClientJson.field "text" data |> Option.isSome then
-                { model with
-                    previewSource = data
-                    lastPanelResponse = signature }
+                { model with previewSource = data }
             elif panel.name = "settings" || panel.name = "model" then
                 { model with
                     settingsVersion = ClientJson.text "version" data }
             else
                 model
 
+type RecordRead =
+    { entry: string
+      record: string
+      field: string
+      offset: int64 }
+
+type ContentRead =
+    { entry: string
+      record: string
+      part: int
+      digest: string
+      offset: int64 }
+
+[<RequireQualifiedAccess>]
+type PendingPurpose =
+    | RecordText of RecordRead
+    | ContentBytes of ContentRead
+    | Capture of draft: (string * int64 * int * int) option
+    | Operation of string
+
+    member this.operation =
+        match this with
+        | PendingPurpose.RecordText _ -> "record_text"
+        | PendingPurpose.ContentBytes _ -> "content_bytes"
+        | PendingPurpose.Capture _ -> "capture"
+        | PendingPurpose.Operation name -> name
+
 type PendingRequest =
-    { target: string
-      operation: string
-      request: Request
-      referenceDraft: (string * int64 * int * int) option }
+    {
+        target: string
+        purpose: PendingPurpose
+        /// Latest request for this operation and source; older receipts still retire independently.
+        current: bool
+        request: Request
+    }
+
+    member this.operation = this.purpose.operation
+
+    member this.recordRead =
+        match this.purpose with
+        | PendingPurpose.RecordText read -> Some read
+        | _ -> None
+
+    member this.contentRead =
+        match this.purpose with
+        | PendingPurpose.ContentBytes read -> Some read
+        | _ -> None
+
+    member this.referenceDraft =
+        match this.purpose with
+        | PendingPurpose.Capture draft -> draft
+        | _ -> None
 
 type SubmittedDraft =
     { references: CapturedReference list
@@ -840,15 +866,11 @@ type ClientState =
         recoveredDrafts: Map<string, RecoveredDraft>
         retainedNewerDrafts: Map<string, RetainedNewerDraft>
         metadataRefresh: string list
-        metadataRequests: Map<string, string>
-        metadataFailures: Map<string, string>
         shellInputs: Map<string, string>
         recordProgress: Map<string * string * string * string, int64 * ClientText>
         pendingCopy: (string * string * string * string) option
-        contentPartRequests: Map<string, string * int>
         configuration: JsonElement option
         capabilities: Map<string, CapabilityView>
-        capabilityRequests: Map<string, string>
         workView: ClientWorkView
         settings: ClientPanel
         panel: ClientPanel option
@@ -899,7 +921,7 @@ type ClientAction =
     | ReviewGoalEdit
     | ApplyGoalEdit
     | QuerySessions of SessionsQuery
-    | CreateRequest of kind: string * operation: string * fields: (string * JsonElement) list
+    | CreateRequest of request: RequestOperation * operation: string * fields: (string * JsonElement) list
     | SendRequest of operation: string * request: Request
     | RenameSession of string
     | LoadHistory of cursor: string option * around: string option
@@ -948,6 +970,16 @@ type ClientEffect =
     | Quit
 
 module ClientState =
+    let accepts event (state: ClientState) =
+        match event with
+        | ClientEvent.Received notification ->
+            match Response.key notification with
+            | Some(id, _) ->
+                state.pending.TryFind id
+                |> Option.forall (fun pending -> Response.matches pending.request notification)
+            | None -> true
+        | _ -> true
+
     let private directoryKey workdir path =
         try
             Path.GetFullPath(path, Path.GetFullPath workdir)
@@ -963,16 +995,115 @@ module ClientState =
         state.pending
         |> Map.exists (fun _ pending -> pending.target = target && pending.operation = "capture")
 
+    let hasPendingMetadata target (state: ClientState) =
+        state.pending
+        |> Map.exists (fun _ pending ->
+            pending.current
+            && pending.operation = "session_metadata"
+            && Option.forall ((=) pending.target) target)
+
     let hasPendingCancel target (state: ClientState) =
         state.pending
         |> Map.exists (fun _ pending ->
             pending.target = target
             && match pending.request with
-               | Request.Control(_, body) -> ClientJson.text "control" body = "cancel"
+               | Request.Execute(_, RequestOperation.Control ControlOperation.Cancel, _) -> true
                | _ -> false)
 
     let isRestored id (state: ClientState) =
         state.submittedDrafts.TryFind id |> Option.exists _.recoveryPresented
+
+    let private localOwner target action = "local:" + target + ":" + action
+
+    let private operationOwner target operation = "request:" + target + ":" + operation
+
+    let metadataFailure target (state: ClientState) =
+        state.feedback.conditions.TryFind(operationOwner target "session_metadata")
+        |> Option.map _.text
+
+    let private requestOwner (pending: PendingRequest) =
+        let owner = operationOwner pending.target pending.operation
+
+        match pending.request with
+        | Request.Message message -> "message:" + pending.target + ":" + message.id
+        | Request.Execute(_, _, body) ->
+            let fields, source =
+                match pending.operation, ClientJson.field "source" body with
+                | "capture", Some source ->
+                    [ "kind"; "id"; "path"; "field"; "base"; "target"; "range_start"; "range_end" ], source
+                | "capture", None -> [ "path"; "offset"; "maximum_bytes" ], body
+                | "content_bytes", _ -> [ "digest" ], body
+                | "record_text", _ -> [ "entry"; "record"; "field" ], body
+                | _ -> [], body
+
+            if fields.IsEmpty then
+                owner
+            else
+                let identity =
+                    fields
+                    |> List.map (fun name ->
+                        ClientJson.field name source
+                        |> Option.map (fun value ->
+                            if value.ValueKind = JsonValueKind.String then
+                                JsonSerializer.Serialize(value.GetString())
+                            else
+                                value.GetRawText())
+                        |> Option.defaultValue "null")
+                    |> JsonSerializer.Serialize
+                    |> Encoding.UTF8.GetBytes
+                    |> System.Security.Cryptography.SHA256.HashData
+                    |> Convert.ToHexString
+
+                owner + ":" + identity
+        | _ -> owner
+
+    let private localFeedback action text (state: ClientState) =
+        let owner = localOwner state.selected action
+
+        let feedback =
+            ClientFeedback.report
+                owner
+                (string (state.feedback.sequence + 1L))
+                (Some state.selected)
+                text
+                state.feedback
+
+        { feedback with
+            actionOwner = Some owner }
+
+    let private localAction =
+        function
+        | ClientAction.RenameSession _ -> Some "rename"
+        | ClientAction.SendMessage _
+        | ClientAction.SubmitDraft _ -> Some "message"
+        | ClientAction.BeginGoalEdit
+        | ClientAction.ReviewGoalEdit
+        | ClientAction.ApplyGoalEdit -> Some "goal"
+        | ClientAction.CopyLatest
+        | ClientAction.CopyItem _
+        | ClientAction.CopySelection _
+        | ClientAction.Copy _ -> Some "copy"
+        | ClientAction.RunShell _ -> Some "shell"
+        | ClientAction.RefreshSelectedSessionMetadata -> Some "session_metadata"
+        | ClientAction.RefreshCapabilities _ -> Some "capabilities"
+        | ClientAction.InspectReference _
+        | ClientAction.RemoveReference _ -> Some "references"
+        | ClientAction.RetryPending _ -> Some "retry"
+        | ClientAction.RestoreRecovered _
+        | ClientAction.ReturnNewerDraft _
+        | ClientAction.CopyRecovered _ -> Some "recovery"
+        | ClientAction.LoadContentPart _ -> Some "content_bytes"
+        | ClientAction.CreateRequest(_, operation, _)
+        | ClientAction.SendRequest(operation, _) -> Some operation
+        | _ -> None
+
+    let private requestFeedback (pending: PendingRequest) id text (state: ClientState) =
+        let owner = requestOwner pending
+
+        if pending.current then
+            ClientFeedback.report owner id (Some pending.target) text state.feedback
+        else
+            state.feedback
 
     let noticeDetails (state: ClientState) =
         ClientFeedback.details state.notice state.feedback
@@ -984,7 +1115,7 @@ module ClientState =
     let private reconcilePanels before event state =
         let response =
             match event with
-            | ClientEvent.Received(Notification.Query(_, id, data)) ->
+            | ClientEvent.Received(Notification.Query(_, id, data)) when not (state.pending.ContainsKey id) ->
                 before.pending.TryFind id |> Option.map (fun pending -> id, pending, data)
             | _ -> None
 
@@ -1041,7 +1172,7 @@ module ClientState =
                         models
 
                 match pending.request, before.panel, state.panel with
-                | Request.Workspace(_, request), Some previous, Some current when
+                | Request.Execute(_, RequestOperation.Workspace _, request), Some previous, Some current when
                     pending.operation = "list"
                     && target = state.selected
                     && previous.name = current.name
@@ -1085,8 +1216,7 @@ module ClientState =
                             if previous.request = Some id then
                                 { model with
                                     browserData = model.browserData.Add(current.name, data.Clone())
-                                    directoryAppend = false
-                                    lastPanelResponse = current.name + ":" + data.GetRawText() }
+                                    directoryAppend = false }
                             else
                                 model
 
@@ -1104,7 +1234,6 @@ module ClientState =
           gitBranchRequest = None
           modelChoice = BindingChoice.Inherited None
           effortChoice = BindingChoice.Inherited None
-          defaultsRequest = None
           items = Map.empty
           displayOrder = []
           toolDetails = Map.empty
@@ -1139,15 +1268,11 @@ module ClientState =
           recoveredDrafts = Map.empty
           retainedNewerDrafts = Map.empty
           metadataRefresh = []
-          metadataRequests = Map.empty
-          metadataFailures = Map.empty
           shellInputs = Map.empty
           recordProgress = Map.empty
           pendingCopy = None
-          contentPartRequests = Map.empty
           configuration = None
           capabilities = Map.empty
-          capabilityRequests = Map.empty
           workView = ClientWorkView.Conversation
           settings =
             { name = "settings"
@@ -1261,31 +1386,29 @@ module ClientState =
         { state with
             requestSequence = sequence }
 
-    let private body kind id fields =
-        ClientJson.objectValue ([ "kind", ClientJson.value kind; "id", ClientJson.value id ] @ fields)
+    let query request operation fields state =
+        let target =
+            if Request.isSettings request then
+                []
+            else
+                targetFields state
 
-    let query kind operation fields state =
-        let target = if kind = "settings" then [] else targetFields state
-        let fields = ("operation", ClientJson.value operation) :: target @ fields
-        ClientAction.CreateRequest(kind, operation, fields)
+        ClientAction.CreateRequest(request, operation, target @ fields)
 
     let queryConfiguration () =
-        ClientAction.CreateRequest("settings", "configuration", [ "operation", ClientJson.value "get" ])
+        ClientAction.CreateRequest((RequestOperation.Settings SettingsOperation.Get), "configuration", [])
 
-    let private currentDefaults target id request state =
-        match request with
-        | Request.Settings(_, payload) ->
-            match ClientJson.field "workdir" payload with
-            | Some _ ->
-                let workdir = ClientJson.text "workdir" payload
-
-                state.conversations.TryFind target
-                |> Option.exists (fun view ->
-                    view.session.IsNone
-                    && view.workdir = workdir
-                    && view.defaultsRequest = Some(id, workdir))
-            | None -> true
-        | _ -> false
+    let private currentDefaults (pending: PendingRequest) state =
+        pending.current
+        && match pending.request with
+           | Request.Execute(_, RequestOperation.Settings _, payload) ->
+               match ClientJson.field "workdir" payload with
+               | Some _ ->
+                   state.conversations.TryFind pending.target
+                   |> Option.exists (fun view ->
+                       view.session.IsNone && view.workdir = ClientJson.text "workdir" payload)
+               | None -> true
+           | _ -> false
 
     let sessionQuery (model: TerminalPanelModel) =
         { SessionsQuery.empty with
@@ -1298,20 +1421,25 @@ module ClientState =
     let control name fields state =
         let target = (conversation state).session |> Option.defaultValue state.selected
 
-        ClientAction.CreateRequest(
-            "control",
-            "control",
-            [ "session", ClientJson.value target; "control", ClientJson.value name ]
-            @ fields
-        )
+        ClientAction.CreateRequest(name, "control", ("session", ClientJson.value target) :: fields)
 
-    let private send target operation request state =
+    let private sendAs target (purpose: PendingPurpose) request state =
+        let operation = purpose.operation
+
         if not state.connected then
             { state with
-                notice = Some "Disconnected; reconnect before sending." },
+                feedback = localFeedback operation "Disconnected; reconnect before sending." state },
             []
         else
             let id = Request.id request
+
+            let pending =
+                { target = target
+                  purpose = purpose
+                  request = request
+                  current = true }
+
+            let owner = requestOwner pending
 
             let order =
                 match request with
@@ -1321,28 +1449,34 @@ module ClientState =
             { state with
                 messageOrder = order
                 pending =
-                    state.pending.Add(
-                        id,
-                        { target = target
-                          operation = operation
-                          request = request
-                          referenceDraft =
-                            if operation = "capture" then
-                                state.interaction.referenceOrigin
-                                |> Option.bind (fun (owner, start) ->
-                                    state.interaction.editors.TryFind(owner + ":message")
-                                    |> Option.filter (fun editor -> owner = target && start <= editor.Cursor)
-                                    |> Option.map (fun editor ->
-                                        let mutable ending = editor.Cursor
-
-                                        while ending < editor.Length && not (Char.IsWhiteSpace editor.Text[ending]) do
-                                            ending <- ending + 1
-
-                                        owner + ":message", editor.Version, start, ending - start))
-                            else
-                                None }
-                    ) },
+                    state.pending
+                    |> Map.map (fun _ previous ->
+                        if previous.current && requestOwner previous = owner then
+                            { previous with current = false }
+                        else
+                            previous)
+                    |> Map.add id pending },
             [ ClientEffect.Send request ]
+
+    let private send target operation request state =
+        let purpose =
+            if operation = "capture" then
+                state.interaction.referenceOrigin
+                |> Option.bind (fun (owner, start) ->
+                    state.interaction.editors.TryFind(owner + ":message")
+                    |> Option.filter (fun editor -> owner = target && start <= editor.Cursor)
+                    |> Option.map (fun editor ->
+                        let mutable ending = editor.Cursor
+
+                        while ending < editor.Length && not (Char.IsWhiteSpace editor.Text[ending]) do
+                            ending <- ending + 1
+
+                        owner + ":message", editor.Version, start, ending - start))
+                |> PendingPurpose.Capture
+            else
+                PendingPurpose.Operation operation
+
+        sendAs target purpose request state
 
     let private requestSessionMetadata target session state =
         let id, next = requestId state
@@ -1355,12 +1489,7 @@ module ClientState =
                     include_ended = true }
             )
 
-        let sent, effects = send target "session_metadata" request next
-
-        { sent with
-            metadataRequests = sent.metadataRequests.Add(target, id)
-            metadataFailures = sent.metadataFailures.Remove target },
-        effects
+        send target "session_metadata" request next
 
     let private sendRequest operation request state =
         let next, effects = send state.selected operation request state
@@ -1371,29 +1500,8 @@ module ClientState =
             let id = Request.id request
 
             let next =
-                match request with
-                | Request.Settings(_, payload) when operation = "configuration" ->
-                    match ClientJson.field "workdir" payload with
-                    | Some _ ->
-                        change
-                            state.selected
-                            (fun view ->
-                                { view with
-                                    defaultsRequest = Some(id, ClientJson.text "workdir" payload) })
-                            next
-                    | None -> next
-                | _ -> next
-
-            let next =
-                if operation = "capabilities" then
-                    { next with
-                        capabilityRequests = next.capabilityRequests.Add(state.selected, id) }
-                else
-                    next
-
-            let next =
                 match request, next.panel with
-                | Request.Workspace(_, payload), Some panel when
+                | Request.Execute(_, RequestOperation.Workspace _, payload), Some panel when
                     operation = "list" && (panel.name = "files" || panel.name = "reference")
                     ->
                     let owner = next.selected + "\u0000" + (conversation next).workdir
@@ -1417,7 +1525,7 @@ module ClientState =
 
             let next =
                 match request, operation with
-                | Request.Workspace _, ("preview" | "git_diff") when
+                | Request.Execute(_, RequestOperation.Workspace _, _), ("preview" | "git_diff") when
                     next.panel |> Option.exists (fun panel -> panel.name = "reference")
                     ->
                     { next with
@@ -1427,7 +1535,7 @@ module ClientState =
                                 { panel with
                                     request = Some id
                                     notice = None }) }
-                | Request.Workspace(_, payload), ("preview" | "git_diff") ->
+                | Request.Execute(_, RequestOperation.Workspace _, payload), ("preview" | "git_diff") ->
                     let kind = if operation = "preview" then "files" else "changes"
                     let path = ClientJson.text "path" payload
 
@@ -1453,8 +1561,10 @@ module ClientState =
                                           data = previous |> Option.bind _.data
                                           notice = None } })
                         next
-                | Request.Settings _, ("get" | "set_defaults")
-                | Request.Control _, "control" when next.workView = ClientWorkView.Settings && next.panel.IsNone ->
+                | Request.Execute(_, RequestOperation.Settings _, _), ("get" | "set_defaults")
+                | Request.Execute(_, RequestOperation.Control _, _), "control" when
+                    next.workView = ClientWorkView.Settings && next.panel.IsNone
+                    ->
                     { next with
                         settings =
                             { next.settings with
@@ -1478,26 +1588,41 @@ module ClientState =
         match (conversation state).session with
         | None ->
             { state with
-                notice = Some "Send a message before naming this Session." },
+                feedback = localFeedback "rename" "Send a message before naming this Session." state },
             []
         | Some _ when String.IsNullOrWhiteSpace title ->
             { state with
-                notice = Some "Enter a Session title." },
+                feedback = localFeedback "rename" "Enter a Session title." state },
             []
         | Some _ when
             state.pending
             |> Map.exists (fun _ pending -> pending.target = state.selected && pending.operation = "rename")
             ->
             { state with
-                notice = Some "A rename request is already pending." },
+                feedback = localFeedback "rename" "A rename request is already pending." state },
             []
         | Some session ->
             let id, state = requestId state
 
-            let payload =
-                body "rename" id [ "session_id", ClientJson.value session; "title", ClientJson.value title ]
+            let payload: RenameRequest = { session_id = session; title = title }
 
             send state.selected "rename" (Request.Rename(id, payload)) state
+
+    let private copySourceField field =
+        if field = "output" then "text" else field
+
+    let private pendingCopyField target displayId record field state =
+        state.pendingCopy
+        |> Option.bind (fun (copyTarget, copyId, copyRecord, requestedField) ->
+            if
+                copyTarget = target
+                && copyId = displayId
+                && copyRecord = record
+                && copySourceField requestedField = field
+            then
+                Some requestedField
+            else
+                None)
 
     let private loadRecordText target displayId record field offset state =
         let session = state.conversations[target].session
@@ -1506,13 +1631,8 @@ module ClientState =
             state.pending
             |> Map.exists (fun _ pending ->
                 pending.target = target
-                && pending.operation = "record_text"
-                && (match pending.request with
-                    | Request.Recall(_, body) ->
-                        ClientJson.text "entry" body = displayId
-                        && ClientJson.text "record" body = record
-                        && ClientJson.text "field" body = field
-                    | _ -> false))
+                && (pending.recordRead
+                    |> Option.exists (fun read -> read.entry = displayId && read.record = record && read.field = field)))
 
         match session with
         | _ when alreadyLoading -> state, []
@@ -1521,49 +1641,53 @@ module ClientState =
             let id, state = requestId state
 
             let request =
-                Request.Recall(
-                    id,
-                    body
-                        "recall"
-                        id
-                        [ "view", ClientJson.value "record_text"
-                          "session_id", ClientJson.value session
-                          "record", ClientJson.value record
-                          "entry", ClientJson.value displayId
-                          "field", ClientJson.value field
-                          "offset", ClientJson.integer offset
-                          "maximum_bytes", ClientJson.integer 16384L ]
-                )
+                Request.create
+                    id
+                    RequestOperation.Recall
+                    [ "view", ClientJson.value "record_text"
+                      "session_id", ClientJson.value session
+                      "record", ClientJson.value record
+                      "entry", ClientJson.value displayId
+                      "field", ClientJson.value field
+                      "offset", ClientJson.integer offset
+                      "maximum_bytes", ClientJson.integer 16384L ]
 
-            send target "record_text" request state
+            sendAs
+                target
+                (PendingPurpose.RecordText
+                    { entry = displayId
+                      record = record
+                      field = field
+                      offset = offset })
+                request
+                state
 
-    let private loadContentPart target displayId index digest offset state =
+    let private loadContentPart target displayId record index digest offset state =
         match state.conversations[target].session with
         | None -> state, []
         | Some session ->
             let id, state = requestId state
 
             let request =
-                Request.Recall(
-                    id,
-                    body
-                        "recall"
-                        id
-                        [ "view", ClientJson.value "content_bytes"
-                          "session_id", ClientJson.value session
-                          "digest", ClientJson.value digest
-                          "offset", ClientJson.integer offset
-                          "maximum_bytes", ClientJson.integer 16384L ]
-                )
+                Request.create
+                    id
+                    RequestOperation.Recall
+                    [ "view", ClientJson.value "content_bytes"
+                      "session_id", ClientJson.value session
+                      "digest", ClientJson.value digest
+                      "offset", ClientJson.integer offset
+                      "maximum_bytes", ClientJson.integer 16384L ]
 
-            let next, effects = send target "content_bytes" request state
-
-            if effects.IsEmpty then
-                next, effects
-            else
-                { next with
-                    contentPartRequests = next.contentPartRequests.Add(id, (displayId, index)) },
-                effects
+            sendAs
+                target
+                (PendingPurpose.ContentBytes
+                    { entry = displayId
+                      record = record
+                      part = index
+                      digest = digest
+                      offset = offset })
+                request
+                state
 
     let private history target cursor around state =
         let view = state.conversations[target]
@@ -1595,7 +1719,7 @@ module ClientState =
                             reveal = around |> Option.orElse value.reveal })
                     state
 
-            send target "history" (Request.Recall(id, body "recall" id fields)) next
+            send target "history" (Request.create id RequestOperation.Recall fields) next
 
     let private finishHistory target id state =
         match state.conversations.TryFind target with
@@ -1618,7 +1742,7 @@ module ClientState =
 
     let private currentHistory target id request state =
         match state.conversations.TryFind target, request with
-        | Some view, Request.Recall(_, body) ->
+        | Some view, Request.Execute(_, RequestOperation.Recall, body) ->
             view.historyRequest |> Option.exists (fun (active, _) -> active = id)
             && view.session = Some(ClientJson.text "session_id" body)
         | _ -> false
@@ -1770,7 +1894,7 @@ module ClientState =
           attempt = entry.attempt |> Option.bind nonempty
           record = entry.record |> nonempty
           arguments = entry.arguments |> Option.bind nonempty
-          parts = entry.parts |> List.map JsonSerializer.SerializeToElement
+          parts = entry.parts
           availability = entry.availability |> nonempty
           partCount = Some(int64 entry.part_count)
           fullText = Map.empty
@@ -1910,16 +2034,19 @@ module ClientState =
         match state.conversations.TryFind target with
         | None ->
             { state with
-                notice = Some "The originating conversation is unavailable." },
+                feedback = localFeedback "message" "The originating conversation is unavailable." state },
             []
         | Some _ when not state.connected ->
             { state with
-                notice = Some "Disconnected; the draft has not been sent." },
+                feedback = localFeedback "message" "Disconnected; the draft has not been sent." state },
             []
         | Some _ when not contextOnly && hasPendingCapture target state ->
             { state with
-                notice =
-                    Some "Reference capture is still in progress. The draft has been kept; send after capture finishes." },
+                feedback =
+                    localFeedback
+                        "message"
+                        ("Reference capture is still in progress. The draft has been kept; send after capture finishes.")
+                        state },
             []
         | Some _ when String.IsNullOrWhiteSpace text && (contextOnly || references.IsEmpty) -> state, []
         | Some _ when
@@ -1927,17 +2054,18 @@ module ClientState =
             || int64 (Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes
             ->
             { state with
-                notice =
-                    Some(
-                        if contextOnly then
-                            sprintf
-                                "Shell output exceeds the %d-byte message limit and remains local."
-                                ClientLimits.maxMessageUtf8Bytes
-                        else
-                            sprintf
-                                "Message exceeds the %d-byte UTF-8 limit. Shorten it or add a file reference; the draft and references were kept."
-                                ClientLimits.maxMessageUtf8Bytes
-                    ) },
+                feedback =
+                    localFeedback
+                        "message"
+                        (if contextOnly then
+                             sprintf
+                                 "Shell output exceeds the %d-byte message limit and remains local."
+                                 ClientLimits.maxMessageUtf8Bytes
+                         else
+                             sprintf
+                                 "Message exceeds the %d-byte UTF-8 limit. Shorten it or add a file reference; the draft and references were kept."
+                                 ClientLimits.maxMessageUtf8Bytes)
+                        state },
             []
         | Some _ when
             (state.pending
@@ -1950,13 +2078,14 @@ module ClientState =
             >= messageAdmissionLimit
             ->
             { state with
-                notice =
-                    Some(
-                        if contextOnly then
-                            "Too many messages are awaiting admission. Shell output remains local."
-                        else
-                            "Too many messages are awaiting admission. The draft has been kept; wait for receipts or resolve unconfirmed messages."
-                    ) },
+                feedback =
+                    localFeedback
+                        "message"
+                        (if contextOnly then
+                             "Too many messages are awaiting admission. Shell output remains local."
+                         else
+                             "Too many messages are awaiting admission. The draft has been kept; wait for receipts or resolve unconfirmed messages.")
+                        state },
             []
         | Some view ->
             let creating =
@@ -2049,35 +2178,18 @@ module ClientState =
                         ) },
                 effects
 
-    let private feedbackOwner (pending: PendingRequest) =
-        match pending.request with
-        | Request.Message message -> "message:" + pending.target + ":" + message.id
-        | _ -> "request:" + pending.target + ":" + pending.operation
-
     let private reconcileFeedback event (before: ClientState) (next: ClientState) (effects: ClientEffect list) =
         let mutable feedback = next.feedback
 
         let report owner operation target text =
             feedback <- ClientFeedback.report owner operation target text feedback
 
-        let progress text =
-            feedback <- ClientFeedback.progress text feedback
-
-        let local text =
-            let owner = "local:" + next.selected
-            report owner (string (feedback.sequence + 1L)) (Some next.selected) text
-
-            feedback <-
-                { feedback with
-                    actionOwner = Some owner }
-
         for effect in effects do
             match effect with
             | ClientEffect.Send request ->
                 next.pending.TryFind(Request.id request)
                 |> Option.iter (fun pending ->
-                    let owner = feedbackOwner pending
-                    feedback <- ClientFeedback.beginOperation owner (Request.id request) feedback
+                    let owner = requestOwner pending
 
                     match event with
                     | ClientEvent.Act _ when pending.target = next.selected ->
@@ -2085,46 +2197,25 @@ module ClientState =
                             { feedback with
                                 actionOwner = Some owner }
                     | _ -> ())
-            | ClientEffect.SavePreferences(operation, _) ->
-                feedback <- ClientFeedback.beginOperation "preferences" operation feedback
-
+            | ClientEffect.SavePreferences _ ->
                 feedback <-
                     { feedback with
                         actionOwner = Some "preferences" }
             | _ -> ()
 
-        let finish id =
-            before.pending.TryFind id
-            |> Option.iter (fun pending -> feedback <- ClientFeedback.finish (feedbackOwner pending) id feedback)
-
         match event with
-        | ClientEvent.Disconnected _ when before.connected ->
-            next.notice
-            |> Option.iter (report "connection" (string (feedback.sequence + 1L)) None)
-        | ClientEvent.Reconnected ->
-            feedback <- ClientFeedback.resolve "connection" feedback
-            next.notice |> Option.iter progress
-        | ClientEvent.Act(ClientAction.RetryPending _) when not next.connected ->
-            next.notice
-            |> Option.iter (report "connection" (string (feedback.sequence + 1L)) None)
-        | ClientEvent.Act(ClientAction.Progress text) -> progress text
-        | ClientEvent.Act(ClientAction.Notice text) -> local text
-        | ClientEvent.Act ClientAction.DismissNotice -> ()
         | ClientEvent.PreferencesSaved(operation, result) when before.interaction.preferencesPending = Some operation ->
             match result with
-            | Ok() -> feedback <- ClientFeedback.finish "preferences" operation feedback
+            | Ok() -> feedback <- ClientFeedback.resolve "preferences" feedback
             | Error text -> report "preferences" operation None ("Interface preferences were not saved: " + text)
         | ClientEvent.Received(Notification.Problem problem) ->
             match problem.id |> Option.bind before.pending.TryFind with
             | Some pending ->
-                let owner = feedbackOwner pending
-                let current = feedback.operations.TryFind owner = problem.id
+                let owner = requestOwner pending
 
                 let applies =
-                    if pending.operation = "session_metadata" then
-                        before.metadataRequests.TryFind pending.target = problem.id
-                    elif pending.operation = "configuration" then
-                        currentDefaults pending.target problem.id.Value pending.request before
+                    if pending.operation = "configuration" then
+                        currentDefaults pending before
                     elif pending.operation = "preview" || pending.operation = "git_diff" then
                         before.conversations.TryFind pending.target
                         |> Option.bind _.reader
@@ -2132,32 +2223,12 @@ module ClientState =
                     else
                         true
 
-                if current && applies then
+                if pending.current && applies then
                     report owner problem.id.Value (Some pending.target) problem.text
             | None when problem.id.IsNone -> report "server" (string (feedback.sequence + 1L)) None problem.text
             | None -> ()
-        | ClientEvent.Received(Notification.Accepted(id, _, _, _))
-        | ClientEvent.Received(Notification.Query(_, id, _)) ->
-            finish id
-
-            if next.notice <> before.notice then
-                next.notice |> Option.iter progress
         | ClientEvent.Act(ClientAction.ChangePreferences(_, false)) ->
             feedback <- ClientFeedback.resolve "preferences" feedback
-        | _ when next.notice <> before.notice ->
-            match next.notice with
-            | Some text ->
-                if
-                    effects
-                    |> List.exists (function
-                        | ClientEffect.Send _
-                        | ClientEffect.Copy _ -> true
-                        | _ -> false)
-                then
-                    progress text
-                else
-                    local text
-            | None -> feedback <- { feedback with transient = None }
         | _ -> ()
 
         // A new submission deliberately supersedes recovered delivery failures in
@@ -2181,18 +2252,29 @@ module ClientState =
                             )) }
         | _ -> ()
 
+        match event with
+        | ClientEvent.Received(Notification.Accepted(id, _, _, _)) ->
+            before.pending.TryFind id
+            |> Option.iter (fun pending ->
+                let wasDraft =
+                    before.conversations.TryFind pending.target
+                    |> Option.exists (fun view -> view.session.IsNone)
+
+                let hasSession =
+                    next.conversations.TryFind pending.target
+                    |> Option.exists (fun view -> view.session.IsSome)
+
+                if wasDraft && hasSession then
+                    feedback <- ClientFeedback.resolve (localOwner pending.target "rename") feedback)
+        | _ -> ()
+
         feedback <-
             { feedback with
                 actionOwner =
                     if before.selected <> next.selected then
                         None
                     else
-                        feedback.actionOwner
-                operations =
-                    feedback.operations
-                    |> Map.filter (fun _ operation ->
-                        next.pending.ContainsKey operation
-                        || next.interaction.preferencesPending = Some operation) }
+                        feedback.actionOwner }
 
         let feedback, notice = ClientFeedback.select next.selected feedback
 
@@ -2201,22 +2283,42 @@ module ClientState =
             notice = notice }
 
     let rec update event state =
-        let next, effects = updateCore event state
+        if not (accepts event state) then
+            state, []
+        else
+            let input =
+                match event with
+                | ClientEvent.Received(Notification.Accepted(id, _, _, _))
+                | ClientEvent.Received(Notification.Query(_, id, _)) ->
+                    match state.pending.TryFind id with
+                    | Some pending when pending.current ->
+                        { state with
+                            feedback = ClientFeedback.resolve (requestOwner pending) state.feedback }
+                    | _ -> state
+                | ClientEvent.Act action ->
+                    match localAction action with
+                    | Some owner ->
+                        { state with
+                            feedback = ClientFeedback.resolve (localOwner state.selected owner) state.feedback }
+                    | None -> state
+                | _ -> state
 
-        let rec refresh current =
-            match current.metadataRefresh with
-            | target :: rest when current.connected && current.metadataRequests.IsEmpty ->
-                let current = { current with metadataRefresh = rest }
+            let next, effects = updateCore event input
 
-                match current.conversations.TryFind target |> Option.bind _.session with
-                | Some session -> requestSessionMetadata target session current
-                | None -> refresh current
-            | _ -> current, []
+            let rec refresh current =
+                match current.metadataRefresh with
+                | target :: rest when current.connected && not (hasPendingMetadata None current) ->
+                    let current = { current with metadataRefresh = rest }
 
-        let next, refreshEffects = refresh next
-        let effects = effects @ refreshEffects
-        let next = reconcileFeedback event state next effects
-        reconcilePanels state event next, effects
+                    match current.conversations.TryFind target |> Option.bind _.session with
+                    | Some session -> requestSessionMetadata target session current
+                    | None -> refresh current
+                | _ -> current, []
+
+            let next, refreshEffects = refresh next
+            let effects = effects @ refreshEffects
+            let next = reconcileFeedback event state next effects
+            reconcilePanels state event next, effects
 
     and private updateCore event state =
         match event with
@@ -2236,7 +2338,7 @@ module ClientState =
                         conversations = state.conversations.Add(id, draft state state.workdir)
                         workView = ClientWorkView.Conversation
                         panel = None
-                        notice = None }
+                        feedback = { state.feedback with transient = None } }
 
                 update (ClientEvent.Act(queryConfiguration ())) next
             | ClientAction.SelectSession id ->
@@ -2261,7 +2363,7 @@ module ClientState =
                         pendingCopy = None
                         workView = ClientWorkView.Conversation
                         panel = None
-                        notice = None }
+                        feedback = { next.feedback with transient = None } }
 
                 let next, historyEffects = history key None None next
 
@@ -2285,9 +2387,9 @@ module ClientState =
                     state, []
                 | Some _ when not state.connected ->
                     { state with
-                        notice = Some "Reconnect to load Session metadata." },
+                        feedback = localFeedback "session_metadata" "Reconnect to load Session metadata." state },
                     []
-                | Some _ when state.metadataRequests.ContainsKey state.selected -> state, []
+                | Some _ when hasPendingMetadata (Some state.selected) state -> state, []
                 | Some session -> requestSessionMetadata state.selected session state
             | ClientAction.RefreshGitBranch ->
                 let view = conversation state
@@ -2350,7 +2452,7 @@ module ClientState =
                 let requested =
                     match name with
                     | "sessions" -> Some(ClientAction.QuerySessions(sessionQuery model))
-                    | "model" -> Some(query "settings" "get" [] next)
+                    | "model" -> Some(query (RequestOperation.Settings SettingsOperation.Get) "get" [] next)
                     | "files" ->
                         let model = browser |> Option.defaultValue TerminalPanelModel.empty
 
@@ -2360,7 +2462,7 @@ module ClientState =
                         then
                             Some(
                                 query
-                                    "workspace"
+                                    (RequestOperation.Workspace WorkspaceOperation.Search)
                                     "search"
                                     [ "path", ClientJson.value model.fileSearchDirectory
                                       "query", ClientJson.value model.fileSearch ]
@@ -2373,8 +2475,15 @@ module ClientState =
                                 else
                                     model.directoryRoot
 
-                            Some(query "workspace" "list" [ "path", ClientJson.value root ] next)
-                    | "changes" -> Some(query "workspace" "git_status" [] next)
+                            Some(
+                                query
+                                    (RequestOperation.Workspace WorkspaceOperation.List)
+                                    "list"
+                                    [ "path", ClientJson.value root ]
+                                    next
+                            )
+                    | "changes" ->
+                        Some(query (RequestOperation.Workspace WorkspaceOperation.GitStatus) "git_status" [] next)
                     | "tools" -> None
                     | _ -> None
 
@@ -2434,7 +2543,7 @@ module ClientState =
                         update
                             (ClientEvent.Act(
                                 query
-                                    "recall"
+                                    RequestOperation.Recall
                                     "detail"
                                     [ "view", ClientJson.value "conversation"; "record", ClientJson.value callId ]
                                     opened
@@ -2545,7 +2654,7 @@ module ClientState =
                 with
                 | None ->
                     { state with
-                        notice = Some "Reference is no longer available." },
+                        feedback = localFeedback "references" "Reference is no longer available." state },
                     []
                 | Some reference ->
                     let next =
@@ -2588,7 +2697,7 @@ module ClientState =
                         panel = None
                         settings = { state.settings with notice = None } }
 
-                update (ClientEvent.Act(query "settings" "get" [] next)) next
+                update (ClientEvent.Act(query (RequestOperation.Settings SettingsOperation.Get) "get" [] next)) next
             | ClientAction.SendMessage(id, text) ->
                 beginMessage state.selected (conversation state).references id text false None state
             | ClientAction.SubmitDraft(id, target, editorKey, text, editorVersion, references) ->
@@ -2630,23 +2739,29 @@ module ClientState =
                     | _ -> state, []
                 | _ ->
                     { state with
-                        notice =
-                            Some(
-                                if state.connected then
-                                    "No unconfirmed message is available to retry."
-                                else
+                        feedback =
+                            if state.connected then
+                                localFeedback "retry" "No unconfirmed message is available to retry." state
+                            else
+                                ClientFeedback.report
+                                    "connection"
+                                    (string (state.feedback.sequence + 1L))
+                                    None
                                     "Reconnect before retrying admission. The request has not been resent."
-                            ) },
+                                    state.feedback },
                     []
             | ClientAction.RestoreRecovered id ->
                 match state.recoveredDrafts.TryFind id with
                 | None ->
                     { state with
-                        notice = Some "Recovered message is unavailable." },
+                        feedback = localFeedback "recovery" "Recovered message is unavailable." state },
                     []
                 | Some recovered when recovered.admission = "accepted" ->
                     { state with
-                        notice = Some "Admission was confirmed. The message is already in the Session history." },
+                        feedback =
+                            ClientFeedback.progress
+                                ("Admission was confirmed. The message is already in the Session history.")
+                                state.feedback },
                     []
                 | Some recovered ->
                     let key = recovered.target + ":message"
@@ -2654,14 +2769,18 @@ module ClientState =
                     match state.conversations.TryFind recovered.target with
                     | None ->
                         { state with
-                            notice = Some "The originating conversation is unavailable." },
+                            feedback = localFeedback "recovery" "The originating conversation is unavailable." state },
                         []
                     | Some _ when
                         state.retainedNewerDrafts
                         |> Map.exists (fun _ retained -> retained.recovered.target = recovered.target)
                         ->
                         { state with
-                            notice = Some "Return the retained newer draft before restoring another message." },
+                            feedback =
+                                localFeedback
+                                    "recovery"
+                                    ("Return the retained newer draft before restoring another message.")
+                                    state },
                         []
                     | Some view ->
                         let newer =
@@ -2683,13 +2802,16 @@ module ClientState =
                                     editors = state.interaction.editors.Add(key, recovered.editor) }
                             recoveredDrafts = state.recoveredDrafts.Remove id
                             retainedNewerDrafts = state.retainedNewerDrafts.Add(id, newer)
-                            notice = Some "Recovered message restored. The newer draft can be returned." },
+                            feedback =
+                                ClientFeedback.progress
+                                    ("Recovered message restored. The newer draft can be returned.")
+                                    state.feedback },
                         []
             | ClientAction.ReturnNewerDraft id ->
                 match state.retainedNewerDrafts.TryFind id with
                 | None ->
                     { state with
-                        notice = Some "The newer draft is unavailable." },
+                        feedback = localFeedback "recovery" "The newer draft is unavailable." state },
                     []
                 | Some retained ->
                     let key = retained.recovered.target + ":message"
@@ -2697,7 +2819,7 @@ module ClientState =
                     match state.conversations.TryFind retained.recovered.target with
                     | None ->
                         { state with
-                            notice = Some "The originating conversation is unavailable." },
+                            feedback = localFeedback "recovery" "The originating conversation is unavailable." state },
                         []
                     | Some view ->
                         let current =
@@ -2723,14 +2845,17 @@ module ClientState =
                                     editors = next.interaction.editors.Add(key, retained.editor) }
                             recoveredDrafts = next.recoveredDrafts.Add(id, recovered)
                             retainedNewerDrafts = next.retainedNewerDrafts.Remove id
-                            notice = Some "Newer draft returned. The recovered message remains available." },
+                            feedback =
+                                ClientFeedback.progress
+                                    ("Newer draft returned. The recovered message remains available.")
+                                    next.feedback },
                         []
             | ClientAction.CopyRecovered id ->
                 match state.recoveredDrafts.TryFind id with
                 | Some recovered -> state, [ ClientEffect.Copy recovered.text ]
                 | None ->
                     { state with
-                        notice = Some "Recovered message is unavailable." },
+                        feedback = localFeedback "recovery" "Recovered message is unavailable." state },
                     []
             | ClientAction.RefreshCapabilities(queryText, cursor) ->
                 match (conversation state).session with
@@ -2760,7 +2885,7 @@ module ClientState =
                                 || view.status <> "ready"))
                     then
                         { state with
-                            notice = Some "Capabilities changed. Refresh the list." },
+                            feedback = localFeedback "capabilities" "Capabilities changed. Refresh the list." state },
                         []
                     else
                         let view =
@@ -2787,10 +2912,9 @@ module ClientState =
                         update
                             (ClientEvent.Act(
                                 ClientAction.CreateRequest(
-                                    "settings",
+                                    (RequestOperation.Settings SettingsOperation.Capabilities),
                                     "capabilities",
-                                    [ "operation", ClientJson.value "capabilities"
-                                      "session_id", ClientJson.value session
+                                    [ "session_id", ClientJson.value session
                                       "query", ClientJson.value queryText
                                       "page_size", ClientJson.integer 30L
                                       if cursor.IsSome then
@@ -2802,11 +2926,11 @@ module ClientState =
                 match selectedSession state with
                 | None ->
                     { state with
-                        notice = Some "Send a message before setting a goal." },
+                        feedback = localFeedback "goal" "Send a message before setting a goal." state },
                     []
                 | Some session when session.parent.IsSome ->
                     { state with
-                        notice = Some "Child assignments are changed from their parent Session." },
+                        feedback = localFeedback "goal" "Child assignments are changed from their parent Session." state },
                     []
                 | Some session ->
                     let model = panelModel state
@@ -2832,9 +2956,7 @@ module ClientState =
                     let model =
                         { model with
                             fieldDrafts = fields
-                            goalEditing = true
-                            goalBaseRevision = goal |> Option.map _.revision
-                            goalReviewRevision = None }
+                            goalEdit = GoalEdit.Editing(goal |> Option.map _.revision) }
 
                     { state with
                         panelModels = state.panelModels.Add(state.selected, model) },
@@ -2845,15 +2967,17 @@ module ClientState =
                     let model = panelModel state
                     let revision = session.goal |> Option.map _.revision
 
-                    if model.goalEditing && model.goalBaseRevision <> revision then
+                    if model.goalEdit.isEditing && model.goalEdit.baseRevision <> revision then
                         let model =
                             { model with
-                                goalBaseRevision = revision
-                                goalReviewRevision = None }
+                                goalEdit = GoalEdit.Editing revision }
 
                         { state with
                             panelModels = state.panelModels.Add(state.selected, model)
-                            notice = Some "Current goal reviewed. Apply will send your complete draft." },
+                            feedback =
+                                ClientFeedback.progress
+                                    ("Current goal reviewed. Apply will send your complete draft.")
+                                    state.feedback },
                         []
                     else
                         state, []
@@ -2862,30 +2986,27 @@ module ClientState =
                 match selectedSession state with
                 | None ->
                     { state with
-                        notice = Some "This Session is unavailable." },
+                        feedback = localFeedback "goal" "This Session is unavailable." state },
                     []
                 | Some session when session.parent.IsSome ->
                     { state with
-                        notice = Some "Child assignments are changed from their parent Session." },
+                        feedback = localFeedback "goal" "Child assignments are changed from their parent Session." state },
                     []
                 | Some session ->
                     let model = panelModel state
                     let currentRevision = session.goal |> Option.map _.revision
 
-                    if not model.goalEditing then
+                    if not model.goalEdit.isEditing then
                         { state with
-                            notice = Some "Open Edit goal before applying changes." },
+                            feedback = localFeedback "goal" "Open Edit goal before applying changes." state },
                         []
-                    elif currentRevision <> model.goalBaseRevision then
-                        let model =
-                            { model with
-                                goalReviewRevision = currentRevision }
-
+                    elif currentRevision <> model.goalEdit.baseRevision then
                         { state with
-                            panelModels = state.panelModels.Add(state.selected, model)
-                            notice =
-                                Some
-                                    "Goal changed in another client. Review the current definition before applying this draft." },
+                            feedback =
+                                localFeedback
+                                    "goal"
+                                    ("Goal changed in another client. Review the current definition before applying this draft.")
+                                    state },
                         []
                     else
                         let field name =
@@ -2904,7 +3025,7 @@ module ClientState =
 
                         if objective = "" then
                             { state with
-                                notice = Some "Enter a goal objective." },
+                                feedback = localFeedback "goal" "Enter a goal objective." state },
                             []
                         else
                             let parsedDeadline =
@@ -2939,20 +3060,25 @@ module ClientState =
                             match parsedDeadline with
                             | None ->
                                 { state with
-                                    notice = Some "Enter a valid deadline with a time zone." },
+                                    feedback = localFeedback "goal" "Enter a valid deadline with a time zone." state },
                                 []
                             | Some utc ->
-                                let fields =
-                                    [ "objective", ClientJson.value objective
-                                      "requirements", JsonSerializer.SerializeToElement requirements
-                                      if utc.IsSome then
-                                          "deadline", ClientJson.value utc.Value ]
+                                let id, next = requestId state
 
-                                update (ClientEvent.Act(control "goal" fields state)) state
+                                let request =
+                                    { session = session.session
+                                      expected_revision = model.goalEdit.baseRevision |> Option.defaultValue 0L
+                                      definition =
+                                        Some
+                                            { objective = objective
+                                              requirements = requirements
+                                              deadline = utc } }
+
+                                send state.selected "goal" (Request.Goal(id, request)) next
             | ClientAction.QuerySessions query ->
                 let id, next = requestId state
                 sendRequest "sessions" (Request.Sessions(id, query)) next
-            | ClientAction.CreateRequest(kind, operation, fields) ->
+            | ClientAction.CreateRequest(requestOperation, operation, fields) ->
                 let id, next = requestId state
 
                 let fields =
@@ -2961,14 +3087,7 @@ module ClientState =
                     else
                         fields
 
-                let payload = body kind id fields
-
-                let request =
-                    match kind with
-                    | "workspace" -> Request.Workspace(id, payload)
-                    | "settings" -> Request.Settings(id, payload)
-                    | "control" -> Request.Control(id, payload)
-                    | _ -> Request.Recall(id, payload)
+                let request = Request.create id requestOperation fields
 
                 update (ClientEvent.Act(ClientAction.SendRequest(operation, request))) next
             | ClientAction.SendRequest(operation, request) -> sendRequest operation request state
@@ -3005,19 +3124,25 @@ module ClientState =
             | ClientAction.LoadContentPart(displayId, index) ->
                 let view = conversation state
 
-                let alreadyLoading =
-                    state.contentPartRequests
-                    |> Map.exists (fun _ part -> part = (displayId, index))
-
                 match tryItem displayId view with
-                | _ when alreadyLoading -> state, []
                 | Some item when index >= 0 && index < item.parts.Length ->
                     let part = item.parts[index]
-                    let digest = ClientJson.text "digest" part
+                    let digest = part.digest |> Option.defaultValue ""
+                    let record = item.record |> Option.defaultValue displayId
 
-                    if digest = "" then
+                    let alreadyLoading =
+                        state.pending
+                        |> Map.exists (fun _ pending ->
+                            pending.target = state.selected
+                            && (pending.contentRead
+                                |> Option.exists (fun read ->
+                                    read.entry = displayId && read.record = record && read.part = index)))
+
+                    if alreadyLoading then
+                        state, []
+                    elif digest = "" then
                         { state with
-                            notice = Some "This part has no retained content digest." },
+                            feedback = localFeedback "content_bytes" "This part has no retained content digest." state },
                         []
                     else
                         let offset =
@@ -3027,7 +3152,7 @@ module ClientState =
 
                         match item.contentSlices.TryFind index with
                         | Some slice when ClientJson.flag "complete" slice -> state, []
-                        | _ -> loadContentPart state.selected displayId index digest offset state
+                        | _ -> loadContentPart state.selected displayId record index digest offset state
                 | _ -> state, []
             | ClientAction.ClearReveal id ->
                 change
@@ -3062,7 +3187,7 @@ module ClientState =
                     update
                         (ClientEvent.Act(
                             query
-                                "recall"
+                                RequestOperation.Recall
                                 "detail"
                                 [ "view", ClientJson.value "conversation"
                                   "record", ClientJson.value value.call.Value ]
@@ -3116,7 +3241,9 @@ module ClientState =
                     if fields.IsEmpty then
                         state, []
                     else
-                        update (ClientEvent.Act(control "bind" fields state)) state
+                        update
+                            (ClientEvent.Act(control (RequestOperation.Control ControlOperation.Bind) fields state))
+                            state
             | ClientAction.ClearEffort ->
                 if (conversation state).session.IsNone then
                     let next =
@@ -3131,7 +3258,10 @@ module ClientState =
                 else
                     update
                         (ClientEvent.Act(
-                            control "bind" [ "reasoning_effort", JsonSerializer.SerializeToElement null ] state
+                            control
+                                (RequestOperation.Control ControlOperation.Bind)
+                                [ "reasoning_effort", JsonSerializer.SerializeToElement null ]
+                                state
                         ))
                         state
             | ClientAction.SetShellMode enabled ->
@@ -3143,11 +3273,15 @@ module ClientState =
 
                 if view.session.IsSome && (selectedSession state).IsNone then
                     { state with
-                        notice = Some "Session metadata is unavailable. Refresh it before running a local command." },
+                        feedback =
+                            localFeedback
+                                "shell"
+                                ("Session metadata is unavailable. Refresh it before running a local command.")
+                                state },
                     []
                 elif view.shellRunning.IsSome then
                     { state with
-                        notice = Some "A user command is already running in this conversation." },
+                        feedback = localFeedback "shell" "A user command is already running in this conversation." state },
                     []
                 elif String.IsNullOrWhiteSpace command then
                     state, []
@@ -3203,7 +3337,7 @@ module ClientState =
                 elif hasPendingCancel state.selected state then
                     state, []
                 else
-                    update (ClientEvent.Act(control "cancel" [] state)) state
+                    update (ClientEvent.Act(control (RequestOperation.Control ControlOperation.Cancel) [] state)) state
             | ClientAction.RemoveReference token ->
                 change
                     state.selected
@@ -3227,11 +3361,11 @@ module ClientState =
                 | None ->
                     { state with
                         pendingCopy = None
-                        notice = Some "No completed reply is available to copy." },
+                        feedback = localFeedback "copy" "No completed reply is available to copy." state },
                     []
             | ClientAction.CopyItem(displayId, field) ->
                 let item = tryItem displayId (conversation state)
-                let sourceField = if field = "output" then "text" else field
+                let sourceField = copySourceField field
 
                 let content =
                     item
@@ -3243,7 +3377,7 @@ module ClientState =
                                 || value.availability = Some "provisional"
                                 || value.availability = Some "unavailable"
                                 || (sourceField = "text"
-                                    && (value.parts |> List.exists (fun part -> ClientJson.text "kind" part <> "text")))
+                                    && (value.parts |> List.exists (fun part -> part.kind <> "text")))
                             then
                                 None
                             elif sourceField = "text" then
@@ -3260,30 +3394,37 @@ module ClientState =
                     | Error problem ->
                         { state with
                             pendingCopy = None
-                            notice = Some problem },
+                            feedback = localFeedback "copy" problem state },
                         []
                 | None, Some item when item.availability <> Some "unavailable" && state.connected ->
                     let loading =
                         { state with
                             pendingCopy =
                                 Some(state.selected, displayId, item.record |> Option.defaultValue displayId, field)
-                            notice = Some "Loading text to copy…" }
+                            feedback = ClientFeedback.progress "Loading text to copy…" state.feedback }
 
                     update (ClientEvent.Act(ClientAction.LoadRecordText(displayId, sourceField))) loading
                 | _ ->
                     { state with
                         pendingCopy = None
-                        notice =
-                            Some(
-                                if state.connected then
-                                    "Full text is unavailable."
-                                else
-                                    "Disconnected; reconnect before copying retained text."
-                            ) },
+                        feedback =
+                            localFeedback
+                                "copy"
+                                (if state.connected then
+                                     "Full text is unavailable."
+                                 else
+                                     "Disconnected; reconnect before copying retained text.")
+                                state },
                     []
             | ClientAction.Copy text -> { state with pendingCopy = None }, [ ClientEffect.Copy text ]
-            | ClientAction.Notice text
-            | ClientAction.Progress text -> { state with notice = Some text }, []
+            | ClientAction.Notice text ->
+                { state with
+                    feedback = localFeedback "notice" text state },
+                []
+            | ClientAction.Progress text ->
+                { state with
+                    feedback = ClientFeedback.progress text state.feedback },
+                []
             | ClientAction.DismissNotice ->
                 { state with
                     feedback = ClientFeedback.dismiss state.feedback },
@@ -3393,17 +3534,8 @@ module ClientState =
                     { state with
                         connected = false
                         pendingCopy = None
-                        contentPartRequests = Map.empty
                         pending = retained
                         metadataRefresh = []
-                        metadataRequests = Map.empty
-                        metadataFailures =
-                            state.metadataRequests
-                            |> Map.fold
-                                (fun failures target _ ->
-                                    failures.Add(target, "Disconnected before Session metadata arrived."))
-                                state.metadataFailures
-                        capabilityRequests = Map.empty
                         capabilities =
                             state.capabilities
                             |> Map.map (fun _ view ->
@@ -3412,12 +3544,27 @@ module ClientState =
                                     cursor = None
                                     notice = Some "Disconnected. Refresh capabilities after reconnecting." })
                         queued = Map.empty
-                        notice =
-                            Some(
-                                "Disconnected: "
-                                + reason
-                                + ". Pending admission is unknown; inspect or retry the same request explicitly."
-                            ) }
+                        feedback =
+                            ClientFeedback.report
+                                "connection"
+                                (string (state.feedback.sequence + 1L))
+                                None
+                                ("Disconnected: "
+                                 + reason
+                                 + ". Pending admission is unknown; inspect or retry the same request explicitly.")
+                                (state.pending
+                                 |> Map.fold
+                                     (fun feedback id pending ->
+                                         if pending.current && pending.operation = "session_metadata" then
+                                             ClientFeedback.report
+                                                 (requestOwner pending)
+                                                 id
+                                                 (Some pending.target)
+                                                 "Disconnected before Session metadata arrived."
+                                                 feedback
+                                         else
+                                             feedback)
+                                     state.feedback) }
 
                 let views =
                     next.conversations
@@ -3462,7 +3609,10 @@ module ClientState =
                     metadataRefresh =
                         state.selected :: (state.conversations |> Map.keys |> Seq.toList)
                         |> List.distinct
-                    notice = Some "Reconnected; refreshing Session state and retained history." }
+                    feedback =
+                        ClientFeedback.progress
+                            ("Reconnected; refreshing Session state and retained history.")
+                            (ClientFeedback.resolve "connection" state.feedback) }
 
             history next.selected None None next
         | ClientEvent.ShellOutput(target, id, text) ->
@@ -3611,7 +3761,7 @@ module ClientState =
                         sessionInstance = Some snapshot.instance
                         sessions = state.sessions.Add(snapshot.session, snapshot)
                         metadataRefresh = state.metadataRefresh |> List.filter ((<>) key)
-                        metadataFailures = state.metadataFailures.Remove key }
+                        feedback = ClientFeedback.resolve (operationOwner key "session_metadata") state.feedback }
 
                 let next =
                     change
@@ -3622,7 +3772,6 @@ module ClientState =
                                 workdir = snapshot.binding.workdir
                                 modelChoice = BindingChoice.Inherited(Some snapshot.binding.model)
                                 effortChoice = BindingChoice.Inherited snapshot.binding.reasoning_effort
-                                defaultsRequest = None
                                 historyRequest =
                                     if v.session = Some snapshot.session then
                                         v.historyRequest
@@ -3664,30 +3813,19 @@ module ClientState =
                     else
                         next.capabilities
 
-                let goalModel =
-                    next.panelModels.TryFind key |> Option.defaultValue TerminalPanelModel.empty
-
-                let goalRevision = snapshot.goal |> Option.map _.revision
-
-                let panelModels =
-                    if goalModel.goalEditing && goalModel.goalBaseRevision <> goalRevision then
-                        next.panelModels.Add(
-                            key,
-                            { goalModel with
-                                goalReviewRevision = goalRevision }
-                        )
-                    else
-                        next.panelModels
-
                 { next with
                     attention = attention
                     capabilities = capabilities
-                    panelModels = panelModels
-                    capabilityRequests =
+                    pending =
                         if bindingChanged then
-                            next.capabilityRequests.Remove key
+                            next.pending
+                            |> Map.map (fun _ pending ->
+                                if pending.target = key && pending.operation = "capabilities" then
+                                    { pending with current = false }
+                                else
+                                    pending)
                         else
-                            next.capabilityRequests },
+                            next.pending },
                 []
             | Notification.Accepted(id, session, input, sequence) ->
                 match state.pending.TryFind id with
@@ -3716,12 +3854,13 @@ module ClientState =
                                     { state.settings with request = None }
                                 else
                                     state.settings
-                            notice =
+                            feedback =
                                 if wasRestored then
-                                    Some
+                                    ClientFeedback.progress
                                         "Admission confirmed. The restored draft remains in the composer; review it before sending again."
+                                        state.feedback
                                 else
-                                    state.notice }
+                                    state.feedback }
 
                     match pending.request with
                     | Request.Message message ->
@@ -3792,49 +3931,23 @@ module ClientState =
                                 (next, historyEffects)
                     | _ ->
                         { next with
-                            notice = Some "Accepted; waiting for the resulting state." },
+                            feedback =
+                                ClientFeedback.progress "Accepted; waiting for the resulting state." next.feedback },
                         []
             | Notification.Problem problem ->
                 let pending = problem.id |> Option.bind state.pending.TryFind
 
-                let staleMetadata =
-                    pending
-                    |> Option.exists (fun request ->
-                        request.operation = "session_metadata"
-                        && state.metadataRequests.TryFind request.target <> problem.id)
-
-                let staleDefaults =
-                    pending
-                    |> Option.exists (fun request ->
-                        request.operation = "configuration"
-                        && not (currentDefaults request.target problem.id.Value request.request state))
-
-                let copyFailed =
-                    match pending, state.pendingCopy with
-                    | Some pending, Some(target, entry, record, field) when pending.target = target ->
-                        match pending.request with
-                        | Request.Recall(_, body) ->
-                            ClientJson.text "entry" body = entry
-                            && ClientJson.text "record" body = record
-                            && ClientJson.text "field" body = field
-                        | _ -> false
-                    | _ -> false
-
                 let failedRecordText =
                     pending
                     |> Option.bind (fun request ->
-                        if request.operation = "record_text" then
-                            match request.request with
-                            | Request.Recall(_, body) ->
-                                Some(
-                                    request.target,
-                                    ClientJson.text "entry" body,
-                                    ClientJson.text "record" body,
-                                    ClientJson.text "field" body
-                                )
-                            | _ -> None
-                        else
-                            None)
+                        request.recordRead
+                        |> Option.map (fun read -> request.target, read.entry, read.record, read.field))
+
+                let copyFailed =
+                    failedRecordText
+                    |> Option.bind (fun (target, entry, record, field) ->
+                        pendingCopyField target entry record field state)
+                    |> Option.isSome
 
                 let next =
                     { state with
@@ -3847,29 +3960,11 @@ module ClientState =
                             problem.id
                             |> Option.map state.pending.Remove
                             |> Option.defaultValue state.pending
-                        contentPartRequests =
-                            problem.id
-                            |> Option.map state.contentPartRequests.Remove
-                            |> Option.defaultValue state.contentPartRequests
                         messageOrder =
                             problem.id
                             |> Option.map (fun id -> state.messageOrder |> List.filter ((<>) id))
                             |> Option.defaultValue state.messageOrder
-                        notice =
-                            match pending with
-                            | _ when staleMetadata || staleDefaults -> state.notice
-                            | Some request when request.operation = "preview" || request.operation = "git_diff" ->
-                                let currentReader =
-                                    state.conversations.TryFind request.target |> Option.bind _.reader
 
-                                if
-                                    request.target = state.selected
-                                    && (currentReader |> Option.exists (fun reader -> reader.request = problem.id))
-                                then
-                                    Some problem.text
-                                else
-                                    state.notice
-                            | _ -> Some problem.text
                         panel =
                             state.panel
                             |> Option.map (fun p ->
@@ -3887,17 +3982,6 @@ module ClientState =
                             else
                                 state.settings }
 
-                let next =
-                    match pending with
-                    | Some request when
-                        request.operation = "session_metadata"
-                        && state.metadataRequests.TryFind request.target = problem.id
-                        ->
-                        { next with
-                            metadataRequests = next.metadataRequests.Remove request.target
-                            metadataFailures = next.metadataFailures.Add(request.target, problem.text) }
-                    | _ -> next
-
                 match pending with
                 | Some request ->
                     let next =
@@ -3905,8 +3989,7 @@ module ClientState =
                             request.target
                             (fun v ->
                                 let failedDefaults =
-                                    request.operation = "configuration"
-                                    && currentDefaults request.target problem.id.Value request.request state
+                                    request.operation = "configuration" && currentDefaults request state
 
                                 { v with
                                     modelChoice =
@@ -3919,13 +4002,6 @@ module ClientState =
                                             v.effortChoice.withDefault None
                                         else
                                             v.effortChoice
-                                    defaultsRequest =
-                                        if
-                                            v.defaultsRequest |> Option.exists (fun (id, _) -> Some id = problem.id)
-                                        then
-                                            None
-                                        else
-                                            v.defaultsRequest
                                     reader =
                                         v.reader
                                         |> Option.map (fun reader ->
@@ -3997,11 +4073,13 @@ module ClientState =
                                 |> List.fold (fun drafts id -> drafts.Remove id) next.submittedDrafts
                             retainedNewerDrafts = markRetainedAdmission message.id "refused" next.retainedNewerDrafts },
                         []
+                    | Request.Goal _ ->
+                        { next with
+                            metadataRefresh = (next.metadataRefresh @ [ request.target ]) |> List.distinct },
+                        []
                     | _ when request.operation = "capabilities" ->
-                        let active = state.capabilityRequests.TryFind request.target = problem.id
-
                         let capabilities =
-                            if active then
+                            if request.current then
                                 next.capabilities
                                 |> Map.change
                                     request.target
@@ -4013,12 +4091,7 @@ module ClientState =
                                 next.capabilities
 
                         { next with
-                            capabilities = capabilities
-                            capabilityRequests =
-                                if active then
-                                    next.capabilityRequests.Remove request.target
-                                else
-                                    next.capabilityRequests },
+                            capabilities = capabilities },
                         []
                     | _ when request.operation = "history" ->
                         let id = problem.id.Value
@@ -4042,11 +4115,10 @@ module ClientState =
                 | Some pending ->
                     let next =
                         { state with
-                            pending = state.pending.Remove id
-                            contentPartRequests = state.contentPartRequests.Remove id }
+                            pending = state.pending.Remove id }
 
                     if pending.operation = "session_metadata" then
-                        if state.metadataRequests.TryFind pending.target <> Some id then
+                        if not pending.current then
                             next, []
                         else
                             let requestedSession =
@@ -4057,12 +4129,8 @@ module ClientState =
                             let currentSession =
                                 state.conversations.TryFind pending.target |> Option.bind _.session
 
-                            let clearRequest =
-                                { next with
-                                    metadataRequests = next.metadataRequests.Remove pending.target }
-
                             if currentSession <> Some requestedSession then
-                                clearRequest, []
+                                next, []
                             else
                                 let snapshot =
                                     match kind, ClientJson.array "entries" data with
@@ -4081,29 +4149,22 @@ module ClientState =
                                 | None ->
                                     let reason = "Session metadata is unavailable. Refresh to try again."
 
-                                    { clearRequest with
-                                        metadataFailures = clearRequest.metadataFailures.Add(pending.target, reason)
-                                        notice =
-                                            if pending.target = next.selected then
-                                                Some reason
-                                            else
-                                                next.notice },
+                                    { next with
+                                        feedback = requestFeedback pending id reason next },
                                     []
-                                | Some snapshot ->
-                                    updateCore (ClientEvent.Received(Notification.Session snapshot)) clearRequest
+                                | Some snapshot -> updateCore (ClientEvent.Received(Notification.Session snapshot)) next
                     elif pending.operation = "capabilities" then
                         let current = state.capabilities.TryFind pending.target
-                        let active = state.capabilityRequests.TryFind pending.target = Some id
 
                         let requestQuery, requestCursor =
                             match pending.request with
-                            | Request.Settings(_, payload) ->
+                            | Request.Execute(_, RequestOperation.Settings _, payload) ->
                                 ClientJson.text "query" payload, (ClientJson.text "cursor" payload |> nonempty)
                             | _ -> "", None
 
                         match current with
                         | Some view when
-                            active
+                            pending.current
                             && view.query = requestQuery
                             && view.sessionId = ClientJson.text "session_id" data
                             ->
@@ -4129,71 +4190,73 @@ module ClientState =
                                         notice = Some "Capabilities changed while paging. Refresh the list." }
 
                             { next with
-                                capabilityRequests = next.capabilityRequests.Remove pending.target
                                 capabilities = next.capabilities.Add(pending.target, updated) },
                             []
                         | _ -> next, []
                     elif pending.operation = "rename" && kind = "renamed" then
                         let title =
                             match pending.request with
-                            | Request.Rename(_, body) -> ClientJson.text "title" body
+                            | Request.Rename(_, request) -> request.title
                             | _ -> ""
 
                         { next with
-                            notice = Some "Session renamed." }
+                            feedback = ClientFeedback.progress "Session renamed." next.feedback }
                         |> clearRenameDraft pending.target title,
                         []
                     elif pending.operation = "rename" then
                         { next with
-                            notice = Some "Unexpected rename response." },
+                            feedback = requestFeedback pending id "Unexpected rename response." next },
                         []
-                    elif pending.operation = "content_bytes" then
-                        match state.contentPartRequests.TryFind id, pending.request with
-                        | Some(displayId, index), Request.Recall(_, requestBody) ->
-                            let digest = ClientJson.text "digest" requestBody
-                            let offset = ClientJson.number "offset" requestBody
-                            let start = ClientJson.number "range_start" data
-                            let finish = ClientJson.number "range_end" data
-                            let total = ClientJson.number "byte_length" data
-                            let base64 = ClientJson.text "base64" data
+                    elif pending.contentRead.IsSome then
+                        let read = pending.contentRead.Value
+                        let displayId, record, index = read.entry, read.record, read.part
+                        let digest, offset = read.digest, read.offset
 
-                            let validBytes =
-                                try
-                                    let bytes = Convert.FromBase64String base64
-                                    int64 bytes.Length = finish - start
-                                with :? FormatException ->
-                                    false
+                        let currentSource =
+                            next.conversations.TryFind pending.target
+                            |> Option.bind (tryItem displayId)
+                            |> Option.exists (fun item ->
+                                (item.record |> Option.defaultValue displayId) = record
+                                && (item.parts |> List.tryItem index |> Option.bind _.digest) = Some digest)
 
-                            if
-                                ClientJson.text "digest" data <> digest
-                                || start <> offset
-                                || finish < start
-                                || finish > total
-                                || ClientJson.flag "complete" data <> (finish = total)
-                                || (not (ClientJson.flag "complete" data) && finish = start)
-                                || not validBytes
-                            then
-                                { next with
-                                    notice = Some "Content bytes did not match the requested range." },
-                                []
-                            else
-                                change
-                                    pending.target
-                                    (mapItem displayId (fun item ->
-                                        { item with
-                                            contentSlices = item.contentSlices.Add(index, data.Clone()) }))
-                                    next,
-                                []
-                        | _ -> next, []
-                    elif pending.operation = "record_text" then
-                        let requestBody =
-                            match pending.request with
-                            | Request.Recall(_, body) -> body
-                            | _ -> ClientJson.empty
+                        let start = ClientJson.number "range_start" data
+                        let finish = ClientJson.number "range_end" data
+                        let total = ClientJson.number "byte_length" data
+                        let base64 = ClientJson.text "base64" data
 
-                        let displayId = ClientJson.text "entry" requestBody
-                        let record = ClientJson.text "record" requestBody
-                        let field = ClientJson.text "field" requestBody
+                        let validBytes =
+                            try
+                                let bytes = Convert.FromBase64String base64
+                                int64 bytes.Length = finish - start
+                            with :? FormatException ->
+                                false
+
+                        if not currentSource then
+                            next, []
+                        elif
+                            ClientJson.text "digest" data <> digest
+                            || start <> offset
+                            || finish < start
+                            || finish > total
+                            || ClientJson.flag "complete" data <> (finish = total)
+                            || (not (ClientJson.flag "complete" data) && finish = start)
+                            || not validBytes
+                        then
+                            { next with
+                                feedback =
+                                    requestFeedback pending id ("Content bytes did not match the requested range.") next },
+                            []
+                        else
+                            change
+                                pending.target
+                                (mapItem displayId (fun item ->
+                                    { item with
+                                        contentSlices = item.contentSlices.Add(index, data.Clone()) }))
+                                next,
+                            []
+                    elif pending.recordRead.IsSome then
+                        let read = pending.recordRead.Value
+                        let displayId, record, field = read.entry, read.record, read.field
                         let key = pending.target, displayId, record, field
 
                         let offset, previous =
@@ -4206,16 +4269,7 @@ module ClientState =
                         let total = ClientJson.number "total_bytes" data
                         let chunk = ClientJson.text "text" data
 
-                        let copyField =
-                            match next.pendingCopy with
-                            | Some(copyTarget, copyId, copyRecord, requestedField) when
-                                copyTarget = pending.target
-                                && copyId = displayId
-                                && copyRecord = record
-                                && (requestedField = field || requestedField = "output" && field = "text")
-                                ->
-                                Some requestedField
-                            | _ -> None
+                        let copyField = pendingCopyField pending.target displayId record field next
 
                         let copying = copyField.IsSome
 
@@ -4228,15 +4282,20 @@ module ClientState =
                             { next with
                                 pendingCopy = if copying then None else next.pendingCopy
                                 recordProgress = next.recordProgress.Remove key
-                                notice =
+                                feedback =
                                     if copying then
-                                        Some "The copied item changed before its text loaded."
+                                        requestFeedback
+                                            pending
+                                            id
+                                            "The copied item changed before its text loaded."
+                                            next
                                     else
-                                        next.notice },
+                                        next.feedback },
                             []
                         elif
                             ClientJson.text "entry" data <> displayId
                             || ClientJson.text "field" data <> field
+                            || start <> read.offset
                             || start <> offset
                             || finish < start
                             || finish > total
@@ -4246,7 +4305,12 @@ module ClientState =
                         then
                             { next with
                                 pendingCopy = if copying then None else next.pendingCopy
-                                notice = Some "Record text response did not match the requested range." },
+                                feedback =
+                                    requestFeedback
+                                        pending
+                                        id
+                                        ("Record text response did not match the requested range.")
+                                        next },
                             []
                         else
                             let accumulated = ClientText.append chunk previous
@@ -4257,7 +4321,11 @@ module ClientState =
                                 let doneState =
                                     { next with
                                         pendingCopy = if copying then None else next.pendingCopy
-                                        notice = if copying then None else next.notice
+                                        feedback =
+                                            if copying then
+                                                { next.feedback with transient = None }
+                                            else
+                                                next.feedback
                                         recordProgress = next.recordProgress.Remove key }
 
                                 let completed =
@@ -4289,10 +4357,18 @@ module ClientState =
                                     | Some source ->
                                         match copyFieldText source requestedField combined with
                                         | Ok copied -> completed, [ ClientEffect.Copy copied ]
-                                        | Error problem -> { completed with notice = Some problem }, []
+                                        | Error problem ->
+                                            { completed with
+                                                feedback = requestFeedback pending id problem completed },
+                                            []
                                     | None ->
                                         { completed with
-                                            notice = Some "The copied item is no longer available." },
+                                            feedback =
+                                                requestFeedback
+                                                    pending
+                                                    id
+                                                    ("The copied item is no longer available.")
+                                                    completed },
                                         []
                                 | _ -> completed, []
                             else
@@ -4309,10 +4385,7 @@ module ClientState =
                                 state.conversations.TryFind pending.target
                                 |> Option.exists (fun view -> view.workdir = ClientJson.text "workdir" project))
 
-                        if
-                            not (currentDefaults pending.target id pending.request state)
-                            || not projectMatches
-                        then
+                        if not (currentDefaults pending state) || not projectMatches then
                             next, []
                         else
                             let configured =
@@ -4330,8 +4403,7 @@ module ClientState =
 
                                             { view with
                                                 modelChoice = view.modelChoice.withDefault defaults.model
-                                                effortChoice = view.effortChoice.withDefault defaults.effort
-                                                defaultsRequest = None })
+                                                effortChoice = view.effortChoice.withDefault defaults.effort })
                                     configured
 
                             let demo =
@@ -4340,11 +4412,11 @@ module ClientState =
                                     ClientJson.text "kind" value = "stub" || ClientJson.text "model" value = "echo")
 
                             { next with
-                                notice =
+                                feedback =
                                     if demo && pending.target = next.selected then
-                                        Some "Demo echo · /settings for a real model."
+                                        ClientFeedback.progress "Demo echo · /settings for a real model." next.feedback
                                     else
-                                        next.notice },
+                                        next.feedback },
                             []
                     elif
                         (pending.operation = "get" || pending.operation = "set_defaults")
@@ -4403,7 +4475,8 @@ module ClientState =
 
                         let paging =
                             match pending.request with
-                            | Request.Recall(_, body) -> ClientJson.field "cursor" body |> Option.isSome
+                            | Request.Execute(_, RequestOperation.Recall, body) ->
+                                ClientJson.field "cursor" body |> Option.isSome
                             | _ -> false
 
                         change
@@ -4439,11 +4512,16 @@ module ClientState =
 
                         if not matchingDraft then
                             { next with
-                                notice = Some "Reference selection changed; the newer draft was kept." },
+                                feedback =
+                                    requestFeedback
+                                        pending
+                                        id
+                                        ("Reference selection changed; the newer draft was kept.")
+                                        next },
                             []
                         elif token = "" then
                             { next with
-                                notice = Some "Reference capture failed: no capture token." },
+                                feedback = requestFeedback pending id "Reference capture failed: no capture token." next },
                             []
                         else
                             let closeReferencePanel =
@@ -4475,11 +4553,13 @@ module ClientState =
                                         { v with
                                             references = v.references @ [ reference ] })
                                     { next with
-                                        notice =
+                                        feedback =
                                             if pending.target = next.selected then
-                                                Some("Added " + reference.label + " to message.")
+                                                ClientFeedback.progress
+                                                    ("Added " + reference.label + " to message.")
+                                                    next.feedback
                                             else
-                                                next.notice }
+                                                next.feedback }
 
                             let next =
                                 match pending.referenceDraft with
@@ -4559,7 +4639,7 @@ module ClientState =
                         let currentDirectoryRequest =
                             if pending.operation = "list" then
                                 match pending.request with
-                                | Request.Workspace(_, request) ->
+                                | Request.Execute(_, RequestOperation.Workspace _, request) ->
                                     let path =
                                         ClientJson.text "path" request
                                         |> directoryKey (state.conversations[pending.target].workdir)
@@ -4590,7 +4670,7 @@ module ClientState =
 
                         let panelModels =
                             match panel, pending.request with
-                            | Some current, Request.Workspace(_, payload) when
+                            | Some current, Request.Execute(_, RequestOperation.Workspace _, payload) when
                                 (current.name = "files" || current.name = "reference")
                                 && (state.panel |> Option.exists (fun previous -> previous.request = Some id))
                                 && pending.operation = "search"
@@ -4821,18 +4901,6 @@ module ClientState =
                     state.sessions
                     |> Map.change session (Option.map (fun s -> { s with goal = Some goal }))
 
-                let key = keyFor session state
-
-                let model =
-                    state.panelModels.TryFind key |> Option.defaultValue TerminalPanelModel.empty
-
-                let model =
-                    if model.goalEditing && model.goalBaseRevision <> Some goal.revision then
-                        { model with
-                            goalReviewRevision = Some goal.revision }
-                    else
-                        model
-
                 let attention =
                     match sessions.TryFind session with
                     | Some snapshot ->
@@ -4850,7 +4918,6 @@ module ClientState =
 
                 { state with
                     sessions = sessions
-                    panelModels = state.panelModels.Add(key, model)
                     attention = attention },
                 []
 

@@ -37,13 +37,13 @@ let private next
         let request = read reader cancellation
 
         match request with
-        | Request.Settings(id, body) when ClientJson.text "operation" body = "get" ->
+        | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
             respond writer "settings" id settings cancellation
             loop ()
-        | Request.Recall(id, _) ->
+        | RecallRequest(id, _) ->
             respond writer "recall" id """{"entries":[],"cursor":null}""" cancellation
             loop ()
-        | Request.Workspace(_, body) when ClientJson.text "operation" body = expected -> request
+        | WorkspaceRequest(_, body) when ClientJson.text "operation" body = expected -> request
         | other -> failtestf "Expected workspace %s, got %A. Screen:\n%s" expected other presentation.Screen
 
     loop ()
@@ -368,7 +368,7 @@ let tests =
                             let searched = next reader writer presentation cancellation.Token "search"
 
                             match searched with
-                            | Request.Workspace(_, body) ->
+                            | WorkspaceRequest(_, body) ->
                                 Expect.equal (ClientJson.text "query" body) "other" "Enter searches Path or name"
                             | _ -> failtest "Expected a workspace search."
 
@@ -548,7 +548,7 @@ let tests =
                             clickText presentation "/settings —"
 
                             match read reader cancellation.Token with
-                            | Request.Settings(id, body) when ClientJson.text "operation" body = "get" ->
+                            | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
                                 respond writer "settings" id settings cancellation.Token
                             | request -> failtestf "Expected Settings get, got %A" request
 
@@ -595,7 +595,7 @@ let tests =
                             clickText presentation "/settings —"
 
                             match read reader cancellation.Token with
-                            | Request.Settings(id, body) when ClientJson.text "operation" body = "get" ->
+                            | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
                                 respond writer "settings" id settings cancellation.Token
                             | request -> failtestf "Expected Settings get after Ctrl+C, got %A" request
 

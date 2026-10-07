@@ -138,6 +138,10 @@ and cancellation token. It reports one outcome:
 | `RetryAt` | The action can safely retry at or after the specified instant. |
 | `Indeterminate` | The adapter cannot determine the external outcome. |
 
+Adapters validate arguments before execution and return complete results afterward.
+Runtime applies content limits to result presentation.
+Ledger failures stop dispatch.
+
 Before the terminal Attempt commits, Runtime retains returned content by
 digest. If retention fails, the outcome remains `Returned`.
 The result Input carries the digest, byte length, and bounded problem instead
@@ -205,6 +209,7 @@ A local [client](client.md) can send these controls.
 A timer schedule Call settles immediately. At the due instant, Runtime admits
 its deferred completion. Cancellation records that completion as cancelled.
 Runtime then sends no due-time notice.
+Timer due times and goal deadlines use `YYYY-MM-DDTHH:mm:ssZ`, with optional fractional seconds of up to seven digits.
 
 Ordinary Sessions receive `status` and `recall`. Sessions with content references
 also receive `open` for those references. Local paths still require file
@@ -223,6 +228,7 @@ While other contracts remain hidden, Runtime still offers the discovery tool.
 Selection records exact contract keys without adding authority.
 The model can call only tools declared in that turn's request.
 A selection contains at most 32 contracts and 64 KiB of descriptions and schemas.
+Discovery validation and automatic catalog selection share the limits and byte calculation in `ToolPublicationPolicy`.
 Adapter fingerprints protect recovery. Selection controls model visibility.
 
 App supplies one publication policy for model requests and `status`.
@@ -403,7 +409,7 @@ Runtime does not reread the original file as a substitute.
 ## Skills
 
 Skill activation reads installed `skills/` roots and selected Agent Plugin
-`skills/` components. It does not create workspace copies.
+`skills/` components.
 Activation processes immediate package directories in stable order.
 A valid package binds its directory, frontmatter name and description, and
 exact `SKILL.md` digest. Invalid packages produce individual notices without
@@ -415,7 +421,13 @@ Instruction loads recheck that digest. Changed instructions require
 reactivation. Resource loads accept a package name and relative path.
 They read at most 1 MiB and return the digest observed by that call.
 
+Catalog pages respect the requested entry count and the serialized response byte limit.
+The default page size is 16; callers can request 1 through 32 entries.
+`next_offset` follows the last returned entry. An entry that cannot fit alone causes a refusal.
+Invalid pagination parameters also cause a refusal.
+
 Each path segment must remain inside the package without traversing links.
+Activation and each load check the package directory and its ancestors for links.
 Strict UTF-8 files return inline when they fit.
 Binary or larger resources use exact content references.
 Skill instructions affect the model only after it loads them.
@@ -449,6 +461,7 @@ A complete retained image can use a media part.
 
 `search` supports path-name and strict UTF-8 text modes.
 Entry, byte, hit, preview, and page limits bound each search.
+Text search scans lines incrementally and stops when another match would exceed the hit limit.
 A continuation binds the request and scan progress.
 Search observes the live filesystem without an immutable snapshot across pages.
 Reads and edits recheck the files they use.
@@ -464,7 +477,7 @@ It then verifies each changed path.
 For overlapping paths, patch locks cover both version checks and writes.
 A version check before lock acquisition cannot prevent lost updates.
 These locks coordinate Galatea file tools, not shell commands or external
-writers. Those writers require assigned write ownership or isolated workspaces.
+writers. Those writers require assigned write ownership.
 
 If a failure occurs after writes start, the adapter returns `Indeterminate`.
 The report identifies confirmed and unresolved paths.
@@ -495,7 +508,7 @@ reject the mount. With prefix `remote`, server tool `echo` becomes `remote_echo`
 
 MCP mounts grant root Sessions access to the configured service's capabilities.
 The service or process enforces its resource boundary; local file scopes cannot narrow that boundary.
-Child Sessions cannot use MCP mounts, including in shared workspaces and isolated copies.
+Child Sessions cannot use MCP mounts.
 Publication, discovery, and execution use the same availability rule.
 
 Configuration marks mounts that change external state with `writes: true`.
@@ -539,6 +552,9 @@ Its value becomes a bearer token. The client disables redirects and cookies.
 
 Supported reverse requests receive protocol responses.
 Unsupported reverse requests receive JSON-RPC errors.
+A received tool result remains authoritative if its reverse response fails.
+An expired HTTP session is reinitialized before a later request. Other reverse-response failures close the HTTP client.
+Stream failures cancel and join outstanding reverse responses before releasing the session gate.
 
 ## Packages
 

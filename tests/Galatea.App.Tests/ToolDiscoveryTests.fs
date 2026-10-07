@@ -28,12 +28,72 @@ let private native name providerId arguments =
           name = name
           arguments = ExactText.tryCreate 4096L arguments |> ok }
 
+let private publicationBoundaries () =
+    let catalog = BuiltinTools.declaration "catalog" "" "{}"
+
+    let make name description =
+        BuiltinTools.declaration name description "{}"
+
+    let offered declarations =
+        let session =
+            { id = SessionId.derive [ "publication-limits" ] |> ok
+              principal = "owner"
+              channel = "test"
+              selector = "main"
+              title = None
+              preview = None
+              binding =
+                { model = "test"
+                  dialect = "test"
+                  reasoningEffort = None
+                  workingDirectory = "/workspace"
+                  tools =
+                    declarations
+                    |> List.map (fun (tool: ToolDeclaration) -> tool.name)
+                    |> Set.ofList
+                  readScope = []
+                  writeScope = [] }
+              assignment = None }
+
+        let adapters =
+            declarations
+            |> List.map (fun declaration ->
+                { declaration = declaration
+                  isAvailable = fun _ -> true
+                  bind = ToolAdapter.binding declaration.contractKey ReplayPolicy.Repeatable (fun _ _ -> Ok None)
+                  reconcile = None
+                  execute = fun _ _ _ -> failtest "Publication does not execute tools." })
+
+        ToolAdapter.offered
+            { alwaysOffered = Set.empty
+              discoveryTool = Some "catalog" }
+            false
+            None
+            session
+            adapters
+        |> List.map _.name
+
+    let exactCount =
+        catalog :: [ for index in 1..31 -> make ("tool_" + string index) "" ]
+
+    Expect.hasLength (offered exactCount) 32 "32 authorized declarations fit"
+    Expect.equal (offered (make "extra" "" :: exactCount)) [ "catalog" ] "33 declarations use discovery"
+    let description = "界" + String.replicate (65536 - 7) "x"
+
+    Expect.hasLength
+        (offered [ catalog; make "exact" description ])
+        2
+        "64 KiB includes UTF-8 descriptions and both schemas"
+
+    Expect.equal (offered [ catalog; make "large" (description + "x") ]) [ "catalog" ] "one excess byte uses discovery"
+
 let tests =
     testList
         "tool discovery"
         [ testList
               "unit"
-              [ testCase "publication policy supports renamed discovery without granting authority"
+              [ testCase "publication switches at exact count and UTF-8 byte boundaries" publicationBoundaries
+                testCase "publication policy supports renamed discovery without granting authority"
                 <| fun () ->
                     let adapters =
                         [ "catalog"; "inspect"; "status"; "tools" ]
@@ -174,6 +234,7 @@ let tests =
                                         "goal",
                                         owner,
                                         SessionControl.Goal(
+                                            0L,
                                             Some
                                                 { objective =
                                                     ExactText.tryCreate 4096L "Inspect the selected tools." |> ok

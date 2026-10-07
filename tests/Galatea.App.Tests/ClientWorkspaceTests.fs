@@ -4,6 +4,7 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Text.Json
+open Galatea.Protocol
 open Expecto
 open Galatea.App
 open Galatea.Core
@@ -40,7 +41,22 @@ let private temporary action =
         Directory.Delete(root, true)
 
 let private invoke store authority root reads writes raw =
-    ClientWorkspace.handle limits store authority root reads writes (request raw)
+    let body = request raw
+
+    match
+        RequestOperation.parse "workspace" (body.GetProperty("operation").GetString() |> Option.ofObj |> Option.get)
+    with
+    | RequestOperation.Workspace operation ->
+        ClientWorkspace.handle
+            limits
+            store
+            authority
+            root
+            reads
+            writes
+            operation
+            (Request.payload (RequestOperation.Workspace operation) body)
+    | _ -> failtest "Expected a workspace operation."
 
 let private git root args =
     let info = ProcessStartInfo("git", UseShellExecute = false, WorkingDirectory = root)
@@ -157,6 +173,112 @@ let tests =
                   Expect.isError
                       (invoke store authority root [ root ] [] next)
                       "changed directory refuses stale cursor")
+          testCase "preview aligns UTF-8 pages and captures their exact byte ranges"
+          <| fun () ->
+              temporary (fun root ->
+                  let data = Path.Combine(root, "data")
+                  use store = Store.openDirectory data |> ok
+                  let authority = LocalAuthority.tryCreate root [ data ] |> ok
+                  let text = String.replicate 4000 "é猫🙂"
+                  let bytes = Text.Encoding.UTF8.GetBytes text
+                  File.WriteAllBytes(Path.Combine(root, "unicode.txt"), bytes)
+
+                  let preview offset maximum =
+                      invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          (JsonSerializer.Serialize
+                              {| operation = "preview"
+                                 path = "unicode.txt"
+                                 offset = offset
+                                 maximum_bytes = maximum |})
+
+                  let verify (page: JsonElement) =
+                      let start = page.GetProperty("range_start").GetInt64()
+                      let ending = page.GetProperty("range_end").GetInt64()
+                      let pageBytes = bytes[int start .. int ending - 1]
+
+                      Expect.equal
+                          (page.GetProperty("text").GetString())
+                          (Text.Encoding.UTF8.GetString pageBytes)
+                          "text matches the returned range"
+
+                      Expect.equal
+                          (page.GetProperty("source_version").GetString())
+                          (ContentDigest.compute pageBytes |> ContentDigest.toText)
+                          "digest describes the same range"
+
+                      Expect.equal
+                          (page.GetProperty("media_type").GetString())
+                          "text/plain; charset=utf-8"
+                          "UTF-8 stays text"
+
+                      start, ending
+
+                  let mutable offset = 0L
+                  let combined = Text.StringBuilder()
+
+                  while offset < int64 bytes.Length do
+                      let page = preview offset 8192 |> ok
+                      let start, ending = verify page
+                      Expect.equal start offset "forward pages are contiguous"
+                      Expect.isGreaterThan ending offset "each page advances"
+                      combined.Append(page.GetProperty("text").GetString()) |> ignore
+
+                      if start > 0L then
+                          let previous = preview (max 0L (start - 8192L)) 8192 |> ok
+                          let _, previousEnd = verify previous
+                          Expect.equal previousEnd start "backward preview ends at this page's start"
+
+                      offset <- ending
+
+                  Expect.equal (combined.ToString()) text "paging preserves every character"
+
+                  let first = preview 0L 8192 |> ok
+
+                  let captured =
+                      invoke
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          (JsonSerializer.Serialize
+                              {| operation = "capture"
+                                 path = "unicode.txt"
+                                 offset = 0L
+                                 maximum_bytes = first.GetProperty("range_end").GetInt64()
+                                 expected_version = first.GetProperty("source_version").GetString() |})
+                      |> ok
+
+                  Expect.equal
+                      (captured.GetProperty("digest").GetString())
+                      (first.GetProperty("source_version").GetString())
+                      "capture retains the previewed bytes"
+
+                  let middle = preview 1L 8192 |> ok
+                  let start, _ = verify middle
+                  Expect.equal start 2L "byte seek advances to the next character boundary"
+                  Expect.isError (preview 0L 1) "a page must hold a complete character"
+
+                  File.WriteAllBytes(Path.Combine(root, "unicode.txt"), [| byte 'a'; 0xFFuy |])
+                  let invalid = preview 0L 8192 |> ok
+
+                  Expect.equal
+                      (invalid.GetProperty("text").ValueKind)
+                      JsonValueKind.Null
+                      "invalid bytes remain unavailable as text"
+
+                  File.WriteAllBytes(Path.Combine(root, "unicode.txt"), [| byte 'a'; 0xE7uy |])
+                  let incomplete = preview 0L 8192 |> ok
+
+                  Expect.equal
+                      (incomplete.GetProperty("text").ValueKind)
+                      JsonValueKind.Null
+                      "incomplete UTF-8 at EOF is not hidden")
           testCase "preview line uses UTF-8 byte offsets and a bounded direct scan"
           <| fun () ->
               temporary (fun root ->

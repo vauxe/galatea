@@ -21,6 +21,13 @@ The adapter uses the native format of its [dialect](providers.md#dialects).
 After a request commits, Runtime retains these items in the conversation.
 Runtime does not edit recorded items.
 
+Stored requests reference shared immutable context.
+Prefixes and tool declarations are stored once per distinct value.
+Conversation and native-envelope lists share unchanged prefixes through linked entries.
+Reads reconstruct the exact request, including item order and native data.
+History search and byte offsets apply to the reconstructed record.
+Retention removes shared entries after their final retained request is removed.
+
 User-run shell records enter as sourced, context-only user messages.
 They do not become assistant tool calls or native tool results.
 Each record identifies the command, execution environment, directory, and observed outcome.
@@ -43,7 +50,8 @@ Each Session has at most one preparation task.
 Before using its result, Runtime validates the captured binding, presentation epoch, and cancellation boundary.
 It then reads current conversation records and pending Inputs to construct the request.
 
-While those three values remain valid, client snapshots reuse the latest prepared token estimate.
+Scheduling uses the token estimate calculated during request preparation.
+While those three values remain valid, client snapshots reuse that estimate.
 Display queries do not reread instruction or notes files.
 They do not construct a request solely for display.
 
@@ -248,7 +256,13 @@ If a tool reads a file range, the content object can contain only that range.
 Content files reside under `store/content/<digest>`.
 Runtime enforces the byte limit.
 It verifies the saved file's digest before recording matching metadata.
-Before returning bytes, Runtime verifies the reference, metadata, file length, and digest.
+
+Runtime verifies the complete digest before caching content for range reads.
+Each Store caches one object, up to 64 MiB, and returns copied ranges.
+Each read checks availability, path type, file length, and modification and creation times.
+Changed file metadata discards the cache and triggers complete verification.
+Larger objects use streaming verification for each read. Closing the Store releases the cache.
+
 An unavailable reference does not authorize a substitute file.
 
 ## Status and recall
@@ -280,7 +294,13 @@ Each result reports `exact`, `reference`, or `unavailable`.
 Each page advances past at most 128 scanned records.
 An empty result page can therefore contain a continuation token.
 Pagination tokens retain the filter and the highest `position` visible when the search starts.
+Malformed cursors cause request rejection. They do not count as storage failures.
 Later commits appear only in a new search.
+Serialized recall pages must fit the client response byte limit.
+When necessary, the adapter returns fewer records and a cursor after the last returned record.
+This reduction preserves the original snapshot. A single oversized record produces an error.
+Runtime returns a detached page with a snapshot-preserving trim operation.
+App encodes and bounds that page after the read transaction completes.
 
 ## Retention
 
@@ -288,6 +308,7 @@ By default, Runtime retains Input and Call result payloads.
 Setting `max_history_bytes` enables bounded cleanup passes.
 Each pass counts retained payload bytes.
 It removes the oldest eligible payloads until it meets the budget or reaches its scan and mutation bounds.
+After removing an Attempt, it reclaims unowned shared context before deciding whether to remove another payload.
 
 The pass protects the following records and dependencies:
 

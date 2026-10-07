@@ -68,7 +68,7 @@ let private prepare (store: Store) root deadline =
         )
         |> ok
 
-    control store receipt.session "goal" (SessionControl.Goal(Some(define deadline)))
+    control store receipt.session "goal" (SessionControl.Goal(0L, Some(define deadline)))
     receipt.session
 
 let private response items stopReason : TurnResponse =
@@ -426,7 +426,7 @@ let tests =
                         let continuation = store.PrepareGoalWork(session, limits) |> ok |> Option.get
                         Expect.isTrue (store.HasUsefulInput session |> ok) "automatic continuation can run"
 
-                        control store session "clear" (SessionControl.Goal None)
+                        control store session "clear" (SessionControl.Goal(1L, None))
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
@@ -684,7 +684,7 @@ let tests =
                         run execution session
                         Expect.equal (store.Goal session |> ok |> Option.get).state GoalState.Waiting "goal waits"
                         Expect.isTrue execution.HasPendingWork "future deadline can fail the goal"
-                        control store session "clear" (SessionControl.Goal None)
+                        control store session "clear" (SessionControl.Goal(1L, None))
                         run execution session
                         Expect.isFalse execution.HasPendingWork "clear removes its deadline")
                 testCase "failure produces a truthful outcome without another model request"
@@ -872,6 +872,7 @@ let tests =
                                     session
                                     "revision"
                                     (SessionControl.Goal(
+                                        1L,
                                         Some
                                             { define None with
                                                 objective = text "Use another artifact" }
@@ -963,7 +964,7 @@ let tests =
                                 stage store session [ GoalTool.declaration ] (decide (decision "complete"))
 
                             store.ClaimCall(limits, (List.exactlyOne calls).id, Instant 4L) |> ok |> ignore
-                            control store session "clear" (SessionControl.Goal None)
+                            control store session "clear" (SessionControl.Goal(1L, None))
                             session
 
                         use restored = Store.openDirectory root |> ok

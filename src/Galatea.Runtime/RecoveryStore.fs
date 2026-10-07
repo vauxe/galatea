@@ -11,7 +11,7 @@ module RecoveryStore =
             transaction
             "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC;"
             [ "@id", box (CallId.toText id) ]
-            (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+            (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
         |> fun prior ->
             if
                 prior
@@ -42,7 +42,7 @@ module RecoveryStore =
                         transaction
                         "SELECT payload FROM attempts WHERE completed = 0 ORDER BY position;"
                         []
-                        (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                        (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
 
                 for attempt in attempts do
                     let call, _ = callIn transaction attempt.call
@@ -117,7 +117,7 @@ module RecoveryStore =
                       "@number", box number
                       "@position", box attempt.position
                       "@metadata", attemptMetadata transaction attempt
-                      "@payload", Database.blob attempt ]
+                      "@payload", encodeAttempt transaction attempt ]
                 |> ignore
 
                 recordAttemptEvidence transaction attempt
@@ -207,7 +207,7 @@ module RecoveryStore =
                             transaction
                             "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC;"
                             [ "@id", box (CallId.toText id) ]
-                            (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                            (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
 
                     let number =
                         prior
@@ -254,7 +254,7 @@ module RecoveryStore =
                           "@number", box number
                           "@position", box attempt.position
                           "@metadata", attemptMetadata transaction attempt
-                          "@payload", Database.blob attempt ]
+                          "@payload", encodeAttempt transaction attempt ]
                     |> ignore
 
                     recordAttemptEvidence transaction attempt
@@ -325,7 +325,7 @@ module RecoveryStore =
                             transaction
                             "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC LIMIT 1;"
                             [ "@id", box (CallId.toText id) ]
-                            (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                            (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
                         |> List.tryHead
 
                     let unknown =

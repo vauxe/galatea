@@ -141,7 +141,185 @@ let tests =
         "retention"
         [ testList
               "integration"
-              [ testCase "ended Sessions release history without requiring compaction"
+              [ testCase "cleanup stops after freeing the last owner of shared context"
+                <| fun () ->
+                    for shared in [ false; true ] do
+                        temporary (fun _ store binding _ ->
+                            let saved =
+                                [ for index in 1..3 do
+                                      let receipt =
+                                          store.AdmitMessage(
+                                              limits,
+                                              { requestId = string index
+                                                selector = string index
+                                                source = source
+                                                binding = binding
+                                                requestedWorkdir = None
+                                                content = body "work" }
+                                          )
+                                          |> ok
+
+                                      let prefix = if shared && index = 2 then "1" else string index
+
+                                      let requested =
+                                          { request store binding receipt.session [] with
+                                              prefix = body (String.replicate 60000 prefix)
+                                              prefixDigest = prefix }
+
+                                      let _, attempt = store.ClaimTurn(requested, "model", Instant 1L) |> ok
+
+                                      let completed, _ =
+                                          store.CommitTurn(
+                                              limits,
+                                              attempt.id,
+                                              response [],
+                                              (fun _ _ -> Error "No tools"),
+                                              Instant 2L
+                                          )
+                                          |> ok
+
+                                      store.ApplyControl(
+                                          limits,
+                                          receipt.session,
+                                          "end-" + string index,
+                                          source,
+                                          SessionControl.Close,
+                                          Instant 3L
+                                      )
+                                      |> ok
+                                      |> ignore
+
+                                      yield receipt, completed ]
+
+                            let initial = store.CleanHistory(Int64.MaxValue, 1024) |> ok
+                            let budget = initial.retainedBytes - 30000L
+                            let bounded = store.CleanHistory(budget, 2) |> ok
+                            Expect.equal bounded.removedRecords 2 "the mutation bound still applies"
+                            Expect.isFalse bounded.budgetMet "the first two payloads cannot release request context"
+
+                            let cleaned = store.CleanHistory(budget, 1024) |> ok
+                            Expect.isTrue cleaned.budgetMet "unowned context counts toward released bytes"
+                            let remaining = if shared then List.skip 2 saved else List.tail saved
+
+                            Expect.equal
+                                (store.Attempts() |> ok)
+                                (remaining |> List.map snd)
+                                "newer exact requests survive"
+
+                            for receipt, _ in remaining do
+                                Expect.isTrue
+                                    (recall store receipt.session (InputId.toText receipt.input)).available
+                                    "newer input payloads survive"
+
+                            let measured = store.CleanHistory(Int64.MaxValue, 1024) |> ok
+
+                            Expect.equal
+                                cleaned.retainedBytes
+                                measured.retainedBytes
+                                "the report includes shared storage exactly once")
+                testCase "shared request context survives reopen, search and retention"
+                <| fun () ->
+                    temporary (fun root store binding admit ->
+                        let mutable saved = None
+                        let mutable logicalBytes = 0L
+
+                        for index in 1..20 do
+                            let receipt = admit (string index) (body (String.replicate 1000 "x"))
+
+                            let requested =
+                                { request store binding receipt.session [] with
+                                    prefix = body "searchable shared instructions" }
+
+                            let _, attempt = store.ClaimTurn(requested, "model", Instant 1L) |> ok
+
+                            let completed, _ =
+                                store.CommitTurn(
+                                    limits,
+                                    attempt.id,
+                                    response [],
+                                    (fun _ _ -> Error "No tools"),
+                                    Instant 2L
+                                )
+                                |> ok
+
+                            logicalBytes <- logicalBytes + (Serialization.encode completed).LongLength
+                            saved <- Some(receipt.session, completed)
+
+                        let session, expected = saved.Value
+                        let retained = store.CleanHistory(Int64.MaxValue, 1024) |> ok
+                        Expect.isLessThan retained.retainedBytes (logicalBytes / 2L) "unchanged history shares storage"
+                        (store :> IDisposable).Dispose()
+                        use reopened = Store.openDirectory root |> ok
+                        let actual = reopened.Attempts() |> ok |> List.last
+                        Expect.equal actual expected "every request field and outcome survives restart"
+
+                        let search =
+                            reopened.ConversationPage(
+                                session,
+                                Some "searchable shared instructions",
+                                None,
+                                None,
+                                None,
+                                3
+                            )
+                            |> ok
+
+                        Expect.equal search.entries.Length 3 "search traverses shared context"
+                        Expect.isSome search.continuation "search retains pagination"
+
+                        let filter =
+                            { scope = "history"
+                              query = Some "shared instructions"
+                              kind = Some "attempt"
+                              principal = None
+                              identity = Some(AttemptId.toText expected.id)
+                              fromTime = None
+                              untilTime = None }
+
+                        let recalled = reopened.Recall(session, filter, None, 1, 13L, 100) |> ok
+
+                        Expect.equal
+                            recalled.entries.Head.bytes
+                            (Serialization.encode expected).[13..112]
+                            "recall offsets address the full logical record"
+
+                        reopened.ApplyControl(limits, session, "end", source, SessionControl.Close, Instant 3L)
+                        |> ok
+                        |> ignore
+
+                        let cleaned = reopened.CleanHistory(0L, 1024) |> ok
+                        Expect.equal cleaned.retainedBytes 0L "retention releases shared context after its final owner"
+
+                        let nodes =
+                            reopened.Transact(fun tx ->
+                                StoreRecords.scalar tx "SELECT COUNT(*) FROM request_context;" []
+                                |> unbox<int64>)
+                            |> ok
+
+                        Expect.equal nodes 0L "shared storage has no orphaned nodes"
+
+                        let absent =
+                            reopened.Recall(
+                                session,
+                                { filter with
+                                    query = Some "shared instructions" },
+                                None,
+                                1,
+                                0L,
+                                100
+                            )
+                            |> ok
+
+                        Expect.isEmpty absent.entries "removed context cannot match a retained-metadata search"
+
+                        let metadata =
+                            reopened.Recall(session, { filter with query = Some "Execute" }, None, 1, 0L, 100)
+                            |> ok
+
+                        Expect.isFalse
+                            metadata.entries.Head.available
+                            "metadata remains searchable after context removal")
+                testCase "ended Sessions release history without requiring compaction"
                 <| fun () ->
                     for hasSummary in [ false; true ] do
                         temporary (fun _ store binding admit ->
@@ -373,7 +551,9 @@ let tests =
                             command.ExecuteNonQuery() |> ignore)
                         |> ok
 
-                        Expect.isError (store.CleanHistory(0L, 1024)) "failed transaction is reported"
+                        Expect.throwsT<StoreFailure>
+                            (fun () -> store.CleanHistory(0L, 1024) |> ignore)
+                            "storage failure is reported"
 
                         Expect.isTrue
                             (recall store first.session (InputId.toText first.input)).available

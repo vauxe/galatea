@@ -174,3 +174,122 @@ module HistoryItem =
             availability = text decoded.availability
             parts = parts
             part_count = partCount }
+
+/// A complete goal definition submitted by a client.
+type GoalDefinitionRequest =
+    { objective: string
+      requirements: string list
+      deadline: string option }
+
+type GoalRequest =
+    { session: string
+      expected_revision: int64
+      definition: GoalDefinitionRequest option }
+
+module GoalRequest =
+    let ofJson (root: JsonElement) =
+        let allowed =
+            set
+                [ "kind"
+                  "id"
+                  "control"
+                  "session"
+                  "expected_revision"
+                  "objective"
+                  "requirements"
+                  "deadline"
+                  "clear" ]
+
+        if
+            root.EnumerateObject()
+            |> Seq.exists (fun field -> not (allowed.Contains field.Name))
+        then
+            invalidOp "Unknown goal field."
+
+        let text name =
+            let value = root.GetProperty(name: string)
+
+            if value.ValueKind <> JsonValueKind.String then
+                invalidOp (name + " must be text.")
+
+            value.GetString()
+            |> Option.ofObj
+            |> Option.defaultWith (fun () -> invalidOp "Expected text.")
+
+        let revision = root.GetProperty("expected_revision")
+        let mutable expected = 0L
+
+        if
+            revision.ValueKind <> JsonValueKind.Number
+            || not (revision.TryGetInt64(&expected))
+            || expected < 0L
+        then
+            invalidOp "expected_revision must be a nonnegative integer."
+
+        let definition =
+            match root.TryGetProperty "clear" with
+            | true, clear ->
+                if
+                    clear.ValueKind <> JsonValueKind.True
+                    || [ "objective"; "requirements"; "deadline" ]
+                       |> List.exists (fun field -> fst (root.TryGetProperty field))
+                then
+                    invalidOp "Clearing a goal requires clear:true and no definition fields."
+
+                None
+            | _ ->
+                let requirements =
+                    match root.TryGetProperty "requirements" with
+                    | false, _ -> []
+                    | true, values when values.ValueKind = JsonValueKind.Array ->
+                        values.EnumerateArray()
+                        |> Seq.map (fun value ->
+                            if value.ValueKind <> JsonValueKind.String then
+                                invalidOp "A requirement must be text."
+
+                            let name =
+                                value.GetString()
+                                |> Option.ofObj
+                                |> Option.defaultWith (fun () -> invalidOp "Expected text.")
+
+                            if
+                                String.IsNullOrWhiteSpace name
+                                || System.Text.Encoding.UTF8.GetByteCount name > 256
+                            then
+                                invalidOp "A requirement must be nonempty and at most 256 UTF-8 bytes."
+
+                            name)
+                        |> Seq.toList
+                    | _ -> invalidOp "requirements must be an array."
+
+                Some
+                    { objective = text "objective"
+                      requirements = requirements
+                      deadline =
+                        if fst (root.TryGetProperty "deadline") then
+                            Some(text "deadline")
+                        else
+                            None }
+
+        { session = text "session"
+          expected_revision = expected
+          definition = definition }
+
+    let toJson id (request: GoalRequest) =
+        let root = JsonObject()
+        root["kind"] <- JsonValue.Create "control"
+        root["control"] <- JsonValue.Create "goal"
+        root["id"] <- JsonValue.Create(id: string)
+        root["session"] <- JsonValue.Create request.session
+        root["expected_revision"] <- JsonValue.Create request.expected_revision
+
+        match request.definition with
+        | None -> root["clear"] <- JsonValue.Create true
+        | Some definition ->
+            root["objective"] <- JsonValue.Create definition.objective
+            root["requirements"] <- JsonSerializer.SerializeToNode definition.requirements
+
+            definition.deadline
+            |> Option.iter (fun value -> root["deadline"] <- JsonValue.Create value)
+
+        JsonSerializer.SerializeToElement root

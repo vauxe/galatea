@@ -37,8 +37,19 @@ Rejection does not cancel or drain that work.
 Each scheduler round or standalone step performs global child reporting and completed-task cleanup once before Session dispatch.
 Candidate selection includes pending database work and unfinished in-memory work.
 Idle Sessions without pending work skip per-Session dispatch checks.
+Read-only work queries use the same candidate filter and read committed state under one store lock.
+They check in-memory work before and after that read.
+Call selection, work queries, and transactional claims share the stored Call readiness rules.
+These distinguish ready, running, scheduled, blocked, and settled work.
+Claims also check executor capacity and budget within their transaction.
 Dispatch still validates candidates through Session queries and typed failures.
 Diagnostic text does not determine scheduling.
+SQLite failures and malformed stored JSON raise `StoreFailure` with their original cause.
+The scheduler stops dispatch and drains workers before propagating a storage failure.
+Expected contract refusals remain result values.
+
+`SessionStatus` reads the Session, goal, budget, and active Call summary in one transaction.
+App converts this detached value into client snapshots.
 
 `StoreRecords` and `GoalRecords` receive an existing transaction.
 Higher-level Store operations can combine related changes in one commit.
@@ -51,7 +62,7 @@ Context helpers use the same records.
 | [Store.fs](Store.fs) | Opens and owns the store. Manages transactions, locks, limits, and disposal. |
 | [Schema.fs](Schema.fs) | Defines, creates, and validates SQLite tables, indexes, and the fixed record-format constraint. |
 | [Serialization.fs](Serialization.fs) | Encodes and decodes stored F# values as JSON bytes. |
-| [StoreRecords.fs](StoreRecords.fs) | Provides shared SQL and transactions for records, history positions, request validation, Attempts, budgets, and cancellation. |
+| [StoreRecords.fs](StoreRecords.fs) | Provides shared SQL for records, context sharing, request codecs, history positions, request validation, Attempts, budgets, and cancellation. |
 | [Execution.fs](Execution.fs) | Defines adapter interfaces and settings. Coordinates request composition, scheduling, asynchronous execution, cancellation, and notifications. Models and tools share deadline handling. |
 | [SessionStore.fs](SessionStore.fs) | Admits and deduplicates messages. Creates Sessions and applies their controls. |
 | [CallStore.fs](CallStore.fs) | Claims Attempts and commits model output. Admits tools and replies. Records results and usage. |

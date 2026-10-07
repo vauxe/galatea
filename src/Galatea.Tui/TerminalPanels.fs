@@ -512,7 +512,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             dispatch (
                 ClientState.query
-                    "workspace"
+                    (RequestOperation.Workspace WorkspaceOperation.Search)
                     "search"
                     [ "path", ClientJson.value fileSearchDirectory
                       "query", ClientJson.value fileSearch ]
@@ -663,15 +663,15 @@ type TerminalPanels(actions: TerminalPanelActions) =
             && List.contains panel.name [ "status"; "goal"; "budget"; "tools" ]
         then
             let status =
-                if state.metadataRequests.ContainsKey state.selected then
+                if ClientState.hasPendingMetadata (Some state.selected) state then
                     "Session details are loading."
                 else
-                    state.metadataFailures.TryFind state.selected
+                    ClientState.metadataFailure state.selected state
                     |> Option.defaultValue "Session details are unavailable."
 
             rows.Add(text status)
 
-            if not (state.metadataRequests.ContainsKey state.selected) then
+            if not (ClientState.hasPendingMetadata (Some state.selected) state) then
                 rows.Add(
                     button "Refresh Session details" (fun () -> dispatch ClientAction.RefreshSelectedSessionMetadata)
                 )
@@ -773,7 +773,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
             if state.selected = actions.target then
                 dispatch (ClientState.query kind operation data state)
 
-        let workspace operation data = query "workspace" operation data
+        let workspace operation data =
+            query operation (Request.operationName operation) data
+
         let str name value = name, ClientJson.value value
 
         let loadDiff file offset =
@@ -781,7 +783,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 change (TerminalPanelAction.PrepareGitDiff file)
 
             workspace
-                "git_diff"
+                (RequestOperation.Workspace WorkspaceOperation.GitDiff)
                 ([ str "path" file
                    "staged", ClientJson.boolean staged
                    "offset", ClientJson.integer offset ]
@@ -823,10 +825,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
             | "files" ->
                 let root = if directoryRoot = "" then path else directoryRoot
                 change (TerminalPanelAction.PrepareDirectory(root, false))
-                workspace "list" [ str "path" root; "show_ignored", ClientJson.boolean showIgnored ]
+
+                workspace
+                    (RequestOperation.Workspace WorkspaceOperation.List)
+                    [ str "path" root; "show_ignored", ClientJson.boolean showIgnored ]
             | "changes" ->
                 change TerminalPanelAction.PrepareGitStatus
-                workspace "git_status" []
+                workspace (RequestOperation.Workspace WorkspaceOperation.GitStatus) []
             | _ -> dispatch (ClientAction.OpenPanel panel.name)
 
         let display title content =
@@ -1276,7 +1281,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         )
 
                     for index, part in List.indexed record.parts do
-                        let kind = ClientJson.text "kind" part
+                        let kind = part.kind
 
                         if kind = "text" then
                             let field = sprintf "part:%d" index
@@ -1291,7 +1296,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                           button (sprintf "Copy exact part %d · %s" (index + 1) record.id) (fun () ->
                                               dispatch (ClientAction.CopyItem(record.id, field))) ]
                                 )
-                        elif ClientJson.text "digest" part <> "" then
+                        elif (part.digest |> Option.defaultValue "") <> "" then
                             let complete =
                                 record.contentSlices.TryFind index |> Option.exists (ClientJson.flag "complete")
 
@@ -1355,7 +1360,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     if not ((ClientState.conversation latest).toolDetails.ContainsKey callId) then
                         dispatch (
                             ClientState.query
-                                "recall"
+                                RequestOperation.Recall
                                 "detail"
                                 [ str "view" "conversation"; str "record" callId ]
                                 latest
@@ -1398,20 +1403,16 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 |> Option.iter (fun item ->
                     for index, part in List.indexed item.parts do
                         let field = sprintf "part:%d" index
-                        let kind = ClientJson.text "kind" part
+                        let kind = part.kind
 
-                        let name =
-                            [ "name"; "filename"; "label" ]
-                            |> List.tryPick (fun key ->
-                                ClientJson.text key part |> fun value -> if value = "" then None else Some value)
-                            |> Option.defaultValue (if kind = "text" then "Text attachment" else "Attachment")
+                        let name = if kind = "text" then "Text attachment" else "Attachment"
 
-                        if kind = "text" && ClientJson.text "digest" part <> "" then
+                        if kind = "text" && (part.digest |> Option.defaultValue "") <> "" then
                             rows.Add(
                                 button ("View full content · " + name) (fun () ->
                                     dispatch (ClientAction.LoadRecordText(item.id, field)))
                             )
-                        elif kind <> "text" && ClientJson.text "digest" part <> "" then
+                        elif kind <> "text" && (part.digest |> Option.defaultValue "") <> "" then
                             let slice = item.contentSlices.TryFind index
 
                             if not (slice |> Option.exists (ClientJson.flag "complete")) then
@@ -1479,7 +1480,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
                           if chunked && wholeItem then
                               dispatch (ClientAction.Notice "Open Details to load the full text before attaching it.")
                           elif selectedText <> "" then
-                              workspace "capture" [ str "text" selectedText; "source", source ]
+                              workspace
+                                  (RequestOperation.Workspace WorkspaceOperation.Capture)
+                                  [ str "text" selectedText; "source", source ]
                           else
                               dispatch (ClientAction.Notice "Select text before adding a reference."))
                       if not contextSelected then
@@ -1528,9 +1531,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             "parts"
                             (item.parts
                              |> List.mapi (fun index part ->
-                                 let kind = ClientJson.text "kind" part
-                                 let media = ClientJson.text "media_type" part
-                                 let size = ClientJson.number "byte_length" part
+                                 let kind = part.kind
+                                 let media = part.media_type |> Option.defaultValue ""
+                                 let size = part.byte_length |> Option.defaultValue 0L
 
                                  let label =
                                      if kind = "text" then
@@ -1545,8 +1548,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 match selectedPartIndex with
                 | Some index when index >= 0 && index < item.parts.Length ->
                     let part = item.parts[index]
-                    let kind = ClientJson.text "kind" part
-                    let digest = ClientJson.text "digest" part
+                    let kind = part.kind
+                    let digest = part.digest |> Option.defaultValue ""
 
                     if kind = "text" then
                         let field = sprintf "part:%d" index
@@ -1560,7 +1563,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         )
 
                         let content =
-                            item.fullText.TryFind field |> Option.defaultValue (ClientJson.text "text" part)
+                            item.fullText.TryFind field
+                            |> Option.defaultValue ((part.text |> Option.defaultValue ""))
 
                         rows.Add(display (sprintf "Part %d" (index + 1)) content)
                     elif digest <> "" then
@@ -1608,7 +1612,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                         (ClientJson.text "base64" value)
                                 )
                         | None ->
-                            let preview = ClientJson.text "preview" part
+                            let preview = part.preview |> Option.defaultValue ""
 
                             if preview <> "" then
                                 rows.Add(display "Reference preview" preview)
@@ -2103,7 +2107,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 rows.Add(button "More sessions" (fun () -> fetch (Some cursor)))
         | "search" ->
             let search cursor =
-                query "recall" "search" ([ str "view" "conversation"; str "query" (model ()).queryText ] @ cursor)
+                query
+                    RequestOperation.Recall
+                    "search"
+                    ([ str "view" "conversation"; str "query" (model ()).queryText ] @ cursor)
 
             enterAction <- (fun () -> search [])
             rows.Add(entry "Find in conversation" queryText (fun value -> change (TerminalPanelAction.SetQuery value)))
@@ -2203,7 +2210,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             let directory (name: string) (cursor: (string * JsonElement) list) =
                 change (TerminalPanelAction.PrepareDirectory(name, not cursor.IsEmpty))
-                workspace "list" ([ str "path" name; "show_ignored", ClientJson.boolean showIgnored ] @ cursor)
+
+                workspace
+                    (RequestOperation.Workspace WorkspaceOperation.List)
+                    ([ str "path" name; "show_ignored", ClientJson.boolean showIgnored ] @ cursor)
 
             let openDirectory name =
                 change (TerminalPanelAction.ExpandDirectory name)
@@ -2273,7 +2283,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                   change (TerminalPanelAction.SetDirectoryRoot "")
                                   openDirectory (if panel.name = "reference" then referenceQuery else path))
                               if panel.name = "files" then
-                                  button "Create directory" (fun () -> workspace "mkdir" [ str "path" path ])
+                                  button "Create directory" (fun () ->
+                                      workspace
+                                          (RequestOperation.Workspace WorkspaceOperation.Mkdir)
+                                          [ str "path" path ])
 
                                   button "Use directory" (fun () ->
                                       dispatch (ClientAction.SetBinding(Some path, None, None))) ]
@@ -2383,17 +2396,19 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                             str "expected_version" (ClientJson.text "source_version" data) ]
 
                                   if sourceText <> "" then
-                                      workspace "capture" fields
+                                      workspace (RequestOperation.Workspace WorkspaceOperation.Capture) fields
                                   else
                                       dispatch (ClientAction.Notice "This preview has no text to attach."))
                               button "Previous" (fun () ->
                                   if preview.IsSome then
                                       workspace
-                                          "preview"
+                                          (RequestOperation.Workspace WorkspaceOperation.Preview)
                                           [ str "path" file; "offset", ClientJson.integer (max 0L (offset - 8192L)) ])
                               button "Next" (fun () ->
                                   if preview.IsSome then
-                                      workspace "preview" [ str "path" file; "offset", ClientJson.integer ending ]) ]
+                                      workspace
+                                          (RequestOperation.Workspace WorkspaceOperation.Preview)
+                                          [ str "path" file; "offset", ClientJson.integer ending ]) ]
                     )
 
                     if diff.IsSome && gitDiffEnd < gitDiffTotal then
@@ -2407,7 +2422,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 match Int32.TryParse(liveDraft ()) with
                                 | true, position when position >= 0 ->
                                     workspace
-                                        "preview"
+                                        (RequestOperation.Workspace WorkspaceOperation.Preview)
                                         [ str "path" file; "offset", ClientJson.integer (int64 position) ]
                                 | _ -> dispatch (ClientAction.Notice "Enter a nonnegative byte offset."))
                         )
@@ -2419,7 +2434,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 match Int32.TryParse (model ()).lineValue with
                                 | true, position when position > 0 ->
                                     workspace
-                                        "preview"
+                                        (RequestOperation.Workspace WorkspaceOperation.Preview)
                                         [ str "path" file; "line", ClientJson.integer (int64 position) ]
                                 | _ -> dispatch (ClientAction.Notice "Enter a positive line number."))
                         )
@@ -2484,9 +2499,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                         else
                                             openDirectory file
                                     elif panel.name = "reference" then
-                                        workspace "capture" [ str "path" file ]
+                                        workspace
+                                            (RequestOperation.Workspace WorkspaceOperation.Capture)
+                                            [ str "path" file ]
                                     else
-                                        workspace "preview" [ str "path" file ]
+                                        workspace
+                                            (RequestOperation.Workspace WorkspaceOperation.Preview)
+                                            [ str "path" file ]
 
                                 (file, label, action)
                                 :: (if isDirectory && expandedDirectories.Contains file then
@@ -2533,9 +2552,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 change (TerminalPanelAction.SetPath file)
 
                                 if panel.name = "reference" then
-                                    workspace "capture" [ str "path" file ]
+                                    workspace
+                                        (RequestOperation.Workspace WorkspaceOperation.Capture)
+                                        [ str "path" file ]
                                 else
-                                    workspace "preview" [ str "path" file ])
+                                    workspace
+                                        (RequestOperation.Workspace WorkspaceOperation.Preview)
+                                        [ str "path" file ])
                     elif directoryRoot = "" then
                         []
                     else
@@ -2563,7 +2586,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         rows.Add(
                             button "More changes" (fun () ->
                                 change TerminalPanelAction.PrepareGitStatusPage
-                                workspace "git_status" [ str "cursor" gitStatusCursor ])
+
+                                workspace
+                                    (RequestOperation.Workspace WorkspaceOperation.GitStatus)
+                                    [ str "cursor" gitStatusCursor ])
                         )
 
                 let continuation = ClientJson.text "continuation" data
@@ -2572,7 +2598,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     rows.Add(
                         button "More matches" (fun () ->
                             workspace
-                                "search"
+                                (RequestOperation.Workspace WorkspaceOperation.Search)
                                 [ str "path" fileSearchDirectory
                                   str "query" fileSearch
                                   str "continuation" continuation ])
@@ -2638,7 +2664,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                else
                                    ClientJson.value effort) ]
 
-                    dispatch (ClientState.control "bind" fields latest)
+                    dispatch (ClientState.control (RequestOperation.Control ControlOperation.Bind) fields latest)
 
             rows.Add(
                 text (
@@ -2729,7 +2755,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             | "reasoning_effort" -> dispatch (ClientAction.SetBinding(None, None, Some(liveDraft ())))
                             | _ ->
                                 control
-                                    "bind"
+                                    (RequestOperation.Control ControlOperation.Bind)
                                     [ selectedField,
                                       JsonSerializer.SerializeToElement(
                                           (liveDraft ()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
@@ -2748,7 +2774,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                     ClientJson.value (liveDraft ())
 
                             query
-                                "settings"
+                                (RequestOperation.Settings SettingsOperation.SetDefaults)
                                 "set_defaults"
                                 [ "values", ClientJson.objectValue [ selectedField, value ]
                                   str "expected_version" settingsVersion ])
@@ -2920,7 +2946,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 Some(name, ClientJson.value value))
 
                     query
-                        "settings"
+                        (RequestOperation.Settings SettingsOperation.SetDefaults)
                         "set_defaults"
                         [ "values", ClientJson.objectValue values
                           str "expected_version" settingsVersion ])
@@ -2932,7 +2958,17 @@ type TerminalPanels(actions: TerminalPanelActions) =
         | "compact" ->
             rows.Add(text (sprintf "%s · %s" panel.name state.selected))
             rows.Add(text "This applies to the selected Session. Parent controls may also affect its descendants.")
-            rows.Add(button "Apply" (fun () -> control panel.name []))
+
+            let operation =
+                match panel.name with
+                | "pause" -> (RequestOperation.Control ControlOperation.Pause)
+                | "resume" -> (RequestOperation.Control ControlOperation.Resume)
+                | "cancel" -> (RequestOperation.Control ControlOperation.Cancel)
+                | "close" -> (RequestOperation.Control ControlOperation.Close)
+                | "compact" -> (RequestOperation.Control ControlOperation.Compact)
+                | _ -> invalidOp "Unexpected control panel."
+
+            rows.Add(button "Apply" (fun () -> control operation []))
         | "call" ->
             let call = state.calls.TryFind selectedCall
 
@@ -3009,18 +3045,15 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     elif String.IsNullOrWhiteSpace(evidence ()) then
                         dispatch (ClientAction.Notice "Enter evidence or returned content before resolving the Call.")
                     else
-                        let id = Guid.NewGuid().ToString("N")
-
-                        let payload =
-                            ClientJson.objectValue
-                                [ str "kind" "control"
-                                  str "id" id
-                                  str "control" "resolve"
-                                  str "call" selectedCall
+                        dispatch (
+                            ClientAction.CreateRequest(
+                                (RequestOperation.Control ControlOperation.Resolve),
+                                "resolve",
+                                [ str "call" selectedCall
                                   str "resolution" resolution
                                   str "text" (evidence ()) ]
-
-                        dispatch (ClientAction.SendRequest("resolve", Request.Control(id, payload)))
+                            )
+                        )
 
                 rows.Add(
                     buttons
@@ -3087,13 +3120,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 |> Option.exists (fun selected -> selected.parent.IsNone && selected.state <> "ended")
 
             if editable then
-                if panelState.goalEditing then
+                if panelState.goalEdit.isEditing then
                     let liveRevision = goal |> Option.map _.revision
 
-                    if
-                        panelState.goalBaseRevision <> liveRevision
-                        || panelState.goalReviewRevision.IsSome
-                    then
+                    if panelState.goalEdit.NeedsReview liveRevision then
                         rows.Add(
                             text
                                 "The recorded goal changed while this draft was open. Review the current definition above before applying your draft."
@@ -3109,14 +3139,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             "Deadline accepts an ISO 8601 date and time with a time zone. The full definition is submitted together."
                     )
 
-                    if panelState.goalBaseRevision <> liveRevision then
+                    if panelState.goalEdit.baseRevision <> liveRevision then
                         rows.Add(button "Review current definition" (fun () -> dispatch ClientAction.ReviewGoalEdit))
                     else
                         rows.Add(button "Apply goal" (fun () -> dispatch ClientAction.ApplyGoalEdit))
 
-                    rows.Add(
-                        button "Keep current goal" (fun () -> change (TerminalPanelAction.SetGoalEditing(false, None)))
-                    )
+                    rows.Add(button "Keep current goal" (fun () -> change (TerminalPanelAction.CancelGoalEdit)))
                 else
                     rows.Add(
                         button (if goal.IsSome then "Edit goal" else "Set goal") (fun () ->
@@ -3125,7 +3153,15 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                 if goal.IsSome then
                     rows.Add(text "Clear goal stops automatic continuation; it does not cancel admitted actions.")
-                    rows.Add(button "Clear goal" (fun () -> control "goal" [ "clear", ClientJson.boolean true ]))
+
+                    rows.Add(
+                        button "Clear goal" (fun () ->
+                            control
+                                (RequestOperation.Control ControlOperation.Goal)
+                                [ "clear", ClientJson.boolean true
+                                  "expected_revision", JsonSerializer.SerializeToElement goal.Value.revision ])
+                    )
+
                     rows.Add(text "Stop work cancels this Session and its descendants; effects may be uncertain.")
                     rows.Add(button "Stop work" (fun () -> dispatch (ClientAction.OpenPanel "cancel")))
             elif snapshot |> Option.exists (fun selected -> selected.parent.IsSome) then
@@ -3210,7 +3246,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 |> Option.defaultValue (draftFor "New total token budget")
 
                             match Int64.TryParse proposed with
-                            | true, value when value >= 0L -> control "budget" [ "tokens", ClientJson.integer value ]
+                            | true, value when value >= 0L ->
+                                control
+                                    (RequestOperation.Control ControlOperation.Budget)
+                                    [ "tokens", ClientJson.integer value ]
                             | _ -> dispatch (ClientAction.Notice "Enter a nonnegative integer total token budget."))
                     )
         | "tools" ->

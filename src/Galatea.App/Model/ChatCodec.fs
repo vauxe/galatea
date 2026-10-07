@@ -132,13 +132,13 @@ module internal ChatCodec =
         root.ToJsonString()
 
     let usage root =
-        match field root "usage" with
+        match optionalObject root "usage" with
         | None -> ModelUsage.unknown
         | Some value ->
             { inputTokens = count value "prompt_tokens"
               outputTokens = count value "completion_tokens"
               cacheReadTokens =
-                field value "prompt_tokens_details"
+                optionalObject value "prompt_tokens_details"
                 |> Option.bind (fun details -> count details "cached_tokens")
               cacheWriteTokens = None }
 
@@ -146,12 +146,12 @@ module internal ChatCodec =
         ProviderHttp.checkResponseError root
 
         let choice =
-            root.GetProperty("choices")
+            requiredField root "choices"
             |> items
             |> List.tryHead
             |> Option.defaultWith (fun () -> raise (InvalidResponse "Chat response has no choice."))
 
-        let message = choice.GetProperty("message")
+        let message = requiredField choice "message" |> asObject
         let result = ResizeArray<ModelItem>()
 
         optionalString message "content"
@@ -167,7 +167,7 @@ module internal ChatCodec =
                 if stringField call "type" <> "function" then
                     raise (InvalidResponse "Unsupported Chat tool type.")
 
-                let definition = call.GetProperty("function")
+                let definition = requiredField call "function" |> asObject
                 let arguments = stringField definition "arguments"
                 parse arguments |> ignore
 
@@ -177,9 +177,8 @@ module internal ChatCodec =
                           name = stringField definition "name"
                           arguments = ExactText.tryCreate limits.maxInlineUtf8Bytes arguments |> require }
                 )
-            with
-            | InvalidResponse detail -> result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
-            | :? Collections.Generic.KeyNotFoundException -> result.Add(ModelItem.Invalid "Incomplete Chat tool call.")
+            with InvalidResponse detail ->
+                result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
 
         let stop =
             match stringField choice "finish_reason" with
@@ -244,19 +243,19 @@ module internal ChatCodec =
                 let event = parse raw
                 ProviderHttp.checkResponseError event
 
-                match field event "usage" with
-                | Some value when value.ValueKind = JsonValueKind.Object ->
+                match optionalObject event "usage" with
+                | Some value ->
                     observed <- ModelUsage.merge observed (usage event)
                     usageNode <- JsonNode.Parse(value.GetRawText())
                     context.observeUsage observed
                 | _ -> ()
 
                 for choice in field event "choices" |> Option.map items |> Option.defaultValue [] do
-                    if choice.GetProperty("index").GetInt32() = 0 then
+                    if (requiredField choice "index" |> asInt32) = 0 then
                         optionalString choice "finish_reason"
                         |> Option.iter (fun reason -> stop <- Some reason)
 
-                        match field choice "delta" with
+                        match optionalObject choice "delta" with
                         | None -> ()
                         | Some delta ->
                             let emit isReasoning value =
@@ -283,7 +282,7 @@ module internal ChatCodec =
                             |> Option.iter (fun value -> reasoning.Append value |> ignore)
 
                             for item in field delta "tool_calls" |> Option.map items |> Option.defaultValue [] do
-                                let index = item.GetProperty("index").GetInt32()
+                                let index = requiredField item "index" |> asInt32
 
                                 if index < 0 then
                                     raise (InvalidResponse "Invalid Chat tool index.")

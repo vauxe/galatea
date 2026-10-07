@@ -122,10 +122,8 @@ module internal FileTools =
                 |> require
                 |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
-            let dynamic = if current.channel = "http" then None else dynamicExcluded
-
             let authority =
-                authorityFor authorities dynamic context.binding requested
+                authorityFor authorities dynamicExcluded context.binding requested
                 |> Option.defaultWith (fun () -> invalidOp "Path is outside local file authority.")
 
             let path =
@@ -235,6 +233,7 @@ module internal FileTools =
                             return execute context (args call) (fun () -> effectStarted <- true)
                         with
                         | :? OperationCanceledException -> return raise (OperationCanceledException(cancellation))
+                        | :? StoreFailure as failure -> return raise failure
                         | failure when effectStarted -> return CallOutcome.Indeterminate(problem failure.Message)
                         | failure -> return CallOutcome.Refused(problem failure.Message)
                     } }

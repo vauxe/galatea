@@ -195,7 +195,7 @@ module internal ResponsesCodec =
             try
                 match stringField item "type" with
                 | "message" ->
-                    for part in item.GetProperty("content") |> items do
+                    for part in requiredField item "content" |> items do
                         match stringField part "type" with
                         | "output_text" -> result.Add(ModelItem.Text(content limits (stringField part "text")))
                         | "refusal" -> result.Add(ModelItem.Text(content limits (stringField part "refusal")))
@@ -240,18 +240,17 @@ module internal ResponsesCodec =
             with
             | InvalidResponse detail -> result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
             | :? JsonException -> result.Add(ModelItem.Invalid "Malformed provider item.")
-            | :? Collections.Generic.KeyNotFoundException -> result.Add(ModelItem.Invalid "Incomplete provider item.")
 
         let usage =
-            match field root "usage" with
+            match optionalObject root "usage" with
             | Some value ->
                 { inputTokens = count value "input_tokens"
                   outputTokens = count value "output_tokens"
                   cacheReadTokens =
-                    field value "input_tokens_details"
+                    optionalObject value "input_tokens_details"
                     |> Option.bind (fun details -> count details "cached_tokens")
                   cacheWriteTokens =
-                    field value "input_tokens_details"
+                    optionalObject value "input_tokens_details"
                     |> Option.bind (fun details -> count details "cache_write_tokens") }
             | None -> ModelUsage.unknown
 
@@ -306,19 +305,20 @@ module internal ResponsesCodec =
             | "response.output_item.done" ->
                 let index =
                     field event "output_index"
-                    |> Option.map _.GetInt32()
+                    |> Option.map asInt32
                     |> Option.defaultValue completed.Count
 
                 if index < 0 then
                     raise (InvalidResponse "Negative response output index.")
 
-                completed[index] <- event.GetProperty("item").Clone()
+                completed[index] <- (requiredField event "item").Clone()
             | "response.completed"
             | "response.incomplete" as terminalEvent ->
-                let root = JsonNode.Parse(event.GetProperty("response").GetRawText()) |> nonNull
+                let response = requiredField event "response" |> asObject
+                let root = objectNode response
                 let assembled = Collections.Generic.SortedDictionary<int, JsonElement>()
 
-                match field (event.GetProperty("response")) "output" with
+                match field response "output" with
                 | Some output -> output |> items |> List.iteri (fun index item -> assembled[index] <- item)
                 | None -> ()
 

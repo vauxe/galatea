@@ -68,10 +68,10 @@ let private sessionNotice id selector title state runningCalls =
 let private nextUserRequest reader writer cancellation =
     let rec loop () =
         match read reader cancellation with
-        | Request.Settings(id, body) when ClientJson.text "operation" body = "get" ->
+        | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
             respond writer "settings" id settings cancellation
             loop ()
-        | Request.Recall(id, _) ->
+        | RecallRequest(id, _) ->
             respond writer "recall" id """{"entries":[],"cursor":null}""" cancellation
             loop ()
         | request -> request
@@ -127,7 +127,7 @@ let private withClient check =
             try
                 // runClient always loads configuration before starting the UI.
                 match read reader cancellation.Token with
-                | Request.Settings(id, body) when ClientJson.text "operation" body = "get" ->
+                | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
                     respond writer "settings" id settings cancellation.Token
                 | request -> failtestf "Expected startup settings query, got %A" request
 
@@ -391,7 +391,7 @@ let tests =
                         presentation.Push("\u0001/settings\r")
 
                         match read reader cancellation with
-                        | Request.Settings(id, _) -> respond writer "settings" id settings cancellation
+                        | SettingsRequest(id, _) -> respond writer "settings" id settings cancellation
                         | request -> failtestf "Expected Settings, got %A" request
 
                         presentation.WaitFor("Interface", cancellation) |> waitUnit
@@ -542,7 +542,7 @@ let tests =
                         presentation.Push("/settings\r")
 
                         match read reader cancellation with
-                        | Request.Settings(id, _) -> respond writer "settings" id settings cancellation
+                        | SettingsRequest(id, _) -> respond writer "settings" id settings cancellation
                         | request -> failtestf "Expected Settings, got %A" request
 
                         presentation.WaitFor("Interface", cancellation) |> waitUnit
@@ -578,7 +578,7 @@ let tests =
                         presentation.Push("/files\r")
 
                         match nextUserRequest reader writer cancellation with
-                        | Request.Workspace(id, _) ->
+                        | WorkspaceRequest(id, _) ->
                             respond writer "workspace" id "{\"entries\":[],\"cursor\":null}" cancellation
                         | request -> failtestf "Expected file browser query, got %A" request
 
@@ -615,7 +615,7 @@ let tests =
                         presentation.Push("/files\r")
 
                         match nextUserRequest reader writer cancellation with
-                        | Request.Workspace(id, _) ->
+                        | WorkspaceRequest(id, _) ->
                             respond writer "workspace" id "{\"entries\":[],\"cursor\":null}" cancellation
                         | request -> failtestf "Expected file browser query, got %A" request
 
@@ -771,7 +771,7 @@ let tests =
                         presentation.Push("/diff\r")
 
                         match nextUserRequest reader writer cancellation with
-                        | Request.Workspace(id, body) ->
+                        | WorkspaceRequest(id, body) ->
                             Expect.equal (ClientJson.text "operation" body) "git_status" "diff queries Git status"
 
                             respond
@@ -881,7 +881,7 @@ let tests =
                         clickText presentation "open file"
 
                         match nextUserRequest reader writer cancellation with
-                        | Request.Workspace(_, body) ->
+                        | WorkspaceRequest(_, body) ->
                             Expect.equal (ClientJson.text "operation" body) "preview" "link requests preview"
                             Expect.equal (ClientJson.text "path" body) "src/A.fs" "link passes the relative path"
                             Expect.equal (body.GetProperty("line").GetInt64()) 42L "link passes the source line"

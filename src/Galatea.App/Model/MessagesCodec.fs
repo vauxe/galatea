@@ -115,7 +115,7 @@ module internal MessagesCodec =
         root.ToJsonString()
 
     let usage root =
-        match field root "usage" with
+        match optionalObject root "usage" with
         | None -> ModelUsage.unknown
         | Some value ->
             let cached = count value "cache_read_input_tokens"
@@ -124,7 +124,12 @@ module internal MessagesCodec =
             { inputTokens =
                 count value "input_tokens"
                 |> Option.map (fun input ->
-                    Checked.(+) (Checked.(+) input (Option.defaultValue 0L cached)) (Option.defaultValue 0L created))
+                    try
+                        Checked.(+)
+                            (Checked.(+) input (Option.defaultValue 0L cached))
+                            (Option.defaultValue 0L created)
+                    with :? OverflowException ->
+                        raise (InvalidResponse "Messages input token count exceeds Int64."))
               outputTokens = count value "output_tokens"
               cacheReadTokens = cached
               cacheWriteTokens = created }
@@ -135,12 +140,12 @@ module internal MessagesCodec =
         let summaries = ResizeArray<string>()
         let continuity = JsonArray()
 
-        for item in root.GetProperty("content") |> items do
+        for item in requiredField root "content" |> items do
             try
                 match stringField item "type" with
                 | "text" -> result.Add(ModelItem.Text(content limits (stringField item "text")))
                 | "tool_use" ->
-                    let arguments = item.GetProperty("input").GetRawText()
+                    let arguments = (requiredField item "input").GetRawText()
                     parse arguments |> ignore
 
                     result.Add(
@@ -160,10 +165,8 @@ module internal MessagesCodec =
                               "item", JsonNode.Parse(item.GetRawText()) ]
                     )
                 | _ -> result.Add(ModelItem.Invalid "Unsupported or incomplete Messages content block.")
-            with
-            | InvalidResponse detail -> result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
-            | :? Collections.Generic.KeyNotFoundException ->
-                result.Add(ModelItem.Invalid "Incomplete Messages content block.")
+            with InvalidResponse detail ->
+                result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
 
         let stop =
             match stringField root "stop_reason" with
@@ -212,28 +215,31 @@ module internal MessagesCodec =
                 if message.IsSome then
                     raise (InvalidResponse "Duplicate message_start.")
 
-                message <- Some((JsonNode.Parse(event.GetProperty("message").GetRawText()) |> nonNull).AsObject())
+                message <- Some(requiredField event "message" |> objectNode)
             | "content_block_start" ->
                 current () |> ignore
-                let index = event.GetProperty("index").GetInt32()
+                let index = requiredField event "index" |> asInt32
 
                 if index < 0 || blocks.ContainsKey index then
                     raise (InvalidResponse "Invalid content block index.")
 
+                let value = requiredField event "content_block" |> asObject
+                stringField value "type" |> ignore
+
                 blocks[index] <-
-                    { value = (JsonNode.Parse(event.GetProperty("content_block").GetRawText()) |> nonNull).AsObject()
+                    { value = objectNode value
                       arguments = StringBuilder()
                       fragments = Collections.Generic.Dictionary<string, StringBuilder>()
                       closed = false }
             | "content_block_delta" ->
-                let index = event.GetProperty("index").GetInt32()
+                let index = requiredField event "index" |> asInt32
 
                 let block =
                     match blocks.TryGetValue index with
                     | true, block when not block.closed -> block
                     | _ -> raise (InvalidResponse "Delta does not name an open content block.")
 
-                let delta = event.GetProperty("delta")
+                let delta = requiredField event "delta" |> asObject
 
                 let append (name: string) value =
                     let builder =
@@ -243,7 +249,7 @@ module internal MessagesCodec =
                             let prior =
                                 match block.value[name] with
                                 | null -> ""
-                                | value -> value.GetValue<string>()
+                                | value -> JsonSerializer.SerializeToElement value |> asString
 
                             let builder = StringBuilder prior
                             block.fragments[name] <- builder
@@ -276,7 +282,7 @@ module internal MessagesCodec =
                 | "input_json_delta" -> block.arguments.Append(stringField delta "partial_json") |> ignore
                 | _ -> ()
             | "content_block_stop" ->
-                let index = event.GetProperty("index").GetInt32()
+                let index = requiredField event "index" |> asInt32
 
                 let block =
                     match blocks.TryGetValue index with
@@ -288,17 +294,14 @@ module internal MessagesCodec =
                     | Ok parsed -> block.value["input"] <- JsonNode.Parse(parsed.GetRawText())
                     | Error _ -> block.value["type"] <- text "invalid"
 
-                for fragment in block.fragments do
-                    block.value[fragment.Key] <- text (fragment.Value.ToString())
-
                 block.closed <- true
             | "message_delta" ->
                 let root = current ()
 
-                for property in event.GetProperty("delta").EnumerateObject() do
+                for property in (requiredField event "delta" |> asObject).EnumerateObject() do
                     root[property.Name] <- JsonNode.Parse(property.Value.GetRawText())
 
-                match field event "usage" with
+                match optionalObject event "usage" with
                 | Some usage ->
                     let saved =
                         match root["usage"] with
@@ -306,7 +309,8 @@ module internal MessagesCodec =
                             let value = JsonObject() in
                             root["usage"] <- value
                             value
-                        | value -> value.AsObject()
+                        | :? JsonObject as value -> value
+                        | _ -> raise (InvalidResponse "Expected a usage object.")
 
                     for property in usage.EnumerateObject() do
                         saved[property.Name] <- JsonNode.Parse(property.Value.GetRawText())

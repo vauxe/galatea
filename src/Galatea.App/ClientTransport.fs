@@ -9,18 +9,25 @@ open System.Threading.Tasks
 open Galatea.Protocol
 open Galatea.Core
 
-type internal ClientConnection =
-    { input: Stream
-      send: Notification -> unit
-      cancellation: CancellationToken
-      subscribe: (unit -> unit) -> unit }
+type internal ClientHandlers =
+    { request: Request -> Notification
+      snapshots: unit -> Notification list }
+
+module internal ClientHandlers =
+    let respond handle request =
+        try
+            handle request
+        with failure ->
+            Notification.Problem
+                { id = Some(Request.id request)
+                  text = failure.Message }
 
 type internal ClientTransport =
     inherit IDisposable
     abstract Instance: string
     abstract PublicationGate: obj
     abstract Publish: Notification -> unit
-    abstract Run: (ClientConnection -> Task<unit>) * (unit -> bool) option * CancellationToken -> Task<unit>
+    abstract Run: ClientHandlers * (unit -> bool) option * CancellationToken -> Task<unit>
     abstract Complete: unit -> Task<unit>
 
 // Only this writer touches the connection's output. Producers never wait for
@@ -93,7 +100,7 @@ type internal ClientOutput
         let text = Protocol.encode notification
 
         let text =
-            if Encoding.UTF8.GetByteCount text > 1_048_576 then
+            if Encoding.UTF8.GetByteCount text > ClientLimits.maxObjectUtf8Bytes then
                 let id =
                     match notification with
                     | Notification.Query(_, id, _) -> Some id
@@ -138,42 +145,3 @@ module internal ClientTransports =
           origin = InputOrigin.Principal }
 
     let outputBytes = 8L * 1024L * 1024L
-
-    let stdio (input: Stream) (output: TextWriter) cancellation =
-        let gate = obj ()
-        let instance = Guid.NewGuid().ToString("N")
-
-        let writer =
-            new ClientOutput(output, outputBytes, (fun () -> input.Close()), cancellation)
-
-        { new ClientTransport with
-            member _.Instance = instance
-            member _.PublicationGate = gate
-
-            member _.Publish notification =
-                lock gate (fun () -> writer.Send notification)
-
-            member _.Run(handleClient, _, cancellation) =
-                task {
-                    use reading =
-                        CancellationTokenSource.CreateLinkedTokenSource(cancellation, writer.Cancellation)
-                    // stdin implementations need not honor ReadAsync cancellation.
-                    // Stop only the input here; Complete still drains final output.
-                    use _closeInput = reading.Token.Register(fun () -> input.Close())
-
-                    try
-                        do!
-                            handleClient
-                                { input = input
-                                  send = writer.Send
-                                  cancellation = reading.Token
-                                  subscribe = fun initial -> lock gate initial }
-                    with
-                    | :? OperationCanceledException
-                    | :? ObjectDisposedException
-                    | :? IOException when cancellation.IsCancellationRequested ->
-                        cancellation.ThrowIfCancellationRequested()
-                }
-
-            member _.Complete() = writer.Complete()
-            member _.Dispose() = (writer :> IDisposable).Dispose() }

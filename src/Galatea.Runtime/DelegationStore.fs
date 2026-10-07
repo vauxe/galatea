@@ -155,7 +155,7 @@ module internal Delegation =
                 transaction
                 "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.purpose = 'respond' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
                 [ "@session", box (SessionId.toText child.id) ]
-                (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
             |> List.tryHead
 
         let goal = GoalRecords.read transaction child.id
@@ -165,7 +165,7 @@ module internal Delegation =
                 transaction
                 "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.kind = 'model' AND c.state = 'blocked' AND a.number = (SELECT MAX(number) FROM attempts WHERE call_id = c.id) ORDER BY a.position DESC LIMIT 1;"
                 [ "@session", box (SessionId.toText child.id) ]
-                (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
             |> List.tryHead
             |> Option.bind (fun attempt ->
                 match attempt.outcome with
@@ -263,19 +263,7 @@ module internal Delegation =
 module DelegationStore =
     type Store with
         member this.CanDeliverReply(sessionId) =
-            this.Transact(fun transaction ->
-                match sessionIn transaction sessionId |> Option.bind _.assignment with
-                | None -> true
-                | Some assignment when assignment.review.IsSome -> true
-                | Some assignment ->
-                    let pending =
-                        scalar
-                            transaction
-                            "SELECT COUNT(*) FROM inputs WHERE session_id = @parent AND kind = 'message' AND consumed_by IS NULL AND retired = 0;"
-                            [ "@parent", box (SessionId.toText assignment.parent) ]
-                        |> unbox<int64>
-
-                    pending < int64 transaction.limits.maxPendingInputs)
+            this.Transact(fun transaction -> canDeliverReplyIn transaction sessionId)
 
         member this.HasPendingChildReport(now) =
             this.Transact(fun transaction ->

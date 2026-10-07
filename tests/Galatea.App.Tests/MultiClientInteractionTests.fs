@@ -27,10 +27,10 @@ let private readMessage reader writer cancellation =
     let rec next () =
         match readRequest reader cancellation with
         | Request.Message message when not message.context_only -> message
-        | Request.Settings(id, body) when ClientJson.text "operation" body = "get" ->
+        | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
             query writer "settings" id settings cancellation
             next ()
-        | Request.Recall(id, _) ->
+        | RecallRequest(id, _) ->
             query writer "recall" id """{"entries":[],"cursor":null}""" cancellation
             next ()
         | request -> failtestf "Expected a message, got %A" request
@@ -58,9 +58,9 @@ let private expectNoAutomaticMessage (connection: ClientConnectionFixture) reade
     while DateTime.UtcNow < until do
         if connection.PendingRequests > 0 then
             match readRequest reader cancellation with
-            | Request.Settings(id, body) when ClientJson.text "operation" body = "get" ->
+            | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
                 query writer "settings" id settings cancellation
-            | Request.Recall(id, _) -> query writer "recall" id """{"entries":[],"cursor":null}""" cancellation
+            | RecallRequest(id, _) -> query writer "recall" id """{"entries":[],"cursor":null}""" cancellation
             | Request.Message message -> failtestf "Message %s was replayed without user action." message.id
             | request -> failtestf "Unexpected reconnect request: %A" request
         else

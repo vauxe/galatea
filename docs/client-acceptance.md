@@ -14,6 +14,11 @@ commands and CI gates belong to [AGENTS.md](../AGENTS.md#build-test-and-run).
 ## Tests
 
 Preserve coverage for implemented behavior and failure contracts.
+Shared terminal fixtures live under `tests/TerminalSupport`.
+The App test harness supplies an in-process stdio transport.
+Test host liveness between a committed Call claim and worker registration.
+Before sending selection keys, PTY tests wait for the requested options to appear.
+Production clients use HTTP.
 Optional extensions need acceptance when they enter the supported scope.
 Record the operating system, terminal, and features covered by each real-window check.
 
@@ -25,7 +30,7 @@ evidence.
 
 | boundary | required cases |
 |---|---|
-| protocol and host | Test duplicate admission, stale replies, request correlation, unauthorized targets, ended targets, late deltas, and slow clients. Test simultaneous startup and continuing work after client exit. Test idle exit with future work, scheduler failure, and shutdown that waits for cleanup. |
+| protocol and host | Test Unicode requests near the byte limit, unknown operation names, and wrong-type responses. Test duplicate admission, stale replies, request correlation, unauthorized targets, ended targets, late deltas, and slow clients. Test simultaneous startup and continuing work after client exit. Test idle exit with future work, scheduler failure, and shutdown that waits for cleanup. |
 | local HTTP access | Test missing or invalid access keys, private discovery replacement, concurrent startup, and stale endpoints. Reject non-loopback endpoints and redirects. Verify shared Session access and stable request deduplication across key changes. Test explicit directories and Session file scopes. |
 | HTTP events and lifecycle | Interleave POST responses, snapshots, and live events. Reject older Session revisions from either source. Test backend instance changes and Sessions closed during disconnection. Verify long-lived streams and incomplete-output markers after gaps. Test missed history, unknown POST admission, and idle shutdown races. Keep controls responsive with full event capacity and slow subscribers. |
 | script interface | Test one request and several requests with the same output rules. Interleave responses and events. Test EOF with pending requests, rejection, disconnection, and deadline expiry. Verify request correlation, unknown admission, and continuing backend work after exit. |

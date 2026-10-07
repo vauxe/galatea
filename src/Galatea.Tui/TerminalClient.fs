@@ -170,7 +170,7 @@ module TerminalClient =
                                 if
                                     item.availability = Some "chunked"
                                     || item.availability = Some "unavailable"
-                                    || (item.parts |> List.exists (fun part -> ClientJson.text "kind" part <> "text"))
+                                    || (item.parts |> List.exists (fun part -> part.kind <> "text"))
                                 then
                                     None
                                 else
@@ -283,7 +283,7 @@ module TerminalClient =
                 | Some(ConversationLink.File(path, line)) ->
                     act (
                         ClientState.query
-                            "workspace"
+                            (RequestOperation.Workspace WorkspaceOperation.Preview)
                             "preview"
                             [ "path", ClientJson.value path; "line", ClientJson.integer line ]
                             state
@@ -1022,7 +1022,7 @@ module TerminalClient =
                         |> Option.iter (fun item ->
                             act (
                                 ClientState.query
-                                    "workspace"
+                                    (RequestOperation.Workspace WorkspaceOperation.Capture)
                                     "capture"
                                     [ "path", ClientJson.value (ClientJson.text "path" item) ]
                                     state

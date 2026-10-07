@@ -3,6 +3,7 @@ module Galatea.App.BindingTests
 open System
 open System.IO
 open System.Text.Json
+open Galatea.Protocol
 open Expecto
 open Galatea.Core
 open Galatea.Runtime
@@ -70,7 +71,23 @@ let private control store validate id fields =
             + "}"
         )
 
-    ClientControl.admit limits store owner validate id request.RootElement
+    match
+        RequestOperation.parse
+            "control"
+            (request.RootElement.GetProperty("control").GetString()
+             |> Option.ofObj
+             |> Option.get)
+    with
+    | RequestOperation.Control operation ->
+        ClientControl.admit
+            limits
+            store
+            owner
+            validate
+            id
+            operation
+            (Request.payload (RequestOperation.Control operation) request.RootElement)
+    | _ -> failtest "Expected a control operation."
 
 let tests =
     testList

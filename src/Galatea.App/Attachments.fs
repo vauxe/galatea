@@ -35,20 +35,21 @@ module internal Attachments =
                     if maximum < 1 then
                         invalidOp "Attachments exceed the content byte limit."
 
-                    let length, bytes =
-                        BoundedIO.readDirectFileRange maximum "attachment" path 0L maximum
+                    let bytes = BoundedIO.readDirectFile maximum "attachment" path
+                    remaining <- remaining - bytes.LongLength
 
-                    if length <> bytes.LongLength then
-                        invalidOp "The complete attachment exceeds the content byte limit."
+                    let text =
+                        try
+                            Some(Utf8.decode bytes)
+                        with :? DecoderFallbackException ->
+                            None
 
-                    remaining <- remaining - length
-                    let media = ContentMedia.detect bytes
+                    let media = ContentMedia.detectWithText bytes text
 
                     let summary =
-                        try
-                            filename + "\n" + Utf8.decode bytes
-                        with :? DecoderFallbackException ->
-                            filename
+                        text
+                        |> Option.map (fun text -> filename + "\n" + text)
+                        |> Option.defaultValue filename
 
                     let preview =
                         ContentPreview.text previewBytes summary

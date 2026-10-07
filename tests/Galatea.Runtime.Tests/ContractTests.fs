@@ -969,6 +969,7 @@ let tests =
                                 receipt.session
                                 "goal"
                                 (SessionControl.Goal(
+                                    0L,
                                     Some
                                         { objective = exact "Wait for user input"
                                           requiredChecks = Set.empty
@@ -1036,7 +1037,7 @@ let tests =
                                 GoalState.Waiting
                                 "the decision remains executable with restricted selection"
 
-                            control store receipt.session "clear" (SessionControl.Goal None)
+                            control store receipt.session "clear" (SessionControl.Goal(1L, None))
                             admit store root "after-clear" (tools |> List.map _.declaration.name) |> ignore
                             run store configuration receipt.session
                             Expect.equal turns 3 "the user message after clear reaches one ordinary request")
@@ -1050,6 +1051,7 @@ let tests =
                             receipt.session
                             "goal"
                             (SessionControl.Goal(
+                                0L,
                                 Some
                                     { objective = exact "Need user guidance"
                                       requiredChecks = Set.empty
@@ -1167,6 +1169,7 @@ let tests =
                             session
                             "goal"
                             (SessionControl.Goal(
+                                0L,
                                 Some
                                     { objective = exact "Verify the artifact"
                                       requiredChecks = set [ "artifact" ]
@@ -1282,6 +1285,7 @@ let tests =
                             receipt.session
                             "goal"
                             (SessionControl.Goal(
+                                0L,
                                 Some
                                     { objective = exact "Finish after the user supplies guidance"
                                       requiredChecks = Set.empty
@@ -1368,6 +1372,10 @@ let tests =
                                 receipt.session
                                 id
                                 (SessionControl.Goal(
+                                    (store.Goal receipt.session
+                                     |> ok
+                                     |> Option.map _.revision
+                                     |> Option.defaultValue 0L),
                                     Some
                                         { objective = exact objective
                                           requiredChecks = Set.empty

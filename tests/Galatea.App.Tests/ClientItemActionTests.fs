@@ -213,7 +213,7 @@ let tests =
                             let sent =
                                 effects.ToArray()
                                 |> Array.tryPick (function
-                                    | ClientEffect.Send(Request.Recall(_, body)) -> Some body
+                                    | ClientEffect.Send(RecallRequest(_, body)) -> Some body
                                     | _ -> None)
 
                             Expect.isSome sent "copy requests a retained read"

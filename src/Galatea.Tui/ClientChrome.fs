@@ -201,11 +201,11 @@ module ClientChrome =
           | None when conversation.session.IsSome ->
               "Session: " + singleLine conversation.session.Value
 
-              if state.metadataRequests.ContainsKey state.selected then
+              if ClientState.hasPendingMetadata (Some state.selected) state then
                   "Session details: loading"
               else
                   "Session details: unavailable"
-                  + (state.metadataFailures.TryFind state.selected
+                  + (ClientState.metadataFailure state.selected state
                      |> Option.map (fun reason -> " · " + singleLine reason)
                      |> Option.defaultValue "")
           | None -> "Local draft: not yet admitted"

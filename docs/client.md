@@ -44,6 +44,10 @@ Protocol owns the shared `SessionsQuery`, `HistoryItem`, and `HistoryPart` wire
 contracts. App converts retained records into these types. Tui converts them
 into presentation state. Operation-specific workspace payloads and history
 metadata remain JSON values.
+Protocol decodes fixed operations into shared types. Their arguments remain JSON values validated by the owning handler.
+The encoder supplies `kind`, `id`, and the operation field from the typed request.
+The decoder removes these fields from the argument object.
+`RenameRequest` carries the Session ID and title.
 
 The protocol uses UTF-8 JSON.
 Each HTTP request or response contains one object. Each NDJSON event line contains one object.
@@ -144,7 +148,7 @@ Every request `id` must contain at least one non-whitespace character. It must
 fit within 256 UTF-8 bytes. A message's `session` selector or `session_id` has
 the same bounds. The decoder rejects duplicate top-level JSON properties. It
 also rejects unknown fields in `message`, `sessions`, and
-`rename`. The owning operation validates other request bodies.
+`rename`. Unknown or malformed operation names fail decoding. The owning operation validates its data fields.
 
 Optional `capture` metadata must be a JSON object whose serialized text fits
 within 16,384 UTF-8 bytes. The decoder accepts it only with `context_only:
@@ -173,6 +177,9 @@ against the Session's working directory. Before acknowledging admission, the
 adapter saves the complete file. Redelivery returns the receipt without
 rereading the file. Images become media; other files become references.
 Uploading a file grants access to those bytes, not to its directory.
+
+Before reading an attachment, the adapter checks its length against the remaining shared byte limit.
+It also enforces that limit while reading.
 
 `message.session_id` addresses only an existing authorized Session, including a
 child. It never creates a root. The adapter refuses messages to ended Sessions.
@@ -270,7 +277,8 @@ visible reasoning summary uses the same ID with `:reasoning`. Failed or
 cancelled provisional streams remain client-local `Interrupted` items.
 
 If serialized output would exceed the client line limit, the host reduces the
-page's record count. The returned cursor starts after the last emitted record. A
+page's record count within the captured snapshot. An anchored first page keeps records around its requested position.
+The returned cursor starts after the last emitted record. A
 single oversized record has `availability: "chunked"` and marked, bounded
 previews rather than silently lost text.
 
@@ -307,6 +315,12 @@ an existing Session uses `session_id`.
 resolves the line, its response includes `line_start`. A bounded direct scan
 finds the byte position or reports that the line is beyond the file or the scan
 limit.
+
+For UTF-8 previews, an offset inside a character advances to the next character boundary.
+The page ends before an incomplete character and returns its actual byte range and digest.
+Continue from `range_end`. Capture the returned range with its `source_version`.
+If the range cannot hold a complete character, the preview fails.
+Invalid UTF-8 within the range or at EOF remains unavailable as text.
 
 File capture accepts a `path`, optional `offset`, `maximum_bytes`, and
 `expected_version`. Text capture accepts exact `text` and `source`. The source
@@ -359,9 +373,17 @@ defaults take effect on backend restart. A Session's current binding still uses
 through the local-only [capability inspection
 query](#capability-inspection-query).
 
-A `goal` control sets or revises `objective`. It accepts optional `requirements`
-and `deadline`. Requirements are configured check names. The deadline is an ISO
-8601 UTC instant ending in `Z`. The control replaces the definition. Omitted
+A `goal` control requires `expected_revision`, the goal revision read by the client.
+Use `0` only when the Session has no goal record.
+Runtime compares this revision and updates the goal in one transaction.
+A mismatch rejects the request without changing the goal or admitting an Input.
+The revision condition forms part of the request identity.
+An identical redelivery returns its original receipt before the revision check.
+Clearing or cancelling an open goal advances its revision.
+
+The control sets or revises `objective`. It accepts optional `requirements`
+and `deadline`. Requirements are configured check names. The deadline follows the
+[shared UTC time format](tool-interface.md#built-in-tools). The control replaces the definition. Omitted
 requirements become empty; an omitted deadline becomes absent.
 
 An editor must send the complete intended definition on revision. Use `clear:
@@ -426,7 +448,8 @@ Running adds an `arguments` preview. Settling adds a `result` preview or
 preview limit.
 
 Session snapshots carry the backend's `instance` identity and an increasing `revision` within that instance.
-The backend serializes snapshot construction and numbering for queries and events.
+Runtime reads each Session's durable snapshot facts in one transaction.
+App maps those facts to the protocol and numbers snapshots in publication order.
 Clients accept newer revisions for each Session and reject older snapshots from either source.
 Reconnection resets the instance binding and refreshes cached Sessions; callbacks from the old connection remain invalid.
 These versions describe observations of display state. They are separate from durable history positions.
