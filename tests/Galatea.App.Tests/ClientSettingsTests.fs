@@ -5,6 +5,7 @@ open System.IO
 open System.Text.Json
 open Expecto
 open Galatea.App
+open Galatea.Protocol
 
 let private ok =
     function
@@ -13,6 +14,14 @@ let private ok =
 
 let private request (text: string) =
     use json = JsonDocument.Parse text in json.RootElement.Clone()
+
+let private handle root effective (request: JsonElement) =
+    match
+        RequestOperation.parse "settings" (request.GetProperty("operation").GetString() |> Option.ofObj |> Option.get)
+    with
+    | RequestOperation.Settings operation ->
+        ClientSettings.handle root effective operation (Request.payload (RequestOperation.Settings operation) request)
+    | _ -> failtest "Expected a settings operation."
 
 let private temporary action =
     let root =
@@ -40,8 +49,7 @@ let tests =
 
                   let effective = Config.load root |> ok
 
-                  let shown =
-                      ClientSettings.handle root effective (request """{"operation":"get"}""") |> ok
+                  let shown = handle root effective (request """{"operation":"get"}""") |> ok
 
                   let previous = shown.GetProperty("version").GetString()
 
@@ -56,7 +64,7 @@ let tests =
                              expected_version = previous
                              values = {| model = "second" |} |}
 
-                  let updated = ClientSettings.handle root effective (request edit) |> ok
+                  let updated = handle root effective (request edit) |> ok
 
                   Expect.isTrue
                       (updated.GetProperty("restart_required").GetBoolean())
@@ -70,7 +78,7 @@ let tests =
                       "effective value"
 
                   Expect.equal ((Config.load root |> ok).model.model) "second" "valid config on disk"
-                  Expect.isError (ClientSettings.handle root effective (request edit)) "stale version rejected"
+                  Expect.isError (handle root effective (request edit)) "stale version rejected"
                   Expect.equal ((Config.load root |> ok).model.model) "second" "stale write left file unchanged")
           testCase "invalid provider and raw credential fields do not replace configuration"
           <| fun () ->
@@ -83,8 +91,7 @@ let tests =
                   File.WriteAllText(path, original)
                   let effective = Config.load root |> ok
 
-                  let shown =
-                      ClientSettings.handle root effective (request """{"operation":"get"}""") |> ok
+                  let shown = handle root effective (request """{"operation":"get"}""") |> ok
 
                   let version = shown.GetProperty("version").GetString()
 
@@ -97,7 +104,7 @@ let tests =
                       + valueJson
                       + "}}"
                       |> request
-                      |> ClientSettings.handle root effective
+                      |> handle root effective
 
                   Expect.isError (edit "key_env" "\"raw value with spaces\"") "credential must be an environment name"
                   Expect.isError (edit "api_key" "\"secret\"") "raw credential field refused"
@@ -109,8 +116,7 @@ let tests =
                   File.WriteAllText(Path.Combine(root, "config.json"), """{"model":{"kind":"stub"}}""")
                   let effective = Config.load root |> ok
 
-                  let shown =
-                      ClientSettings.handle root effective (request """{"operation":"get"}""") |> ok
+                  let shown = handle root effective (request """{"operation":"get"}""") |> ok
 
                   let version = shown.GetProperty("version").GetString()
 
@@ -123,7 +129,7 @@ let tests =
                                  model = "chosen-model"
                                  key_env = "MY_API_KEY" |} |}
 
-                  let updated = ClientSettings.handle root effective (request change) |> ok
+                  let updated = handle root effective (request change) |> ok
 
                   Expect.equal
                       (updated.GetProperty("saved").GetProperty("kind").GetString())

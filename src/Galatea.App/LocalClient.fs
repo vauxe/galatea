@@ -24,16 +24,6 @@ module internal LocalClient =
             let mutable plainSessionCreated = false
             let mutable plainReceipt: (string * TaskCompletionSource<bool>) option = None
 
-            let responseKind =
-                function
-                | Request.Message _
-                | Request.Control _ -> "accepted"
-                | Request.Sessions _ -> "sessions"
-                | Request.Recall _ -> "recall"
-                | Request.Workspace _ -> "workspace"
-                | Request.Settings _ -> "settings"
-                | Request.Rename _ -> "renamed"
-
             let addPending request =
                 lock pendingGate (fun () ->
                     let id = Request.id request
@@ -46,7 +36,7 @@ module internal LocalClient =
                             pending[id] <- kinds
                             kinds
 
-                    kinds.Add(responseKind request))
+                    kinds.Add(Request.responseKind request))
 
             let acknowledge id (kind: string option) =
                 lock pendingGate (fun () ->
@@ -100,15 +90,13 @@ module internal LocalClient =
                         | Some(Ok notification) ->
                             do! emit notification
 
-                            match notification with
-                            | Notification.Accepted(id, _, _, _) -> acknowledge id (Some "accepted")
-                            | Notification.Query(kind, id, _) -> acknowledge id (Some kind)
-                            | Notification.Problem problem -> problem.id |> Option.iter (fun id -> acknowledge id None)
-                            | _ -> ()
+                            match Response.key notification with
+                            | Some(id, kind) -> acknowledge id kind
+                            | None -> ()
                 }
 
             try
-                let reader = LineReader(input, 1_048_576)
+                let reader = LineReader(input, ClientLimits.maxObjectUtf8Bytes)
                 let mutable reading = true
 
                 while reading do
@@ -131,7 +119,7 @@ module internal LocalClient =
                             |> Result.mapError (fun text -> { id = None; text = text })
                             |> Result.bind (fun line ->
                                 if line.TrimStart().StartsWith("{", StringComparison.Ordinal) then
-                                    Protocol.decode 1_048_576 line
+                                    Protocol.decode ClientLimits.maxObjectUtf8Bytes line
                                 else
                                     plain <- true
                                     let directory = if plainSessionCreated then None else Some workdir
@@ -193,7 +181,7 @@ module internal LocalClient =
                                 plainSessionCreated <- plainSessionCreated || accepted
                             | Ok() -> ()
                             | Error problem ->
-                                acknowledge id (Some(responseKind request))
+                                acknowledge id (Some(Request.responseKind request))
                                 do! emit (Notification.Problem problem)
 
                             if plain then

@@ -320,7 +320,7 @@ let tests =
                         ClientState.update (ClientEvent.Act ClientAction.ApplyGoalEdit) changed
 
                     Expect.isEmpty held "first apply after a live revision change only requests review"
-                    Expect.equal (ClientState.panelModel review).goalReviewRevision (Some 8L) "review is explicit"
+                    Expect.isTrue ((ClientState.panelModel review).goalEdit.NeedsReview(Some 8L)) "review is explicit"
 
                     let reviewed, _ =
                         ClientState.update (ClientEvent.Act ClientAction.ReviewGoalEdit) review
@@ -331,7 +331,7 @@ let tests =
                     let payload =
                         effects
                         |> List.choose (function
-                            | ClientEffect.Send(Request.Control(_, body)) -> Some body
+                            | ClientEffect.Send(ControlRequest(_, body)) -> Some body
                             | _ -> None)
                         |> List.exactlyOne
 
@@ -442,7 +442,7 @@ let tests =
 
                                     effects
                                     |> List.exists (function
-                                        | ClientEffect.Send(Request.Control(_, body)) ->
+                                        | ClientEffect.Send(ControlRequest(_, body)) ->
                                             ClientJson.text "control" body = "bind"
                                         | _ -> false)),
                                 TimeSpan.FromSeconds 2.
@@ -455,7 +455,7 @@ let tests =
                         let binding =
                             emitted
                             |> List.choose (function
-                                | ClientEffect.Send(Request.Control(_, body)) when
+                                | ClientEffect.Send(ControlRequest(_, body)) when
                                     ClientJson.text "control" body = "bind"
                                     ->
                                     Some body

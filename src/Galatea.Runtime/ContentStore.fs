@@ -87,8 +87,9 @@ module ContentStore =
                 try
                     let reference = prepare this.Directory maximumBytes mediaType preview bytes
                     this.Transact(fun transaction -> register transaction reference)
-                with failure ->
-                    Error failure.Message)
+                with
+                | :? StoreFailure -> reraise ()
+                | failure -> Error failure.Message)
 
         /// Caller holds the content lock before opening this transaction. Managed
         /// content bytes commit before their reference; a rollback leaves only an
@@ -143,45 +144,68 @@ module ContentStore =
                     if input.Length <> length then
                         invalidOp "Content length does not match its metadata."
 
-                    let bytes = Array.zeroCreate<byte> (int (min (int64 count) (length - offset)))
-                    use hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
-                    let buffer = Array.zeroCreate<byte> 8192
-                    let mutable position = 0L
-                    let mutable reading = true
+                    let stamp () =
+                        digest, length, File.GetLastWriteTimeUtc path, File.GetCreationTimeUtc path
 
-                    while reading do
-                        let received = input.Read(buffer, 0, buffer.Length)
+                    let key = stamp ()
+                    let rangeLength = int (min (int64 count) (length - offset))
 
-                        if received = 0 then
-                            reading <- false
+                    let range (bytes: byte[]) =
+                        Array.sub bytes (int offset) rangeLength
+
+                    match this.ContentReadCache with
+                    | Some(cachedKey, bytes) when cachedKey = key -> Ok(range bytes)
+                    | _ ->
+                        this.ContentReadCache <- None
+                        let cacheable = length <= 64L * 1024L * 1024L
+                        let copyOffset = if cacheable then 0L else offset
+                        let bytes = Array.zeroCreate<byte> (if cacheable then int length else rangeLength)
+                        use hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
+                        let buffer = Array.zeroCreate<byte> 8192
+                        let mutable position = 0L
+                        let mutable reading = true
+
+                        while reading do
+                            let received = input.Read(buffer, 0, buffer.Length)
+
+                            if received = 0 then
+                                reading <- false
+                            else
+                                hash.AppendData(buffer, 0, received)
+                                let start = max position copyOffset
+                                let finish = min (position + int64 received) (copyOffset + int64 bytes.Length)
+
+                                if finish > start then
+                                    Buffer.BlockCopy(
+                                        buffer,
+                                        int (start - position),
+                                        bytes,
+                                        int (start - copyOffset),
+                                        int (finish - start)
+                                    )
+
+                                position <- position + int64 received
+
+                                if position > length then
+                                    invalidOp "Content changed during the read."
+
+                        if
+                            position <> length
+                            || Convert.ToHexStringLower(hash.GetHashAndReset()) <> ContentDigest.toText digest
+                        then
+                            invalidOp "Content digest does not match the reference."
+
+                        if stamp () <> key then
+                            invalidOp "Content changed during the read."
+
+                        if cacheable then
+                            this.ContentReadCache <- Some(key, bytes)
+                            Ok(range bytes)
                         else
-                            hash.AppendData(buffer, 0, received)
-                            let start = max position offset
-                            let finish = min (position + int64 received) (offset + int64 bytes.Length)
-
-                            if finish > start then
-                                Buffer.BlockCopy(
-                                    buffer,
-                                    int (start - position),
-                                    bytes,
-                                    int (start - offset),
-                                    int (finish - start)
-                                )
-
-                            position <- position + int64 received
-
-                            if position > length then
-                                invalidOp "Content changed during the read."
-
-                    if
-                        position <> length
-                        || Convert.ToHexStringLower(hash.GetHashAndReset()) <> ContentDigest.toText digest
-                    then
-                        invalidOp "Content digest does not match the reference."
-
-                    Ok bytes
-                with failure ->
-                    Error failure.Message)
+                            Ok bytes
+                with
+                | :? StoreFailure -> reraise ()
+                | failure -> Error failure.Message)
 
         member this.CaptureContent(limits: ContentLimits, mediaType, bytes: byte[]) =
             let preview =
@@ -194,7 +218,13 @@ module ContentStore =
                 with :? DecoderFallbackException ->
                     None
 
-            match this.RetainContent(limits.maxReferencedBytes, mediaType, preview, bytes) with
+            let retained =
+                try
+                    this.RetainContent(limits.maxReferencedBytes, mediaType, preview, bytes)
+                with :? StoreFailure as failure ->
+                    Error failure.Message
+
+            match retained with
             | Ok reference -> reference
             | Error _ ->
                 let digest = ContentDigest.compute bytes
@@ -256,39 +286,14 @@ module ContentStore =
             let parts =
                 original
                 |> List.map (function
-                    | ContentPart.Text text when totalText > inlineBytes ->
-                        let bytes = Utf8.encode (ExactText.value text)
-
-                        let preview =
-                            ContentPreview.text previewBudget (ExactText.value text)
-                            |> ExactText.tryCreate previewBudget
-                            |> Database.require
-                            |> Some
-
-                        let reference =
-                            match
-                                this.RetainContent(
-                                    limits.maxReferencedBytes,
-                                    "text/plain; charset=utf-8",
-                                    preview,
-                                    bytes
-                                )
-                            with
-                            | Ok reference -> reference
-                            | Error _ ->
-                                let digest = ContentDigest.compute bytes
-
-                                let problem =
-                                    ContentPreview.text
-                                        previewBudget
-                                        "Content unavailable: the action returned, but its result could not be saved."
-
-                                let preview = ExactText.tryCreate previewBudget problem |> Database.require |> Some
-
-                                ExactContentRef.tryCreate digest "text/plain; charset=utf-8" bytes.LongLength preview
-                                |> Database.require
-
-                        ContentPart.Reference reference
+                    | ContentPart.Text text when totalText > min inlineBytes limits.maxInlineUtf8Bytes ->
+                        this.CaptureContent(
+                            { limits with
+                                maxPreviewUtf8Bytes = previewBudget },
+                            "text/plain; charset=utf-8",
+                            Utf8.encode (ExactText.value text)
+                        )
+                        |> ContentPart.Reference
                     | part -> part)
 
             match AgentContent.tryCreate limits parts with

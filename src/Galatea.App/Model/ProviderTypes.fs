@@ -135,13 +135,39 @@ module internal ProviderJson =
 
         array
 
-    let field (value: JsonElement) name =
+    let asObject (value: JsonElement) =
         if value.ValueKind <> JsonValueKind.Object then
-            None
-        else
-            match value.TryGetProperty(name: string) with
-            | true, found -> Some found
-            | _ -> None
+            raise (InvalidResponse "Expected a JSON object.")
+
+        value
+
+    let field value name =
+        match (asObject value).TryGetProperty(name: string) with
+        | true, found -> Some found
+        | _ -> None
+
+    let requiredField value name =
+        field value name
+        |> Option.defaultWith (fun () -> raise (InvalidResponse("Missing " + name)))
+
+    let optionalObject value name =
+        field value name
+        |> Option.bind (fun value ->
+            if value.ValueKind = JsonValueKind.Null then
+                None
+            else
+                Some(asObject value))
+
+    let objectNode value =
+        (JsonNode.Parse((asObject value).GetRawText()) |> nonNull).AsObject()
+
+    let asInt32 (value: JsonElement) =
+        if value.ValueKind <> JsonValueKind.Number then
+            raise (InvalidResponse "Expected a 32-bit JSON integer.")
+
+        match value.TryGetInt32() with
+        | true, value -> value
+        | false, _ -> raise (InvalidResponse "Expected a 32-bit JSON integer.")
 
     let asString (value: JsonElement) =
         if value.ValueKind <> JsonValueKind.String then
@@ -151,10 +177,7 @@ module internal ProviderJson =
         |> Option.ofObj
         |> Option.defaultWith (fun () -> raise (InvalidResponse "Missing string."))
 
-    let stringField value name =
-        field value name
-        |> Option.map asString
-        |> Option.defaultWith (fun () -> raise (InvalidResponse("Missing " + name)))
+    let stringField value name = requiredField value name |> asString
 
     let optionalString value name =
         field value name

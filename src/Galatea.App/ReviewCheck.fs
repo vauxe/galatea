@@ -67,13 +67,12 @@ module internal ReviewCheck =
                             if
                                 preset
                                 |> Option.exists (fun value ->
-                                    value.isolated
-                                    || value.workingDirectory.IsSome
+                                    value.workingDirectory.IsSome
                                     || (value.readScope |> Option.exists (List.isEmpty >> not))
                                     || (value.writeScope |> Option.exists (List.isEmpty >> not)))
                             then
                                 invalidOp
-                                    "Snapshot review presets select a model, reasoning effort, and read-only tools; workspace isolation and file access settings are unavailable."
+                                    "Snapshot review presets select a model, reasoning effort, and read-only tools; working directory and file access overrides are unavailable."
 
                             let offered =
                                 Set.intersect offered (Set.intersect parent.binding.tools context.binding.tools)
@@ -106,11 +105,7 @@ module internal ReviewCheck =
                                         invalidOp "Review file is outside the current or admitted read scope."
 
                                     let authority =
-                                        FileTools.authorityFor
-                                            authorities
-                                            (if parent.channel = "http" then None else dynamicExcluded)
-                                            context.binding
-                                            path
+                                        FileTools.authorityFor authorities dynamicExcluded context.binding path
                                         |> Option.defaultWith (fun () ->
                                             invalidOp "Review file is outside local authority.")
 
@@ -208,20 +203,19 @@ module internal ReviewCheck =
                                status = "pending"
                                child = SessionId.toText child
                                handle = CallId.toText context.callId |}
-                        |> Content.text limits
-                        |> require
+                        |> Content.resultText
 
                     let body =
-                        AgentContent.tryCreate
-                            limits
-                            (AgentContent.parts receipt
-                             @ (AgentContent.references assignment.brief.inputs
-                                |> List.map ContentPart.Reference))
-                        |> require
+                        Content.result (
+                            AgentContent.parts receipt
+                            @ (AgentContent.references assignment.brief.inputs
+                               |> List.map ContentPart.Reference)
+                        )
 
                     return CallOutcome.Returned(Some body)
-                with failure ->
-                    return CallOutcome.Refused(Problem.create (Content.text limits failure.Message |> require))
+                with
+                | :? StoreFailure as failure -> return raise failure
+                | failure -> return CallOutcome.Refused(Problem.create (Content.text limits failure.Message |> require))
             }
 
         { declaration = declaration

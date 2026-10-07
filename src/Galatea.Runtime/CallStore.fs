@@ -262,13 +262,17 @@ module CallStore =
         member this.CallDeadline(callId) =
             this.Transact(fun transaction -> callIn transaction callId |> fst |> callDeadlineIn transaction)
 
-        member this.EligibleCalls(session, Instant now) =
+        member internal this.CallReadiness(call, now) =
+            this.Transact(fun transaction -> callReadinessIn transaction call now)
+
+        member this.EligibleCalls(session, now) =
             this.Transact(fun transaction ->
                 query
                     transaction
-                    "SELECT payload FROM calls WHERE session_id = @session AND cancelled = 0 AND state = 'admitted' AND context_wait = 0 AND eligible_at <= @now ORDER BY position;"
-                    [ "@session", box (SessionId.toText session); "@now", box now ]
-                    (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)))
+                    "SELECT payload FROM calls WHERE session_id = @session AND state = 'admitted' ORDER BY position;"
+                    [ "@session", box (SessionId.toText session) ]
+                    (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0))
+                |> List.filter (fun call -> callReadinessIn transaction call now = CallReadiness.Ready))
 
         member internal this.ClaimCallForDispatch
             (
@@ -290,7 +294,7 @@ module CallStore =
                             transaction
                             "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC;"
                             [ "@id", box (CallId.toText id) ]
-                            (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                            (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
                         |> List.tryPick _.request
                         |> Option.map (fun original ->
                             let selected = defaultArg retryRequest original
@@ -392,7 +396,7 @@ module CallStore =
                                         invalidOp "Goal decisions require current tool bindings.")
 
                                 Ok(GoalTransitions.prepare transaction contentLimits call bind now)
-                            with failure ->
+                            with :? InvalidOperationException as failure ->
                                 Error failure.Message
                         )
                     | _ -> None
@@ -552,6 +556,6 @@ module CallStore =
                         "UPDATE attempts SET metadata = @metadata, payload = @payload, charge = MAX(charge, @observed) WHERE id = @id AND completed = 0;"
                         [ "@id", box (AttemptId.toText attemptId)
                           "@metadata", attemptMetadata transaction { attempt with usage = usage }
-                          "@payload", Database.blob { attempt with usage = usage }
+                          "@payload", encodeAttempt transaction { attempt with usage = usage }
                           "@observed", box lowerBound ]
                     |> ignore)

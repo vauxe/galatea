@@ -7,7 +7,7 @@ module internal Schema =
         [ """
           CREATE TABLE metadata (
               id INTEGER PRIMARY KEY CHECK (id = 1),
-              record_format INTEGER NOT NULL DEFAULT 2 CHECK (record_format = 2),
+              record_format INTEGER NOT NULL DEFAULT 1 CHECK (record_format = 1),
               next_position INTEGER NOT NULL CHECK (next_position > 0)
           ) STRICT;
           """
@@ -75,6 +75,13 @@ module internal Schema =
               metadata BLOB NOT NULL,
               payload BLOB,
               UNIQUE (call_id, number)
+          ) STRICT;
+          """
+          """
+          CREATE TABLE request_context (
+              id TEXT PRIMARY KEY NOT NULL,
+              parent TEXT REFERENCES request_context(id),
+              payload BLOB NOT NULL
           ) STRICT;
           """
           """

@@ -1,0 +1,157 @@
+namespace Galatea.Terminal
+
+open System
+open System.Threading
+open System.Threading.Channels
+
+/// A terminal in memory for tests: input is pushed as text, output is applied
+/// to a `VirtualTerminal`, and capability queries receive configured answers.
+type TestTerminalDevice
+    (
+        width: int,
+        height: int,
+        ?background: byte * byte * byte,
+        ?foreground: byte * byte * byte,
+        ?keyboard: bool,
+        ?synchronized: bool,
+        ?colorUpdates: bool,
+        ?colorUpdateSetting: int,
+        ?modeReports: bool
+    ) =
+    let screen = VirtualTerminal(width, height)
+    let gate = obj ()
+    let input = Channel.CreateUnbounded<byte array>()
+    let resized = Event<unit>()
+    let log = System.Text.StringBuilder()
+    let mutable answered = 0
+    let mutable size = struct (width, height)
+    let mutable started = 0
+    let mutable reportedBackground = background
+    let mutable reportedForeground = foreground
+
+    let reply () =
+        let queries = screen.Queries
+
+        for query in queries |> List.skip answered do
+            let answer =
+                match query with
+                | "OSC 11" ->
+                    reportedBackground
+                    |> Option.map (fun (r, g, b) ->
+                        sprintf "\u001b]11;rgb:%02x%02x/%02x%02x/%02x%02x\u001b\\" r r g g b b)
+                | "OSC 10" ->
+                    reportedForeground
+                    |> Option.map (fun (r, g, b) ->
+                        sprintf "\u001b]10;rgb:%02x%02x/%02x%02x/%02x%02x\u001b\\" r r g g b b)
+                | "keyboard flags" when defaultArg keyboard false -> Some "\u001b[?0u"
+                | "DECRQM 2026" ->
+                    Some(
+                        if defaultArg synchronized true then
+                            if screen.ModeEnabled 2026 then
+                                "\u001b[?2026;1$y"
+                            else
+                                "\u001b[?2026;2$y"
+                        else
+                            "\u001b[?2026;0$y"
+                    )
+                | "DECRQM 2031" ->
+                    let setting =
+                        defaultArg colorUpdateSetting (if defaultArg colorUpdates false then 2 else 0)
+
+                    Some(sprintf "\u001b[?2031;%d$y" setting)
+                | query when
+                    defaultArg modeReports true
+                    && query.StartsWith("DECRQM ", StringComparison.Ordinal)
+                    ->
+                    let mode =
+                        Int32.Parse(query.Substring 7, Globalization.CultureInfo.InvariantCulture)
+
+                    let setting = if screen.ModeEnabled mode then 1 else 2
+                    Some(sprintf "\u001b[?%d;%d$y" mode setting)
+                | "device attributes" -> Some "\u001b[?62;22c"
+                | _ -> None
+
+            answer
+            |> Option.iter (fun text -> input.Writer.TryWrite(Text.Encoding.UTF8.GetBytes text) |> ignore)
+
+        answered <- queries.Length
+
+    member _.Push(text: string) =
+        input.Writer.TryWrite(Text.Encoding.UTF8.GetBytes text) |> ignore
+
+    member _.PushBytes(bytes: byte array) = input.Writer.TryWrite bytes |> ignore
+
+    member _.SetColors(background: byte * byte * byte, foreground: byte * byte * byte) =
+        lock gate (fun () ->
+            reportedBackground <- Some background
+            reportedForeground <- Some foreground)
+
+    member _.Resize(columns: int, rows: int) =
+        lock gate (fun () ->
+            size <- struct (columns, rows)
+            screen.Resize(columns, rows))
+
+        resized.Trigger()
+
+    /// End input, as closing the terminal does.
+    member _.Close() = input.Writer.TryComplete() |> ignore
+
+    /// Read the screen under the device lock.
+    member _.Read(reader: VirtualTerminal -> 'T) = lock gate (fun () -> reader screen)
+
+    member this.Text = this.Read _.Text
+
+    member this.Contains(text: string) =
+        this.Read(fun screen -> screen.Contains text)
+
+    member this.Cell(column, row) =
+        this.Read(fun screen -> screen[column, row])
+
+    /// Every byte of output written so far.
+    member _.Output = lock gate (fun () -> log.ToString())
+
+    /// How many times the terminal was put in raw mode.
+    member _.Starts = started
+
+    /// Environment variables the test terminal reports; by default a
+    /// 24-bit color xterm outside a multiplexer.
+    member val Environment: Map<string, string> =
+        Map [ "TERM", "xterm-256color"; "COLORTERM", "truecolor" ] with get, set
+
+    interface ITerminalEnvironment with
+        member this.Variable name = this.Environment.TryFind name
+
+    interface ITerminalDevice with
+        member _.Size = lock gate (fun () -> size)
+
+        member _.Start() =
+            Interlocked.Increment(&started) |> ignore
+
+        member _.Stop() = ()
+
+        member _.Read(cancellation) =
+            task {
+                let mutable result = None
+
+                while result.IsNone do
+                    let! more = input.Reader.WaitToReadAsync(cancellation)
+
+                    if not more then
+                        result <- Some [||]
+                    else
+                        let mutable chunk = [||]
+
+                        if input.Reader.TryRead(&chunk) then
+                            result <- Some chunk
+
+                return result.Value
+            }
+
+        member _.Write(text: string) =
+            lock gate (fun () ->
+                log.Append text |> ignore
+                screen.Apply text
+                reply ())
+
+        [<CLIEvent>]
+        member _.Resized = resized.Publish

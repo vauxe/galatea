@@ -7,6 +7,18 @@ open System.Text.RegularExpressions
 open Galatea.Core
 open StoreRecords
 
+/// Committed Session facts sampled in one transaction.
+type SessionStatus =
+    { session: Session
+      preview: string
+      state: string
+      goal: Goal option
+      budgetOwner: SessionId
+      budgetLimit: int64 option
+      tokensCharged: int64
+      blockedCalls: CallId list
+      runningCalls: int }
+
 type SessionListEntry =
     { session: Session
       state: string
@@ -390,6 +402,30 @@ module SessionStore =
         member this.Session(id) =
             this.Transact(fun transaction -> effectiveSessionIn transaction id)
 
+        member this.SessionStatus(id) =
+            this.Transact(fun transaction ->
+                effectiveSessionIn transaction id
+                |> Option.map (fun session ->
+                    let calls =
+                        query
+                            transaction
+                            "SELECT id, state FROM calls WHERE session_id = @session AND state IN ('running', 'blocked');"
+                            [ "@session", box (SessionId.toText id) ]
+                            (fun reader ->
+                                CallId.tryParse (reader.GetString 0) |> Database.require, reader.GetString 1)
+
+                    { session = session
+                      preview = sessionPreviewIn session |> Option.defaultValue ""
+                      state = sessionStateIn transaction id
+                      goal = GoalRecords.read transaction id
+                      budgetOwner = rootSessionIn transaction id
+                      budgetLimit = (dispatchControlsIn transaction id).budget
+                      tokensCharged = budgetUsageIn transaction id
+                      blockedCalls =
+                        calls
+                        |> List.choose (fun (call, state) -> if state = "blocked" then Some call else None)
+                      runningCalls = calls |> List.filter (fun (_, state) -> state = "running") |> List.length }))
+
         member this.SessionPreview(id) =
             this.Transact(fun transaction ->
                 sessionIn transaction id
@@ -420,11 +456,44 @@ module SessionStore =
         member this.Goal(id) =
             this.Transact(fun transaction -> GoalRecords.read transaction id)
 
+        member this.SessionSources() =
+            this.Transact(fun transaction ->
+                query transaction "SELECT DISTINCT principal, channel FROM sessions;" [] (fun reader ->
+                    reader.GetString 0, reader.GetString 1))
+
         member this.Sessions() =
             this.Transact(fun transaction ->
                 query transaction "SELECT id FROM sessions WHERE ended = 0 ORDER BY id;" [] (fun reader ->
                     SessionId.tryParse (reader.GetString 0) |> Database.require)
                 |> List.choose (effectiveSessionIn transaction))
+
+        /// Earliest future transition. Committed changes and workers wake the loop separately.
+        member internal this.NextWake(Instant now, resultWindow: TimeSpan) =
+            this.Transact(fun transaction ->
+                let due =
+                    query transaction """
+                        SELECT due FROM (
+                            SELECT eligible_at AS due FROM calls WHERE state = 'admitted'
+                            UNION ALL
+                            SELECT due_at FROM deferred_results WHERE state = 'pending'
+                            UNION ALL
+                            SELECT json_extract(a.metadata, '$.completedAt') + @window
+                            FROM calls c JOIN attempts a ON a.call_id = c.parent_id
+                            WHERE c.kind = 'tool' AND c.initial_result = 0 AND a.context_committed = 1
+                        ) WHERE due > @now ORDER BY due LIMIT 1;
+                        """ [ "@now", box now; "@window", box (int64 resultWindow.TotalMilliseconds) ] (fun reader ->
+                        Instant(reader.GetInt64 0))
+
+                let goals =
+                    query
+                        transaction
+                        "SELECT payload FROM goals WHERE state IN ('active', 'waiting');"
+                        []
+                        (fun reader -> Serialization.decode<Goal> (reader.GetFieldValue<byte[]> 0))
+                    |> List.choose (fun goal -> goal.definition.deadline)
+                    |> List.filter (fun (Instant due) -> due > now)
+
+                due @ goals |> List.sort |> List.tryHead)
 
         member internal this.SchedulingSessions() =
             this.Transact(fun transaction ->
@@ -518,14 +587,7 @@ module SessionStore =
                           beforeActivity = 0L
                           beforeRow = 0L }
                     | Some value ->
-                        if value.Length > 2048 then
-                            invalidOp "Session cursor is too large."
-
-                        let parsed =
-                            try
-                                Convert.FromBase64String value |> Serialization.decode<SessionCursor>
-                            with :? FormatException ->
-                                invalidOp "Session cursor is malformed."
+                        let parsed = Serialization.decodeCursor<SessionCursor> "Session" value
 
                         if
                             parsed.filter <> filter
@@ -834,6 +896,17 @@ module SessionStore =
                     if controls.ended then
                         invalidOp "Session has ended."
 
+                    match control with
+                    | SessionControl.Goal(expected, _) ->
+                        let revision =
+                            GoalRecords.read transaction sessionId
+                            |> Option.map _.revision
+                            |> Option.defaultValue 0L
+
+                        if expected < 0L || expected <> revision then
+                            invalidOp "Goal changed. Review its current definition before applying this draft."
+                    | _ -> ()
+
                     let position = nextPosition transaction
 
                     let updated =
@@ -925,7 +998,7 @@ module SessionStore =
                     appendInput transaction input meaning
 
                     match control with
-                    | SessionControl.Goal definition -> GoalRecords.set transaction contentLimits input definition
+                    | SessionControl.Goal(_, definition) -> GoalRecords.set transaction contentLimits input definition
                     | SessionControl.Cancel
                     | SessionControl.Close ->
                         GoalRecords.cancel transaction contentLimits sessionId "Work was cancelled."

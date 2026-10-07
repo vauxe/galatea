@@ -20,7 +20,7 @@ type Connection
         stream: Stream,
         reconnect: CancellationToken -> Task<IClientConnection>
     ) =
-    static let maximumBytes = 1_048_576
+    static let maximumBytes = ClientLimits.maxObjectUtf8Bytes
     let lifetime = new CancellationTokenSource()
     let token = lifetime.Token
     let writeGate = new SemaphoreSlim(1, 1)
@@ -70,26 +70,12 @@ type Connection
             | error -> finishEvents (Some error)
         }
 
-    static member private Matches(request, notification) =
-        let id = Request.id request
-
-        match request, notification with
-        | _, Notification.Problem problem -> problem.id = Some id
-        | (Request.Message _ | Request.Control _), Notification.Accepted(received, _, _, _) -> received = id
-        | Request.Sessions _, Notification.Query("sessions", received, _)
-        | Request.Recall _, Notification.Query("recall", received, _)
-        | Request.Workspace _, Notification.Query("workspace", received, _)
-        | Request.Settings _, Notification.Query("settings", received, _)
-        | Request.Rename _, Notification.Query("renamed", received, _) -> received = id
-        | _ -> false
-
-    static member private Post(client: HttpClient, request, cancellation: CancellationToken) =
+    static member private Post(client: HttpClient, request, encoded: string, cancellation: CancellationToken) =
         task {
             use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
             timeout.CancelAfter(TimeSpan.FromSeconds 10.)
 
-            use body =
-                new StringContent(ClientProtocol.encode request, UTF8Encoding(false), "application/json")
+            use body = new StringContent(encoded, UTF8Encoding(false), "application/json")
 
             use message = new HttpRequestMessage(HttpMethod.Post, "request", Content = body)
             use! response = client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
@@ -97,7 +83,7 @@ type Connection
             let! text = HttpBody.readUtf8 maximumBytes response.Content timeout.Token
 
             match ClientProtocol.decode maximumBytes text with
-            | Ok notification when Connection.Matches(request, notification) -> return notification
+            | Ok notification when Response.matches request notification -> return notification
             | Ok _ -> return raise (InvalidDataException "Backend response does not match the request.")
             | Error detail -> return raise (InvalidDataException detail)
         }
@@ -117,7 +103,9 @@ type Connection
 
         member _.Send(request, cancellation) =
             task {
-                if Encoding.UTF8.GetByteCount(ClientProtocol.encode request) > maximumBytes then
+                let encoded = ClientProtocol.encode request
+
+                if Encoding.UTF8.GetByteCount encoded > maximumBytes then
                     return
                         Error
                             { id = Some(Request.id request)
@@ -134,7 +122,7 @@ type Connection
                             sending <- true)
 
                         try
-                            let! notification = Connection.Post(client, request, stop.Token)
+                            let! notification = Connection.Post(client, request, encoded, stop.Token)
                             do! incoming.Writer.WriteAsync(notification, stop.Token)
                             return Ok()
                         finally
@@ -178,7 +166,7 @@ type Connection
                             page_size = Some 1 }
                     )
 
-                let! ready = Connection.Post(client, request, cancellation)
+                let! ready = Connection.Post(client, request, ClientProtocol.encode request, cancellation)
 
                 match ready with
                 | Notification.Problem problem -> raise (InvalidOperationException problem.text)

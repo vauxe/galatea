@@ -455,8 +455,6 @@ The reviewer has no live filesystem access.
 The parent must grant `check`, `delegate`, and `open`.
 A review preset may select the model, reasoning effort, and a subset of `open`, `status`, and `recall`.
 A review preset cannot add file access or change the working directory.
-It cannot use `isolated: true`.
-The reviewer reads the retained snapshot instead of a workspace copy.
 
 The initial result is pending and unknown.
 The child later returns a JSON verdict and reason through its ordinary report.
@@ -484,27 +482,17 @@ An optional `presets` object supplies named defaults for `delegate.start`:
 {"presets":{"review":{"model":"review-model-id","write_scope":[]}}}
 ```
 
-Each preset accepts `model`, `reasoning_effort`, `tools`, `workdir`, `read_scope`, `write_scope`, and `isolated` (default `false`).
+Each preset accepts `model`, `reasoning_effort`, `tools`, `workdir`, `read_scope`, and `write_scope`.
+Unknown fields are rejected, including the removed `isolated` option.
 Models use the configured provider endpoint, credentials, `max_tokens`, and context window.
 Choose a window that every selected model supports.
 Paths are absolute.
 Explicit brief fields override defaults.
 They cannot exceed parent authority.
 
-With `isolated: true`, delegation copies readable workspace files into `<workdir>/artifacts/galatea/delegates/<call-id>/work/` and maps the child's file scopes there.
-The copy omits `.git`, delegation copies, and configured excluded paths.
-Galatea refuses links.
-A copy has limits of 1 GiB, 100,000 entries, and 64 directory levels.
-Cancellation stops the copy.
-The parent must have permission to read the source and create the copy.
-
-Other granted resources, such as notes, remain under their inherited scope.
-
-The current shell grants the original whole workspace and is withheld from an isolated child.
-Copying does not create a process sandbox.
-Completed copies remain for retries and artifact integration.
-Remove a copy only after its associated work ends.
-Backups do not include workspace files.
+Children use the selected directory directly.
+The parent coordinates writes to shared files under the [delegation rules](subagents.md#scope).
+The shell requires authority over its full configured workspace.
 
 Changed preset defaults apply to new children.
 Existing assignments retain their recorded binding.
@@ -590,7 +578,7 @@ Invalid discovered Skills produce notices.
 For duplicate names, Galatea keeps the first Skill.
 
 Skills stay in their installed directories.
-Loading instructions and reading resources requires no workspace copy or local workspace access.
+Loading instructions and reading resources requires no local workspace access.
 Shell execution requires the configured sandbox to expose the script and its dependencies.
 Loading a Skill grants no filesystem or execution permissions.
 See [Packages](tool-interface.md#packages).
@@ -704,7 +692,7 @@ The database records unavailability before files are deleted.
 `Store` owns SQLite and content files.
 [Schema.fs](../src/Galatea.Runtime/Schema.fs) contains the complete SQL schema.
 SQL structure and stored records must match the current build.
-The metadata schema fixes `record_format` at `2`.
+The metadata schema fixes `record_format` at `1`.
 At store open, Runtime rejects incompatible schemas before it changes database settings or writes runtime records.
 Runtime does not migrate records or supply missing field defaults.
 

@@ -2,6 +2,7 @@ module Galatea.App.SkillsTests
 
 open System
 open System.IO
+open System.Text.Json
 open System.Threading
 open Expecto
 open Galatea.Core
@@ -21,12 +22,196 @@ let private limits =
 let private exact value =
     ExactText.tryCreate limits.maxInlineUtf8Bytes value |> ok
 
+let private invoke root (tool: ToolAdapter) raw =
+    let context =
+        { session = SessionId.derive [ "skill" ] |> ok
+          binding =
+            { model = "fixture"
+              dialect = "test"
+              reasoningEffort = None
+              workingDirectory = root
+              tools = set [ "skill" ]
+              readScope = []
+              writeScope = [] }
+          callId = CallId.derive [ "skill" ] |> ok
+          attemptId = AttemptId.derive [ "skill" ] |> ok
+          kind = AttemptKind.Execute
+          deadline = Instant Int64.MaxValue
+          stream = ignore
+          observeUsage = ignore }
+
+    tool.execute
+        context
+        { name = "skill"
+          arguments = exact raw }
+        CancellationToken.None
+    |> fun task -> task.GetAwaiter().GetResult()
+
+let private withCatalog contentLimits (descriptions: (string * string) list) test =
+    let root =
+        Path.Combine(Path.GetTempPath(), "galatea-skills-boundary-" + Guid.NewGuid().ToString("N"))
+
+    let directory = Path.Combine(root, "installed", "skills")
+
+    try
+        for name, description in descriptions do
+            let package = Path.Combine(directory, name)
+            Directory.CreateDirectory package |> ignore
+
+            File.WriteAllText(
+                Path.Combine(package, "SKILL.md"),
+                $"---\nname: {name}\ndescription: {description}\n---\nInstructions.\n"
+            )
+
+        use store = Store.openDirectory (Path.Combine(root, "store")) |> ok
+        let activation = Skills.activate [ directory ] contentLimits store |> ok
+        Expect.equal activation.catalog.Length descriptions.Length "all fixture packages activate"
+        test root directory store activation (invoke root (Option.get activation.registration))
+    finally
+        if Directory.Exists root then
+            Directory.Delete(root, true)
+
+let private page raw =
+    function
+    | CallOutcome.Returned(Some content) ->
+        let text = Content.preview content
+        use document = JsonDocument.Parse text
+        let json = document.RootElement
+
+        let names =
+            json.GetProperty("skills").EnumerateArray()
+            |> Seq.map (fun item -> item.GetProperty("name").GetString() |> Option.ofObj |> Option.get)
+            |> Seq.toList
+
+        let next =
+            match json.TryGetProperty "next_offset" with
+            | true, value -> Some(value.GetInt32())
+            | _ -> None
+
+        text, names, next
+    | other -> failtestf "catalog %s returned %A" raw other
+
+let private parameters () =
+    withCatalog limits [ "example", "Example." ] (fun _ _ _ _ invoke ->
+        for field in [ "offset"; "page_size" ] do
+            for value in [ "null"; "true"; "\"0\""; "{}"; "[]"; "1.5"; "1e100"; "2147483648"; "-1" ] do
+                let raw = sprintf "{\"operation\":\"catalog\",\"%s\":%s}" field value
+
+                match invoke raw with
+                | CallOutcome.Refused _ -> ()
+                | other -> failtestf "invalid parameter %s returned %A" raw other
+
+        for raw in
+            [ """{"operation":"catalog","page_size":0}"""
+              """{"operation":"catalog","page_size":33}""" ] do
+            match invoke raw with
+            | CallOutcome.Refused _ -> ()
+            | other -> failtestf "invalid page size returned %A" other
+
+        let raw = """{"operation":"catalog","offset":2147483647}"""
+        let _, entries, next = invoke raw |> page raw
+        Expect.isEmpty entries "offset after the catalog returns an empty page"
+        Expect.isNone next "empty terminal page has no continuation")
+
+let private byteBoundedPages () =
+    let bounded =
+        { limits with
+            maxInlineUtf8Bytes = 65_536L }
+
+    let descriptions =
+        [ for index in 1..16 -> sprintf "example%02d" index, String.replicate 1024 "界" ]
+
+    withCatalog bounded descriptions (fun _ _ _ _ invoke ->
+        let names = ResizeArray<string>()
+        let mutable next = Some 0
+        let mutable pages = 0
+
+        while next.IsSome && pages < 16 do
+            let offset = next.Value
+
+            let raw =
+                if pages = 0 then
+                    """{"operation":"catalog"}"""
+                else
+                    sprintf "{\"operation\":\"catalog\",\"offset\":%d}" offset
+
+            let text, entries, continuation = invoke raw |> page raw
+            Expect.isLessThanOrEqual (int64 (Utf8.byteCount text)) bounded.maxInlineUtf8Bytes "serialized JSON fits"
+            Expect.isNonEmpty entries "every continuing page advances"
+
+            if pages = 0 then
+                Expect.isLessThan entries.Length 16 "byte limit shortens the default page"
+
+            continuation
+            |> Option.iter (fun value -> Expect.equal value (offset + entries.Length) "cursor follows actual entries")
+
+            names.AddRange entries
+            next <- continuation
+            pages <- pages + 1
+
+        Expect.isNone next "pagination terminates"
+        Expect.equal (List.ofSeq names) (List.map fst descriptions) "all names appear once in order"
+        let raw = """{"operation":"catalog","page_size":2}"""
+        let _, entries, next = invoke raw |> page raw
+        Expect.hasLength entries 2 "requested count also bounds the page"
+        Expect.equal next (Some 2) "count-limited page has the right cursor")
+
+    withCatalog
+        { limits with
+            maxInlineUtf8Bytes = 1024L }
+        [ "example", String.replicate 300 "<" ]
+        (fun _ _ _ _ invoke ->
+            match invoke """{"operation":"catalog"}""" with
+            | CallOutcome.Refused _ -> ()
+            | other ->
+                failtestf "an individually oversized entry must refuse, not return an empty continuing page: %A" other)
+
+let private replacedDirectories () =
+    if not (OperatingSystem.IsWindows()) then
+        for scope in [ "package"; "skills"; "ancestor" ] do
+            withCatalog limits [ "example", "Example." ] (fun root directory store _ invoke ->
+                let package = Path.Combine(directory, "example")
+
+                let replaced =
+                    match scope with
+                    | "package" -> package
+                    | "skills" -> directory
+                    | _ -> Path.GetDirectoryName directory |> Option.ofObj |> Option.get
+
+                let outside = Path.Combine(root, "outside")
+                let target = Path.Combine(outside, Path.GetRelativePath(replaced, package))
+                Directory.CreateDirectory target |> ignore
+                File.Copy(Path.Combine(package, "SKILL.md"), Path.Combine(target, "SKILL.md"))
+                File.WriteAllText(Path.Combine(target, "fact.txt"), "outside package")
+                let saved = replaced + ".saved"
+                Directory.Move(replaced, saved)
+                Directory.CreateSymbolicLink(replaced, outside) |> ignore
+
+                try
+                    for raw in
+                        [ """{"operation":"load","name":"example"}"""
+                          """{"operation":"resource","name":"example","path":"fact.txt"}""" ] do
+                        match invoke raw with
+                        | CallOutcome.Refused _ -> ()
+                        | other -> failtestf "%s replacement escaped the package boundary: %A" scope other
+
+                    match Skills.activate [ directory ] limits store with
+                    | Error _ -> ()
+                    | Ok activation ->
+                        Expect.isEmpty activation.catalog "activation also rejects linked package ancestors"
+                finally
+                    Directory.Delete replaced
+                    Directory.Move(saved, replaced))
+
 let tests =
     testList
         "skills"
         [ testList
               "integration"
-              [ testCase "activation fixes instructions and confines resources"
+              [ testCase "malformed catalog parameters are refused" parameters
+                testCase "catalog pages respect serialized bytes and requested counts" byteBoundedPages
+                testCase "loads reject replaced package directories and ancestors" replacedDirectories
+                testCase "activation fixes instructions and confines resources"
                 <| fun () ->
                     let root =
                         Path.Combine(Path.GetTempPath(), "galatea-skills-new-" + Guid.NewGuid().ToString("N"))
@@ -50,30 +235,7 @@ let tests =
                         Expect.equal activation.catalog.Head.source instructions "source remains the installed file"
                         let tool = activation.registration |> Option.get
 
-                        let context =
-                            { session = SessionId.derive [ "skill" ] |> ok
-                              binding =
-                                { model = "fixture"
-                                  dialect = "test"
-                                  reasoningEffort = None
-                                  workingDirectory = root
-                                  tools = set [ "skill" ]
-                                  readScope = []
-                                  writeScope = [] }
-                              callId = CallId.derive [ "skill" ] |> ok
-                              attemptId = AttemptId.derive [ "skill" ] |> ok
-                              kind = AttemptKind.Execute
-                              deadline = Instant Int64.MaxValue
-                              stream = ignore
-                              observeUsage = ignore }
-
-                        let invoke raw =
-                            tool.execute
-                                context
-                                { name = "skill"
-                                  arguments = exact raw }
-                                CancellationToken.None
-                            |> fun task -> task.GetAwaiter().GetResult()
+                        let invoke = invoke root tool
 
                         match invoke """{"operation":"load","name":"example"}""" with
                         | CallOutcome.Returned(Some content) ->

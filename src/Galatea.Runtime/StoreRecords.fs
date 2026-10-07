@@ -1,6 +1,9 @@
 namespace Galatea.Runtime
 
 open System
+open System.Text.Json
+open System.Text.Json.Nodes
+open System.Text.Json.Serialization
 open Microsoft.Data.Sqlite
 open Galatea.Core
 
@@ -21,8 +24,16 @@ type internal DispatchException(error) =
     inherit InvalidOperationException(DispatchError.message error)
     member _.Error = error
 
+[<RequireQualifiedAccess>]
+type internal CallReadiness =
+    | Ready
+    | Running
+    | Scheduled of Instant
+    | Blocked of string
+    | Settled
+
 module internal Database =
-    let command (connection: SqliteConnection) (transaction: SqliteTransaction) sql parameters =
+    let command (connection: SqliteConnection) (transaction: SqliteTransaction | null) sql parameters =
         let command = connection.CreateCommand()
         command.Transaction <- transaction
         command.CommandText <- sql
@@ -78,6 +89,110 @@ module internal StoreRecords =
     let query (transaction: StoreTransaction) sql parameters read =
         Database.query transaction.connection transaction.transaction sql parameters read
 
+    // A list node shares its immutable prefix with later requests.
+    let private saveContext transaction parent (value: JsonNode) =
+        let bytes = Utf8.encode (value.ToJsonString())
+
+        let id =
+            Serialization.encode (parent, bytes)
+            |> ContentDigest.compute
+            |> ContentDigest.toText
+
+        execute
+            transaction
+            "INSERT INTO request_context(id, parent, payload) VALUES (@id, @parent, @payload) ON CONFLICT(id) DO NOTHING;"
+            [ "@id", box id
+              "@parent", Database.optionalText parent
+              "@payload", box bytes ]
+        |> ignore
+
+        id
+
+    let private readContext transaction id =
+        query transaction "SELECT parent, payload FROM request_context WHERE id = @id;" [ "@id", box id ] (fun reader ->
+            let parent = if reader.IsDBNull 0 then None else Some(reader.GetString 0)
+            let bytes = reader.GetFieldValue<byte[]> 1
+
+            let digest =
+                Serialization.encode (parent, bytes)
+                |> ContentDigest.compute
+                |> ContentDigest.toText
+
+            if digest <> id then
+                raise (JsonException "Stored request context digest does not match.")
+
+            parent, JsonNode.Parse(Utf8.decode bytes) |> nonNull)
+        |> List.tryHead
+        |> Option.defaultWith (fun () -> raise (JsonException "Stored request context is missing."))
+
+    let private requestConverter transaction =
+        { new JsonConverter<TurnRequest>() with
+            override _.Write(writer, value, _) =
+                let node =
+                    JsonNode.Parse(Utf8.decode (Serialization.encode value))
+                    |> nonNull
+                    |> _.AsObject()
+
+                for field in [ "prefix"; "tools" ] do
+                    node[field] <- JsonValue.Create(saveContext transaction None (node[field] |> nonNull))
+
+                for field in [ "conversation"; "envelopes" ] do
+                    let mutable tail = None
+
+                    for item in (node[field] |> nonNull).AsArray() do
+                        tail <- Some(saveContext transaction tail (item |> nonNull))
+
+                    node[field] <- tail |> Option.map JsonValue.Create |> Option.toObj
+
+                node.WriteTo writer
+
+            override _.Read(reader: byref<Utf8JsonReader>, _, _) =
+                let node = JsonNode.Parse(&reader) |> nonNull |> _.AsObject()
+
+                for field in [ "prefix"; "tools" ] do
+                    let id = (node[field] |> nonNull).GetValue<string>()
+                    node[field] <- readContext transaction id |> snd
+
+                for field in [ "conversation"; "envelopes" ] do
+                    let mutable tail =
+                        node[field]
+                        |> Option.ofObj
+                        |> Option.map (fun value -> value.GetValue<string>())
+
+                    let mutable items = []
+
+                    while tail.IsSome do
+                        let parent, item = readContext transaction tail.Value
+                        items <- item :: items
+                        tail <- parent
+
+                    let array = JsonArray()
+
+                    for item in items do
+                        array.Add item
+
+                    node[field] <- array
+
+                Serialization.decode<TurnRequest> (Utf8.encode (node.ToJsonString())) }
+
+    let encodeAttempt transaction (attempt: Attempt) =
+        JsonSerializer.SerializeToUtf8Bytes(attempt, Serialization.withConverter (requestConverter transaction))
+        |> box
+
+    let decodeAttempt transaction (bytes: byte[]) =
+        try
+            match
+                JsonSerializer.Deserialize<Attempt>(
+                    ReadOnlySpan<byte> bytes,
+                    Serialization.withConverter (requestConverter transaction)
+                )
+            with
+            | null -> raise (JsonException "Null stored Attempt.")
+            | value -> value
+        with
+        | :? InvalidOperationException as failure -> raise (JsonException("Invalid stored Attempt.", failure))
+        | :? ArgumentException as failure -> raise (JsonException("Invalid stored Attempt.", failure))
+
     let nextPosition transaction =
         scalar
             transaction
@@ -127,6 +242,13 @@ module internal StoreRecords =
         |> unbox<string>
         |> SessionId.tryParse
         |> Database.require
+
+    let budgetUsageIn transaction session =
+        scalar
+            transaction
+            "SELECT COALESCE(SUM(a.charge), 0) FROM attempts a JOIN calls c ON c.id = a.call_id JOIN sessions s ON s.id = c.session_id WHERE s.root_id = @session;"
+            [ "@session", box (SessionId.toText (rootSessionIn transaction session)) ]
+        |> unbox<int64>
 
     let rec dispatchControlsIn transaction id =
         let own = controlsIn transaction id
@@ -187,7 +309,7 @@ module internal StoreRecords =
                 if reader.IsDBNull 0 then
                     invalidOp "Attempt detail is unavailable after retention."
 
-                Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
         |> Option.defaultWith (fun () -> invalidOp "Attempt not found.")
 
@@ -197,7 +319,7 @@ module internal StoreRecords =
                 transaction
                 "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC;"
                 [ "@id", box (CallId.toText id) ]
-                (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
 
         attempts
         |> List.takeWhile (fun attempt -> attempt.kind <> AttemptKind.Reconcile)
@@ -597,34 +719,67 @@ module internal StoreRecords =
             |> List.sort
             |> List.tryHead
 
+    let canDeliverReplyIn transaction sessionId =
+        match sessionIn transaction sessionId |> Option.bind _.assignment with
+        | None -> true
+        | Some assignment when assignment.review.IsSome -> true
+        | Some assignment ->
+            scalar
+                transaction
+                "SELECT COUNT(*) FROM inputs WHERE session_id = @parent AND kind = 'message' AND consumed_by IS NULL AND retired = 0;"
+                [ "@parent", box (SessionId.toText assignment.parent) ]
+            |> unbox<int64>
+            |> fun pending -> pending < int64 transaction.limits.maxPendingInputs
+
+    let callReadinessIn transaction (call: Call) (Instant now) =
+        let state, contextWait, due =
+            query
+                transaction
+                "SELECT state, context_wait, eligible_at FROM calls WHERE id = @id;"
+                [ "@id", box (CallId.toText call.id) ]
+                (fun reader -> reader.GetString 0, reader.GetInt64 1 <> 0L, reader.GetInt64 2)
+            |> List.exactlyOne
+
+        if state = "running" then
+            CallReadiness.Running
+        elif state = "settled" then
+            CallReadiness.Settled
+        elif state <> "admitted" then
+            CallReadiness.Blocked "Call is not eligible to start."
+        else
+            let controls = dispatchControlsIn transaction call.session
+
+            if
+                callDeadlineIn transaction call
+                |> Option.exists (fun (Instant deadline) -> now >= deadline)
+            then
+                CallReadiness.Blocked "The task deadline has expired."
+            elif
+                callCancelled transaction call
+                || ((controls.paused || controls.budgetPaused) && not (isGoalNotice call))
+            then
+                CallReadiness.Blocked "Session does not permit dispatch."
+            elif contextWait then
+                CallReadiness.Blocked "Call is waiting for a smaller context."
+            elif due > now then
+                CallReadiness.Scheduled(Instant due)
+            elif
+                (match call.target with
+                 | CallTarget.Reply _ -> not (canDeliverReplyIn transaction call.session)
+                 | _ -> false)
+            then
+                CallReadiness.Blocked "Reply destination has no capacity."
+            else
+                CallReadiness.Ready
+
     let claimIn transaction (call: Call) request now =
         let controls = dispatchControlsIn transaction call.session
-        let (Instant current) = now
 
-        if
-            callDeadlineIn transaction call
-            |> Option.exists (fun (Instant deadline) -> current >= deadline)
-        then
-            invalidOp "The task deadline has expired."
-
-        if (controls.paused && not (isGoalNotice call)) || callCancelled transaction call then
-            invalidOp "Session does not permit dispatch."
-
-        if
-            scalar transaction "SELECT context_wait FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
-            |> unbox<int64>
-            <> 0L
-        then
-            invalidOp "Call is waiting for a smaller context."
-
-        let (Instant instant) = now
-
-        let due =
-            scalar transaction "SELECT eligible_at FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
-            |> unbox<int64>
-
-        if due > instant then
-            invalidOp "Call retry is not due."
+        match callReadinessIn transaction call now with
+        | CallReadiness.Ready -> ()
+        | CallReadiness.Scheduled _ -> invalidOp "Call retry is not due."
+        | CallReadiness.Blocked reason -> invalidOp reason
+        | _ -> invalidOp "Call is not eligible to start."
 
         let count =
             scalar transaction "SELECT COUNT(*) FROM calls WHERE state = 'running';" []
@@ -727,7 +882,7 @@ module internal StoreRecords =
                   | ModelPurpose.Compact _ -> "compact")
               |> Database.optionalText
               "@metadata", attemptMetadata transaction attempt
-              "@payload", Database.blob attempt ]
+              "@payload", encodeAttempt transaction attempt ]
         |> ignore
 
         recordAttemptEvidence transaction attempt
@@ -761,7 +916,7 @@ module internal StoreRecords =
                 "UPDATE attempts SET position = @position, completed = 1, recorded_at = CAST(unixepoch('subsec') * 1000 AS INTEGER), metadata = @metadata, payload = @payload WHERE id = @id AND completed = 0;"
                 [ "@position", box completed.position
                   "@metadata", attemptMetadata transaction completed
-                  "@payload", Database.blob completed
+                  "@payload", encodeAttempt transaction completed
                   "@id", box (AttemptId.toText completed.id) ]
 
         if changed <> 1 then
@@ -914,7 +1069,7 @@ module internal StoreRecords =
                 transaction
                 "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.cancelled = 1 AND c.kind = 'model' AND c.state <> 'settled' AND a.purpose IS NOT NULL;"
                 [ "@session", box (SessionId.toText sessionId) ]
-                (fun reader -> Serialization.decode<Attempt> (reader.GetFieldValue<byte[]> 0))
+                (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
             |> List.choose _.request
 
         for request in requests do
@@ -964,7 +1119,7 @@ module internal StoreRecords =
                       "@number", box number
                       "@position", box attempt.position
                       "@metadata", attemptMetadata transaction attempt
-                      "@payload", Database.blob attempt ]
+                      "@payload", encodeAttempt transaction attempt ]
                 |> ignore
 
                 recordAttemptEvidence transaction attempt

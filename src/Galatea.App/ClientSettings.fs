@@ -6,6 +6,7 @@ open System.Security.Cryptography
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Core
+open Galatea.Protocol
 
 /// Reads and edits the persisted defaults. Session bindings remain controlled
 /// by the existing bind operation; a saved default takes effect after restart.
@@ -93,7 +94,7 @@ module internal ClientSettings =
                    effective_root = effective.localRoot |}
                restart_required = (saved <> effective) |}
 
-    let handle directory (effective: HostConfiguration) (request: JsonElement) =
+    let handle directory (effective: HostConfiguration) (operation: SettingsOperation) (request: JsonElement) =
         try
             if request.ValueKind <> JsonValueKind.Object then
                 invalidOp "Settings request must be an object."
@@ -106,8 +107,8 @@ module internal ClientSettings =
                 let saved = Config.parse raw |> Result.defaultWith invalidOp
                 let previous = version bytes
 
-                match text "operation" request with
-                | "get" ->
+                match operation with
+                | SettingsOperation.Get ->
                     let project =
                         optional "workdir" request
                         |> Option.map (fun value ->
@@ -120,7 +121,7 @@ module internal ClientSettings =
                             Path.GetFullPath workdir, model)
 
                     Ok(settingsView effective saved previous project)
-                | "set_defaults" ->
+                | SettingsOperation.SetDefaults ->
                     if text "expected_version" request <> previous then
                         invalidOp "Configuration changed; refresh settings before applying."
 
@@ -225,6 +226,6 @@ module internal ClientSettings =
                             File.Delete temporary
 
                     Ok(settingsView effective parsed (version encoded) None)
-                | _ -> invalidOp "Unknown settings operation.")
+                | SettingsOperation.Capabilities -> invalidOp "Capabilities use the catalog handler.")
         with failure ->
             Error failure.Message

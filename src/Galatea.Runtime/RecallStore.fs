@@ -26,15 +26,31 @@ type RecallEntry =
       available: bool
       metadata: JsonElement }
 
-type RecallPage =
-    { snapshot: int64
-      entries: RecallEntry list
-      continuation: string option }
-
-type private RecallCursor =
+type internal RecallCursor =
     { filter: string
       snapshot: int64
       after: int64 }
+
+/// A detached snapshot page. Trimming preserves its query identity and continuation.
+type RecallPage internal (cursor: RecallCursor, entries: RecallEntry list, continuation: string option) =
+    member _.snapshot = cursor.snapshot
+    member _.entries = entries
+    member _.continuation = continuation
+
+    member this.Take(count) =
+        if count < 1 then
+            invalidArg "count" "A recall page must retain at least one record."
+
+        if count >= entries.Length then
+            this
+        else
+            let retained = List.take count entries
+
+            let next =
+                { cursor with
+                    after = (List.last retained).position }
+
+            RecallPage(cursor, retained, Some(Serialization.encode next |> Convert.ToBase64String))
 
 [<AutoOpen>]
 module RecallStore =
@@ -77,14 +93,7 @@ module RecallStore =
                 let cursor =
                     match cursor with
                     | Some value ->
-                        if value.Length > 2048 then
-                            invalidOp "Recall cursor is too large."
-
-                        let parsed =
-                            try
-                                Convert.FromBase64String value |> Serialization.decode<RecallCursor>
-                            with :? FormatException ->
-                                invalidOp "Recall cursor is malformed."
+                        let parsed = Serialization.decodeCursor<RecallCursor> "Recall" value
 
                         if
                             parsed.filter <> identity
@@ -131,10 +140,10 @@ module RecallStore =
                         SELECT * FROM records WHERE position > @after AND position <= @snapshot
                         AND (@id IS NULL OR id = @id) ORDER BY position LIMIT 129
                     )
-                    SELECT kind, id, position, recorded_at, principal, COALESCE(length(payload), json_extract(metadata, '$.byteLength')), substr(COALESCE(payload, X''), @offset + 1, @bytes),
+                    SELECT kind, id, position, recorded_at, principal, COALESCE(length(payload), json_extract(metadata, '$.byteLength')), CASE WHEN kind = 'attempt' THEN COALESCE(payload, X'') ELSE substr(COALESCE(payload, X''), @offset + 1, @bytes) END,
                         (@kind IS NULL OR kind = @kind) AND (@principal IS NULL OR principal = @principal)
                         AND (@from IS NULL OR recorded_at >= @from) AND (@until IS NULL OR recorded_at <= @until)
-                        AND (@query IS NULL OR EXISTS (
+                        AND (@query IS NULL OR (kind = 'attempt' AND payload IS NOT NULL) OR EXISTS (
                             SELECT 1 FROM json_tree(CAST(COALESCE(payload, metadata) AS TEXT)) AS text
                             WHERE text.type = 'text' AND instr(text.atom, @query) > 0
                         )), payload IS NOT NULL, metadata
@@ -185,7 +194,34 @@ module RecallStore =
                 let entries = ResizeArray<RecallEntry>()
 
                 while processed < min 128 rows.Length && entries.Count < pageSize do
-                    let matches, entry = rows[processed]
+                    let matches, stored = rows[processed]
+
+                    let matches, entry =
+                        if matches && stored.kind = "attempt" && stored.available then
+                            let bytes = decodeAttempt transaction stored.bytes |> Serialization.encode
+
+                            let matches =
+                                match filter.query with
+                                | None -> true
+                                | Some text ->
+                                    scalar
+                                        transaction
+                                        "SELECT EXISTS(SELECT 1 FROM json_tree(@payload) WHERE type = 'text' AND instr(atom, @query) > 0);"
+                                        [ "@payload", box (Utf8.decode bytes); "@query", box text ]
+                                    |> unbox<int64>
+                                    |> (<>) 0L
+
+                            matches,
+                            { stored with
+                                byteLength = bytes.LongLength
+                                bytes =
+                                    if offset >= bytes.LongLength then
+                                        [||]
+                                    else
+                                        bytes[int offset .. min (bytes.Length - 1) (int offset + maximumBytes - 1)] }
+                        else
+                            matches, stored
+
                     after <- entry.position
                     processed <- processed + 1
 
@@ -201,6 +237,4 @@ module RecallStore =
                     else
                         Some(Serialization.encode { cursor with after = after } |> Convert.ToBase64String)
 
-                { snapshot = cursor.snapshot
-                  entries = List.ofSeq entries
-                  continuation = continuation })
+                RecallPage(cursor, List.ofSeq entries, continuation))

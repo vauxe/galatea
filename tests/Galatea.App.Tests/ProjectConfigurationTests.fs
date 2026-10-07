@@ -5,6 +5,7 @@ open System.IO
 open System.Text
 open System.Text.Json
 open System.Threading
+open Galatea.Protocol
 open Expecto
 open Galatea.Core
 
@@ -42,7 +43,7 @@ let private run directory requests : JsonElement list =
 
     use output = new StringWriter()
 
-    AgentHost.run directory input output CancellationToken.None
+    BackendFixture.run directory input output CancellationToken.None
     |> _.GetAwaiter().GetResult()
     |> ok
 
@@ -185,7 +186,8 @@ let tests =
                   let request =
                       JsonSerializer.Serialize {| operation = "get"; workdir = root |} |> parse
 
-                  let view = ClientSettings.handle home configuration request |> ok
+                  let view =
+                      ClientSettings.handle home configuration SettingsOperation.Get request |> ok
 
                   Expect.equal
                       (view.GetProperty("project").GetProperty("model").GetString())

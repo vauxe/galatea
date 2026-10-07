@@ -316,12 +316,66 @@ let ``authority paths are rechecked after a directory becomes a link`` () =
             Directory.Delete granted
             Directory.Delete(root, true)
 
+let ``text search stops at the hit limit without allocating every matching line`` () =
+    let root = tempRoot ()
+
+    try
+        let limits =
+            LocalFileLimits.tryCreate 4096L 262_144L 10_000 16_777_216L 2048 128 512L 32 128 4_194_304L
+            |> requireOk "limits"
+
+        let authority = LocalAuthority.tryCreate root [] |> requireOk "authority"
+        let path = Path.Combine(root, "dense.txt")
+
+        let request =
+            { path = "."
+              mode = LocalSearchMode.Text
+              query = "x"
+              continuation = None
+              pageSize = 128 }
+
+        File.WriteAllText(path, String.replicate 2048 "x\n")
+
+        LocalFiles.search limits authority root request
+        |> requireOk "exact hit limit"
+        |> ignore
+
+        File.WriteAllText(path, String.replicate 131072 "x\n")
+        let before = GC.GetAllocatedBytesForCurrentThread()
+        let result = LocalFiles.search limits authority root request
+        let allocated = GC.GetAllocatedBytesForCurrentThread() - before
+
+        match result with
+        | Error { reason = LocalFileFailure.LimitExceeded } -> ()
+        | value -> failtestf "Expected the hit limit, got %A" value
+
+        Expect.isLessThan allocated (8L * 1024L * 1024L) "bounded search avoids materializing 131072 hits"
+
+        File.WriteAllText(path, "猫x\r\nempty\nleft\rx\n")
+
+        let hits =
+            LocalFiles.search limits authority root request
+            |> requireOk "line endings"
+            |> LocalSearchPage.hits
+
+        Expect.equal (hits |> List.map LocalSearchHit.line) [ Some 1; Some 3 ] "LF and CRLF retain line numbers"
+
+        Expect.equal
+            (hits |> List.map LocalSearchHit.byteColumn)
+            [ Some 4L; Some 6L ]
+            "columns count UTF-8 bytes and literal CR"
+    finally
+        Directory.Delete(root, true)
+
 let tests =
     testList
         "Galatea.App.LocalFileToolTests"
         [ testList
               "integration"
               [ testCase
+                    "text search stops at the hit limit without allocating every matching line"
+                    ``text search stops at the hit limit without allocating every matching line``
+                testCase
                     "authority paths are rechecked after a directory becomes a link"
                     ``authority paths are rechecked after a directory becomes a link``
                 testCase

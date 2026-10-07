@@ -13,7 +13,7 @@ It includes configuration, optional user instructions, history, provider envelop
 
 App initializes missing data.
 App validates configuration.
-Runtime validates the exact store schema, including its fixed `record_format` value of `2`.
+Runtime validates the exact store schema, including its fixed `record_format` value of `1`.
 If the schema differs, Runtime refuses the store before it writes runtime records.
 After successful validation, Runtime records abandoned running Attempts as indeterminate.
 
@@ -37,6 +37,8 @@ The idle policy requires no connected client and no work that can progress witho
 All local clients act for the same user.
 The private discovery record supplies a per-instance access key for all Session controls.
 The backend records client input as `operator` on the `local` channel.
+Before recovery or listener startup, it checks every saved Session, including ended Sessions.
+A different principal or channel prevents startup. Use a separate application directory for single-user operation.
 Only the store owner publishes or removes discovery.
 The [startup contract](client.md#startup-and-reconnect) defines its access restrictions and lifecycle.
 

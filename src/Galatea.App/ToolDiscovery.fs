@@ -16,7 +16,9 @@ module internal ToolDiscovery =
             BuiltinTools.declaration
                 "tools"
                 "Search authorized tools, then select exact contract keys for following turns. Selection replaces the previous selection. status, recall, open, and tools remain available."
-                """{"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer","minimum":0},"select":{"type":"array","items":{"type":"string"},"maxItems":32}},"additionalProperties":false}"""
+                (sprintf
+                    """{"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer","minimum":0},"select":{"type":"array","items":{"type":"string"},"maxItems":%d}},"additionalProperties":false}"""
+                    ToolPublicationPolicy.maximumTools)
 
         let body value = Content.text limits value |> ok
 
@@ -87,8 +89,10 @@ module internal ToolDiscovery =
                                 |> Seq.distinct
                                 |> Seq.toList
 
-                            if keys.Length > 32 then
-                                invalidOp "Select at most 32 tool contracts."
+                            if keys.Length > ToolPublicationPolicy.maximumTools then
+                                invalidOp (
+                                    sprintf "Select at most %d tool contracts." ToolPublicationPolicy.maximumTools
+                                )
 
                             let declarations =
                                 keys
@@ -98,13 +102,12 @@ module internal ToolDiscovery =
                                     |> Option.defaultWith (fun () ->
                                         invalidOp "Selected contract is unavailable or unauthorized."))
 
-                            if
-                                declarations
-                                |> List.sumBy (fun tool ->
-                                    ExactText.utf8ByteLength tool.inputSchema
-                                    + int64 (Utf8.byteCount tool.description)) > 65_536L
-                            then
-                                invalidOp "Selected declarations exceed the 64 KiB publication limit."
+                            if ToolPublicationPolicy.byteSize declarations > ToolPublicationPolicy.maximumBytes then
+                                invalidOp (
+                                    sprintf
+                                        "Selected declarations exceed the %d KiB publication limit."
+                                        (ToolPublicationPolicy.maximumBytes / 1024L)
+                                )
 
                             store.SelectTools(context.callId, keys) |> ok
                             selected <- Some keys
@@ -133,7 +136,8 @@ module internal ToolDiscovery =
                                     None
                                selected = selected |}
 
-                        return CallOutcome.Returned(Some(body (JsonSerializer.Serialize result)))
-                    with failure ->
-                        return CallOutcome.Refused(Problem.create (body failure.Message))
+                        return CallOutcome.Returned(Some(Content.resultText (JsonSerializer.Serialize result)))
+                    with
+                    | :? StoreFailure as failure -> return raise failure
+                    | failure -> return CallOutcome.Refused(Problem.create (body failure.Message))
                 } }

@@ -191,8 +191,8 @@ module ClientPresentation =
             let firstText (entry: ClientItem) =
                 entry.parts
                 |> List.tryPick (fun part ->
-                    if ClientJson.text "kind" part = "text" then
-                        Some(ClientJson.text "text" part)
+                    if part.kind = "text" then
+                        Some(part.text |> Option.defaultValue "")
                     else
                         None)
 

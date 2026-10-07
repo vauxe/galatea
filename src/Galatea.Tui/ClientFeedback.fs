@@ -10,7 +10,6 @@ type ClientCondition =
 
 type ClientFeedback =
     { conditions: Map<string, ClientCondition>
-      operations: Map<string, string>
       actionOwner: string option
       current: string option
       transient: string option
@@ -19,15 +18,10 @@ type ClientFeedback =
 module ClientFeedback =
     let empty =
         { conditions = Map.empty
-          operations = Map.empty
           actionOwner = None
           current = None
           transient = None
           sequence = 0L }
-
-    let beginOperation owner operation feedback =
-        { feedback with
-            operations = feedback.operations.Add(owner, operation) }
 
     let report owner operation target text feedback =
         let same =
@@ -45,20 +39,12 @@ module ClientFeedback =
 
         { feedback with
             conditions = feedback.conditions.Add(owner, condition)
-            operations = feedback.operations.Remove owner
             sequence = sequence
             transient = None }
 
     let resolve owner feedback =
         { feedback with
             conditions = feedback.conditions.Remove owner }
-
-    let finish owner operation feedback =
-        if feedback.operations.TryFind owner = Some operation then
-            { resolve owner feedback with
-                operations = feedback.operations.Remove owner }
-        else
-            feedback
 
     let progress text feedback = { feedback with transient = Some text }
 

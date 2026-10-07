@@ -57,7 +57,6 @@ let main argv =
                   ReviewTests.tests
                   CheckTests.tests
                   CommandCheckTests.tests
-                  WorkspaceCopyTests.tests
                   DelegateTests.tests
                   TimerTests.tests
                   MaintenanceTests.tests

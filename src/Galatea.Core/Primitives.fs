@@ -14,6 +14,20 @@ module Utf8 =
 /// UTC milliseconds since the Unix epoch.
 type Instant = Instant of int64
 
+module Instant =
+    let tryParseUtc (value: string) =
+        match
+            DateTimeOffset.TryParseExact(
+                value,
+                [| "yyyy-MM-dd'T'HH:mm:ss'Z'"; "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'" |],
+                Globalization.CultureInfo.InvariantCulture,
+                Globalization.DateTimeStyles.AssumeUniversal
+                ||| Globalization.DateTimeStyles.AdjustToUniversal
+            )
+        with
+        | true, instant -> Ok(Instant(instant.ToUnixTimeMilliseconds()))
+        | _ -> Error "Expected an ISO 8601 UTC instant ending in Z."
+
 module Canonical =
     let encodeFields (values: string list) =
         values

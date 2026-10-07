@@ -5,6 +5,10 @@ open System.IO
 open Microsoft.Data.Sqlite
 open Galatea.Core
 
+/// Storage failure: callers must stop dispatch and preserve the original cause.
+type StoreFailure(cause: exn) =
+    inherit Exception("Store operation failed: " + cause.Message, cause)
+
 type MessageReceipt =
     { input: InputId
       session: SessionId
@@ -42,7 +46,13 @@ type MessageAdmission =
 
 type Store internal (connection: SqliteConnection, ownership: FileStream) =
     let gate = obj ()
+    let changed = Event<unit>()
+
     let contentGate = obj ()
+
+    let mutable contentReadCache: ((ContentDigest * int64 * DateTime * DateTime) * byte[]) option =
+        None
+
     let mutable executionLimits = ExecutionLimits.defaults
     let mutable checks = Set.empty
     let mutable childReportCursor = 0L, 0L
@@ -50,7 +60,14 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
     let mutable contentFiles: System.Collections.Generic.IEnumerator<string> option =
         None
 
+    member internal _.Changed = changed.Publish
+
     member internal _.WithContentLock(action) = lock contentGate action
+    // Accessed only while holding the content lock; callers receive copied ranges.
+    member internal _.ContentReadCache
+        with get () = contentReadCache
+        and set value = contentReadCache <- value
+
     member internal _.WithConnection(action) = lock gate (fun () -> action connection)
 
     // A scan hint, not ledger state. Reopening starts at the beginning, and
@@ -88,6 +105,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
     member internal _.TransactDispatch(body) =
         lock gate (fun () ->
             try
+                let before = Database.scalar connection null "SELECT total_changes();" []
                 use transaction = connection.BeginTransaction()
 
                 let result =
@@ -98,12 +116,16 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
                           limits = executionLimits }
 
                 transaction.Commit()
+
+                if Database.scalar connection null "SELECT total_changes();" [] <> before then
+                    changed.Trigger()
+
                 Ok result
             with
             | :? DispatchException as failure -> Error failure.Error
-            | :? SqliteException as failure -> Error(DispatchError.Rejected failure.Message)
+            | :? SqliteException as failure -> raise (StoreFailure failure)
             | :? InvalidOperationException as failure -> Error(DispatchError.Rejected failure.Message)
-            | :? System.Text.Json.JsonException as failure -> Error(DispatchError.Rejected failure.Message))
+            | :? System.Text.Json.JsonException as failure -> raise (StoreFailure failure))
 
     member internal this.Transact(body) =
         this.TransactDispatch(body) |> Result.mapError DispatchError.message
@@ -141,10 +163,13 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
 
     interface IDisposable with
         member _.Dispose() =
-            lock gate (fun () ->
-                contentFiles |> Option.iter (fun entries -> entries.Dispose())
-                connection.Dispose()
-                ownership.Dispose())
+            lock contentGate (fun () ->
+                contentReadCache <- None
+
+                lock gate (fun () ->
+                    contentFiles |> Option.iter (fun entries -> entries.Dispose())
+                    connection.Dispose()
+                    ownership.Dispose()))
 
 module Store =
     /// Observe a Call owner's effective end state without acquiring executor ownership.

@@ -393,7 +393,30 @@ let tests =
                         "reasoning-only usage contributes without hiding a neutral item" ]
           testList
               "integration"
-              [ testCase "budget admits visible text without charging escaped persistence records"
+              [ testCase "result presentation preserves content identity when registration fails"
+                <| fun () ->
+                    temporary (fun _ store ->
+                        store.Transact(fun transaction ->
+                            StoreRecords.execute
+                                transaction
+                                "CREATE TEMP TRIGGER refuse_content BEFORE INSERT ON content_objects BEGIN SELECT RAISE(ABORT, 'injected registration failure'); END;"
+                                []
+                            |> ignore)
+                        |> ok
+
+                        let text = String.replicate 1000 "result"
+                        let presented = store.PresentContent(limits, 10L, Content.resultText text) |> ok
+                        let reference = AgentContent.references presented |> List.exactlyOne
+
+                        Expect.equal
+                            (ExactContentRef.digest reference)
+                            (ContentDigest.compute (Utf8.encode text))
+                            "known result retains its identity"
+
+                        Expect.isNone
+                            (store.ContentReference(ExactContentRef.digest reference) |> ok)
+                            "unavailable content has no registered object")
+                testCase "budget admits visible text without charging escaped persistence records"
                 <| fun () ->
                     temporary (fun path store ->
                         let template = request path
@@ -578,6 +601,34 @@ let tests =
 
                         let empty = store.RetainContent(0L, "text/plain", None, [||]) |> ok
                         Expect.equal (ExactContentRef.byteLength empty) 0L "zero bytes fit a zero limit")
+                testCase "verified content ranges are independent and cache replacement preserves source bytes"
+                <| fun () ->
+                    temporary (fun _ store ->
+                        let original = Array.init 20_000 (fun index -> byte (index % 251))
+
+                        let reference =
+                            store.RetainContent(limits.maxReferencedBytes, "application/octet-stream", None, original)
+                            |> ok
+
+                        let first = store.ReadContent(reference, 100L, 20, 1024) |> ok
+                        first[0] <- 255uy
+
+                        Expect.equal
+                            (store.ReadContent(reference, 100L, 20, 1024) |> ok)
+                            original[100..119]
+                            "returned arrays cannot mutate retained content"
+
+                        let other =
+                            store.RetainContent(4L, "application/octet-stream", None, [| 1uy; 2uy; 3uy; 4uy |])
+                            |> ok
+
+                        store.ReadContent(other, 0L, 4, 1024) |> ok |> ignore
+
+                        Expect.equal
+                            (store.ReadContent(reference, 100L, 20, 1024) |> ok)
+                            original[100..119]
+                            "cache replacement preserves exact reads")
+
                 testCase "exact ranges verify retained bytes and reject corruption"
                 <| fun () ->
                     temporary (fun path store ->
@@ -599,7 +650,9 @@ let tests =
 
                         let changed = Array.copy bytes
                         changed[100] <- 255uy
+                        let timestamp = File.GetLastWriteTimeUtc file
                         File.WriteAllBytes(file, changed)
+                        File.SetLastWriteTimeUtc(file, timestamp.AddSeconds 1.)
 
                         Expect.isError
                             (store.ReadContent(reference, 8190L, 50, 1024))

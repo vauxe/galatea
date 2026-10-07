@@ -183,13 +183,7 @@ module internal McpHttpClient =
                             HttpBody.readUtf8 maxResponseBytes response.Content ct
 
                     let message =
-                        sprintf
-                            "mcp HTTP %d: %s"
-                            (int response.StatusCode)
-                            (if UnicodeText.scalarCount body > 300 then
-                                 UnicodeText.prefixScalars 300 body
-                             else
-                                 body)
+                        sprintf "mcp HTTP %d: %s" (int response.StatusCode) (UnicodeText.prefixScalars 300 body)
 
                     if expired then
                         raise (McpSessionExpiredException message)
@@ -237,53 +231,74 @@ module internal McpHttpClient =
                         let mutable result: JsonElement option = None
                         let reversePosts = System.Collections.Generic.List<Task>()
 
-                        do!
-                            HttpBody.readSse
-                                maxResponseBytes
-                                response.Content
-                                (fun data ->
-                                    if String.IsNullOrWhiteSpace data then
-                                        true
-                                    else
-                                        match
-                                            resultFor
-                                                id
-                                                (fun requestId method ->
-                                                    if reversePosts.Count >= 16 then
-                                                        invalidOp
-                                                            "mcp server exceeded 16 reverse requests in one call"
+                        use reverseLifetime = CancellationTokenSource.CreateLinkedTokenSource ct
 
-                                                    reversePosts.Add(
-                                                        task {
-                                                            let! _ =
-                                                                sendRequest
-                                                                    None
-                                                                    false
-                                                                    (clientRequestResponse requestId method)
-                                                                    ct
+                        let! received =
+                            task {
+                                try
+                                    do!
+                                        HttpBody.readSse
+                                            maxResponseBytes
+                                            response.Content
+                                            (fun data ->
+                                                if String.IsNullOrWhiteSpace data then
+                                                    true
+                                                else
+                                                    match
+                                                        resultFor
+                                                            id
+                                                            (fun requestId method ->
+                                                                if reversePosts.Count >= 16 then
+                                                                    invalidOp
+                                                                        "mcp server exceeded 16 reverse requests in one call"
 
-                                                            return ()
-                                                        }
-                                                    ))
-                                                data
-                                        with
-                                        | Some value ->
-                                            result <- Some value
-                                            false
-                                        | None -> true)
-                                ct
+                                                                reversePosts.Add(
+                                                                    task {
+                                                                        let! _ =
+                                                                            sendRequest
+                                                                                None
+                                                                                false
+                                                                                (clientRequestResponse
+                                                                                    requestId
+                                                                                    method)
+                                                                                reverseLifetime.Token
 
-                        match result with
-                        | Some value ->
-                            try
-                                do! Task.WhenAll reversePosts
-                                return Some value
-                            with
-                            | :? McpSessionExpiredException as error -> return raise error
-                            | error ->
-                                closeHttp ()
-                                return raise error
-                        | None -> return raise (InvalidDataException "mcp HTTP response contained no JSON-RPC message")
+                                                                        return ()
+                                                                    }
+                                                                ))
+                                                            data
+                                                    with
+                                                    | Some value ->
+                                                        result <- Some value
+                                                        false
+                                                    | None -> true)
+                                            ct
+
+                                    return
+                                        result
+                                        |> Option.defaultWith (fun () ->
+                                            raise (
+                                                InvalidDataException "mcp HTTP response contained no JSON-RPC message"
+                                            ))
+                                        |> Ok
+                                with error ->
+                                    reverseLifetime.Cancel()
+                                    return Error error
+                            }
+
+                        // Connection maintenance cannot replace an already received tool result.
+                        // Join reverse posts on every path before releasing the session gate.
+                        try
+                            do! Task.WhenAll reversePosts
+                        with
+                        | :? McpSessionExpiredException -> ()
+                        | _ -> closeHttp ()
+
+                        match received with
+                        | Ok value -> return Some value
+                        | Error error ->
+                            ExceptionDispatchInfo.Capture(error).Throw()
+                            return raise error
                     else
                         return
                             raise (

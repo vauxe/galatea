@@ -530,7 +530,11 @@ let tests =
                     let initial = ClientState.create "/project" "draft"
 
                     let preview =
-                        ClientState.query "workspace" "preview" [ "path", ClientJson.value "note.txt" ] initial
+                        ClientState.query
+                            (RequestOperation.Workspace WorkspaceOperation.Preview)
+                            "preview"
+                            [ "path", ClientJson.value "note.txt" ]
+                            initial
 
                     let reading, _ = ClientState.update (ClientEvent.Act preview) initial
                     let requestId = (ClientState.conversation reading).reader.Value.request.Value

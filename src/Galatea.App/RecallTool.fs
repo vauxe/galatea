@@ -4,12 +4,47 @@ open System
 open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
+open Galatea.Protocol
 
 module internal RecallTool =
     let private ok =
         function
         | Ok value -> value
         | Error error -> invalidOp (sprintf "%A" error)
+
+    let private encodePage (page: RecallPage) =
+        let entries =
+            page.entries
+            |> List.map (fun entry ->
+                let text, base64 =
+                    try
+                        Some(Utf8.decode entry.bytes), None
+                    with :? Text.DecoderFallbackException ->
+                        None, Some(Convert.ToBase64String entry.bytes)
+
+                {| kind = entry.kind
+                   id = entry.id
+                   position = entry.position
+                   recorded_at_ms = entry.recordedAt
+                   principal = entry.principal
+                   metadata = entry.metadata
+                   availability =
+                    if not entry.available then
+                        "unavailable"
+                    elif entry.offset = 0L && entry.bytes.LongLength = entry.byteLength then
+                        "exact"
+                    else
+                        "reference"
+                   byte_length = entry.byteLength
+                   offset = entry.offset
+                   next_offset = entry.offset + entry.bytes.LongLength
+                   text = text
+                   base64 = base64 |})
+
+        JsonSerializer.SerializeToElement
+            {| snapshot = page.snapshot
+               entries = entries
+               cursor = page.continuation |}
 
     let query (store: Store) session (root: JsonElement) =
         try
@@ -63,53 +98,31 @@ module internal RecallTool =
             if pageSize < 1L || pageSize > 32L || maximumBytes < 1L || maximumBytes > 16_384L then
                 invalidOp "Recall bounds are invalid."
 
-            let page =
-                store.Recall(
-                    session,
-                    filter,
-                    text "cursor",
-                    int pageSize,
-                    number "offset" |> Option.defaultValue 0L,
-                    int maximumBytes
-                )
-                |> ok
+            let id = text "id" |> Option.defaultValue ""
 
-            let entries =
-                page.entries
-                |> List.map (fun entry ->
-                    let text, base64 =
-                        try
-                            Some(Utf8.decode entry.bytes), None
-                        with :? Text.DecoderFallbackException ->
-                            None, Some(Convert.ToBase64String entry.bytes)
+            let rec fit (page: RecallPage) =
+                let payload = encodePage page
+                let encoded = Protocol.encode (Notification.Query("recall", id, payload))
 
-                    {| kind = entry.kind
-                       id = entry.id
-                       position = entry.position
-                       recorded_at_ms = entry.recordedAt
-                       principal = entry.principal
-                       metadata = entry.metadata
-                       availability =
-                        if not entry.available then
-                            "unavailable"
-                        elif entry.offset = 0L && entry.bytes.LongLength = entry.byteLength then
-                            "exact"
-                        else
-                            "reference"
-                       byte_length = entry.byteLength
-                       offset = entry.offset
-                       next_offset = entry.offset + entry.bytes.LongLength
-                       text = text
-                       base64 = base64 |})
+                if Utf8.byteCount encoded <= ClientLimits.maxObjectUtf8Bytes then
+                    Ok payload
+                elif page.entries.Length > 1 then
+                    fit (page.Take(page.entries.Length - 1))
+                else
+                    Error "Recall record exceeds the response byte limit."
 
-            Ok(
-                JsonSerializer.SerializeToElement
-                    {| snapshot = page.snapshot
-                       entries = entries
-                       cursor = page.continuation |}
+            store.Recall(
+                session,
+                filter,
+                text "cursor",
+                int pageSize,
+                number "offset" |> Option.defaultValue 0L,
+                int maximumBytes
             )
-        with failure ->
-            Error failure.Message
+            |> Result.bind fit
+        with
+        | :? StoreFailure -> reraise ()
+        | failure -> Error failure.Message
 
     let create limits (store: Store) =
         let body value = Content.text limits value |> ok

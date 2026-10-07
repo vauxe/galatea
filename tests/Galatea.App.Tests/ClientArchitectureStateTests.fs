@@ -456,7 +456,7 @@ let tests =
                     let id =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Control(id, _)) -> Some id
+                            | ClientEffect.Send(ControlRequest(id, _)) -> Some id
                             | _ -> None)
 
                     Expect.isTrue (ClientState.hasPendingCancel "main" requested) "one admission is outstanding"
@@ -490,7 +490,7 @@ let tests =
                     Expect.exists
                         retry
                         (function
-                        | ClientEffect.Send(Request.Control _) -> true
+                        | ClientEffect.Send(ControlRequest _) -> true
                         | _ -> false)
                         "a still-running task can be interrupted again"
 
@@ -882,7 +882,7 @@ let tests =
                     let firstId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Settings(id, _)) -> Some id
+                            | ClientEffect.Send(SettingsRequest(id, _)) -> Some id
                             | _ -> None)
 
                     let newer, effects = apply (ClientAction.RefreshCapabilities("file", None)) first
@@ -890,7 +890,7 @@ let tests =
                     let newerId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Settings(id, _)) -> Some id
+                            | ClientEffect.Send(SettingsRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use oldPage =
@@ -922,7 +922,7 @@ let tests =
                     let pageId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Settings(id, _)) -> Some id
+                            | ClientEffect.Send(SettingsRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use changed =
@@ -978,9 +978,8 @@ let tests =
                     let blocked, effects = apply ClientAction.ApplyGoalEdit changed
                     Expect.isEmpty effects "revision change pauses application"
 
-                    Expect.equal
-                        (ClientState.panelModel blocked).goalReviewRevision
-                        (Some 3L)
+                    Expect.isTrue
+                        ((ClientState.panelModel blocked).goalEdit.NeedsReview(Some 3L))
                         "new revision is identified"
 
                     let reviewed, _ = apply ClientAction.ReviewGoalEdit blocked
@@ -989,10 +988,42 @@ let tests =
                     let payload =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Control(_, body)) -> Some body
+                            | ClientEffect.Send(ControlRequest(_, body)) -> Some body
                             | _ -> None)
 
+                    Expect.equal
+                        (payload.GetProperty("expected_revision").GetInt64())
+                        3L
+                        "submission carries the reviewed revision"
+
                     Expect.equal (ClientJson.text "objective" payload) "original" "local edit remains intact"
+
+                    let pendingId = applied.pending |> Map.toList |> List.last |> fst
+
+                    let rejected, refresh =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some pendingId
+                                      text = "Goal changed." }
+                            ))
+                            applied
+
+                    Expect.isTrue
+                        (refresh
+                         |> List.exists (function
+                             | ClientEffect.Send(Request.Sessions(_, query)) -> query.session_id = Some "s"
+                             | _ -> false))
+                        "conflict refreshes the authoritative goal"
+
+                    Expect.isTrue
+                        (ClientState.panelModel rejected).goalEdit.isEditing
+                        "server conflict preserves edit mode"
+
+                    Expect.equal
+                        (ClientState.panelModel rejected).fieldDrafts[("main", "goal", "", "Objective")]
+                        "original"
+                        "server conflict preserves the draft"
 
                     Expect.equal
                         (ClientJson.array "requirements" payload |> List.map _.GetString())
@@ -1065,7 +1096,7 @@ let tests =
                             let payload =
                                 effects
                                 |> List.pick (function
-                                    | ClientEffect.Send(Request.Control(_, payload)) -> Some payload
+                                    | ClientEffect.Send(ControlRequest(_, payload)) -> Some payload
                                     | _ -> None)
 
                             Expect.equal
@@ -1195,7 +1226,7 @@ let tests =
 
                     Expect.isNone (ClientState.selectedSession unavailable) "empty exact lookup stays unavailable"
                     Expect.equal (ClientState.conversation unavailable).workdir "" "no cwd fallback"
-                    Expect.isTrue (unavailable.metadataFailures.ContainsKey "archived") "failure supports retry"
+                    Expect.isSome (ClientState.metadataFailure "archived" unavailable) "failure supports retry"
 
                     let retrying, effects =
                         apply ClientAction.RefreshSelectedSessionMetadata unavailable
@@ -1217,6 +1248,9 @@ let tests =
 
                     let updated, _ =
                         ClientState.update (ClientEvent.Received(Notification.Session live)) retrying
+
+                    Expect.isNone (ClientState.metadataFailure "archived" updated) "live metadata resolves the failure"
+                    Expect.isNone updated.notice "the resolved metadata failure disappears from notices too"
 
                     let stale =
                         { live with
@@ -1511,7 +1545,11 @@ let tests =
                     let id = "capture-request"
 
                     let request =
-                        Request.Workspace(id, ClientJson.objectValue [ "kind", ClientJson.value "workspace" ])
+                        Request.Execute(
+                            id,
+                            RequestOperation.Workspace WorkspaceOperation.Capture,
+                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                        )
 
                     let initial = ClientState.create "/project" "main"
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
@@ -1580,7 +1618,13 @@ let tests =
                                     referenceOrigin = Some("main", 4)
                                     editors = Map.ofList [ "main:message", editor ] } }
 
-                    let request = Request.Workspace("stale-capture", ClientJson.empty)
+                    let request =
+                        Request.Execute(
+                            "stale-capture",
+                            RequestOperation.Workspace WorkspaceOperation.Capture,
+                            ClientJson.empty
+                        )
+
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
 
                     let newer =
@@ -1624,7 +1668,11 @@ let tests =
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
 
                     let request =
-                        Request.Workspace("capture-1", ClientJson.objectValue [ "kind", ClientJson.value "workspace" ])
+                        Request.Execute(
+                            "capture-1",
+                            RequestOperation.Workspace WorkspaceOperation.Capture,
+                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                        )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
                     let closed, _ = apply ClientAction.ClosePanel waiting
@@ -1693,8 +1741,9 @@ let tests =
                 testCase "pending capture in one conversation does not block another"
                 <| fun _ ->
                     let request =
-                        Request.Workspace(
+                        Request.Execute(
                             "capture-main",
+                            RequestOperation.Workspace WorkspaceOperation.Capture,
                             ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
                         )
 
@@ -1731,8 +1780,9 @@ let tests =
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
 
                     let request =
-                        Request.Workspace(
+                        Request.Execute(
                             "capture-empty",
+                            RequestOperation.Workspace WorkspaceOperation.Capture,
                             ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
                         )
 
@@ -1774,8 +1824,9 @@ let tests =
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
 
                     let request =
-                        Request.Workspace(
+                        Request.Execute(
                             "capture-failed",
+                            RequestOperation.Workspace WorkspaceOperation.Capture,
                             ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
                         )
 
@@ -1826,8 +1877,9 @@ let tests =
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
 
                     let request =
-                        Request.Workspace(
+                        Request.Execute(
                             "old-capture",
+                            RequestOperation.Workspace WorkspaceOperation.Capture,
                             ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
                         )
 

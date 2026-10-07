@@ -233,8 +233,9 @@ module internal CheckTool =
                                 invalidOp "The Session does not grant the configured checker's authority."
 
                         Ok(name, adapter, request)
-                    with failure ->
-                        Error failure.Message
+                    with
+                    | :? StoreFailure -> reraise ()
+                    | failure -> Error failure.Message
 
                 match selected with
                 | Error reason -> return CallOutcome.Refused(problem reason)

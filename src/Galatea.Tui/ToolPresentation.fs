@@ -26,33 +26,29 @@ module ToolPresentation =
     let private hideDuplicateReadReference (item: ClientItem) =
         match item.parts with
         | metadataPart :: referencePart :: _ when
-            ClientJson.text "kind" metadataPart = "text"
-            && ClientJson.text "kind" referencePart = "reference"
-            && ClientJson.text "digest" metadataPart = ""
-            && ClientJson.text "digest" referencePart <> ""
+            metadataPart.kind = "text"
+            && referencePart.kind = "reference"
+            && (metadataPart.digest |> Option.defaultValue "") = ""
+            && (referencePart.digest |> Option.defaultValue "") <> ""
             && item.availability <> Some "chunked"
             && item.availability <> Some "provisional"
             && item.availability <> Some "unavailable"
             ->
-            match ClientJson.field "text" metadataPart with
-            | Some raw when raw.ValueKind = JsonValueKind.String ->
+            match metadataPart.text with
+            | Some raw ->
                 try
-                    let displayed =
-                        item.fullText.TryFind "part:0"
-                        |> Option.defaultValue (raw.GetString() |> nonNull)
+                    let displayed = item.fullText.TryFind "part:0" |> Option.defaultValue raw
 
                     use document = JsonDocument.Parse displayed
                     let metadata = document.RootElement
 
-                    match
-                        ClientJson.field "text" metadata, num "byte_length" metadata, num "byte_length" referencePart
-                    with
+                    match ClientJson.field "text" metadata, num "byte_length" metadata, referencePart.byte_length with
                     | Some content, Some length, Some referenceLength when
                         content.ValueKind = JsonValueKind.String
                         && length >= 0L
                         && length = referenceLength
                         && length = int64 (Encoding.UTF8.GetByteCount(content.GetString() |> nonNull))
-                        && ClientJson.text "digest" metadata = ClientJson.text "digest" referencePart
+                        && ClientJson.text "digest" metadata = (referencePart.digest |> Option.defaultValue "")
                         && (ClientJson.field "available" metadata
                             |> Option.exists (fun value -> value.ValueKind = JsonValueKind.True))
                         && (ClientJson.field "text_truncated" metadata
@@ -70,17 +66,17 @@ module ToolPresentation =
     let private readablePartsWith hideReadReference (renderText: int -> string -> string) (item: ClientItem) =
         item.parts
         |> List.mapi (fun index part ->
-            let kind = ClientJson.text "kind" part
+            let kind = part.kind
 
             let preview =
                 item.fullText.TryFind(sprintf "part:%d" index)
                 |> Option.defaultValue (
-                    let exact = ClientJson.text "text" part
+                    let exact = part.text |> Option.defaultValue ""
 
                     if exact <> "" then
                         exact
                     else
-                        ClientJson.text "preview" part
+                        (part.preview |> Option.defaultValue "")
                 )
 
             if index = 1 && hideReadReference then
@@ -88,26 +84,19 @@ module ToolPresentation =
             elif kind = "text" then
                 if preview <> "" then
                     renderText index preview
-                elif ClientJson.text "digest" part <> "" then
+                elif (part.digest |> Option.defaultValue "") <> "" then
                     "Text attachment · View full content"
                 else
                     ""
             else
-                let name =
-                    [ "name"; "filename"; "label" ]
-                    |> List.tryPick (fun field ->
-                        ClientJson.text field part
-                        |> fun value -> if value = "" then None else Some value)
-                    |> Option.defaultValue (
-                        if
-                            (ClientJson.text "media_type" part).StartsWith("text/", StringComparison.OrdinalIgnoreCase)
-                        then
-                            "Text attachment"
-                        else
-                            "Attachment"
-                    )
+                let media = part.media_type |> Option.defaultValue ""
 
-                let media = ClientJson.text "media_type" part
+                let name =
+                    if media.StartsWith("text/", StringComparison.OrdinalIgnoreCase) then
+                        "Text attachment"
+                    else
+                        "Attachment"
+
                 let loaded = item.contentSlices.TryFind index
 
                 let description =
@@ -118,7 +107,8 @@ module ToolPresentation =
                         ->
                         ClientJson.text "text" slice
                     | Some _ -> "Preview unavailable for this media type"
-                    | None when ClientJson.text "preview" part <> "" -> ClientJson.text "preview" part
+                    | None when (part.preview |> Option.defaultValue "") <> "" ->
+                        (part.preview |> Option.defaultValue "")
                     | None -> "View full content"
 
                 name + " · " + description)
@@ -634,16 +624,16 @@ module ToolPresentation =
             | _ -> ()
 
             for index, part in List.indexed record.parts do
-                let kind = ClientJson.text "kind" part
-                let media = ClientJson.text "media_type" part
-                let size = ClientJson.number "byte_length" part
+                let kind = part.kind
+                let media = part.media_type |> Option.defaultValue ""
+                let size = part.byte_length |> Option.defaultValue 0L
 
                 if kind = "text" then
                     let field = sprintf "part:%d" index
 
                     let preview =
                         record.fullText.TryFind field
-                        |> Option.defaultValue (ClientJson.text "text" part)
+                        |> Option.defaultValue ((part.text |> Option.defaultValue ""))
 
                     sections.Add(sprintf "Part %d · text\n\n%s" (index + 1) (literal preview))
                 else

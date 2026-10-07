@@ -75,12 +75,14 @@ Its selections supply tool contracts for subsequent requests.
 
 After you start a conversation, send a `goal` control with an `objective`.
 Identify the Session with its identity or root selector.
+For an existing goal, read its revision and send it as `expected_revision`.
+Use `0` for a Session without a goal record.
 For example, these requests create a conversation selected as `docs` and give it a goal:
 Replace `/path/to/workspace` with an existing absolute directory.
 
 ```sh
 printf '%s\n' '{"kind":"message","id":"docs-start-1","session":"docs","workdir":"/path/to/workspace","text":"Review the README for missing setup steps."}' | dotnet run --project src/Galatea.App --no-build -- open
-printf '%s\n' '{"kind":"control","id":"docs-goal-1","session":"docs","control":"goal","objective":"Review the README and report any missing setup steps."}' | dotnet run --project src/Galatea.App --no-build -- open
+printf '%s\n' '{"kind":"control","id":"docs-goal-1","session":"docs","control":"goal","expected_revision":0,"objective":"Review the README and report any missing setup steps."}' | dotnet run --project src/Galatea.App --no-build -- open
 ```
 
 Each command emits JSONL responses and events.

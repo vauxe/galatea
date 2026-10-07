@@ -33,6 +33,8 @@ module ClientPresentation =
 
     let conversation (session: SessionId) (record: ConversationRecord) =
         let baseItem kind label body =
+            let contentParts = body |> Option.map parts |> Option.defaultValue []
+
             { id = record.id
               record = record.id
               session = SessionId.toText session
@@ -48,8 +50,8 @@ module ClientPresentation =
               source = None
               principal = None
               channel = None
-              parts = body |> Option.map parts |> Option.defaultValue []
-              part_count = body |> Option.map (parts >> List.length) |> Option.defaultValue 0
+              parts = contentParts
+              part_count = contentParts.Length
               arguments = None
               metadata = None
               availability = if body.IsSome then "exact" else "unavailable" }
@@ -153,23 +155,22 @@ module ClientPresentation =
                     Some(values |> List.map Content.preview |> String.concat ""), values |> List.collect parts
                 | _ -> None, []
 
-            { baseItem kind (if kind = "assistant" then "Assistant" else "Attempt") body with
+            let item =
+                baseItem kind (if kind = "assistant" then "Assistant" else "Attempt") body
+
+            { item with
                 id =
                     if kind = "assistant" then
                         "stream:" + CallId.toText attempt.call + ":" + AttemptId.toText attempt.id
                     else
                         "attempt:" + record.id
-                text = modelText |> Option.orElse (body |> Option.map Content.preview)
-                parts =
-                    if kind = "assistant" then
-                        modelParts
-                    else
-                        body |> Option.map parts |> Option.defaultValue []
+                text = modelText |> Option.orElse item.text
+                parts = if kind = "assistant" then modelParts else item.parts
                 part_count =
                     if kind = "assistant" then
                         modelParts.Length
                     else
-                        body |> Option.map (parts >> List.length) |> Option.defaultValue 0
+                        item.part_count
                 state = Some state
                 call = Some(CallId.toText attempt.call)
                 turn = Some(CallId.toText attempt.call)
@@ -180,9 +181,7 @@ module ClientPresentation =
                     else
                         "unavailable" }
 
-    let conversationEntries session detail record =
-        let entry = conversation session record
-
+    let private projectEntries detail record (entry: HistoryItem) =
         match record.payload, record.call with
         | ConversationPayload.Attempt attempt, Some { target = CallTarget.Tool(tool, _) } when not detail ->
             [ { entry with
@@ -219,6 +218,21 @@ module ClientPresentation =
                 | _ -> [ entry ]
             | _ -> [ entry ]
         | _ -> [ entry ]
+
+    let conversationEntries session detail record =
+        conversation session record |> projectEntries detail record
+
+    let conversationEntry session identity record =
+        let entry = conversation session record
+
+        match identity with
+        | None -> Some entry
+        | Some identity ->
+            let find detail =
+                projectEntries detail record entry
+                |> List.tryFind (fun item -> item.id = identity)
+
+            find true |> Option.orElseWith (fun () -> find false)
 
     let compactConversation (item: HistoryItem) =
         let cap maximum =
@@ -339,29 +353,18 @@ module ClientPresentation =
            complete = offset + int64 ending = total
            text = text.Value |}
 
-    let private require =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp (sprintf "%A" error)
-
-    let session (store: Store) window (session: Session) =
-        let controls = store.Controls session.id |> require
-        let charged = store.BudgetUsage session.id |> require
-
-        let calls =
-            store.ActiveCalls()
-            |> require
-            |> List.filter (fun (call, _) -> call.session = session.id)
+    let session window (status: SessionStatus) =
+        let session = status.session
 
         { session = SessionId.toText session.id
           selector = session.selector
           title = session.title
-          preview = store.SessionPreview session.id |> require
+          preview = status.preview
           parent =
             session.assignment
             |> Option.map (fun assignment -> SessionId.toText assignment.parent)
-          state = store.SessionState session.id |> require
-          goal = store.Goal session.id |> require |> Option.map GoalPresentation.snapshot
+          state = status.state
+          goal = status.goal |> Option.map GoalPresentation.snapshot
           binding =
             { model = session.binding.model
               reasoning_effort = session.binding.reasoningEffort
@@ -369,20 +372,16 @@ module ClientPresentation =
               tools = Set.toList session.binding.tools
               read_scope = session.binding.readScope
               write_scope = session.binding.writeScope }
-          budget_owner = store.BudgetOwner session.id |> require |> SessionId.toText
-          budget_limit = controls.budget
-          balance = controls.budget |> Option.map (fun budget -> max 0L (budget - charged))
+          budget_owner = SessionId.toText status.budgetOwner
+          budget_limit = status.budgetLimit
+          balance =
+            status.budgetLimit
+            |> Option.map (fun budget -> max 0L (budget - status.tokensCharged))
           instance = ""
           revision = 0L
-          tokens_charged = charged
-          blocked_calls =
-            calls
-            |> List.choose (fun (call, state) ->
-                if state = "blocked" then
-                    Some(CallId.toText call.id)
-                else
-                    None)
-          running_calls = calls |> List.filter (fun (_, state) -> state = "running") |> List.length
+          tokens_charged = status.tokensCharged
+          blocked_calls = status.blockedCalls |> List.map CallId.toText
+          running_calls = status.runningCalls
           context =
             { estimated_tokens = None
               window_tokens = window } }

@@ -55,6 +55,9 @@ The adapter reads their explicit native error type, code, or status.
 Without an HTTP retry header, temporary overload, rate-limit, and server errors use the default retry delay.
 Decoding does not infer retryability from exception text.
 
+Missing required fields, wrong container types, and invalid stream indexes produce invalid-response errors.
+Absent or null usage remains unknown. Malformed completed items produce diagnostics while valid sibling items remain available.
+
 Caller cancellation propagates through the token.
 Runtime records the observed outcome separately from the [cancellation decision](../ARCHITECTURE.md#session-state).
 Cancellation alone does not make a started request `Refused`.

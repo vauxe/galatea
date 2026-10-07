@@ -23,7 +23,7 @@ let private sentId effects =
 let private workspacePayload effects =
     effects
     |> List.pick (function
-        | ClientEffect.Send(Request.Workspace(_, payload)) -> Some payload
+        | ClientEffect.Send(WorkspaceRequest(_, payload)) -> Some payload
         | _ -> None)
 
 let private reply id data state =
@@ -287,7 +287,11 @@ let tests =
                         act (ClientAction.UpdatePanel("first", TerminalPanelAction.ExpandDirectory "src")) listed
 
                     let childQuery =
-                        ClientState.query "workspace" "list" [ "path", ClientJson.value "src" ] expanded
+                        ClientState.query
+                            (RequestOperation.Workspace WorkspaceOperation.List)
+                            "list"
+                            [ "path", ClientJson.value "src" ]
+                            expanded
 
                     let loading, childEffects = act childQuery expanded
 
@@ -320,7 +324,11 @@ let tests =
                                             View = selected.interaction.terminal.View.WithScroll("files:list", 4) } } }
 
                     let preview =
-                        ClientState.query "workspace" "preview" [ "path", ClientJson.value "src/One.fs" ] selected
+                        ClientState.query
+                            (RequestOperation.Workspace WorkspaceOperation.Preview)
+                            "preview"
+                            [ "path", ClientJson.value "src/One.fs" ]
+                            selected
 
                     let reading, previewEffects = act preview selected
                     Expect.isNone reading.panel "reader closes the browser"
@@ -394,7 +402,7 @@ let tests =
 
                     let search =
                         ClientState.query
-                            "workspace"
+                            (RequestOperation.Workspace WorkspaceOperation.Search)
                             "search"
                             [ "path", ClientJson.value "src"; "query", ClientJson.value "needle" ]
                             searching
@@ -422,7 +430,11 @@ let tests =
                             result
 
                     let preview =
-                        ClientState.query "workspace" "preview" [ "path", ClientJson.value "src/One.fs" ] selected
+                        ClientState.query
+                            (RequestOperation.Workspace WorkspaceOperation.Preview)
+                            "preview"
+                            [ "path", ClientJson.value "src/One.fs" ]
+                            selected
 
                     let reading, _ = act preview selected
                     let reopened, effects = act (ClientAction.OpenPanel "files") reading
@@ -472,7 +484,11 @@ let tests =
                                 expanded
 
                         let request =
-                            ClientState.query "workspace" "list" [ "path", ClientJson.value path ] prepared
+                            ClientState.query
+                                (RequestOperation.Workspace WorkspaceOperation.List)
+                                "list"
+                                [ "path", ClientJson.value path ]
+                                prepared
 
                         let loading, effects = act request prepared
                         loading, sentId effects
@@ -519,7 +535,7 @@ let tests =
 
                     let pageRequest =
                         ClientState.query
-                            "workspace"
+                            (RequestOperation.Workspace WorkspaceOperation.List)
                             "list"
                             [ "path", ClientJson.value "/project/a"; "cursor", ClientJson.value "next-a" ]
                             pageReady
@@ -535,7 +551,11 @@ let tests =
                             pageWaiting
 
                     let otherRequest =
-                        ClientState.query "workspace" "list" [ "path", ClientJson.value "/project/b" ] otherReady
+                        ClientState.query
+                            (RequestOperation.Workspace WorkspaceOperation.List)
+                            "list"
+                            [ "path", ClientJson.value "/project/b" ]
+                            otherReady
 
                     let waitingBothPages, _ = act otherRequest otherReady
 
@@ -581,7 +601,11 @@ let tests =
                                 state
 
                         let request =
-                            ClientState.query "workspace" "list" [ "path", ClientJson.value "a" ] prepared
+                            ClientState.query
+                                (RequestOperation.Workspace WorkspaceOperation.List)
+                                "list"
+                                [ "path", ClientJson.value "a" ]
+                                prepared
 
                         let loading, effects = act request prepared
                         loading, sentId effects
@@ -663,7 +687,7 @@ let tests =
 
                     let alpha =
                         ClientState.query
-                            "workspace"
+                            (RequestOperation.Workspace WorkspaceOperation.Search)
                             "search"
                             [ "path", ClientJson.value "src"; "query", ClientJson.value "alpha" ]
                             searching
@@ -688,7 +712,7 @@ let tests =
 
                     let beta =
                         ClientState.query
-                            "workspace"
+                            (RequestOperation.Workspace WorkspaceOperation.Search)
                             "search"
                             [ "path", ClientJson.value "src"; "query", ClientJson.value "beta" ]
                             betaReady
@@ -749,7 +773,11 @@ let tests =
                                             FocusedRegion = "panel" } } }
 
                     let preview =
-                        ClientState.query "workspace" "preview" [ "path", ClientJson.value "One.fs" ] focused
+                        ClientState.query
+                            (RequestOperation.Workspace WorkspaceOperation.Preview)
+                            "preview"
+                            [ "path", ClientJson.value "One.fs" ]
+                            focused
 
                     let reading, _ = act preview focused
                     let reopened, _ = act (ClientAction.OpenPanel "files") reading
@@ -820,7 +848,11 @@ let tests =
                                             View = selected.interaction.terminal.View.WithScroll("changes:list", 3) } } }
 
                     let diff =
-                        ClientState.query "workspace" "git_diff" [ "path", ClientJson.value "src/One.fs" ] selected
+                        ClientState.query
+                            (RequestOperation.Workspace WorkspaceOperation.GitDiff)
+                            "git_diff"
+                            [ "path", ClientJson.value "src/One.fs" ]
+                            selected
 
                     let reading, _ = act diff selected
                     let reopened, refreshEffects = act (ClientAction.OpenPanel "changes") reading

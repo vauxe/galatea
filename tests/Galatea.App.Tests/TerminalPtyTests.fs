@@ -1177,8 +1177,10 @@ let private runKeyboardWorkflow () =
                 && text "operation" request = "get"
                 && not (fst (request.TryGetProperty "workdir")))
 
+        until (fun () -> screen.Contains "Current model:" && screen.Contains "Candidate:") "model loading"
+        Expect.isFalse (screen.Contains "custom-model") "choices wait for the settings response"
         respond "settings" (text "id" modelQuery) settings
-        until (fun () -> screen.Contains "Current model:" && screen.Contains "Candidate:") "model panel"
+        until (fun () -> screen.Contains "custom-model") "model choices"
 
         // Back, the Model field, then the model choices.
         for _ in 1..2 do

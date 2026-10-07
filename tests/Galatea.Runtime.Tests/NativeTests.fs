@@ -638,10 +638,6 @@ let tests =
                                              attempt.id = context.attemptId && attempt.completedAt.IsNone))
                                         "running attempt is durable"
 
-                                    store.AdmitMessage(limits, admission directory "during" "additional guidance")
-                                    |> ok
-                                    |> ignore
-
                                     executions <- executions + 1
                                     Task.FromResult(CallOutcome.Returned(Some(body "42"))) }
 
@@ -660,7 +656,13 @@ let tests =
                                     fun _ _ content _ ->
                                         replies.Add(Content.preview content)
                                         Task.FromResult(CallOutcome.Returned None)
-                                  notify = ignore
+                                  notify =
+                                    function
+                                    | RuntimeEvent.CallChanged({ target = CallTarget.Tool _ }, _, CallState.Settled) ->
+                                        store.AdmitMessage(limits, admission directory "during" "additional guidance")
+                                        |> ok
+                                        |> ignore
+                                    | _ -> ()
                                   clock = (fun () -> Instant 10L)
                                   attemptTimeout = TimeSpan.FromSeconds 10.0
                                   inlineResultBytes = 2048L
