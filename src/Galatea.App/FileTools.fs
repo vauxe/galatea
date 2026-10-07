@@ -110,7 +110,9 @@ module internal FileTools =
 
         let problem text = Problem.create (body text)
         let json value = body (JsonSerializer.Serialize value)
-        let returned value = CallOutcome.Returned(Some(json value))
+
+        let returned value =
+            CallOutcome.Returned(ToolOutput.Content(Some(json value)))
 
         let bound (context: AttemptContext) writing requested =
             let requested =
@@ -197,13 +199,14 @@ module internal FileTools =
             AgentContent.tryCreate contentLimits (AgentContent.parts metadata @ [ part ])
             |> require
             |> Some
+            |> ToolOutput.Content
             |> CallOutcome.Returned
 
         let adapter name description schema policy execute =
             let declaration = BuiltinTools.declaration name description schema
 
             let identity =
-                [ "files-v2-media"
+                [ "files"
                   declaration.contractKey
                   authorities
                   |> List.map (fun authority ->
@@ -438,7 +441,8 @@ module internal FileTools =
                                               reason = LocalFileFailure.IoFailure failure.Message })
                                 { changes = changes }
                         with
-                        | LocalPatchOutcome.Applied value -> CallOutcome.Returned(Some(report value))
+                        | LocalPatchOutcome.Applied value ->
+                            CallOutcome.Returned(ToolOutput.Content(Some(report value)))
                         | LocalPatchOutcome.Refused error -> CallOutcome.Refused(problem (sprintf "%A" error))
                         | LocalPatchOutcome.Indeterminate value ->
                             CallOutcome.Indeterminate(Problem.create (report value))))

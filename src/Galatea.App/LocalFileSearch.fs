@@ -66,7 +66,7 @@ module internal LocalFileSearch =
             None
 
     let private encodeCursor (signature: string) (fingerprint: string) (after: int) =
-        String.concat "\n" [ "1"; signature; fingerprint; after.ToString(CultureInfo.InvariantCulture) ]
+        String.concat "\n" [ signature; fingerprint; after.ToString(CultureInfo.InvariantCulture) ]
         |> Utf8.encode
         |> base64UrlEncode
 
@@ -81,7 +81,7 @@ module internal LocalFileSearch =
                     let fields = Utf8.decode bytes |> fun text -> text.Split('\n')
 
                     match fields with
-                    | [| "1"; signature; fingerprint; after |] when
+                    | [| signature; fingerprint; after |] when
                         String.Equals(signature, expectedSignature, StringComparison.Ordinal)
                         && fingerprint.Length = 64
                         && fingerprint |> Seq.forall Uri.IsHexDigit

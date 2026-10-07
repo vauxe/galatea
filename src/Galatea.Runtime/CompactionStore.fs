@@ -16,7 +16,7 @@ module CompactionStore =
                     || historyLength > request.conversation.Length
                     || keepRecent < 0
                 then
-                    invalidOp "Compaction bounds are invalid."
+                    Dispatch.reject "Compaction bounds are invalid."
 
                 let history = request.conversation |> List.take historyLength
 
@@ -130,7 +130,7 @@ module CompactionStore =
 
                 match request.purpose with
                 | ModelPurpose.Compact _ -> ()
-                | _ -> invalidOp "Expected a compaction request."
+                | _ -> Dispatch.reject "Expected a compaction request."
 
                 if not request.inputs.IsEmpty then
                     validateTurnInputs transaction request
@@ -143,7 +143,7 @@ module CompactionStore =
                     |> unbox<int64>
 
                 if active <> 0L then
-                    invalidOp "Session already has model work."
+                    Dispatch.reject "Session already has model work."
 
                 let identity =
                     Serialization.encode request |> ContentDigest.compute |> ContentDigest.toText
@@ -208,12 +208,12 @@ module CompactionStore =
 
                 let request =
                     attempt.request
-                    |> Option.defaultWith (fun () -> invalidOp "Compaction request is missing.")
+                    |> Option.defaultWith (fun () -> Dispatch.reject "Compaction request is missing.")
 
                 let cut =
                     match request.purpose with
                     | ModelPurpose.Compact cut -> cut
-                    | _ -> invalidOp "Expected a compaction Attempt."
+                    | _ -> Dispatch.reject "Expected a compaction Attempt."
 
                 let call, _ = callIn transaction attempt.call
                 let cancelled = callCancelled transaction call
@@ -340,7 +340,7 @@ module CompactionStore =
                                     [ "@call", box (CallId.toText call.id); "@id", box (InputId.toText id) ]
 
                             if changed <> 1 then
-                                invalidOp "Compaction result Input is no longer ready."
+                                Dispatch.reject "Compaction result Input is no longer ready."
 
                         call.parent
                         |> Option.iter (fun parent ->

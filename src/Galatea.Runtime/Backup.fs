@@ -13,8 +13,7 @@ type private BackupFile =
       digest: string }
 
 type private BackupManifest =
-    { version: int
-      notesRoot: string
+    { notesRoot: string
       files: BackupFile list }
 
 module Backup =
@@ -237,8 +236,7 @@ module Backup =
                             copyNotes notesRoot "notes" 0
 
                         let manifest =
-                            { version = 1
-                              notesRoot = notesRoot
+                            { notesRoot = notesRoot
                               files = List.ofSeq files }
 
                         let bytes = Serialization.encode manifest
@@ -274,8 +272,8 @@ module Backup =
         input.ReadExactly bytes
         let manifest = Serialization.decode<BackupManifest> bytes
 
-        if manifest.version <> 1 || not (Path.IsPathFullyQualified manifest.notesRoot) then
-            invalidOp "Unsupported backup manifest."
+        if not (Path.IsPathFullyQualified manifest.notesRoot) then
+            invalidOp "Backup notes root must be an absolute path."
 
         manifest
 

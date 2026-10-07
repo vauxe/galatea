@@ -8,23 +8,6 @@ open Microsoft.Data.Sqlite
 open Galatea.Core
 
 [<RequireQualifiedAccess>]
-type internal DispatchError =
-    | StaleRequest
-    | BudgetInsufficient
-    | Rejected of string
-
-module internal DispatchError =
-    let message =
-        function
-        | DispatchError.StaleRequest -> "Request context changed before dispatch."
-        | DispatchError.BudgetInsufficient -> "Token budget cannot cover the next Attempt."
-        | DispatchError.Rejected detail -> detail
-
-type internal DispatchException(error) =
-    inherit InvalidOperationException(DispatchError.message error)
-    member _.Error = error
-
-[<RequireQualifiedAccess>]
 type internal CallReadiness =
     | Ready
     | Running
@@ -191,6 +174,7 @@ module internal StoreRecords =
             | value -> value
         with
         | :? InvalidOperationException as failure -> raise (JsonException("Invalid stored Attempt.", failure))
+        | :? DispatchException as failure -> raise (JsonException("Invalid stored Attempt.", failure))
         | :? ArgumentException as failure -> raise (JsonException("Invalid stored Attempt.", failure))
 
     let nextPosition transaction =
@@ -215,7 +199,7 @@ module internal StoreRecords =
             [ "@id", box (SessionId.toText id) ]
             (fun reader -> Serialization.decode<ControlState> (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
-        |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+        |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
 
     let rec effectiveSessionIn transaction id =
         sessionIn transaction id
@@ -280,11 +264,11 @@ module internal StoreRecords =
             [ "@id", box (CallId.toText id) ]
             (fun reader ->
                 if reader.IsDBNull 0 then
-                    invalidOp "Call detail is unavailable after retention."
+                    Dispatch.reject "Call detail is unavailable after retention."
 
                 Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
         |> List.tryHead
-        |> Option.defaultWith (fun () -> invalidOp "Call not found.")
+        |> Option.defaultWith (fun () -> Dispatch.reject "Call not found.")
 
     let isGoalNotice (call: Call) =
         match call.target with
@@ -307,11 +291,11 @@ module internal StoreRecords =
             [ "@id", box (AttemptId.toText id) ]
             (fun reader ->
                 if reader.IsDBNull 0 then
-                    invalidOp "Attempt detail is unavailable after retention."
+                    Dispatch.reject "Attempt detail is unavailable after retention."
 
                 decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
-        |> Option.defaultWith (fun () -> invalidOp "Attempt not found.")
+        |> Option.defaultWith (fun () -> Dispatch.reject "Attempt not found.")
 
     let executionCount transaction id =
         let attempts =
@@ -336,7 +320,7 @@ module internal StoreRecords =
     let recordMetadata transaction session value name source parent outcome usage started completed covered =
         let owner =
             sessionIn transaction session
-            |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+            |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
 
         let bytes = Serialization.encode value
 
@@ -459,6 +443,7 @@ module internal StoreRecords =
                     | ModelItem.Text body -> Some body
                     | _ -> None)
             | Some(CallOutcome.Returned(AttemptOutput.Content body)) -> Option.toList body
+            | Some(CallOutcome.Returned(AttemptOutput.Check report)) -> [ report.details ]
             | Some(CallOutcome.Refused problem)
             | Some(CallOutcome.Failed problem)
             | Some(CallOutcome.RetryAt(_, problem))
@@ -490,15 +475,19 @@ module internal StoreRecords =
 
                 let result =
                     match attempt.outcome with
-                    | Some(CallOutcome.Returned(AttemptOutput.Content(Some content))) ->
-                        let requirement, version, verdict = CheckResults.receipt content
+                    | Some(CallOutcome.Returned(AttemptOutput.Check report)) ->
+                        let requirement, version, verdict =
+                            report.requirement, report.version, report.verdict
+
+                        if verdict = CheckVerdict.Pass && version.IsNone then
+                            Dispatch.reject "A passing check must identify its input version."
 
                         if name <> Some requirement || not (Set.contains requirement transaction.checks) then
-                            invalidOp "The result does not match a configured check requested by this Call."
+                            Dispatch.reject "The result does not match a configured check requested by this Call."
 
                         Some(requirement, version, verdict)
                     | Some(CallOutcome.Returned _) ->
-                        invalidOp "A check must return its observed verdict and input version."
+                        Dispatch.reject "A check must return its observed verdict and input version."
                     | Some(CallOutcome.Refused _ | CallOutcome.Failed _ | CallOutcome.Indeterminate _) ->
                         name |> Option.map (fun name -> name, None, CheckVerdict.Unknown)
                     | _ -> None
@@ -513,6 +502,12 @@ module internal StoreRecords =
                           "@verdict", box (CheckResults.verdict verdict)
                           "@adapter", box call.adapterFingerprint ]
                     |> ignore
+            | _ when
+                (match attempt.outcome with
+                 | Some(CallOutcome.Returned(AttemptOutput.Check _)) -> true
+                 | _ -> false)
+                ->
+                Dispatch.reject "Only a named check can return check evidence."
             | _ -> ()
 
     let appendInput transaction (input: Input) meaning =
@@ -673,7 +668,7 @@ module internal StoreRecords =
             request.inputs.IsEmpty
             || (request.inputs |> List.distinct).Length <> request.inputs.Length
         then
-            invalidOp "A turn requires distinct ready Inputs."
+            Dispatch.reject "A turn requires distinct ready Inputs."
 
         let inputs =
             request.inputs
@@ -685,7 +680,7 @@ module internal StoreRecords =
                       "@session", box (SessionId.toText request.session) ]
                     (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
                 |> List.tryHead
-                |> Option.defaultWith (fun () -> invalidOp "Turn input is no longer ready."))
+                |> Option.defaultWith (fun () -> Dispatch.reject "Turn input is no longer ready."))
 
         let expected = Transcript.appendInputs [] inputs
 
@@ -694,7 +689,7 @@ module internal StoreRecords =
             || List.skip (request.conversation.Length - expected.Length) request.conversation
                <> expected
         then
-            invalidOp "Request must end with its exact ready Inputs, with native results first."
+            Dispatch.reject "Request must end with its exact ready Inputs, with native results first."
 
     let rec callDeadlineIn transaction (call: Call) =
         if isGoalNotice call then
@@ -777,16 +772,16 @@ module internal StoreRecords =
 
         match callReadinessIn transaction call now with
         | CallReadiness.Ready -> ()
-        | CallReadiness.Scheduled _ -> invalidOp "Call retry is not due."
-        | CallReadiness.Blocked reason -> invalidOp reason
-        | _ -> invalidOp "Call is not eligible to start."
+        | CallReadiness.Scheduled _ -> Dispatch.reject "Call retry is not due."
+        | CallReadiness.Blocked reason -> Dispatch.reject reason
+        | _ -> Dispatch.reject "Call is not eligible to start."
 
         let count =
             scalar transaction "SELECT COUNT(*) FROM calls WHERE state = 'running';" []
             |> unbox<int64>
 
         if count >= int64 transaction.limits.maxRunningCalls then
-            invalidOp "Running Call capacity is full."
+            Dispatch.reject "Running Call capacity is full."
 
         match call.exclusionKey with
         | Some key ->
@@ -800,7 +795,7 @@ module internal StoreRecords =
                 |> unbox<int64>
 
             if preceding > 0L then
-                invalidOp "Exclusion key is occupied."
+                Dispatch.reject "Exclusion key is occupied."
         | None -> ()
 
         let reservation =
@@ -812,7 +807,7 @@ module internal StoreRecords =
                     |> unbox<int64>
 
                 if providerRunning >= int64 transaction.limits.maxProviderTurns then
-                    invalidOp "Provider capacity is full."
+                    Dispatch.reject "Provider capacity is full."
                 // Conservative UTF-8 estimate, including declarations and the actual conversation.
                 let estimate = Context.estimate request + transaction.limits.maxOutputTokens
 
@@ -838,7 +833,7 @@ module internal StoreRecords =
                 [ "@id", box (CallId.toText call.id) ]
 
         if changed <> 1 then
-            invalidOp "Call is not eligible to start."
+            Dispatch.reject "Call is not eligible to start."
 
         let number =
             scalar
@@ -892,12 +887,12 @@ module internal StoreRecords =
         let attempt = attemptIn transaction attemptId
 
         if attempt.completedAt.IsSome then
-            invalidOp "Attempt already completed."
+            Dispatch.reject "Attempt already completed."
 
         let call, current = callIn transaction attempt.call
 
         if current <> "running" then
-            invalidOp "Call is no longer running."
+            Dispatch.reject "Call is no longer running."
 
         let completed =
             { attempt with
@@ -960,7 +955,7 @@ module internal StoreRecords =
     let derivedInput transaction session sourceCall suffix kind body =
         let owner =
             sessionIn transaction session
-            |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+            |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
 
         let input =
             { id = InputId.derive [ CallId.toText sourceCall; suffix ] |> Database.require
@@ -989,9 +984,9 @@ module internal StoreRecords =
 
         input
 
-    let deliverToolResult transaction limits (call: Call) (outcome: CallOutcome<AttemptOutput>) completionSuffix body =
+    let deliverToolResult transaction (call: Call) (outcome: CallOutcome<AttemptOutput>) completionSuffix body =
         match call.target with
-        | CallTarget.Tool(tool, Some providerCallId) ->
+        | CallTarget.Tool(_, Some providerCallId) ->
             let initial =
                 scalar
                     transaction
@@ -1020,12 +1015,6 @@ module internal StoreRecords =
                             InputKind.ToolResult providerCallId, "initial"
                         else
                             InputKind.Completion, completionSuffix
-
-                    let body =
-                        match outcome with
-                        | CallOutcome.Returned(AttemptOutput.Content(Some _)) when tool.name = "check" ->
-                            CheckResults.identifyCall limits call.id body
-                        | _ -> body
 
                     Some(derivedInput transaction call.session call.id suffix kind body)
 

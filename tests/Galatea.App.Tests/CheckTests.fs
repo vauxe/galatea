@@ -6,6 +6,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Galatea.Protocol
 open Galatea.Core
 open Galatea.Runtime
 
@@ -99,7 +100,7 @@ let private fixture action =
 
 let private decodeResult =
     function
-    | CallOutcome.Returned(Some content) -> CheckResults.decode limits content
+    | CallOutcome.Returned(ToolOutput.Check report) -> report
     | outcome -> failtestf "Expected returned check content, got %A" outcome
 
 let private result tool context =
@@ -136,7 +137,77 @@ let tests =
                             "invalid check refused" ]
           testList
               "integration"
-              [ testCase "selection freezes each checker policy and refuses argument replacement"
+              [ testCase "operator check recovery crosses the wire and admission boundary with typed evidence"
+                <| fun () ->
+                    fixture (fun store owner context ->
+                        let inputs = store.PendingInputs context.session |> ok
+
+                        let request: TurnRequest =
+                            { session = context.session
+                              purpose = ModelPurpose.Respond
+                              binding = context.binding
+                              prefix = body "instructions"
+                              prefixDigest = "prefix"
+                              tools = [ BuiltinTools.declaration "check" "Run a check" "{}" ]
+                              conversation = Transcript.appendInputs [] inputs
+                              envelopes = []
+                              inputs = inputs |> List.map _.id }
+
+                        let bind =
+                            ToolAdapter.binding "checker" ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
+
+                        let _, model = store.ClaimTurn(request, "model", Instant 1L) |> ok
+
+                        let response: TurnResponse =
+                            { items =
+                                [ ModelItem.ToolCall
+                                      { name = "check"
+                                        providerCallId = "check"
+                                        arguments = text """{"name":"tests"}""" } ]
+                              envelope = None
+                              visibleReasoning = None
+                              stopReason = StopReason.ToolUse
+                              usage = ModelUsage.unknown }
+
+                        let _, calls = store.CommitTurn(limits, model.id, response, bind, Instant 2L) |> ok
+                        let call = List.exactlyOne calls
+                        store.ClaimCall(limits, call.id, Instant 3L) |> ok |> ignore
+                        store.AbandonRunning(limits, Instant 4L) |> ok |> ignore
+                        let version = ContentDigest.compute (Utf8.encode "checked artifact")
+
+                        let resolve requirement =
+                            let check: CheckResultRequest =
+                                { requirement = requirement
+                                  version = Some(ContentDigest.toText version)
+                                  verdict = "pass"
+                                  details = "Observed passing tests." }
+
+                            let wire =
+                                Request.Control(
+                                    "resolution",
+                                    ControlRequest.Resolve(CallId.toText call.id, Resolution.Check check)
+                                )
+                                |> ClientProtocol.encode
+
+                            match Protocol.decode 4096 wire |> ok with
+                            | Request.Control(id, request) -> ClientControl.admit limits store owner Ok id request
+                            | _ -> failtest "Expected a typed control"
+
+                        Expect.isError (resolve "other") "mismatched evidence is refused"
+                        Expect.equal (store.CallState call.id |> ok) "blocked" "refusal rolls back recovery"
+                        let accepted = resolve "tests" |> ok
+                        let duplicate = resolve "tests" |> ok
+                        Expect.equal duplicate.input accepted.input "redelivery retains the receipt"
+                        Expect.isTrue duplicate.duplicate "redelivery does not add evidence"
+
+                        let evidence =
+                            store.GoalDecisionContext(context.session, bind) |> ok |> List.exactlyOne
+
+                        Expect.equal evidence.verdict CheckVerdict.Pass "typed check evidence is recorded"
+                        Expect.equal evidence.version (Some version) "the checked input identity is preserved"
+                        Expect.equal (store.CallState call.id |> ok) "settled" "recovery completes the blocked Call")
+
+                testCase "selection freezes each checker policy and refuses argument replacement"
                 <| fun () ->
                     fixture (fun store _ context ->
                         let repeatable =
@@ -218,7 +289,7 @@ let tests =
                               Some(body """{"verdict":"pass","verdict":"fail"}""") ] do
                             let adapter =
                                 checker false ReplayPolicy.Repeatable (fun _ _ _ ->
-                                    Task.FromResult(CallOutcome.Returned returned))
+                                    Task.FromResult(CallOutcome.Returned(ToolOutput.Content returned)))
 
                             let report =
                                 result (CheckTool.create None None limits store [ adapter ] configuration) context
@@ -233,7 +304,7 @@ let tests =
 
                         let adapter =
                             checker false ReplayPolicy.Repeatable (fun _ _ _ ->
-                                Task.FromResult(CallOutcome.Returned(Some returned)))
+                                Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some returned))))
 
                         let report =
                             result (CheckTool.create None None limits store [ adapter ] configuration) context
@@ -259,7 +330,7 @@ let tests =
 
                         let adapter =
                             checker false ReplayPolicy.Repeatable (fun _ _ _ ->
-                                Task.FromResult(CallOutcome.Returned(Some returned)))
+                                Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some returned))))
 
                         let report =
                             result (CheckTool.create None None limits store [ adapter ] configuration) context
@@ -270,15 +341,10 @@ let tests =
                             (AgentContent.references report.details |> List.contains reference)
                             "original evidence remains protected by the receipt"
 
-                        let packed =
-                            AgentContent.references report.details
-                            |> List.find (fun item -> item <> reference)
-
-                        let bytes =
-                            store.ReadContent(packed, 0L, int (ExactContentRef.byteLength packed), 1048576)
-                            |> ok
-
-                        Expect.equal (Utf8.decode bytes) (Json.serialize returned) "exact original content retained")
+                        Expect.equal
+                            report.details
+                            returned
+                            "the adapter preserves exact details for Runtime presentation")
                 testCase "a check cannot bypass current or admitted tool and write authority"
                 <| fun () ->
                     fixture (fun store source context ->
@@ -335,7 +401,9 @@ let tests =
                                             (text """{"suite":"fixed"}""")
                                             "same configured arguments"
 
-                                        Task.FromResult(CallOutcome.Returned(Some(receipt "pass")))) }
+                                        Task.FromResult(
+                                            CallOutcome.Returned(ToolOutput.Content(Some(receipt "pass")))
+                                        )) }
 
                         let tool = CheckTool.create None None limits store [ adapter ] configuration
                         let reconcile = tool.reconcile |> Option.get
@@ -366,7 +434,7 @@ let tests =
                                          call.id = actual.callId && state = "running"))
                                     "intent precedes execution"
 
-                                Task.FromResult(CallOutcome.Returned(Some(receipt "pass"))))
+                                Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some(receipt "pass")))))
 
                         let tool = CheckTool.create None None limits store [ adapter ] configuration
                         let mutable turns = 0
@@ -383,12 +451,20 @@ let tests =
                                              |> List.exists (function
                                                  | TranscriptItem.ToolResult("native", content) ->
                                                      try
-                                                         (CheckResults.decode limits content).verdict = CheckVerdict.Pass
+                                                         match AgentContent.parts content with
+                                                         | ContentPart.Text header :: _ ->
+                                                             use parsed = JsonDocument.Parse(ExactText.value header)
+                                                             parsed.RootElement.GetProperty("verdict").GetString() = "pass"
+                                                         | _ -> false
                                                      with _ ->
                                                          false
                                                  | TranscriptItem.Input(_, content) ->
                                                      try
-                                                         (CheckResults.decode limits content).verdict = CheckVerdict.Pass
+                                                         match AgentContent.parts content with
+                                                         | ContentPart.Text header :: _ ->
+                                                             use parsed = JsonDocument.Parse(ExactText.value header)
+                                                             parsed.RootElement.GetProperty("verdict").GetString() = "pass"
+                                                         | _ -> false
                                                      with _ ->
                                                          false
                                                  | _ -> false))

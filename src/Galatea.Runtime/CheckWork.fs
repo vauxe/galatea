@@ -24,7 +24,7 @@ module internal CheckWork =
             | None when not allowNew -> None
             | None ->
                 if not (Set.contains "check" binding.tools) then
-                    invalidOp "This Session does not grant the check tool."
+                    Dispatch.reject "This Session does not grant the check tool."
 
                 let request =
                     { name = "check"
@@ -32,7 +32,7 @@ module internal CheckWork =
                         ExactText.tryCreate 4096L (System.Text.Json.JsonSerializer.Serialize {| name = name |})
                         |> Database.require }
 
-                let fingerprint, policy, key = bind id request |> Database.require
+                let fingerprint, policy, key = bind id request |> Dispatch.require
 
                 let call =
                     { id = id

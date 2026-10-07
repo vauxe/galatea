@@ -60,7 +60,7 @@ Context helpers use the same records.
 | file | responsibility |
 |---|---|
 | [Store.fs](Store.fs) | Opens and owns the store. Manages transactions, locks, limits, and disposal. |
-| [Schema.fs](Schema.fs) | Defines, creates, and validates SQLite tables, indexes, and the fixed record-format constraint. |
+| [Schema.fs](Schema.fs) | Defines, creates, and validates SQLite tables and indexes. |
 | [Serialization.fs](Serialization.fs) | Encodes and decodes stored F# values as JSON bytes. |
 | [StoreRecords.fs](StoreRecords.fs) | Provides shared SQL for records, context sharing, request codecs, history positions, request validation, Attempts, budgets, and cancellation. |
 | [Execution.fs](Execution.fs) | Defines adapter interfaces and settings. Coordinates request composition, scheduling, asynchronous execution, cancellation, and notifications. Models and tools share deadline handling. |
@@ -78,7 +78,7 @@ Context helpers use the same records.
 | [GoalRecords.fs](GoalRecords.fs) | Reads, sets, cancels, and saves goals within transactions. Manages goal notices and continuations, with one shared continuation instruction. |
 | [GoalTool.fs](GoalTool.fs) | Declares the native goal-decision tool and strictly decodes its arguments. |
 | [GoalStore.fs](GoalStore.fs) | Validates and commits native goal decisions. Wakes waiting goals, schedules bounded continuations, and enforces deadlines. |
-| [CheckResults.fs](CheckResults.fs) | Encodes and decodes check receipts. Parses reviewer verdicts. |
+| [CheckResults.fs](CheckResults.fs) | Renders check receipts. Parses reviewer verdicts. |
 | [CheckWork.fs](CheckWork.fs) | Admits and deduplicates required check Calls for ordinary child reports. |
 | [DelegationStore.fs](DelegationStore.fs) | Starts and steers child Sessions. Revises briefs and delivers progress and final reports. |
 | [DeferredStore.fs](DeferredStore.fs) | Schedules, cancels, and delivers timers. Queries deferred results. |

@@ -183,7 +183,7 @@ module internal ShellCommandCheck =
                         | Ok(Some snapshot) ->
                             match ShellSnapshot.commandState snapshot with
                             | ShellCommandState.Lost reason -> return CallOutcome.Indeterminate(problem reason)
-                            | _ -> return CallOutcome.Returned(Some(result snapshot))
+                            | _ -> return CallOutcome.Returned(ToolOutput.Content(Some(result snapshot)))
                         | Error(ShellBackendFailure.Refused reason) -> return CallOutcome.Refused(problem reason)
                         | Error(ShellBackendFailure.Indeterminate reason) ->
                             return CallOutcome.Indeterminate(problem reason)

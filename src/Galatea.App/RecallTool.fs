@@ -151,12 +151,14 @@ module internal RecallTool =
                         let text = result.GetRawText()
 
                         match Content.text limits text with
-                        | Ok content -> return CallOutcome.Returned(Some content)
+                        | Ok content -> return CallOutcome.Returned(ToolOutput.Content(Some content))
                         | Error _ ->
                             let reference = store.CaptureContent(limits, "application/json", Utf8.encode text)
 
                             return
                                 CallOutcome.Returned(
-                                    Some(AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok)
+                                    ToolOutput.Content(
+                                        Some(AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok)
+                                    )
                                 )
                 } }

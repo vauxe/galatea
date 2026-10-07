@@ -1,5 +1,7 @@
 namespace Galatea.App
 
+open Galatea.Runtime
+
 open System
 open System.IO
 open System.Text
@@ -11,13 +13,16 @@ open Galatea.Core
 
 type internal ClientHandlers =
     { request: Request -> Notification
+      failed: exn -> unit
       snapshots: unit -> Notification list }
 
 module internal ClientHandlers =
     let respond handle request =
         try
             handle request
-        with failure ->
+        with
+        | :? StoreFailure -> reraise ()
+        | failure ->
             Notification.Problem
                 { id = Some(Request.id request)
                   text = failure.Message }

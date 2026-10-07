@@ -99,20 +99,20 @@ module SessionStore =
                 || Char.GetUnicodeCategory character = UnicodeCategory.LineSeparator
                 || Char.GetUnicodeCategory character = UnicodeCategory.ParagraphSeparator)
         then
-            invalidOp "Session title must be a single line."
+            Dispatch.reject "Session title must be a single line."
 
         let title = title.Trim()
 
         if String.IsNullOrWhiteSpace title then
-            invalidOp "Session title cannot be blank."
+            Dispatch.reject "Session title cannot be blank."
 
         if StringInfo(title).LengthInTextElements > 80 then
-            invalidOp "Session title cannot exceed 80 text elements."
+            Dispatch.reject "Session title cannot exceed 80 text elements."
 
         try
             UTF8Encoding(false, true).GetByteCount title |> ignore
         with :? EncoderFallbackException ->
-            invalidOp "Session title must contain valid Unicode text."
+            Dispatch.reject "Session title must contain valid Unicode text."
 
         title
 
@@ -236,10 +236,10 @@ module SessionStore =
                     String.IsNullOrWhiteSpace admission.requestId
                     || String.IsNullOrWhiteSpace admission.selector
                 then
-                    invalidOp "Request identity and Session selector are required."
+                    Dispatch.reject "Request identity and Session selector are required."
 
                 Admission.message limits admission.source (AgentContent.parts admission.content)
-                |> Database.require
+                |> Dispatch.require
                 |> ignore
 
                 match
@@ -260,17 +260,17 @@ module SessionStore =
                         |> unbox<int64>
 
                     if pending >= int64 transaction.limits.maxPendingInputs then
-                        invalidOp "Pending Input capacity is full."
+                        Dispatch.reject "Pending Input capacity is full."
 
                     match sessionIn transaction sessionId with
                     | Some session when
                         session.principal <> admission.source.principal
                         || session.channel <> admission.source.channel
                         ->
-                        invalidOp "Session is unavailable."
-                    | Some _ when (controlsIn transaction sessionId).ended -> invalidOp "Session has ended."
+                        Dispatch.reject "Session is unavailable."
+                    | Some _ when (controlsIn transaction sessionId).ended -> Dispatch.reject "Session has ended."
                     | Some _ when admission.requestedWorkdir.IsSome ->
-                        invalidOp "workdir is accepted only when creating a Session."
+                        Dispatch.reject "workdir is accepted only when creating a Session."
                     | Some session ->
                         if contextOnly.IsNone && session.preview.IsNone then
                             match normalizedPreview admission.content with
@@ -284,7 +284,7 @@ module SessionStore =
                             | None -> ()
                     | None ->
                         if target.IsSome then
-                            invalidOp "Session is unavailable."
+                            Dispatch.reject "Session is unavailable."
 
                         let active =
                             query transaction "SELECT controls FROM sessions WHERE id = root_id;" [] (fun reader ->
@@ -292,7 +292,7 @@ module SessionStore =
                             |> List.filter (fun control -> not control.ended)
 
                         if active.Length >= transaction.limits.maxRootSessions then
-                            invalidOp "Root Session capacity is full."
+                            Dispatch.reject "Root Session capacity is full."
 
                         let session =
                             { id = sessionId
@@ -358,7 +358,7 @@ module SessionStore =
                         let captures = defaultArg captures []
 
                         if (not attachments.IsEmpty || not captures.IsEmpty) && capture.IsNone then
-                            invalidOp "Attachments need a content capture."
+                            Dispatch.reject "Attachments need a content capture."
 
                         let sessionId, inputId, meaning =
                             messageIdentity
@@ -378,13 +378,13 @@ module SessionStore =
                                     meaning
                                     (Some sessionId)
                                     "Request identity was reused for different content or a different target.")
-                            |> Database.require
+                            |> Dispatch.require
                         with
                         | Some receipt -> Ok receipt
                         | None ->
                             let content =
                                 capture
-                                |> Option.map (fun read -> read () |> Database.require)
+                                |> Option.map (fun read -> read () |> Dispatch.require)
                                 |> Option.defaultValue admission.content
 
                             this.AdmitPreparedMessage(
@@ -396,7 +396,7 @@ module SessionStore =
                                 target,
                                 contextOnly
                             )
-                    with :? InvalidOperationException as error ->
+                    with :? DispatchException as error ->
                         Error error.Message))
 
         member this.Session(id) =
@@ -429,7 +429,7 @@ module SessionStore =
         member this.SessionPreview(id) =
             this.Transact(fun transaction ->
                 sessionIn transaction id
-                |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+                |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
                 |> sessionPreviewIn
                 |> Option.defaultValue "")
 
@@ -439,7 +439,7 @@ module SessionStore =
 
                 let session =
                     sessionIn transaction id
-                    |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+                    |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
 
                 if session.title = Some title then
                     false
@@ -532,24 +532,24 @@ module SessionStore =
             ) =
             this.Transact(fun transaction ->
                 if pageSize < 1 || pageSize > 100 then
-                    invalidOp "Session page size must be between 1 and 100."
+                    Dispatch.reject "Session page size must be between 1 and 100."
 
                 if search |> Option.exists (fun value -> value.Length > 256) then
-                    invalidOp "Session search is too long."
+                    Dispatch.reject "Session search is too long."
 
                 if
                     stateFilter
                     |> Option.exists (fun value ->
                         not (List.contains value [ "ended"; "blocked"; "paused"; "running"; "runnable"; "idle" ]))
                 then
-                    invalidOp "Unknown Session state filter."
+                    Dispatch.reject "Unknown Session state filter."
 
                 if
                     directoryFilter
                     |> Option.exists (fun value ->
                         value.Length > 4096 || not (System.IO.Path.IsPathFullyQualified value))
                 then
-                    invalidOp "Session directory filter must be an absolute path."
+                    Dispatch.reject "Session directory filter must be an absolute path."
 
                 let attentionOnly = defaultArg attentionOnly false
 
@@ -602,7 +602,7 @@ module SessionStore =
                             || parsed.beforeRow < 0L
                             || parsed.beforeRow > parsed.sessionSnapshot
                         then
-                            invalidOp "Session cursor does not match this query."
+                            Dispatch.reject "Session cursor does not match this query."
 
                         parsed
 
@@ -687,7 +687,7 @@ module SessionStore =
                     |> ContentDigest.toText
 
                 if cursor.revision <> "" && cursor.revision <> revision then
-                    invalidOp "Session list changed; refresh the list before loading more."
+                    Dispatch.reject "Session list changed; refresh the list before loading more."
 
                 let remaining =
                     ordered
@@ -760,7 +760,7 @@ module SessionStore =
                 | None -> None
                 | Some input ->
                     if input.kind <> InputKind.Message then
-                        invalidOp "Only an ordinary message can be refused for context size."
+                        Dispatch.reject "Only an ordinary message can be refused for context size."
 
                     let session = sessionIn transaction input.session |> Option.get
 
@@ -805,7 +805,7 @@ module SessionStore =
                           parent = None
                           target = CallTarget.Reply(body, None)
                           binding = session.binding
-                          adapterFingerprint = "reply:v1"
+                          adapterFingerprint = "reply"
                           replayPolicy = ReplayPolicy.AtMostOnce
                           exclusionKey = Some("reply:" + SessionId.toText input.session) }
 
@@ -849,9 +849,9 @@ module SessionStore =
             this.Transact(fun transaction ->
                 let session =
                     sessionIn transaction sessionId
-                    |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+                    |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
 
-                Admission.source source |> Database.require |> ignore
+                Admission.source source |> Dispatch.require |> ignore
 
                 let parentControl =
                     match session.assignment, source.origin, control with
@@ -870,7 +870,7 @@ module SessionStore =
                     && not parentControl
                     && (source.channel <> session.channel || source.principal <> session.principal)
                 then
-                    invalidOp "Control source does not own this Session."
+                    Dispatch.reject "Control source does not own this Session."
 
                 let id =
                     InputId.derive [ source.principal; source.channel; requestId ]
@@ -894,7 +894,7 @@ module SessionStore =
                     let controls = controlsIn transaction sessionId
 
                     if controls.ended then
-                        invalidOp "Session has ended."
+                        Dispatch.reject "Session has ended."
 
                     match control with
                     | SessionControl.Goal(expected, _) ->
@@ -904,7 +904,7 @@ module SessionStore =
                             |> Option.defaultValue 0L
 
                         if expected < 0L || expected <> revision then
-                            invalidOp "Goal changed. Review its current definition before applying this draft."
+                            Dispatch.reject "Goal changed. Review its current definition before applying this draft."
                     | _ -> ()
 
                     let position = nextPosition transaction
@@ -931,10 +931,10 @@ module SessionStore =
                                 compactRequested = false }
                         | SessionControl.Budget amount ->
                             if session.assignment.IsSome then
-                                invalidOp "Set the token budget on the root Session."
+                                Dispatch.reject "Set the token budget on the root Session."
 
                             if amount < 0L || controls.budget |> Option.exists (fun prior -> amount < prior) then
-                                invalidOp "Budget must be nonnegative and cannot decrease."
+                                Dispatch.reject "Budget must be nonnegative and cannot decrease."
 
                             { controls with
                                 budget = Some amount
@@ -945,14 +945,14 @@ module SessionStore =
 
                             let binding =
                                 validateBinding
-                                |> Option.map (fun validate -> validate binding |> Database.require)
+                                |> Option.map (fun validate -> validate binding |> Dispatch.require)
                                 |> Option.defaultValue binding
 
                             if
                                 String.IsNullOrWhiteSpace binding.model
                                 || not (IO.Path.IsPathFullyQualified binding.workingDirectory)
                             then
-                                invalidOp "A binding requires a model and an absolute working directory."
+                                Dispatch.reject "A binding requires a model and an absolute working directory."
 
                             match session.assignment with
                             | Some assignment ->
@@ -971,7 +971,7 @@ module SessionStore =
                                 |> unbox<int64>
 
                             if active <> 0L then
-                                invalidOp "Binding can change only between turns."
+                                Dispatch.reject "Binding can change only between turns."
 
                             execute
                                 transaction

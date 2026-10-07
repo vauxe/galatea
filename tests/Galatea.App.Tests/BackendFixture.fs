@@ -14,7 +14,7 @@ module internal RequestFixtures =
 
     let (|ControlRequest|_|) =
         function
-        | Request.Goal(id, request) -> Some(id, GoalRequest.toJson id request)
+        | Request.Control(id, request) -> Some(id, ControlRequest.toJson id request)
         | Request.Execute(id, RequestOperation.Control _, _) as request -> Some(id, wireBody request)
         | _ -> None
 
@@ -30,7 +30,8 @@ module internal RequestFixtures =
 
     let (|RecallRequest|_|) =
         function
-        | Request.Execute(id, RequestOperation.Recall, _) as request -> Some(id, wireBody request)
+        | Request.Execute(id, RequestOperation.Recall, _)
+        | Request.ReadHistory(id, _) as request -> Some(id, wireBody request)
         | _ -> None
 
 module internal BackendFixture =

@@ -21,7 +21,8 @@ module ClientProtocol =
             root.Add("id", JsonValue.Create id)
             field |> Option.iter (fun field -> root.Add(field, JsonValue.Create name))
             root.ToJsonString()
-        | Request.Goal(id, request) -> (GoalRequest.toJson id request).GetRawText()
+        | Request.ReadHistory(id, request) -> (HistoryRead.toJson id request).GetRawText()
+        | Request.Control(id, request) -> (ControlRequest.toJson id request).GetRawText()
         | Request.Rename(id, request) ->
             JsonSerializer.Serialize
                 {| kind = "rename"

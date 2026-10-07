@@ -23,7 +23,7 @@ module internal ReviewCheck =
 
         let fingerprint =
             BuiltinTools.fingerprint
-                [ "review:v1"
+                [ "review"
                   Json.serialize presets
                   authorities
                   |> List.map (fun authority ->
@@ -212,7 +212,7 @@ module internal ReviewCheck =
                                |> List.map ContentPart.Reference)
                         )
 
-                    return CallOutcome.Returned(Some body)
+                    return CallOutcome.Returned(ToolOutput.Content(Some body))
                 with
                 | :? StoreFailure as failure -> return raise failure
                 | failure -> return CallOutcome.Refused(Problem.create (Content.text limits failure.Message |> require))

@@ -684,6 +684,8 @@ Skip or Resolve unless the corresponding operation has a defined backend effect.
 
 Before blocked-Call resolution, make that Call's state, arguments, problem, and retained evidence available.
 Require the operator's resolution evidence and name Retry, Return result, and Mark failed distinctly.
+For check results, collect the configured check name, checked input digest, and observed details.
+Offer explicit pass, fail, and unknown verdicts. A passing result requires the digest.
 Submit the resolution through an explicit action. Recheck the target and state at
 activation. Another client's resolution removes obsolete controls. Keep the
 reader open and preserve any unsubmitted evidence draft.

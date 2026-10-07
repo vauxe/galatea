@@ -198,7 +198,127 @@ let tests =
         "client transports"
         [ testList
               "unit"
-              [ testCase "retained tool text resolves both detailed and conversation identities"
+              [ testCase "client errors preserve fatal store failures and correlate expected refusals"
+                <| fun () ->
+                    let request = Request.Control("request", ControlRequest.Pause "main")
+                    let failure = StoreFailure(InvalidOperationException "ledger unavailable")
+
+                    Expect.throwsT<StoreFailure>
+                        (fun () -> ClientHandlers.respond (fun _ -> raise failure) request |> ignore)
+                        "a storage fault must escape request handling"
+
+                    let result = ClientHandlers.respond (fun _ -> invalidOp "invalid request") request
+
+                    Expect.equal
+                        result
+                        (Notification.Problem
+                            { id = Some "request"
+                              text = "invalid request" })
+                        "ordinary refusals keep their request identity"
+
+                testCase "client admission does not convert a store failure into rejection"
+                <| fun () ->
+                    temporary (fun root ->
+                        let store = Store.openDirectory root |> ok
+                        (store :> IDisposable).Dispose()
+
+                        let limits =
+                            { maxParts = 32
+                              maxInlineUtf8Bytes = 65536L
+                              maxReferencedBytes = 1048576L
+                              maxPreviewUtf8Bytes = 1024L }
+
+                        let owner =
+                            { principal = "owner"
+                              channel = "test"
+                              origin = InputOrigin.Principal }
+
+                        Expect.throwsT<StoreFailure>
+                            (fun () ->
+                                ClientControl.admit limits store owner Ok "control" (ControlRequest.Pause "main")
+                                |> ignore)
+                            "the admission boundary preserves fatal storage failures")
+
+                testCase "control contracts preserve binding intent and structured check evidence"
+                <| fun () ->
+                    let controls =
+                        [ ControlRequest.Pause "main"
+                          ControlRequest.Resume "main"
+                          ControlRequest.Cancel "main"
+                          ControlRequest.Close "main"
+                          ControlRequest.Compact "main"
+                          ControlRequest.Budget("main", 4294967296L)
+                          for effort in [ None; Some None; Some(Some "high") ] do
+                              ControlRequest.Bind(
+                                  "main",
+                                  { model = Some "model"
+                                    reasoning_effort = effort
+                                    workdir = None
+                                    tools = Some []
+                                    read_scope = None
+                                    write_scope = None }
+                              )
+                          for result in
+                              [ Resolution.Retry "observed"
+                                Resolution.Returned "observed"
+                                Resolution.Failed "observed"
+                                Resolution.Check
+                                    { requirement = "tests"
+                                      version = Some(String.replicate 64 "a")
+                                      verdict = "pass"
+                                      details = "Observed passing tests." } ] do
+                              ControlRequest.Resolve("call", result) ]
+
+                    for control in controls do
+                        let request = Request.Control("control", control)
+
+                        Expect.equal
+                            (request |> ClientProtocol.encode |> Protocol.decode 4096 |> ok)
+                            request
+                            "wire roundtrip preserves meaning"
+
+                    for fields in [ "\"session\":\"main\",\"text\":\"unexpected\""; "\"session\":null" ] do
+                        let wire =
+                            "{\"kind\":\"control\",\"id\":\"bad\",\"control\":\"pause\"," + fields + "}"
+
+                        Expect.isError (Protocol.decode 4096 wire) "fixed fields are validated at the protocol boundary"
+
+                    Expect.isError
+                        (Protocol.decode
+                            4096
+                            """{"kind":"control","id":"bad","control":"resolve","call":"call","resolution":"returned","text":"pass","check":{"requirement":"tests","verdict":"pass"}}""")
+                        "a pass cannot omit the checked input"
+
+                testCase "history read contracts retain large offsets and reject malformed ranges"
+                <| fun () ->
+                    let wire =
+                        """{"kind":"recall","id":"read","view":"content_bytes","session_id":"session","digest":"digest","offset":4294967296,"maximum_bytes":4096}"""
+
+                    let decoded = Protocol.decode 4096 wire |> ok
+
+                    match decoded with
+                    | Request.ReadHistory(_,
+                                          { session = session
+                                            view = HistoryReadView.ContentBytes(digest, range) }) ->
+                        Expect.equal
+                            (session, digest, range.offset, range.maximumBytes)
+                            ("session", "digest", 4294967296L, 4096)
+                            "typed values preserve the request"
+                    | _ -> failtest "expected a typed history read"
+
+                    Expect.equal
+                        (Protocol.decode 4096 (ClientProtocol.encode decoded) |> ok)
+                        decoded
+                        "wire round trip retains the contract"
+
+                    for invalid in [ "-1"; "1.5"; "\"0\""; "null" ] do
+                        Expect.isError
+                            (Protocol.decode 4096 (wire.Replace("4294967296", invalid)))
+                            "invalid offsets fail at the protocol boundary"
+
+                    Expect.isError (Protocol.decode 4096 (wire.Replace("4096}", "16385}"))) "oversized read rejected"
+
+                testCase "retained tool text resolves both detailed and conversation identities"
                 <| fun () ->
                     let session = SessionId.derive [ "history-alias" ] |> ok
 
@@ -280,8 +400,7 @@ let tests =
                             """{"kind":"message","id":"stale","operation":"preview","path":"中文.txt","offset":9}"""
 
                     for operation, kind in
-                        [ RequestOperation.Control ControlOperation.Pause, "control"
-                          RequestOperation.Recall, "recall"
+                        [ RequestOperation.Recall, "recall"
                           RequestOperation.Workspace WorkspaceOperation.Preview, "workspace"
                           RequestOperation.Settings SettingsOperation.Get, "settings" ] do
                         let wire =
@@ -323,16 +442,6 @@ let tests =
                                 SettingsOperation.SetDefaults
                                 SettingsOperation.Capabilities ]
                               |> List.map RequestOperation.Settings
-                          yield!
-                              [ ControlOperation.Pause
-                                ControlOperation.Resume
-                                ControlOperation.Cancel
-                                ControlOperation.Close
-                                ControlOperation.Compact
-                                ControlOperation.Budget
-                                ControlOperation.Bind
-                                ControlOperation.Resolve ]
-                              |> List.map RequestOperation.Control
                           RequestOperation.Recall ]
 
                     for operation in operations do
@@ -375,7 +484,7 @@ let tests =
                               expected_revision = 7L
                               definition = definition }
 
-                        let request = Request.Goal("goal", goal)
+                        let request = Request.Control("goal", ControlRequest.Goal goal)
                         let decoded = request |> ClientProtocol.encode |> Protocol.decode 4096 |> ok
                         Expect.equal decoded request "goal roundtrip preserves its precondition and full definition"
 
@@ -423,7 +532,8 @@ let tests =
 
                     let running =
                         transport.Run(
-                            { snapshots = fun () -> []
+                            { failed = ignore
+                              snapshots = fun () -> []
                               request = fun _ -> failtest "No complete input is supplied." },
                             None,
                             stop.Token

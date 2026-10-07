@@ -22,6 +22,7 @@ module internal GoalSnapshots =
                     else
                         match (decodeAttempt transaction bytes).outcome with
                         | Some(CallOutcome.Returned(AttemptOutput.Content(Some body))) -> [ body ]
+                        | Some(CallOutcome.Returned(AttemptOutput.Check report)) -> [ report.details ]
                         | Some(CallOutcome.Returned(AttemptOutput.Model response)) ->
                             response.items
                             |> List.choose (function
@@ -159,11 +160,11 @@ module internal GoalTransitions =
         let tool, providerId =
             match call.target with
             | CallTarget.Tool(tool, Some id) when tool.name = GoalTool.toolName -> tool, id
-            | _ -> invalidOp "A goal decision requires a native tool Call."
+            | _ -> Dispatch.reject "A goal decision requires a native tool Call."
 
         let parentId =
             call.parent
-            |> Option.defaultWith (fun () -> invalidOp "A goal decision requires a model parent.")
+            |> Option.defaultWith (fun () -> Dispatch.reject "A goal decision requires a model parent.")
 
         let parent, _ = callIn transaction parentId
 
@@ -174,11 +175,11 @@ module internal GoalTransitions =
                 [ "@id", box (CallId.toText parentId) ]
                 (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
             |> List.tryHead
-            |> Option.defaultWith (fun () -> invalidOp "The parent response is not committed.")
+            |> Option.defaultWith (fun () -> Dispatch.reject "The parent response is not committed.")
 
         let request =
             source.request
-            |> Option.defaultWith (fun () -> invalidOp "The parent request is missing.")
+            |> Option.defaultWith (fun () -> Dispatch.reject "The parent request is missing.")
 
         let requestPosition =
             scalar
@@ -193,12 +194,12 @@ module internal GoalTransitions =
             || request.purpose <> ModelPurpose.Respond
             || not (request.tools |> List.exists (fun tool -> tool.name = GoalTool.toolName))
         then
-            invalidOp "The parent request did not authorize this goal decision."
+            Dispatch.reject "The parent request did not authorize this goal decision."
 
         let response =
             match source.outcome with
             | Some(CallOutcome.Returned(AttemptOutput.Model response)) -> response
-            | _ -> invalidOp "The parent model did not return a goal decision."
+            | _ -> Dispatch.reject "The parent model did not return a goal decision."
 
         let identity =
             CallId.derive [ CallId.toText parentId; "tool:" + providerId ]
@@ -216,7 +217,7 @@ module internal GoalTransitions =
                     | _ -> false)
             )
         then
-            invalidOp "The parent model did not return this goal decision."
+            Dispatch.reject "The parent model did not return this goal decision."
 
         tool, parent, requestPosition, response
 
@@ -225,7 +226,7 @@ module internal GoalTransitions =
         let goal =
             GoalRecords.read transaction call.session
             |> Option.filter Goals.isOpen
-            |> Option.defaultWith (fun () -> invalidOp "There is no open goal.")
+            |> Option.defaultWith (fun () -> Dispatch.reject "There is no open goal.")
 
         let revision =
             scalar transaction "SELECT goal_revision FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
@@ -235,13 +236,13 @@ module internal GoalTransitions =
             || callCancelled transaction call
             || callCancelled transaction parent
         then
-            invalidOp "The goal decision belongs to an obsolete goal revision."
+            Dispatch.reject "The goal decision belongs to an obsolete goal revision."
 
         if goal.definition.deadline |> Option.exists (fun due -> now >= due) then
-            invalidOp "The goal deadline has expired."
+            Dispatch.reject "The goal deadline has expired."
 
         if GoalSnapshots.hasUnseenGuidance transaction call.session requestPosition then
-            invalidOp "New guidance must be read before deciding the goal."
+            Dispatch.reject "New guidance must be read before deciding the goal."
 
         let newerModel =
             scalar
@@ -252,7 +253,7 @@ module internal GoalTransitions =
             |> unbox<int64>
 
         if newerModel <> 0L then
-            invalidOp "A newer model request superseded this goal decision."
+            Dispatch.reject "A newer model request superseded this goal decision."
 
         goal
 
@@ -271,9 +272,9 @@ module internal GoalTransitions =
             || (response.stopReason <> StopReason.Natural
                 && response.stopReason <> StopReason.ToolUse)
         then
-            invalidOp "goal_decide must be the only tool in a complete model response."
+            Dispatch.reject "goal_decide must be the only tool in a complete model response."
 
-        let decision = GoalTool.decodeArguments limits tool.arguments |> Database.require
+        let decision = GoalTool.decodeArguments limits tool.arguments |> Dispatch.require
 
         let seen, evidence =
             match decision.action with
@@ -297,10 +298,10 @@ module internal GoalTransitions =
                     let pendingCall, _ = callIn transaction id in pendingCall.position < requestPosition)
 
             if not (Set.isSubset (Set.ofList calls) seenPending) then
-                invalidOp "Waiting Calls must have been visible in the parent request."
+                Dispatch.reject "Waiting Calls must have been visible in the parent request."
         | _ -> ()
 
-        Goals.validateDecision goal evidence pending decision |> Database.require
+        Goals.validateDecision goal evidence pending decision |> Dispatch.require
 
         let selected =
             match decision.action with
@@ -315,14 +316,14 @@ module internal GoalTransitions =
                 before.IsNone
                 || before <> (evidence |> List.tryFind (fun item -> item.call = id)))
         then
-            invalidOp "Completion evidence changed or was not visible to the model."
+            Dispatch.reject "Completion evidence changed or was not visible to the model."
 
         match decision.action with
         | GoalAction.Complete _ when
             pending
             |> Set.exists (fun id -> let other, _ = callIn transaction id in other.position > requestPosition)
             ->
-            invalidOp "New unfinished work must be inspected before completion."
+            Dispatch.reject "New unfinished work must be inspected before completion."
         | _ -> ()
 
         goal, decision
@@ -370,7 +371,7 @@ module internal GoalTransitions =
             try
                 let _, parent, requestPosition, _ = source transaction call
                 Some(currentGoal transaction call parent requestPosition now)
-            with :? InvalidOperationException ->
+            with :? DispatchException ->
                 None
 
         match current with

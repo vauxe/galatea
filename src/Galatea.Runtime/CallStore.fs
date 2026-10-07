@@ -14,10 +14,10 @@ module CallStore =
                 validateCancellation transaction request.session expectedCancelPosition
 
                 if request.purpose <> ModelPurpose.Respond then
-                    invalidOp "A normal turn requires a response request."
+                    Dispatch.reject "A normal turn requires a response request."
 
                 if request.inputs.IsEmpty then
-                    invalidOp "A turn requires useful input."
+                    Dispatch.reject "A turn requires useful input."
 
                 let running =
                     scalar
@@ -27,7 +27,7 @@ module CallStore =
                     |> unbox<int64>
 
                 if running <> 0L then
-                    invalidOp "Session already has active or blocked model work."
+                    Dispatch.reject "Session already has active or blocked model work."
 
                 validateTurnInputs transaction request
 
@@ -41,7 +41,7 @@ module CallStore =
                             "SELECT useful FROM inputs WHERE id = @id;"
                             [ "@id", box (InputId.toText id) ]
                         |> unbox<int64> = 1L)
-                    |> Option.defaultWith (fun () -> invalidOp "A turn requires useful input.")
+                    |> Option.defaultWith (fun () -> Dispatch.reject "A turn requires useful input.")
 
                 let call =
                     { id =
@@ -81,7 +81,7 @@ module CallStore =
 
                 let request =
                     attempt.request
-                    |> Option.defaultWith (fun () -> invalidOp "Attempt has no model request.")
+                    |> Option.defaultWith (fun () -> Dispatch.reject "Attempt has no model request.")
 
                 let call, completed =
                     completeIn transaction attemptId (CallOutcome.Returned(AttemptOutput.Model response)) "settled" now
@@ -176,7 +176,7 @@ module CallStore =
                             create
                                 ("reply:" + string (index: int))
                                 (CallTarget.Reply(body, None))
-                                "reply:v1"
+                                "reply"
                                 (if child then
                                      ReplayPolicy.Repeatable
                                  else
@@ -306,12 +306,12 @@ module CallStore =
                                         binding = original.binding }
                                     <> original)
                             then
-                                invalidOp "Retry must retain its compaction cut."
+                                Dispatch.reject "Retry must retain its compaction cut."
 
                             match original.purpose, retryRequest with
                             | ModelPurpose.Respond, Some fresh ->
                                 if fresh.session <> call.session || fresh.purpose <> ModelPurpose.Respond then
-                                    invalidOp "Retry request does not match this Call."
+                                    Dispatch.reject "Retry request does not match this Call."
 
                                 validateTurnInputs transaction fresh
                                 validateBinding transaction fresh.session fresh.binding
@@ -372,9 +372,7 @@ module CallStore =
                         |> ignore
                     | _ -> ())
 
-        member this.CompleteCall
-            (contentLimits, attemptId, outcome: CallOutcome<AgentContent option>, now, ?goalBinding)
-            =
+        member this.CompleteCall(contentLimits, attemptId, outcome: CallOutcome<ToolOutput>, now, ?goalBinding) =
             this.Transact(fun transaction ->
                 let attempt = attemptIn transaction attemptId
                 let call, _ = callIn transaction attempt.call
@@ -393,10 +391,10 @@ module CallStore =
                                 let bind =
                                     goalBinding
                                     |> Option.defaultWith (fun () ->
-                                        invalidOp "Goal decisions require current tool bindings.")
+                                        Dispatch.reject "Goal decisions require current tool bindings.")
 
                                 Ok(GoalTransitions.prepare transaction contentLimits call bind now)
-                            with :? InvalidOperationException as failure ->
+                            with :? DispatchException as failure ->
                                 Error failure.Message
                         )
                     | _ -> None
@@ -417,7 +415,7 @@ module CallStore =
                                    action = action
                                    reason = ExactText.value decision.reason |}
 
-                        CallOutcome.Returned(Some(content contentLimits receipt))
+                        CallOutcome.Returned(ToolOutput.Content(Some(content contentLimits receipt)))
                     | None -> outcome
 
                 let retry =
@@ -426,7 +424,12 @@ module CallStore =
 
                 let recorded, body, state, due =
                     match outcome with
-                    | CallOutcome.Returned value ->
+                    | CallOutcome.Returned(ToolOutput.Check report) ->
+                        CallOutcome.Returned(AttemptOutput.Check report),
+                        CheckResults.content (Some call.id) report,
+                        "settled",
+                        0L
+                    | CallOutcome.Returned(ToolOutput.Content value) ->
                         CallOutcome.Returned(AttemptOutput.Content value),
                         value |> Option.defaultWith (fun () -> content contentLimits "Completed."),
                         "settled",
@@ -447,11 +450,6 @@ module CallStore =
                         problem.detail,
                         (if repeatable then "admitted" else "blocked"),
                         0L
-
-                match call.target, outcome with
-                | CallTarget.Tool(tool, _), CallOutcome.Returned(Some content) when tool.name = "check" ->
-                    CheckResults.decode contentLimits content |> ignore
-                | _ -> ()
 
                 let call, completed = completeIn transaction attemptId recorded state now
 
@@ -475,7 +473,6 @@ module CallStore =
                     else
                         deliverToolResult
                             transaction
-                            contentLimits
                             call
                             recorded
                             ("completion:" + string (attempt.number: int64))

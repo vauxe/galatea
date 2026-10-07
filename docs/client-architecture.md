@@ -21,6 +21,7 @@ Tui selects a typed `RequestOperation` and supplies its data.
 The decoded request retains its operation type through backend dispatch.
 The encoder writes the request kind, identity, and operation field.
 Goal requests carry a typed definition and an expected revision through backend dispatch.
+Fixed history reads carry typed queries and byte ranges. Response ownership uses those values without reading saved wire fields.
 Other operation handlers validate their data fields.
 HTTP passes decoded requests directly to the backend handler, which returns one response.
 One backend request boundary converts handler failures into responses with the original request identity.
@@ -69,6 +70,11 @@ interaction scenarios. It combines event handling, navigation, Git refresh
 decisions, and presentation reconciliation. The caller supplies terminal
 dimensions explicitly. When the client accepts a shell command, the same
 transition records its history and returns the process effect.
+
+Composer edits, input-history navigation, and submission use the same transition.
+Submission allocates identities from state and clears a draft only after local acceptance.
+Reference searches return delay effects. Their result events carry the editor identity, revision, query, and originating conversation.
+The transition rejects stale delay events before sending a search.
 
 | state | owner |
 |---|---|
@@ -133,8 +139,9 @@ Local validation belongs to its action. Retrying that action replaces its valida
 
 Focused transition functions share the snapshot and effects through one entry
 point. They create no independent stores or event buses. Focus restoration and
-draft recovery are transitions. Terminal resolves requested focus against
-available controls.
+draft recovery are transitions. Search reveal, return, reference entry, and dismissal use explicit actions.
+The host supplies terminal interaction and layout measurements without replacing the complete client interaction state. Tui selects semantic focus from the available controls.
+The terminal host applies that selection through Terminal primitives.
 
 Tui owns semantic styles and shared compositions for pickers, activity,
 notices, and hints. Terminal owns generic editing, selection, layout, and

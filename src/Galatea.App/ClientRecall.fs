@@ -4,6 +4,7 @@ open System
 open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
+open Galatea.Protocol
 
 module internal ClientRecall =
     let private require =
@@ -129,56 +130,22 @@ module internal ClientRecall =
         |> require
         |> fit
 
+    let read (store: Store) (request: HistoryRead) =
+        let session =
+            SessionId.tryParse request.session |> Result.mapError (sprintf "%A") |> require
+
+        if (store.Session session |> require).IsNone then
+            invalidOp "Session is unavailable."
+
+        match request.view with
+        | HistoryReadView.ContentBytes(digest, range) ->
+            contentBytes store session digest range.offset range.maximumBytes
+        | HistoryReadView.RecordText(record, entry, field, range) ->
+            recordText store session record entry field range.offset range.maximumBytes
+        | HistoryReadView.Conversation query ->
+            conversation store session query.query query.around query.record query.cursor query.pageSize
+
     let handle (store: Store) source (request: JsonElement) =
-        let text = ProviderJson.optionalString request
-
-        let required name =
-            text name |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
-
-        let number name fallback =
-            ProviderJson.field request name
-            |> Option.map _.GetInt32()
-            |> Option.defaultValue fallback
-
-        match text "view" with
-        | Some("content_bytes" | "record_text" | "conversation" as view) ->
-            let session =
-                text "session_id"
-                |> Option.orElse (if view = "conversation" then text "session" else None)
-                |> Option.defaultWith (fun () -> invalidOp "History reads require session_id.")
-                |> SessionId.tryParse
-                |> Result.mapError (sprintf "%A")
-                |> require
-
-            if (store.Session session |> require).IsNone then
-                invalidOp "Session is unavailable."
-
-            match view with
-            | "content_bytes" ->
-                contentBytes
-                    store
-                    session
-                    (required "digest")
-                    (int64 (number "offset" 0))
-                    (number "maximum_bytes" 16_384)
-            | "record_text" ->
-                recordText
-                    store
-                    session
-                    (required "record")
-                    (text "entry")
-                    (text "field" |> Option.defaultValue "text")
-                    (int64 (number "offset" 0))
-                    (number "maximum_bytes" 16_384)
-            | _ ->
-                conversation
-                    store
-                    session
-                    (text "query")
-                    (text "around")
-                    (text "record")
-                    (text "cursor")
-                    (number "page_size" 20)
-        | _ ->
-            let session = ClientControl.resolveSession store source (required "session")
-            RecallTool.query store session.id request |> require
+        let selector = ProviderJson.stringField request "session"
+        let session = ClientControl.resolveSession store source selector
+        RecallTool.query store session.id request |> require

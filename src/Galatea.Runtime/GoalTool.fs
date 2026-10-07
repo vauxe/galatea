@@ -7,18 +7,17 @@ open Galatea.Core
 
 module internal GoalTool =
     let toolName = "goal_decide"
-    let fingerprint = "goal-decide:v2"
 
     let declaration =
-        { name = toolName
-          description =
+        ToolDeclaration.create
+            toolName
             "Wait, complete, or fail the authorized goal. Call this as the only tool in its response. Otherwise continue working with ordinary tools. For wait, reason explains the needed input or work and calls lists pending Call IDs; use an empty list when waiting for new input. Complete requires passing configured checks for exact versions. Never change the objective or required checks. Call check to obtain evidence or status to inspect it and unfinished Calls."
-          inputSchema =
-            ExactText.tryCreate
+            (ExactText.tryCreate
                 65_536L
                 """{"type":"object","properties":{"action":{"type":"string","enum":["wait","complete","fail"]},"reason":{"type":"string"},"calls":{"type":"array","items":{"type":"string"}},"versions":{"type":"object","additionalProperties":{"type":"string"}},"evidence":{"type":"array","items":{"type":"string"}}},"required":["action","reason"],"additionalProperties":false}"""
-            |> Result.defaultWith (fun error -> invalidOp (string error))
-          contractKey = fingerprint }
+             |> Result.defaultWith (fun error -> invalidOp (string error)))
+
+    let fingerprint = declaration.contractKey
 
     let private require =
         function

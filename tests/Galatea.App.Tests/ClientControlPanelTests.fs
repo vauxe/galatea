@@ -595,6 +595,100 @@ let tests =
                                  | _ -> false))
                             "the retained Session metadata is loaded")
 
+                testCase "check recovery sends structured evidence from the rendered controls"
+                <| fun () ->
+                    let state = initial "call"
+                    let version = String.replicate 64 "a"
+
+                    let model =
+                        { TerminalPanelModel.empty with
+                            selectedCall = "approval-call"
+                            fieldDrafts =
+                                Map.ofList
+                                    [ ("draft", "call", "approval-call", "Check name"), "tests"
+                                      ("draft", "call", "approval-call", "Input digest"), version
+                                      ("draft", "call", "approval-call", "Resolution evidence"),
+                                      "Observed passing tests." ] }
+
+                    let state =
+                        { state with
+                            calls = Map.ofList [ "approval-call", call "blocked" ]
+                            panelModels = Map.ofList [ "draft", model ] }
+
+                    let retained: ClientItem =
+                        { id = "call:approval-call"
+                          kind = "tool"
+                          label = "check"
+                          textContent = ClientText.ofString ""
+                          source = ClientItemSource.Record 10L
+                          state = "blocked"
+                          call = Some "approval-call"
+                          turn = None
+                          attempt = None
+                          record = Some "approval-call"
+                          arguments = Some "{\"name\":\"tests\"}"
+                          parts = []
+                          availability = Some "exact"
+                          partCount = Some 0L
+                          fullText = Map.empty
+                          contentSlices = Map.empty
+                          metadata = None }
+
+                    let recovered =
+                        { state with
+                            calls = Map.empty
+                            sessions =
+                                state.sessions.Add(
+                                    "root",
+                                    { state.sessions["root"] with
+                                        blocked_calls = [ "approval-call" ] }
+                                )
+                            conversations =
+                                state.conversations.Add(
+                                    "draft",
+                                    { state.conversations["draft"] with
+                                        toolDetails = Map.ofList [ "approval-call", [ retained ] ] }
+                                ) }
+
+                    for current in [ state; recovered ] do
+                        inspect current (fun presentation token _ _ snapshot ->
+                            shown presentation token "Record pass"
+                            click presentation "call:button:Record pass"
+
+                            Expect.isTrue
+                                (SpinWait.SpinUntil(
+                                    (fun () ->
+                                        let _, effects = snapshot ()
+
+                                        effects
+                                        |> List.exists (function
+                                            | ClientEffect.Send _ -> true
+                                            | _ -> false)),
+                                    TimeSpan.FromSeconds 2.
+                                ))
+                                "the button submits its result"
+
+                            let _, effects = snapshot ()
+
+                            let request =
+                                effects
+                                |> List.pick (function
+                                    | ClientEffect.Send request -> Some request
+                                    | _ -> None)
+
+                            match request |> ClientProtocol.encode |> Protocol.decode 4096 with
+                            | Ok(Request.Control(_, ControlRequest.Resolve(target, Resolution.Check check))) ->
+                                Expect.equal target "approval-call" "the selected Call owns the result"
+                                Expect.equal check.requirement "tests" "the configured requirement is explicit"
+                                Expect.equal check.version (Some version) "the checked input is retained"
+                                Expect.equal check.verdict "pass" "the activated verdict is sent"
+
+                                Expect.equal
+                                    check.details
+                                    "Observed passing tests."
+                                    "details are separate from metadata"
+                            | other -> failtestf "Expected structured check recovery, got %A" other)
+
                 testCase "Call resolution controls disappear after a concurrent resolution"
                 <| fun _ ->
                     let state = initial "call"

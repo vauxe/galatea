@@ -132,7 +132,7 @@ let private request (call: Call) =
 
 let private report =
     function
-    | CallOutcome.Returned(Some result) -> CheckResults.decode limits result
+    | CallOutcome.Returned(ToolOutput.Check report) -> report
     | other -> failtestf "Expected check result: %A" other
 
 let tests =

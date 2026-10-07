@@ -222,7 +222,7 @@ let tests =
                                         StoreRecords.scalar transaction "SELECT * FROM missing_table;" [] |> ignore)
                                     |> ok
 
-                                    return CallOutcome.Returned None
+                                    return CallOutcome.Returned(ToolOutput.Content None)
                                 })
 
                         let execution = Execution(store, settings [ adapter ] emptyModel)
@@ -365,7 +365,12 @@ let tests =
 
                         Expect.equal reconciliation.kind AttemptKind.Reconcile "expired work can still be reconciled"
 
-                        store.CompleteCall(contentLimits, reconciliation.id, CallOutcome.Returned None, Instant 100L)
+                        store.CompleteCall(
+                            contentLimits,
+                            reconciliation.id,
+                            CallOutcome.Returned(ToolOutput.Content None),
+                            Instant 100L
+                        )
                         |> ok
                         |> ignore
 
@@ -493,7 +498,7 @@ let tests =
                         let started, cancelled = gates (), gates ()
 
                         let physical =
-                            TaskCompletionSource<CallOutcome<AgentContent option>>(
+                            TaskCompletionSource<CallOutcome<ToolOutput>>(
                                 TaskCreationOptions.RunContinuationsAsynchronously
                             )
 
@@ -538,7 +543,7 @@ let tests =
                             | Some(CallOutcome.Indeterminate _) -> ()
                             | outcome -> failtestf "Expected an unknown external outcome, got %A" outcome
                         finally
-                            physical.TrySetResult(CallOutcome.Returned None) |> ignore)
+                            physical.TrySetResult(CallOutcome.Returned(ToolOutput.Content None)) |> ignore)
                 testCase "cancellation before reconciliation preserves the original unknown effect"
                 <| fun () ->
                     temporary (fun directory ->
@@ -568,7 +573,7 @@ let tests =
                                 reconcile =
                                     Some(fun _ _ _ ->
                                         invoked <- true
-                                        Task.FromResult(CallOutcome.Returned None)) }
+                                        Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))) }
 
                         let configuration =
                             { settings [ adapter ] emptyModel with
@@ -623,7 +628,7 @@ let tests =
                         let adapter =
                             tool ReplayPolicy.AtMostOnce (fun _ _ -> Ok None) (fun _ _ _ ->
                                 Interlocked.Increment(&invoked) |> ignore
-                                Task.FromResult(CallOutcome.Returned None))
+                                Task.FromResult(CallOutcome.Returned(ToolOutput.Content None)))
 
                         let settings =
                             { settings [ adapter ] emptyModel with
@@ -738,7 +743,12 @@ let tests =
                         let due = Instant(current + 60000L)
                         store.ScheduleTimer(contentLimits, calls.Head.id, due, body "wake later") |> ok
 
-                        store.CompleteCall(contentLimits, timer.id, CallOutcome.Returned None, now ())
+                        store.CompleteCall(
+                            contentLimits,
+                            timer.id,
+                            CallOutcome.Returned(ToolOutput.Content None),
+                            now ()
+                        )
                         |> ok
                         |> ignore
 
@@ -865,7 +875,7 @@ let tests =
                                 store,
                                 settings
                                     [ tool ReplayPolicy.Repeatable (fun _ _ -> Ok None) (fun _ _ _ ->
-                                          Task.FromResult(CallOutcome.Returned None)) ]
+                                          Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))) ]
                                     emptyModel
                             )
 
@@ -941,7 +951,7 @@ let tests =
                             let configuration =
                                 { settings
                                       [ tool ReplayPolicy.Repeatable (fun _ _ -> Ok None) (fun _ _ _ ->
-                                            Task.FromResult(CallOutcome.Returned None)) ]
+                                            Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))) ]
                                       emptyModel with
                                     notify =
                                         function
@@ -1670,7 +1680,7 @@ let tests =
                                 store.CompleteCall(
                                     contentLimits,
                                     attempt.id,
-                                    CallOutcome.Returned(Some(body "pending child")),
+                                    CallOutcome.Returned(ToolOutput.Content(Some(body "pending child"))),
                                     now ()
                                 )
                                 |> ok
@@ -1812,7 +1822,7 @@ let tests =
                             let entered = gates ()
 
                             let pending =
-                                TaskCompletionSource<CallOutcome<AgentContent option>>(
+                                TaskCompletionSource<CallOutcome<ToolOutput>>(
                                     TaskCreationOptions.RunContinuationsAsynchronously
                                 )
 
@@ -1877,7 +1887,7 @@ let tests =
                                     ))
                                     "new input retains complete native tool pairing"
                             finally
-                                pending.TrySetResult(CallOutcome.Returned None) |> ignore
+                                pending.TrySetResult(CallOutcome.Returned(ToolOutput.Content None)) |> ignore
                                 execution.Drain().GetAwaiter().GetResult())
                 testCase "result window expires from durable model completion rather than later preparation"
                 <| fun () ->
@@ -1890,7 +1900,7 @@ let tests =
                         let entered = gates ()
 
                         let pending =
-                            TaskCompletionSource<CallOutcome<AgentContent option>>(
+                            TaskCompletionSource<CallOutcome<ToolOutput>>(
                                 TaskCreationOptions.RunContinuationsAsynchronously
                             )
 
@@ -1976,7 +1986,7 @@ let tests =
                                 1
                                 "expired windows do not duplicate the initial result"
                         finally
-                            pending.TrySetResult(CallOutcome.Returned None) |> ignore
+                            pending.TrySetResult(CallOutcome.Returned(ToolOutput.Content None)) |> ignore
                             execution.Drain().GetAwaiter().GetResult())
                 testCase "complete reasoning takes precedence over streamed reasoning"
                 <| fun () ->
@@ -2039,7 +2049,7 @@ let tests =
                                     task {
                                         Interlocked.Increment(&entered) |> ignore
                                         do! release.Task.WaitAsync token
-                                        return CallOutcome.Returned(Some(body "done"))
+                                        return CallOutcome.Returned(ToolOutput.Content(Some(body "done")))
                                     })
 
                             let configuration =
@@ -2089,12 +2099,12 @@ let tests =
                                 None
 
                         let oldPhysical =
-                            TaskCompletionSource<CallOutcome<AgentContent option>>(
+                            TaskCompletionSource<CallOutcome<ToolOutput>>(
                                 TaskCreationOptions.RunContinuationsAsynchronously
                             )
 
                         let newPhysical =
-                            TaskCompletionSource<CallOutcome<AgentContent option>>(
+                            TaskCompletionSource<CallOutcome<ToolOutput>>(
                                 TaskCreationOptions.RunContinuationsAsynchronously
                             )
 
@@ -2144,14 +2154,19 @@ let tests =
                             pump execution newSession (fun () -> Volatile.Read(&newEntered) = 1)
                             |> fun task -> task.GetAwaiter().GetResult()
 
-                            oldPhysical.SetResult(CallOutcome.Returned None)
-                            newPhysical.SetResult(CallOutcome.Returned None)
+                            oldPhysical.SetResult(CallOutcome.Returned(ToolOutput.Content None))
+                            newPhysical.SetResult(CallOutcome.Returned(ToolOutput.Content None))
                             execution.RunUntilIdle(newSession, CancellationToken.None).GetAwaiter().GetResult()
                             Expect.equal newEntered 4 "physical completion releases slots for every queued Call"
                         finally
                             dispatch.Set()
-                            oldPhysical.TrySetResult(CallOutcome.Returned None) |> ignore
-                            newPhysical.TrySetResult(CallOutcome.Returned None) |> ignore
+
+                            oldPhysical.TrySetResult(CallOutcome.Returned(ToolOutput.Content None))
+                            |> ignore
+
+                            newPhysical.TrySetResult(CallOutcome.Returned(ToolOutput.Content None))
+                            |> ignore
+
                             execution.Drain().GetAwaiter().GetResult())
                 testCase "provider capacity includes timed-out physical turns across Sessions"
                 <| fun () ->
@@ -2287,7 +2302,7 @@ let tests =
                                 task {
                                     entered.TrySetResult() |> ignore
                                     do! release.Task.WaitAsync token
-                                    return CallOutcome.Returned(Some(body "completed later"))
+                                    return CallOutcome.Returned(ToolOutput.Content(Some(body "completed later")))
                                 })
 
                         let model =
@@ -2428,7 +2443,7 @@ let tests =
                                 calls.Head.id,
                                 "resolve",
                                 outsider,
-                                BlockedCallResolution.Returned(Some(body "receipt")),
+                                BlockedCallResolution.Returned(ToolOutput.Content(Some(body "receipt"))),
                                 now ()
                             ))
                             "unrelated principal cannot invent evidence"
@@ -2439,7 +2454,7 @@ let tests =
                                 calls.Head.id,
                                 "resolve",
                                 source,
-                                BlockedCallResolution.Returned(Some(body "external receipt #42")),
+                                BlockedCallResolution.Returned(ToolOutput.Content(Some(body "external receipt #42"))),
                                 now ()
                             )
                             |> ok
@@ -2450,7 +2465,7 @@ let tests =
                                 calls.Head.id,
                                 "resolve",
                                 source,
-                                BlockedCallResolution.Returned(Some(body "external receipt #42")),
+                                BlockedCallResolution.Returned(ToolOutput.Content(Some(body "external receipt #42"))),
                                 now ()
                             )
                             |> ok
@@ -2495,7 +2510,10 @@ let tests =
                                             "adapter knows it is checking evidence"
 
                                         reconciliations <- reconciliations + 1
-                                        Task.FromResult(CallOutcome.Returned(Some(body "confirmed effect")))) }
+
+                                        Task.FromResult(
+                                            CallOutcome.Returned(ToolOutput.Content(Some(body "confirmed effect")))
+                                        )) }
 
                         let execution = Execution(store, settings [ adapter ] emptyModel)
                         execution.Recover()
@@ -2663,7 +2681,7 @@ let tests =
                                 store.CompleteCall(
                                     contentLimits,
                                     work.Value.id,
-                                    CallOutcome.Returned(Some(body "observed result")),
+                                    CallOutcome.Returned(ToolOutput.Content(Some(body "observed result"))),
                                     now ()
                                 )
                                 |> ok
@@ -2693,7 +2711,7 @@ let tests =
                                 store.CompleteCall(
                                     contentLimits,
                                     work.Value.id,
-                                    CallOutcome.Returned(Some(body "late result")),
+                                    CallOutcome.Returned(ToolOutput.Content(Some(body "late result"))),
                                     now ()
                                 )
                                 |> ok
@@ -2749,7 +2767,12 @@ let tests =
 
                         let _, work = store.ClaimCall(contentLimits, calls.Head.id, now ()) |> ok
 
-                        store.CompleteCall(contentLimits, work.id, CallOutcome.Returned(Some(body "observed")), now ())
+                        store.CompleteCall(
+                            contentLimits,
+                            work.id,
+                            CallOutcome.Returned(ToolOutput.Content(Some(body "observed"))),
+                            now ()
+                        )
                         |> ok
                         |> ignore
 

@@ -1,7 +1,6 @@
 namespace Galatea.App
 
 open System
-open System.Text.Json
 open System.Threading
 open Galatea.Core
 open Galatea.Runtime
@@ -142,11 +141,7 @@ module internal CheckTool =
                 ToolAdapter.bind id request adapter
                 |> Result.map (fun (fingerprint, policy, key) ->
                     BuiltinTools.fingerprint
-                        [ "check:v1"
-                          name
-                          request.name
-                          ExactText.value request.arguments
-                          fingerprint ],
+                        [ "check"; name; request.name; ExactText.value request.arguments; fingerprint ],
                     policy,
                     key)
             with failure ->
@@ -175,39 +170,10 @@ module internal CheckTool =
 
                         CheckVerdict.Unknown, None, details
 
-            let report =
-                { requirement = name
-                  version = version
-                  verdict = verdict
-                  details = details }
-
-            try
-                try
-                    CheckResults.content limits report
-                with _ ->
-                    let reference =
-                        store.RetainContent(
-                            limits.maxReferencedBytes,
-                            "application/json",
-                            None,
-                            Json.serialize details |> Utf8.encode
-                        )
-                        |> require
-
-                    let parts =
-                        ContentPart.Reference reference
-                        :: (AgentContent.references details |> List.map ContentPart.Reference)
-
-                    let retained = AgentContent.tryCreate limits parts |> require
-                    CheckResults.content limits { report with details = retained }
-            with _ ->
-                // A result that cannot be retained is not usable passing evidence.
-                CheckResults.content
-                    limits
-                    { requirement = name
-                      version = None
-                      verdict = CheckVerdict.Unknown
-                      details = body "The checker returned a result too large to record as check evidence." }
+            { requirement = name
+              version = version
+              verdict = verdict
+              details = details }
 
         let dispatch reconcile (context: AttemptContext) call (cancellation: CancellationToken) =
             task {
@@ -256,7 +222,10 @@ module internal CheckTool =
 
                         return
                             match outcome with
-                            | CallOutcome.Returned content -> CallOutcome.Returned(Some(report name content))
+                            | CallOutcome.Returned(ToolOutput.Content content) ->
+                                CallOutcome.Returned(ToolOutput.Check(report name content))
+                            | CallOutcome.Returned(ToolOutput.Check _) ->
+                                CallOutcome.Refused(problem "A configured checker cannot invoke another named check.")
                             | CallOutcome.Refused reason -> CallOutcome.Refused reason
                             | CallOutcome.Failed reason -> CallOutcome.Failed reason
                             | CallOutcome.RetryAt(due, reason) -> CallOutcome.RetryAt(due, reason)

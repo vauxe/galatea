@@ -293,3 +293,350 @@ module GoalRequest =
             |> Option.iter (fun value -> root["deadline"] <- JsonValue.Create value)
 
         JsonSerializer.SerializeToElement root
+
+/// Byte ranges and history queries are decoded before client or backend state handling.
+type HistoryRange = { offset: int64; maximumBytes: int }
+
+type ConversationQuery =
+    { query: string option
+      around: string option
+      record: string option
+      cursor: string option
+      pageSize: int }
+
+[<RequireQualifiedAccess>]
+type HistoryReadView =
+    | ContentBytes of digest: string * range: HistoryRange
+    | RecordText of record: string * entry: string option * field: string * range: HistoryRange
+    | Conversation of ConversationQuery
+
+type HistoryRead =
+    { session: string
+      view: HistoryReadView }
+
+module HistoryRead =
+    let tryDecode (root: JsonElement) =
+        let text name =
+            match root.TryGetProperty(name: string) with
+            | false, _ -> None
+            | true, value when value.ValueKind = JsonValueKind.Null -> None
+            | true, value when value.ValueKind = JsonValueKind.String -> value.GetString() |> Option.ofObj
+            | _ -> invalidOp (name + " must be text.")
+
+        let required name =
+            text name |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
+
+        let number name fallback =
+            match root.TryGetProperty(name: string) with
+            | false, _ -> fallback
+            | true, value ->
+                let mutable number = 0L
+
+                if value.ValueKind <> JsonValueKind.Number || not (value.TryGetInt64(&number)) then
+                    invalidOp (name + " must be an integer.")
+
+                number
+
+        let bounded name fallback maximum =
+            let value = number name (int64 fallback)
+
+            if value < 1L || value > int64 maximum then
+                invalidOp (name + " is outside its supported range.")
+
+            int value
+
+        let range () =
+            let offset = number "offset" 0L
+
+            if offset < 0L then
+                invalidOp "offset must be nonnegative."
+
+            { offset = offset
+              maximumBytes = bounded "maximum_bytes" 16_384 16_384 }
+
+        match text "view" with
+        | Some("content_bytes" | "record_text" | "conversation" as view) ->
+            let session =
+                text "session_id"
+                |> Option.orElse (if view = "conversation" then text "session" else None)
+                |> Option.defaultWith (fun () -> invalidOp "History reads require session_id.")
+
+            let view =
+                match view with
+                | "content_bytes" -> HistoryReadView.ContentBytes(required "digest", range ())
+                | "record_text" ->
+                    HistoryReadView.RecordText(
+                        required "record",
+                        text "entry",
+                        text "field" |> Option.defaultValue "text",
+                        range ()
+                    )
+                | _ ->
+                    HistoryReadView.Conversation
+                        { query = text "query"
+                          around = text "around"
+                          record = text "record"
+                          cursor = text "cursor"
+                          pageSize = bounded "page_size" 20 100 }
+
+            Some { session = session; view = view }
+        | _ -> None
+
+    let toJson id (request: HistoryRead) =
+        let root = JsonObject()
+        root["kind"] <- JsonValue.Create "recall"
+        root["id"] <- JsonValue.Create(id: string)
+        root["session_id"] <- JsonValue.Create request.session
+        let text (name: string) (value: string) = root[name] <- JsonValue.Create value
+        let optional name value = value |> Option.iter (text name)
+
+        let range value =
+            root["offset"] <- JsonValue.Create value.offset
+            root["maximum_bytes"] <- JsonValue.Create value.maximumBytes
+
+        match request.view with
+        | HistoryReadView.ContentBytes(digest, slice) ->
+            text "view" "content_bytes"
+            text "digest" digest
+            range slice
+        | HistoryReadView.RecordText(record, entry, field, slice) ->
+            text "view" "record_text"
+            text "record" record
+            optional "entry" entry
+            text "field" field
+            range slice
+        | HistoryReadView.Conversation query ->
+            text "view" "conversation"
+            optional "query" query.query
+            optional "around" query.around
+            optional "record" query.record
+            optional "cursor" query.cursor
+            root["page_size"] <- JsonValue.Create query.pageSize
+
+        JsonSerializer.SerializeToElement root
+
+type BindingRequest =
+    { model: string option
+      reasoning_effort: string option option
+      workdir: string option
+      tools: string list option
+      read_scope: string list option
+      write_scope: string list option }
+
+type CheckResultRequest =
+    { requirement: string
+      version: string option
+      verdict: string
+      details: string }
+
+[<RequireQualifiedAccess>]
+type Resolution =
+    | Retry of string
+    | Returned of string
+    | Check of CheckResultRequest
+    | Failed of string
+
+[<RequireQualifiedAccess>]
+type ControlRequest =
+    | Pause of session: string
+    | Resume of session: string
+    | Cancel of session: string
+    | Close of session: string
+    | Compact of session: string
+    | Budget of session: string * tokens: int64
+    | Bind of session: string * change: BindingRequest
+    | Goal of GoalRequest
+    | Resolve of call: string * result: Resolution
+
+module ControlRequest =
+    let private text (root: JsonElement) name =
+        let value = root.GetProperty(name: string)
+
+        if value.ValueKind <> JsonValueKind.String then
+            invalidOp (name + " must be text.")
+
+        value.GetString()
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
+
+    let private optional (root: JsonElement) name =
+        match root.TryGetProperty(name: string) with
+        | false, _ -> None
+        | true, value when value.ValueKind = JsonValueKind.Null -> None
+        | _ -> Some(text root name)
+
+    let private fields allowed (root: JsonElement) =
+        let names = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
+
+        if Set.ofList names |> Set.count <> names.Length then
+            invalidOp "Duplicate control field."
+
+        if names |> List.exists (fun name -> not (List.contains name allowed)) then
+            invalidOp "Unknown control field."
+
+    let ofJson operation (root: JsonElement) =
+        if operation = "goal" then
+            ControlRequest.Goal(GoalRequest.ofJson root)
+        else
+            let allowed =
+                match operation with
+                | "resolve" -> [ "call"; "resolution"; "text"; "check" ]
+                | "budget" -> [ "session"; "tokens" ]
+                | "bind" ->
+                    [ "session"
+                      "model"
+                      "reasoning_effort"
+                      "workdir"
+                      "tools"
+                      "read_scope"
+                      "write_scope" ]
+                | _ -> [ "session" ]
+
+            fields ([ "kind"; "id"; "control" ] @ allowed) root
+
+            if operation = "resolve" then
+                let evidence = text root "text"
+
+                let result =
+                    match text root "resolution", root.TryGetProperty "check" with
+                    | "returned", (true, check) ->
+                        fields [ "requirement"; "version"; "verdict" ] check
+                        let verdict = text check "verdict"
+
+                        if not (List.contains verdict [ "pass"; "fail"; "unknown" ]) then
+                            invalidOp "Check verdict must be pass, fail, or unknown."
+
+                        let version = optional check "version"
+
+                        if verdict = "pass" && version.IsNone then
+                            invalidOp "A passing check requires its input digest."
+
+                        Resolution.Check
+                            { requirement = text check "requirement"
+                              version = version
+                              verdict = verdict
+                              details = evidence }
+                    | _, (true, _) -> invalidOp "Only returned check results accept check evidence."
+                    | "returned", _ -> Resolution.Returned evidence
+                    | "retry", _ -> Resolution.Retry evidence
+                    | "failed", _ -> Resolution.Failed evidence
+                    | _ -> invalidOp "Resolution must be retry, returned, or failed."
+
+                ControlRequest.Resolve(text root "call", result)
+            else
+                let session = text root "session"
+
+                match operation with
+                | "pause" -> ControlRequest.Pause session
+                | "resume" -> ControlRequest.Resume session
+                | "cancel" -> ControlRequest.Cancel session
+                | "close" -> ControlRequest.Close session
+                | "compact" -> ControlRequest.Compact session
+                | "budget" ->
+                    let value = root.GetProperty "tokens"
+                    let mutable tokens = 0L
+
+                    if value.ValueKind <> JsonValueKind.Number || not (value.TryGetInt64(&tokens)) then
+                        invalidOp "tokens must be a 64-bit integer."
+
+                    ControlRequest.Budget(session, tokens)
+                | "bind" ->
+                    let strings name =
+                        match root.TryGetProperty(name: string) with
+                        | false, _ -> None
+                        | true, value ->
+                            value.EnumerateArray()
+                            |> Seq.map (fun item ->
+                                if item.ValueKind <> JsonValueKind.String then
+                                    invalidOp (name + " must contain text.")
+
+                                item.GetString() |> Option.ofObj |> Option.defaultValue "")
+                            |> Seq.toList
+                            |> Some
+
+                    ControlRequest.Bind(
+                        session,
+                        { model = optional root "model"
+                          reasoning_effort =
+                            match root.TryGetProperty "reasoning_effort" with
+                            | false, _ -> None
+                            | _ -> Some(optional root "reasoning_effort")
+                          workdir = optional root "workdir"
+                          tools = strings "tools"
+                          read_scope = strings "read_scope"
+                          write_scope = strings "write_scope" }
+                    )
+                | _ -> invalidOp "Unknown control operation."
+
+    let toJson id control =
+        let root = JsonObject()
+        let text name (value: string) = root.Add(name, JsonValue.Create value)
+        let optional name value = value |> Option.iter (text name)
+
+        let operation name session =
+            text "control" name
+            text "session" session
+
+        text "kind" "control"
+        text "id" id
+
+        match control with
+        | ControlRequest.Goal goal -> GoalRequest.toJson id goal
+        | _ ->
+            match control with
+            | ControlRequest.Pause session -> operation "pause" session
+            | ControlRequest.Resume session -> operation "resume" session
+            | ControlRequest.Cancel session -> operation "cancel" session
+            | ControlRequest.Close session -> operation "close" session
+            | ControlRequest.Compact session -> operation "compact" session
+            | ControlRequest.Budget(session, tokens) ->
+                operation "budget" session
+                root.Add("tokens", JsonValue.Create tokens)
+            | ControlRequest.Bind(session, change) ->
+                operation "bind" session
+                optional "model" change.model
+                optional "workdir" change.workdir
+
+                change.reasoning_effort
+                |> Option.iter (fun value -> root.Add("reasoning_effort", JsonSerializer.SerializeToNode value))
+
+                change.tools
+                |> Option.iter (fun value -> root.Add("tools", JsonSerializer.SerializeToNode value))
+
+                change.read_scope
+                |> Option.iter (fun value -> root.Add("read_scope", JsonSerializer.SerializeToNode value))
+
+                change.write_scope
+                |> Option.iter (fun value -> root.Add("write_scope", JsonSerializer.SerializeToNode value))
+            | ControlRequest.Resolve(call, result) ->
+                text "control" "resolve"
+                text "call" call
+
+                let evidence =
+                    match result with
+                    | Resolution.Retry value ->
+                        text "resolution" "retry"
+                        value
+                    | Resolution.Failed value ->
+                        text "resolution" "failed"
+                        value
+                    | Resolution.Returned value ->
+                        text "resolution" "returned"
+                        value
+                    | Resolution.Check check ->
+                        text "resolution" "returned"
+
+                        root.Add(
+                            "check",
+                            JsonSerializer.SerializeToNode
+                                {| requirement = check.requirement
+                                   version = check.version
+                                   verdict = check.verdict |}
+                        )
+
+                        check.details
+
+                text "text" evidence
+            | ControlRequest.Goal _ -> ()
+
+            JsonSerializer.SerializeToElement root

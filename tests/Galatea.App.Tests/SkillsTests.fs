@@ -73,7 +73,7 @@ let private withCatalog contentLimits (descriptions: (string * string) list) tes
 
 let private page raw =
     function
-    | CallOutcome.Returned(Some content) ->
+    | CallOutcome.Returned(ToolOutput.Content(Some content)) ->
         let text = Content.preview content
         use document = JsonDocument.Parse text
         let json = document.RootElement
@@ -238,12 +238,12 @@ let tests =
                         let invoke = invoke root tool
 
                         match invoke """{"operation":"load","name":"example"}""" with
-                        | CallOutcome.Returned(Some content) ->
+                        | CallOutcome.Returned(ToolOutput.Content(Some content)) ->
                             Expect.stringContains (Content.preview content) "Read the resource" "instructions load"
                         | value -> failtestf "unexpected instruction result %A" value
 
                         match invoke """{"operation":"resource","name":"example","path":"reference.txt"}""" with
-                        | CallOutcome.Returned(Some content) ->
+                        | CallOutcome.Returned(ToolOutput.Content(Some content)) ->
                             Expect.stringContains
                                 (Content.preview content)
                                 "resource fact"
@@ -253,7 +253,7 @@ let tests =
                         File.WriteAllText(Path.Combine(skill, "reference.txt"), "updated resource fact")
 
                         match invoke """{"operation":"resource","name":"example","path":"reference.txt"}""" with
-                        | CallOutcome.Returned(Some content) ->
+                        | CallOutcome.Returned(ToolOutput.Content(Some content)) ->
                             Expect.stringContains
                                 (Content.preview content)
                                 "updated resource fact"
@@ -264,7 +264,7 @@ let tests =
                         File.WriteAllText(Path.Combine(skill, "large.txt"), large)
 
                         match invoke """{"operation":"resource","name":"example","path":"large.txt"}""" with
-                        | CallOutcome.Returned(Some content) ->
+                        | CallOutcome.Returned(ToolOutput.Content(Some content)) ->
                             let reference =
                                 AgentContent.parts content
                                 |> List.choose (function

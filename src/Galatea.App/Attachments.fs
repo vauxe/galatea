@@ -67,5 +67,6 @@ module internal Attachments =
 
             AgentContent.tryCreate limits (initial @ parts)
             |> Result.mapError (sprintf "%A")
-        with error ->
-            Error error.Message
+        with
+        | :? StoreFailure -> reraise ()
+        | error -> Error error.Message

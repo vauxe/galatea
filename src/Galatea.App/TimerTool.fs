@@ -65,7 +65,7 @@ module internal TimerTool =
                                        handle = CallId.toText handle |}
                             | _ -> invalidOp "Unknown timer operation."
 
-                        return CallOutcome.Returned(Some(Content.resultText result))
+                        return CallOutcome.Returned(ToolOutput.Content(Some(Content.resultText result)))
                     with
                     | :? StoreFailure as failure -> return raise failure
                     | failure ->

@@ -119,7 +119,7 @@ module PresentationStore =
                     let controls = dispatchControlsIn transaction session
 
                     if controls.ended then
-                        invalidOp "Session has ended."
+                        Dispatch.reject "Session has ended."
 
                     execute
                         transaction
