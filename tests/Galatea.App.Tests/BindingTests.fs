@@ -71,23 +71,10 @@ let private control store validate id fields =
             + "}"
         )
 
-    match
-        RequestOperation.parse
-            "control"
-            (request.RootElement.GetProperty("control").GetString()
-             |> Option.ofObj
-             |> Option.get)
-    with
-    | RequestOperation.Control operation ->
-        ClientControl.admit
-            limits
-            store
-            owner
-            validate
-            id
-            operation
-            (Request.payload (RequestOperation.Control operation) request.RootElement)
-    | _ -> failtest "Expected a control operation."
+    match Protocol.decode 1_048_576 (request.RootElement.GetRawText()) with
+    | Ok(Request.Control(_, control)) -> ClientControl.admit limits store owner validate id control
+    | Ok _ -> failtest "Expected a control operation."
+    | Error error -> Error error.text
 
 let tests =
     testList

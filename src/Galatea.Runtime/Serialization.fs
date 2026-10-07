@@ -23,13 +23,13 @@ module internal Serialization =
     /// Cursor text is external input, not a persisted record.
     let decodeCursor<'a> name (value: string) =
         if value.Length > 2048 then
-            invalidOp (name + " cursor is too large.")
+            Dispatch.reject (name + " cursor is too large.")
 
         try
             Convert.FromBase64String value |> decode<'a>
         with
         | :? FormatException
-        | :? JsonException -> invalidOp (name + " cursor is malformed.")
+        | :? JsonException -> Dispatch.reject (name + " cursor is malformed.")
 
     let withConverter (converter: JsonConverter) =
         let configured = JsonSerializerOptions(options)

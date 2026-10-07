@@ -17,10 +17,10 @@ open Galatea.Runtime
 module internal ShellWorkerStore =
 
     [<Literal>]
-    let internal workerArgument = "__galatea_target_shell_worker_v1"
+    let internal workerArgument = "__galatea_target_shell_worker"
 
     [<Literal>]
-    let internal workerEnvironment = "GALATEA_TARGET_SHELL_WORKER_V1"
+    let internal workerEnvironment = "GALATEA_TARGET_SHELL_WORKER"
 
     [<Literal>]
     let internal workerEnvironmentValue = "authorized"
@@ -267,7 +267,6 @@ module internal ShellWorkerStore =
 
     let internal launchJson (launch: Launch) =
         let root = JsonObject()
-        addInt64 root "version" 1L
         addString root "session" launch.session
         addString root "action_id" (CallId.toText launch.actionId)
         addString root "program" launch.program
@@ -286,9 +285,6 @@ module internal ShellWorkerStore =
     let internal readLaunch directory =
         use document = parseDocument (launchPath directory)
         let root = document.RootElement
-
-        if root.GetProperty("version").GetInt32() <> 1 then
-            invalidOp "unsupported shell launch record"
 
         { session = requiredString root "session"
           actionId =
@@ -309,7 +305,6 @@ module internal ShellWorkerStore =
 
     let internal stateJson (state: WorkerState) =
         let root = JsonObject()
-        addInt64 root "version" 1L
         addInt64 root "revision" state.revision
         addString root "status" state.status
         addInt64 root "worker_pid" (int64 state.workerPid)
@@ -339,9 +334,6 @@ module internal ShellWorkerStore =
     let internal readState directory =
         use document = parseDocument (statePath directory)
         let root = document.RootElement
-
-        if root.GetProperty("version").GetInt32() <> 1 then
-            invalidOp "unsupported shell state"
 
         { revision = root.GetProperty("revision").GetInt64()
           status = requiredString root "status"
@@ -374,7 +366,6 @@ module internal ShellWorkerStore =
 
     let internal controlJson nextSequence =
         let root = JsonObject()
-        addInt64 root "version" 1L
         addInt64 root "next_sequence" nextSequence
         root
 
@@ -382,23 +373,16 @@ module internal ShellWorkerStore =
         use document = parseDocument (controlPath directory)
         let root = document.RootElement
 
-        if root.GetProperty("version").GetInt32() <> 1 then
-            invalidOp "unsupported shell control record"
-
         root.GetProperty("next_sequence").GetInt64()
 
     let internal consumerJson consumed =
         let root = JsonObject()
-        addInt64 root "version" 1L
         addInt64 root "consumed_bytes" consumed
         root
 
     let internal readConsumed directory =
         use document = parseDocument (consumerPath directory)
         let root = document.RootElement
-
-        if root.GetProperty("version").GetInt32() <> 1 then
-            invalidOp "unsupported shell consumer record"
 
         root.GetProperty("consumed_bytes").GetInt64()
 
@@ -412,7 +396,6 @@ module internal ShellWorkerStore =
 
     let internal requestJson (request: ControlRequest) =
         let root = JsonObject()
-        addInt64 root "version" 1L
         addInt64 root "sequence" request.sequence
         addString root "operation_id" request.operationId
         addString root "operation" request.operation
@@ -427,9 +410,6 @@ module internal ShellWorkerStore =
         use document = parseDocument path
         let root = document.RootElement
 
-        if root.GetProperty("version").GetInt32() <> 1 then
-            invalidOp "unsupported shell request"
-
         { sequence = root.GetProperty("sequence").GetInt64()
           operationId = requiredString root "operation_id"
           operation = requiredString root "operation"
@@ -438,7 +418,6 @@ module internal ShellWorkerStore =
 
     let internal acknowledgementJson (status: string) (reason: string option) =
         let root = JsonObject()
-        addInt64 root "version" 1L
         addString root "status" status
         reason |> Option.map boundedStateText |> Option.iter (addString root "reason")
         root
@@ -447,15 +426,11 @@ module internal ShellWorkerStore =
         use document = parseDocument path
         let root = document.RootElement
 
-        if root.GetProperty("version").GetInt32() <> 1 then
-            invalidOp "unsupported shell acknowledgement"
-
         { status = requiredString root "status"
           reason = optionalString root "reason" }
 
     let internal observationJson (observation: Observation) =
         let root = JsonObject()
-        addInt64 root "version" 1L
         addString root "action_id" (CallId.toText observation.actionId)
         addInt64 root "start_offset" observation.startOffset
         addInt64 root "end_offset" observation.endOffset
@@ -464,9 +439,6 @@ module internal ShellWorkerStore =
     let internal readObservation path =
         use document = parseDocument path
         let root = document.RootElement
-
-        if root.GetProperty("version").GetInt32() <> 1 then
-            invalidOp "unsupported shell observation"
 
         { actionId =
             CallId.tryParse (requiredString root "action_id")

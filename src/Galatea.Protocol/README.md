@@ -9,7 +9,7 @@ without exposing database records.
 
 | file | responsibility |
 |---|---|
-| [ClientContracts.fs](ClientContracts.fs) | Define goal requests, Session-query filters, retained conversation items, and their codecs. |
+| [ClientContracts.fs](ClientContracts.fs) | Define typed controls, history reads, Session-query filters, retained conversation items, and their codecs. |
 | [Protocol.fs](Protocol.fs) | Define shared request operations, response matching, notifications, snapshots, and the injected client communication interface. Decode requests and encode notifications. Read bounded UTF-8 lines. |
 | [ClientProtocol.fs](ClientProtocol.fs) | Encode client requests and decode notifications. |
 

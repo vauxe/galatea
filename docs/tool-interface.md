@@ -41,11 +41,11 @@ under the [budget rules](../ARCHITECTURE.md#budgets-and-limits).
 Session pauses and resource limits can prevent tool dispatch.
 
 A **contract key** is a stable identifier for a tool declaration.
-App normally derives it from the name, description, and input schema digest.
-Runtime's `goal_decide` uses the versioned identifier `goal-decide:v2`.
+App tools and Runtime's `goal_decide` derive it from the name, description, and input schema digest.
 An adapter **fingerprint** identifies its execution contract and configuration.
-App normally derives fingerprints from digests; Runtime can use versioned
-identifiers. Recovery requires the recorded fingerprint.
+Adapters derive fingerprints from their declaration, authority, and relevant configuration, without manually numbered prefixes.
+Runtime uses a fixed identity for its internal reply delivery.
+Recovery requires the recorded fingerprint.
 
 An **exclusion key** identifies a resource that requires serial execution.
 
@@ -132,7 +132,7 @@ and cancellation token. It reports one outcome:
 
 | outcome | meaning |
 |---|---|
-| `Returned` | The adapter returned a result, with optional content. |
+| `Returned` | The adapter returned ordinary content or a typed check report. |
 | `Refused` | Execution did not start. |
 | `Failed` | Execution started and failed conclusively. |
 | `RetryAt` | The action can safely retry at or after the specified instant. |
@@ -141,6 +141,12 @@ and cancellation token. It reports one outcome:
 Adapters validate arguments before execution and return complete results afterward.
 Runtime applies content limits to result presentation.
 Ledger failures stop dispatch.
+
+`ToolOutput.Content` carries optional ordinary content. `ToolOutput.Check` carries a `CheckReport` with its requirement, version, verdict, and details.
+Runtime saves the check fields independently of displayed text and applies presentation retention to the details.
+Only a named check can return check evidence. Runtime validates its requirement against the admitted Call and configured checks.
+Model-facing receipts add the Runtime Call identity when rendered. Adapter execution evidence never derives from those receipts.
+Operator resolution accepts the same typed check evidence. Displayed receipts are not an input format.
 
 Before the terminal Attempt commits, Runtime retains returned content by
 digest. If retention fails, the outcome remains `Returned`.
@@ -172,21 +178,23 @@ Input. The control carries one value:
 ```fsharp
 type BlockedCallResolution =
     | Retry of Problem
-    | Returned of AgentContent option
+    | Returned of ToolOutput
     | Failed of Problem
 ```
 
 | resolution | effect |
 |---|---|
 | `Retry reason` | Record a reconciliation Attempt and reopen the Call now. |
-| `Returned content` | Settle the Call with the confirmed result. A turn Call cannot use this case. |
+| `Returned output` | Settle the Call with ordinary content or a typed check report. A turn Call cannot use this case. |
 | `Failed reason` | Settle the Call with the confirmed failure. |
 
 The result Input reaches the model through the normal result path.
 If the Call is not blocked, Runtime rejects the resolution.
 The user must supply nonempty evidence for the choice.
 Runtime does not infer which resolution is safe.
-`Returned` must include content.
+`Returned` must include nonempty content or check details.
+A check result must identify the configured requirement requested by its Call.
+A passing check must include the digest of its checked input.
 A local [client](client.md) can send these controls.
 
 ## Built-in tools

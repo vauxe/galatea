@@ -280,7 +280,7 @@ module internal DelegateTool =
                                     {| status = "cancelled"
                                        handle = CallId.toText handle |}
 
-                        return CallOutcome.Returned(Some(Content.resultText result))
+                        return CallOutcome.Returned(ToolOutput.Content(Some(Content.resultText result)))
                     with
                     | :? StoreFailure as failure -> return raise failure
                     | failure ->

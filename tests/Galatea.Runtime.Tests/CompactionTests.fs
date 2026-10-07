@@ -447,7 +447,7 @@ let tests =
                         store.CompleteCall(
                             limits,
                             running.id,
-                            CallOutcome.Returned(Some(body (String.replicate 4000 "result"))),
+                            CallOutcome.Returned(ToolOutput.Content(Some(body (String.replicate 4000 "result")))),
                             now ()
                         )
                         |> ok

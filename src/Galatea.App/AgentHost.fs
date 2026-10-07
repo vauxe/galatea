@@ -52,7 +52,7 @@ module internal AgentHost =
     // can be disposed, and stop accepting clients if scheduling fails.
     let runLifecycle
         (startScheduler: CancellationToken -> Task<unit>)
-        (startTransport: CancellationToken -> Task<unit>)
+        (startTransport: (exn -> unit) -> CancellationToken -> Task<unit>)
         (isBusy: unit -> bool)
         (cleanHistory: unit -> unit)
         (cancellation: CancellationToken)
@@ -63,6 +63,9 @@ module internal AgentHost =
             let mutable scheduler: Task<unit> option = None
             let mutable transport: Task<unit> option = None
             let mutable result = Ok()
+
+            let fatal =
+                TaskCompletionSource<exn>(TaskCreationOptions.RunContinuationsAsynchronously)
 
             let recordFailure (failure: exn) =
                 match result with
@@ -80,11 +83,15 @@ module internal AgentHost =
                     if not cancellation.IsCancellationRequested then
                         invalidOp "Execution stopped before accepting clients."
                 elif not cancellation.IsCancellationRequested then
-                    let serving = startTransport transportStop.Token
-                    transport <- Some serving
-                    let! completed = Task.WhenAny(scheduled, serving)
+                    let serving =
+                        startTransport (fun error -> fatal.TrySetResult error |> ignore) transportStop.Token
 
-                    if obj.ReferenceEquals(completed, scheduled) then
+                    transport <- Some serving
+                    let! completed = Task.WhenAny [| scheduled :> Task; serving :> Task; fatal.Task :> Task |]
+
+                    if obj.ReferenceEquals(completed, fatal.Task) then
+                        raise fatal.Task.Result
+                    elif obj.ReferenceEquals(completed, scheduled) then
                         do! scheduled
 
                         if not cancellation.IsCancellationRequested then
@@ -620,16 +627,10 @@ module internal AgentHost =
                             id,
                             JsonSerializer.SerializeToElement {| session = SessionId.toText target |}
                         )
-                    | Request.Goal(id, _)
-                    | Request.Execute(id, RequestOperation.Control _, _) ->
-                        let admitted =
-                            match request with
-                            | Request.Goal(_, goal) -> ClientControl.admitGoal limits store source id goal
-                            | Request.Execute(_, RequestOperation.Control operation, arguments) ->
-                                ClientControl.admit limits store source validateBinding id operation arguments
-                            | _ -> invalidOp "Expected a control request."
+                    | Request.Control(id, control) ->
+                        let receipt =
+                            ClientControl.admit limits store source validateBinding id control |> require
 
-                        let receipt = require admitted
                         publishSession receipt.session
 
                         match store.Goal receipt.session |> require with
@@ -651,6 +652,7 @@ module internal AgentHost =
                             InputId.toText receipt.input,
                             receipt.position
                         )
+                    | Request.Execute(_, RequestOperation.Control _, _) -> invalidOp "Controls require typed requests."
                     | Request.Sessions(id, request) ->
                         let page =
                             store.ListSessions(
@@ -691,6 +693,8 @@ module internal AgentHost =
                                    cursor = page.continuation |}
 
                         Notification.Query("sessions", id, result)
+                    | Request.ReadHistory(id, request) ->
+                        Notification.Query("recall", id, ClientRecall.read store request)
                     | Request.Execute(id, RequestOperation.Recall, request) ->
                         Notification.Query("recall", id, ClientRecall.handle store source request)
                     | Request.Execute(id, RequestOperation.Workspace operation, request) ->
@@ -768,16 +772,16 @@ module internal AgentHost =
 
                         Notification.Query("settings", id, require result)
 
-                let handlers =
-                    { request = ClientHandlers.respond processRequest
-                      snapshots = fun () -> store.Sessions() |> require |> List.map (snapshot >> Notification.Session) }
-
                 return!
                     runLifecycle
                         (fun token -> execution.Run token)
-                        (fun token ->
+                        (fun failed token ->
                             transport.Run(
-                                handlers,
+                                { request = ClientHandlers.respond processRequest
+                                  failed = failed
+                                  snapshots =
+                                    fun () ->
+                                        store.Sessions() |> require |> List.map (snapshot >> Notification.Session) },
                                 (if idleExit then
                                      Some(fun () -> not execution.HasPendingWork)
                                  else

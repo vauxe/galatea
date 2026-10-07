@@ -295,17 +295,13 @@ let tests =
                     let initial = ClientState.create "/project" "draft"
                     let editor = (TextEditor "draft").Insert " text"
 
-                    let interaction =
-                        { initial.interaction with
-                            editors = Map.ofList [ "draft:message", editor ] }
-
                     let saved, effects =
-                        ClientState.update (ClientEvent.Act(ClientAction.UpdateInteraction interaction)) initial
+                        ClientState.update (ClientEvent.Act(ClientAction.SetEditor("draft:message", editor))) initial
 
                     let switched, _ =
                         ClientState.update (ClientEvent.Act(ClientAction.NewSession "other")) saved
 
-                    Expect.isEmpty effects "interaction replacement has no I/O"
+                    Expect.isEmpty effects "editing has no I/O"
                     Expect.isTrue initial.interaction.editors.IsEmpty "the old snapshot is unchanged"
 
                     Expect.equal

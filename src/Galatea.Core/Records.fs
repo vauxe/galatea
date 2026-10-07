@@ -109,6 +109,17 @@ type ToolDeclaration =
       inputSchema: ExactText
       contractKey: string }
 
+module ToolDeclaration =
+    let create name description inputSchema =
+        { name = name
+          description = description
+          inputSchema = inputSchema
+          contractKey =
+            Canonical.encodeFields [ name; description; ExactText.value inputSchema ]
+            |> Utf8.encode
+            |> ContentDigest.compute
+            |> ContentDigest.toText }
+
 type NativeToolCall =
     { providerCallId: string
       name: string
@@ -239,6 +250,20 @@ type CallOutcome<'output> =
     | RetryAt of Instant * Problem
     | Indeterminate of Problem
 
+module CallOutcome =
+    let map convert =
+        function
+        | CallOutcome.Returned value -> CallOutcome.Returned(convert value)
+        | CallOutcome.Refused problem -> CallOutcome.Refused problem
+        | CallOutcome.Failed problem -> CallOutcome.Failed problem
+        | CallOutcome.RetryAt(at, problem) -> CallOutcome.RetryAt(at, problem)
+        | CallOutcome.Indeterminate problem -> CallOutcome.Indeterminate problem
+
+[<RequireQualifiedAccess>]
+type ToolOutput =
+    | Content of AgentContent option
+    | Check of CheckReport
+
 [<RequireQualifiedAccess>]
 type ReplayPolicy =
     | Repeatable
@@ -274,6 +299,7 @@ type Call =
 type AttemptOutput =
     | Model of TurnResponse
     | Content of AgentContent option
+    | Check of CheckReport
 
 type Attempt =
     { id: AttemptId
@@ -367,5 +393,5 @@ module ControlState =
 [<RequireQualifiedAccess>]
 type BlockedCallResolution =
     | Retry of Problem
-    | Returned of AgentContent option
+    | Returned of ToolOutput
     | Failed of Problem

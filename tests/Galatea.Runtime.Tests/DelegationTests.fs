@@ -151,7 +151,12 @@ let private start (store: Store) (call: Call) =
 
     let child = store.StartChild(limits, call.id, brief) |> ok
 
-    store.CompleteCall(limits, attempt.id, CallOutcome.Returned(Some(body "pending child")), Instant 4L)
+    store.CompleteCall(
+        limits,
+        attempt.id,
+        CallOutcome.Returned(ToolOutput.Content(Some(body "pending child"))),
+        Instant 4L
+    )
     |> ok
     |> ignore
 
@@ -298,7 +303,12 @@ let tests =
 
                         let child = store.StartChild(limits, call.id, brief) |> ok
 
-                        store.CompleteCall(limits, started.id, CallOutcome.Returned None, Instant 4L)
+                        store.CompleteCall(
+                            limits,
+                            started.id,
+                            CallOutcome.Returned(ToolOutput.Content None),
+                            Instant 4L
+                        )
                         |> ok
                         |> ignore
 
@@ -345,7 +355,7 @@ let tests =
                             store.CompleteCall(
                                 limits,
                                 attempt.id,
-                                CallOutcome.Returned None,
+                                CallOutcome.Returned(ToolOutput.Content None),
                                 Instant 8L,
                                 goalBinding = bind
                             )
@@ -445,7 +455,12 @@ let tests =
 
                                 let child = store.StartChild(limits, calls.Head.id, brief) |> ok
 
-                                store.CompleteCall(limits, started.id, CallOutcome.Returned None, Instant 4L)
+                                store.CompleteCall(
+                                    limits,
+                                    started.id,
+                                    CallOutcome.Returned(ToolOutput.Content None),
+                                    Instant 4L
+                                )
                                 |> ok
                                 |> ignore
 
@@ -597,7 +612,12 @@ let tests =
 
                         let child = store.StartChild(limits, call.id, brief) |> ok
 
-                        store.CompleteCall(limits, started.id, CallOutcome.Returned None, Instant 4L)
+                        store.CompleteCall(
+                            limits,
+                            started.id,
+                            CallOutcome.Returned(ToolOutput.Content None),
+                            Instant 4L
+                        )
                         |> ok
                         |> ignore
 
@@ -636,14 +656,17 @@ let tests =
                         let version = ContentDigest.compute (Utf8.encode "subject")
 
                         let result =
-                            CheckResults.content
-                                limits
-                                { requirement = "tests"
-                                  version = Some version
-                                  verdict = CheckVerdict.Fail
-                                  details = details }
+                            { requirement = "tests"
+                              version = Some version
+                              verdict = CheckVerdict.Fail
+                              details = details }
 
-                        store.CompleteCall(limits, execution.id, CallOutcome.Returned(Some result), Instant 9L)
+                        store.CompleteCall(
+                            limits,
+                            execution.id,
+                            CallOutcome.Returned(ToolOutput.Check result),
+                            Instant 9L
+                        )
                         |> ok
                         |> ignore
 
@@ -692,7 +715,12 @@ let tests =
 
                         let child = store.StartChild(limits, calls[0].id, brief) |> ok
 
-                        store.CompleteCall(limits, started.id, CallOutcome.Returned None, Instant 4L)
+                        store.CompleteCall(
+                            limits,
+                            started.id,
+                            CallOutcome.Returned(ToolOutput.Content None),
+                            Instant 4L
+                        )
                         |> ok
                         |> ignore
 
@@ -810,7 +838,12 @@ let tests =
                             Expect.isEmpty current.binding.writeScope "access is narrowed"
 
                             for attempt in [ startAttempt; first; second ] do
-                                store.CompleteCall(limits, attempt.id, CallOutcome.Returned None, Instant 6L)
+                                store.CompleteCall(
+                                    limits,
+                                    attempt.id,
+                                    CallOutcome.Returned(ToolOutput.Content None),
+                                    Instant 6L
+                                )
                                 |> ok
                                 |> ignore
 
@@ -1005,7 +1038,7 @@ let tests =
                             store.CompleteCall(
                                 limits,
                                 attempt.id,
-                                CallOutcome.Returned(Some(body "pending child")),
+                                CallOutcome.Returned(ToolOutput.Content(Some(body "pending child"))),
                                 Instant 4L
                             )
                             |> ok
@@ -1344,7 +1377,12 @@ let tests =
 
                         let child = store.StartChild(limits, calls[0].id, original) |> ok
 
-                        store.CompleteCall(limits, startAttempt.id, CallOutcome.Returned None, Instant 4L)
+                        store.CompleteCall(
+                            limits,
+                            startAttempt.id,
+                            CallOutcome.Returned(ToolOutput.Content None),
+                            Instant 4L
+                        )
                         |> ok
                         |> ignore
 
@@ -1519,7 +1557,7 @@ let tests =
                             store.CompleteCall(
                                 limits,
                                 attempt.id,
-                                CallOutcome.Returned(Some(body "pending")),
+                                CallOutcome.Returned(ToolOutput.Content(Some(body "pending"))),
                                 Instant 4L
                             )
                             |> ok
@@ -1579,7 +1617,12 @@ let tests =
 
                         let expired = store.StartChild(limits, calls[1].id, brief) |> ok
 
-                        store.CompleteCall(limits, attempt.id, CallOutcome.Returned(Some(body "pending")), Instant 4L)
+                        store.CompleteCall(
+                            limits,
+                            attempt.id,
+                            CallOutcome.Returned(ToolOutput.Content(Some(body "pending"))),
+                            Instant 4L
+                        )
                         |> ok
                         |> ignore
 

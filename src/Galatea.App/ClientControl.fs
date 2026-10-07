@@ -1,7 +1,6 @@
 namespace Galatea.App
 
 open System
-open System.Text.Json
 open Galatea.Core
 open Galatea.Protocol
 open Galatea.Runtime
@@ -11,16 +10,6 @@ module internal ClientControl =
         function
         | Ok value -> value
         | Error error -> invalidOp (sprintf "%A" error)
-
-    let private text (request: JsonElement) name =
-        let value = request.GetProperty(name: string)
-
-        if value.ValueKind <> JsonValueKind.String then
-            invalidOp (name + " must be text.")
-
-        value.GetString()
-        |> Option.ofObj
-        |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
 
     let resolveSession (store: Store) (source: InputSource) (selected: string) =
         let identity =
@@ -32,113 +21,74 @@ module internal ClientControl =
         |> require
         |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
-    let admitGoal limits (store: Store) source id (request: GoalRequest) =
+    let admit limits (store: Store) source validateBinding id request =
         try
-            let session = (resolveSession store source request.session).id
-
-            let definition =
-                request.definition
-                |> Option.map (fun definition ->
-                    { objective = ExactText.tryCreate limits.maxInlineUtf8Bytes definition.objective |> require
-                      requiredChecks = Set.ofList definition.requirements
-                      deadline = definition.deadline |> Option.map (Instant.tryParseUtc >> require) })
-
-            store.ApplyControl(
-                limits,
-                session,
-                id,
-                source,
-                SessionControl.Goal(request.expected_revision, definition),
-                Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
-                isOperator = true
-            )
-        with failure ->
-            Error failure.Message
-
-    let admit limits (store: Store) source validateBinding id (control: ControlOperation) (request: JsonElement) =
-        try
-            let fields =
-                match control with
-                | ControlOperation.Resolve -> [ "call"; "resolution"; "text" ]
-                | ControlOperation.Budget -> [ "session"; "tokens" ]
-                | ControlOperation.Bind ->
-                    [ "session"
-                      "model"
-                      "reasoning_effort"
-                      "workdir"
-                      "tools"
-                      "read_scope"
-                      "write_scope" ]
-                | _ -> [ "session" ]
-
-            let allowed = set fields
-
-            if
-                request.EnumerateObject()
-                |> Seq.exists (fun field -> not (Set.contains field.Name allowed))
-            then
-                invalidOp "Unknown control field."
-
             let now = Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+            let body value = Content.text limits value |> require
 
-            if control = ControlOperation.Resolve then
-                let call = text request "call" |> CallId.tryParse |> require
-                let evidence = text request "text" |> Content.text limits |> require
+            match request with
+            | ControlRequest.Resolve(call, result) ->
+                let output =
+                    match result with
+                    | Resolution.Retry text -> BlockedCallResolution.Retry(Problem.create (body text))
+                    | Resolution.Failed text -> BlockedCallResolution.Failed(Problem.create (body text))
+                    | Resolution.Returned text -> BlockedCallResolution.Returned(ToolOutput.Content(Some(body text)))
+                    | Resolution.Check check ->
+                        BlockedCallResolution.Returned(
+                            ToolOutput.Check
+                                { requirement = check.requirement
+                                  version = check.version |> Option.map (ContentDigest.tryParse >> require)
+                                  verdict = CheckResults.parseVerdict check.verdict
+                                  details = body check.details }
+                        )
 
-                let resolution =
-                    match text request "resolution" with
-                    | "retry" -> BlockedCallResolution.Retry(Problem.create evidence)
-                    | "returned" -> BlockedCallResolution.Returned(Some evidence)
-                    | "failed" -> BlockedCallResolution.Failed(Problem.create evidence)
-                    | _ -> invalidOp "resolution must be retry, returned, or failed."
-
-                store.Resolve(limits, call, id, source, resolution, now, isOperator = true)
-            else
-                let session = (resolveSession store source (text request "session")).id
-
-                let value =
-                    match control with
-                    | ControlOperation.Compact -> SessionControl.Compact
-                    | ControlOperation.Pause -> SessionControl.Pause
-                    | ControlOperation.Resume -> SessionControl.Resume
-                    | ControlOperation.Cancel -> SessionControl.Cancel
-                    | ControlOperation.Close -> SessionControl.Close
-                    | ControlOperation.Goal -> invalidOp "Goal changes require a typed goal request."
-                    | ControlOperation.Bind ->
-                        let strings name =
-                            ProviderJson.field request name
-                            |> Option.map (ProviderJson.items >> List.map ProviderJson.asString)
-
+                store.Resolve(limits, CallId.tryParse call |> require, id, source, output, now, isOperator = true)
+            | _ ->
+                let selected, control =
+                    match request with
+                    | ControlRequest.Pause session -> session, SessionControl.Pause
+                    | ControlRequest.Resume session -> session, SessionControl.Resume
+                    | ControlRequest.Cancel session -> session, SessionControl.Cancel
+                    | ControlRequest.Close session -> session, SessionControl.Close
+                    | ControlRequest.Compact session -> session, SessionControl.Compact
+                    | ControlRequest.Budget(session, tokens) -> session, SessionControl.Budget tokens
+                    | ControlRequest.Bind(session, binding) ->
                         let change =
-                            { model = ProviderJson.optionalString request "model"
-                              reasoningEffort =
-                                ProviderJson.field request "reasoning_effort"
-                                |> Option.map (fun value ->
-                                    if value.ValueKind = JsonValueKind.Null then
-                                        None
-                                    else
-                                        Some(ProviderJson.asString value))
-                              workingDirectory = ProviderJson.optionalString request "workdir"
-                              tools = strings "tools" |> Option.map Set.ofList
-                              readScope = strings "read_scope"
-                              writeScope = strings "write_scope" }
+                            { model = binding.model
+                              reasoningEffort = binding.reasoning_effort
+                              workingDirectory = binding.workdir
+                              tools = binding.tools |> Option.map Set.ofList
+                              readScope = binding.read_scope
+                              writeScope = binding.write_scope }
 
                         if change = BindingChange.empty then
                             invalidOp "bind requires an execution setting to change."
 
-                        SessionControl.Bind change
-                    | ControlOperation.Budget -> SessionControl.Budget(request.GetProperty("tokens").GetInt64())
-                    | ControlOperation.Resolve -> invalidOp "Resolution requires a Call."
+                        session, SessionControl.Bind change
+                    | ControlRequest.Goal goal ->
+                        let definition =
+                            goal.definition
+                            |> Option.map (fun definition ->
+                                { objective =
+                                    ExactText.tryCreate limits.maxInlineUtf8Bytes definition.objective |> require
+                                  requiredChecks = Set.ofList definition.requirements
+                                  deadline = definition.deadline |> Option.map (Instant.tryParseUtc >> require) })
+
+                        goal.session, SessionControl.Goal(goal.expected_revision, definition)
+                    | ControlRequest.Resolve _ -> invalidOp "Expected a Session control."
+
+                let session = (resolveSession store source selected).id
 
                 store.ApplyControl(
                     limits,
                     session,
                     id,
                     source,
-                    value,
+                    control,
                     now,
                     isOperator = true,
                     validateBinding = validateBinding
                 )
-        with failure ->
-            Error failure.Message
+        with
+        | :? StoreFailure -> reraise ()
+        | failure -> Error failure.Message

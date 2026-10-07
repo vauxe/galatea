@@ -105,7 +105,12 @@ let private timer (store: Store) selector identity =
     receipt.session, call, execution
 
 let private settle (store: Store) attempt =
-    store.CompleteCall(limits, attempt, CallOutcome.Returned(Some(body "pending reminder")), Instant 4L)
+    store.CompleteCall(
+        limits,
+        attempt,
+        CallOutcome.Returned(ToolOutput.Content(Some(body "pending reminder"))),
+        Instant 4L
+    )
     |> ok
     |> ignore
 

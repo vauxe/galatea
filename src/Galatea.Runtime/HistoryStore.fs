@@ -96,7 +96,7 @@ module HistoryStore =
         member this.ConversationRecord(session: SessionId, identity: string) =
             this.Transact(fun transaction ->
                 if String.IsNullOrWhiteSpace identity || identity.Length > 256 then
-                    invalidOp "Conversation record identity is invalid."
+                    Dispatch.reject "Conversation record identity is invalid."
 
                 query
                     transaction
@@ -124,10 +124,10 @@ module HistoryStore =
             ) =
             this.Transact(fun transaction ->
                 if pageSize < 1 || pageSize > 32 then
-                    invalidOp "Conversation page size must be between 1 and 32."
+                    Dispatch.reject "Conversation page size must be between 1 and 32."
 
                 if queryText |> Option.exists (fun value -> value.Length > 256) then
-                    invalidOp "Conversation search is too long."
+                    Dispatch.reject "Conversation search is too long."
 
                 let filter =
                     Serialization.encode (session, queryText, anchor, identity)
@@ -150,7 +150,7 @@ module HistoryStore =
                             || cursor.before < 0L
                             || cursor.before > cursor.snapshot + 1L
                         then
-                            invalidOp "Conversation cursor does not match this query."
+                            Dispatch.reject "Conversation cursor does not match this query."
 
                         cursor)
 
@@ -168,7 +168,7 @@ module HistoryStore =
                                 [ "@id", box identity; "@session", box (SessionId.toText session) ]
                                 (fun reader -> reader.GetInt64 0)
                             |> List.tryHead
-                            |> Option.defaultWith (fun () -> invalidOp "Conversation anchor is unavailable.")
+                            |> Option.defaultWith (fun () -> Dispatch.reject "Conversation anchor is unavailable.")
 
                         let newer =
                             query
@@ -296,7 +296,8 @@ module HistoryStore =
                     |> List.tryHead
 
                 match prior with
-                | Some keys when keys <> contractKeys -> invalidOp "This Call already recorded another tool selection."
+                | Some keys when keys <> contractKeys ->
+                    Dispatch.reject "This Call already recorded another tool selection."
                 | Some _ -> ()
                 | None ->
                     execute
@@ -342,7 +343,7 @@ module HistoryStore =
                             [ "@call", box (CallId.toText call) ]
                             (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
                         |> List.tryHead
-                        |> Option.defaultWith (fun () -> invalidOp "Compaction summary is missing.")
+                        |> Option.defaultWith (fun () -> Dispatch.reject "Compaction summary is missing.")
 
                     Transcript.input summary :: cut.retained, cut.retainedEnvelopes
                 | Some({ request = Some request

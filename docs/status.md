@@ -19,10 +19,12 @@ Git history records earlier changes.
 | clients | One shared backend per store, automatic startup and idle exit, local HTTP requests and NDJSON events, script relay, and the Protocol/Terminal-based TUI | [Protocol](client.md), [terminal interactions](terminal-client.md) |
 | configuration | User configuration and data in the selected application directory; workspace model and reasoning defaults for new local Sessions | [Layout and configuration](layout-and-config.md) |
 
-The store uses record format 1.
-A fixed constraint in the metadata table and an exact schema comparison enforce this format.
-Runtime rejects incompatible formats before reading records or writing application data.
-It does not migrate or reset them. Restart and backup recovery require the current format.
+The store saves typed check results separately from ordinary content.
+Runtime compares the actual SQL schema before writing application data and decodes persisted records with the current types when reading them.
+It does not migrate or reset incompatible data.
+Store metadata, backup manifests, shell records, and local search cursors have no separately maintained format numbers.
+Adapter identities retain declaration and configuration checks without manually numbered prefixes.
+Goal revisions, editor revisions, content digests, and external protocol versions still enforce their existing contracts.
 
 Model requests share immutable prefixes, tool declarations, conversation entries, and native envelopes.
 Reconstruction preserves exact requests for recovery, history queries, and recall byte ranges.
@@ -30,7 +32,12 @@ Retention counts shared payloads and removes entries after their last retained o
 
 The host scheduler waits for committed changes, worker completion, or the nearest scheduled transition.
 Timer and command results keep their successful outcome when their content exceeds presentation limits.
-Ledger failures inside adapters propagate to host shutdown.
+Ledger failures inside adapters and client admission propagate to host shutdown.
+HTTP request failures signal the host before transport cleanup, so active requests cannot delay scheduler cancellation.
+Expected transaction rejections use a dedicated exception. Unexpected logic exceptions remain fatal store failures.
+App no longer has access to Runtime transaction internals.
+Check verdicts and versions remain typed through execution, persistence, recovery, and client presentation.
+Operator recovery carries structured check evidence through the client protocol. Displayed receipts are not parsed back into execution evidence.
 
 The scheduler retains returned results after commit failures, without repeating adapter I/O.
 Queries include newly admitted database work and do not require scheduler ownership.
@@ -79,7 +86,8 @@ The host rejects stores with other Session sources before recovery and transport
 Parent, child, Call, and Runtime sources retain their original attribution.
 Clients supply explicit directories for new Sessions and preserve request content for redelivery.
 The TUI receives a Protocol interface; App owns discovery, startup, HTTP, and script input.
-Protocol supplies typed request operations, shared request construction, and a typed rename payload.
+Protocol supplies typed request operations and shared request construction.
+Rename, goal, and fixed history reads use typed payloads. Other operation payloads remain JSON values.
 Fixed operation types reach backend handlers directly. HTTP request handling and initial event snapshots use separate callbacks.
 One request boundary converts handler failures into correlated problem responses.
 Client history reads share Session validation, content authorization, and record decoding.
@@ -116,6 +124,11 @@ Transport latency and resource use have no recorded benchmark.
 Effects control connections, processes, clipboard operations, and preference writes.
 Terminal input and backend notifications enter one serialized host update path.
 Rendering does not change the client snapshot.
+Composer edits, history navigation, submission, and reference-search decisions run through the pure transition.
+Reference-search timers report captured editor revisions; stale results cannot start requests.
+Search reveal, return, reference entry, and dismissal are state actions. The host cannot replace the complete interaction state.
+Git diff identity and accumulated bytes share one panel value.
+Semantic focus selection uses the shared navigation policy.
 [Galatea.Terminal](../src/Galatea.Terminal/README.md) supplies terminal primitives. The project does not depend on Hex1b.
 
 The client retains drafts for each Session and supports admission recovery, conversation search, and file and diff browsers.
@@ -179,9 +192,20 @@ They do not establish current end-to-end latency. Responsiveness across differen
 
 ## Verification
 
-Lint, build, unit, integration, and e2e checks passed on 2026-10-07 on the working tree based on `381f469`.
-**931 cases passed: Core 17, Runtime 195, App 616, and Terminal 103.**
+Lint, build, unit, integration, and e2e checks passed on 2026-10-07 on the working tree based on `b2fe488`.
+**944 cases passed: Core 17, Runtime 196, App 628, and Terminal 103.**
 The complete `check` target passed.
+After the final client recovery adjustment, App unit and e2e tests passed again after rebuilding.
+Formatting and Tui analyzer checks also passed for that adjustment.
+The format-number cleanup retains backup integrity, shell recovery, search pagination, and declaration-derived contract checks.
+New regressions separate typed check evidence from display text and reject check outputs from ordinary tools.
+They cover structured operator evidence, receipt presentation limits, fatal internal exceptions, and unchanged incompatible stores after refusal.
+Control regressions preserve omitted and cleared binding fields, check evidence, redelivery, and correlated refusals.
+HTTP fault injection verifies scheduler cancellation before waiting for another active request to finish.
+Client recovery tests exercise rendered check controls with live snapshots and retained history after reconnect.
+Search return and reference-entry tests use the shared transition without host callbacks.
+Client regressions cover deterministic submission, draft preservation for disconnected or ended Sessions, stale reference-search delays, and 64-bit history offsets.
+
 New regressions cover shared context recovery, search, range reads, retention, scheduler wakeups, adapter store failures, and result presentation limits.
 One Windows-specific discovery test was skipped on Linux.
 New regressions cover strict UTC parsing, timer format refusal, and tool publication count and UTF-8 byte boundaries.
@@ -255,7 +279,7 @@ Compaction tests retain native envelopes across compaction, fallback, and restar
 They also check that an independent summary model does not change the size-comparison model or prevent ordinary work from resuming.
 
 Persistence tests check that the new metadata survives serialization and reject records with missing fields.
-Store-opening tests reject the previous record format without rewriting its data.
+Store-opening tests reject incompatible SQL structures without rewriting their data.
 
 | boundary | evidence |
 |---|---|

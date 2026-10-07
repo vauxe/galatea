@@ -88,6 +88,9 @@ Durable state below `store/shell-sessions/` records:
 - The worker saves captured output segments and the consumed byte position.
 - The worker saves one bounded output-slice selection per Call.
 
+Host and worker records use the current field contracts without separate format numbers.
+State revisions and control sequences still reject stale observations and order control delivery.
+
 A client lock serializes control calls for one session.
 The worker delivers input requests in sequence and writes one acknowledgement for each Call.
 While the worker starts, input may queue, including after an immediate `run` result.

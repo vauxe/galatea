@@ -287,14 +287,16 @@ let tests =
                                         name = "sum"
                                         arguments = exact "{}" } ]
 
-                        Expect.isError
-                            (store.CommitTurn(
-                                limits,
-                                attempt.id,
-                                returned,
-                                (fun _ _ -> invalidOp "injected failure"),
-                                Instant 2L
-                            ))
+                        Expect.throwsT<StoreFailure>
+                            (fun () ->
+                                store.CommitTurn(
+                                    limits,
+                                    attempt.id,
+                                    returned,
+                                    (fun _ _ -> invalidOp "injected failure"),
+                                    Instant 2L
+                                )
+                                |> ignore)
                             "failure after a child insert rolls back"
 
                         Expect.equal (store.Attempts() |> ok) [ attempt ] "attempt completion rolls back"
@@ -342,14 +344,25 @@ let tests =
                             let version = ContentDigest.compute (Utf8.encode "artifact")
 
                             let report =
-                                CheckResults.content
-                                    limits
-                                    { requirement = "artifact"
-                                      version = Some version
-                                      verdict = CheckVerdict.Pass
-                                      details = body "Verified by the operator." }
+                                { requirement = "artifact"
+                                  version = Some version
+                                  verdict = CheckVerdict.Pass
+                                  details = body "Verified by the operator." }
 
                             let source = (admission directory "request" "").source
+
+                            Expect.isError
+                                (store.Resolve(
+                                    limits,
+                                    call.id,
+                                    "malformed",
+                                    source,
+                                    BlockedCallResolution.Returned(
+                                        ToolOutput.Content(Some(body "not a check receipt"))
+                                    ),
+                                    Instant 5L
+                                ))
+                                "invalid operator evidence is a contract refusal, not a store failure"
 
                             let resolve () =
                                 store.Resolve(
@@ -357,7 +370,7 @@ let tests =
                                     call.id,
                                     "resolve",
                                     source,
-                                    BlockedCallResolution.Returned(Some report),
+                                    BlockedCallResolution.Returned(ToolOutput.Check report),
                                     Instant 5L
                                 )
                                 |> ok
@@ -440,7 +453,9 @@ let tests =
                                     call.id,
                                     "resolve",
                                     source,
-                                    BlockedCallResolution.Returned(Some(body "Timer was scheduled.")),
+                                    BlockedCallResolution.Returned(
+                                        ToolOutput.Content(Some(body "Timer was scheduled."))
+                                    ),
                                     Instant 5L
                                 )
                                 |> ok
@@ -503,7 +518,9 @@ let tests =
                             call.id,
                             "resolve",
                             source,
-                            BlockedCallResolution.Returned(Some(body "The original effect is confirmed.")),
+                            BlockedCallResolution.Returned(
+                                ToolOutput.Content(Some(body "The original effect is confirmed."))
+                            ),
                             Instant 6L
                         )
                         |> ok
@@ -576,10 +593,10 @@ let tests =
                                 "matching structure opens regardless of unused version metadata"
 
                         updateDatabase
-                            "ALTER TABLE metadata DROP COLUMN record_format; PRAGMA wal_checkpoint(TRUNCATE);"
+                            "ALTER TABLE metadata ADD COLUMN unexpected INTEGER; PRAGMA wal_checkpoint(TRUNCATE);"
 
                         let before = File.ReadAllBytes database
-                        Expect.isError (Store.openDirectory directory) "the previous record format is refused"
+                        Expect.isError (Store.openDirectory directory) "an incompatible SQL structure is refused"
 
                         Expect.equal
                             (File.ReadAllBytes database)
@@ -639,7 +656,7 @@ let tests =
                                         "running attempt is durable"
 
                                     executions <- executions + 1
-                                    Task.FromResult(CallOutcome.Returned(Some(body "42"))) }
+                                    Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some(body "42")))) }
 
                         let execution =
                             Execution(

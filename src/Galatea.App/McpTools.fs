@@ -144,7 +144,7 @@ module McpTools =
           bind =
             ToolAdapter.binding
                 (BuiltinTools.fingerprint (
-                    "root-service-v1"
+                    "mcp-root-service"
                     :: definition.contractKey
                     :: declaration.serverName
                     :: mountIdentity options
@@ -219,7 +219,7 @@ module McpTools =
 
                                 match AgentContent.tryCreate limits content with
                                 | Ok content when failed -> return CallOutcome.Failed(Problem.create content)
-                                | Ok content -> return CallOutcome.Returned(Some content)
+                                | Ok content -> return CallOutcome.Returned(ToolOutput.Content(Some content))
                                 | Error _ ->
                                     // Keep the returned payload identifiable even when its part structure exceeds presentation limits.
                                     let reference =
@@ -239,7 +239,7 @@ module McpTools =
                                     if failed then
                                         return CallOutcome.Failed(Problem.create content)
                                     else
-                                        return CallOutcome.Returned(Some content)
+                                        return CallOutcome.Returned(ToolOutput.Content(Some content))
                         with :? McpSessionExpiredException as failure ->
                             return CallOutcome.Refused(diagnostic limits failure.Message)
                 } }

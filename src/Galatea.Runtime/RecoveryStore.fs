@@ -85,9 +85,10 @@ module RecoveryStore =
                 let call, state = callIn transaction id
 
                 if state <> "blocked" || call.adapterFingerprint <> fingerprint then
-                    invalidOp "Call cannot be reconciled with this binding."
+                    Dispatch.reject "Call cannot be reconciled with this binding."
 
-                let prior = reconciliationAttempts transaction id |> Result.defaultWith invalidOp
+                let prior =
+                    reconciliationAttempts transaction id |> Result.defaultWith Dispatch.reject
 
                 let number =
                     prior
@@ -139,19 +140,19 @@ module RecoveryStore =
                         [ "@id", box (CallId.toText id) ]
                         (fun reader -> SessionId.tryParse (reader.GetString 0) |> Database.require)
                     |> List.tryHead
-                    |> Option.defaultWith (fun () -> invalidOp "Call not found.")
+                    |> Option.defaultWith (fun () -> Dispatch.reject "Call not found.")
 
                 let session =
                     sessionIn transaction sessionId
-                    |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+                    |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
 
-                Admission.source source |> Database.require |> ignore
+                Admission.source source |> Dispatch.require |> ignore
 
                 if
                     not (defaultArg isOperator false)
                     && (source.channel <> session.channel || source.principal <> session.principal)
                 then
-                    invalidOp "Source cannot resolve this Call."
+                    Dispatch.reject "Source cannot resolve this Call."
 
                 let inputId =
                     InputId.derive [ source.principal; source.channel; requestId ]
@@ -175,18 +176,20 @@ module RecoveryStore =
                     let call, state = callIn transaction id
 
                     if state <> "blocked" then
-                        invalidOp "Only a blocked Call accepts resolution."
+                        Dispatch.reject "Only a blocked Call accepts resolution."
 
                     let evidence =
                         match resolution with
                         | BlockedCallResolution.Retry problem
                         | BlockedCallResolution.Failed problem -> problem.detail
-                        | BlockedCallResolution.Returned value ->
+                        | BlockedCallResolution.Returned(ToolOutput.Content value) ->
                             value
-                            |> Option.defaultWith (fun () -> invalidOp "Resolution requires result evidence.")
+                            |> Option.defaultWith (fun () -> Dispatch.reject "Resolution requires result evidence.")
+                        | BlockedCallResolution.Returned(ToolOutput.Check report) ->
+                            CheckResults.content (Some call.id) report
 
                     Admission.message contentLimits source (AgentContent.parts evidence)
-                    |> Database.require
+                    |> Dispatch.require
                     |> ignore
 
                     if
@@ -195,11 +198,12 @@ module RecoveryStore =
                             | ContentPart.Text text -> System.String.IsNullOrWhiteSpace(ExactText.value text)
                             | _ -> false)
                     then
-                        invalidOp "Resolution requires nonempty evidence."
+                        Dispatch.reject "Resolution requires nonempty evidence."
 
                     if call.target = CallTarget.Model then
                         match resolution with
-                        | BlockedCallResolution.Returned _ -> invalidOp "A model Call cannot be resolved as Returned."
+                        | BlockedCallResolution.Returned _ ->
+                            Dispatch.reject "A model Call cannot be resolved as Returned."
                         | _ -> ()
 
                     let prior =
@@ -229,7 +233,12 @@ module RecoveryStore =
                         match resolution with
                         | BlockedCallResolution.Retry reason -> CallOutcome.RetryAt(now, reason), "admitted"
                         | BlockedCallResolution.Returned value ->
-                            CallOutcome.Returned(AttemptOutput.Content value), "settled"
+                            let output =
+                                match value with
+                                | ToolOutput.Content body -> AttemptOutput.Content body
+                                | ToolOutput.Check report -> AttemptOutput.Check report
+
+                            CallOutcome.Returned output, "settled"
                         | BlockedCallResolution.Failed reason -> CallOutcome.Failed reason, "settled"
 
                     let attempt =
@@ -287,11 +296,13 @@ module RecoveryStore =
                         | CallTarget.Tool _ ->
                             deliverToolResult
                                 transaction
-                                contentLimits
                                 call
                                 outcome
                                 ("resolution:" + string (number: int64))
-                                evidence
+                                (match outcome with
+                                 | CallOutcome.Returned(AttemptOutput.Check report) ->
+                                     CheckResults.content (Some call.id) report
+                                 | _ -> evidence)
                             |> ignore
                         | CallTarget.Reply _ -> ()
 

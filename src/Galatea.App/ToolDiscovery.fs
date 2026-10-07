@@ -136,7 +136,10 @@ module internal ToolDiscovery =
                                     None
                                selected = selected |}
 
-                        return CallOutcome.Returned(Some(Content.resultText (JsonSerializer.Serialize result)))
+                        return
+                            CallOutcome.Returned(
+                                ToolOutput.Content(Some(Content.resultText (JsonSerializer.Serialize result)))
+                            )
                     with
                     | :? StoreFailure as failure -> return raise failure
                     | failure -> return CallOutcome.Refused(Problem.create (body failure.Message))

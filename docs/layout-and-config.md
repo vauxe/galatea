@@ -692,9 +692,12 @@ The database records unavailability before files are deleted.
 `Store` owns SQLite and content files.
 [Schema.fs](../src/Galatea.Runtime/Schema.fs) contains the complete SQL schema.
 SQL structure and stored records must match the current build.
-The metadata schema fixes `record_format` at `1`.
 At store open, Runtime rejects incompatible schemas before it changes database settings or writes runtime records.
-Runtime does not migrate records or supply missing field defaults.
+Runtime validates serialized records when reading them. Malformed records cause a store failure.
+Runtime does not maintain a format number, migrate records, or supply missing field defaults.
+
+Runtime owns transactions and content locks. App accesses store operations through the public API.
+Expected contract rejections return errors. Unexpected transaction exceptions raise `StoreFailure`, preserve their cause, and stop dispatch.
 
 For an incompatible development format, select fresh data.
 Preserve the original store.
@@ -717,6 +720,7 @@ dotnet run --project src/Galatea.App --no-build -- backup /absolute/backup
 ```
 
 `backup` takes a SQLite snapshot and copies retained content and notes with a SHA-256 manifest.
+The manifest contains the notes root and file entries, without a separate format number.
 It refuses running or unresolved shell workers, unread shell output, changed note files, links, and an existing destination.
 Avoid editing notes during the snapshot.
 The snapshot excludes workspace files, shell workers, configuration, credentials, packages, and user `AGENTS.md`.

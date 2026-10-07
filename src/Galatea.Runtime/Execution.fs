@@ -23,8 +23,8 @@ type ToolAdapter =
     { declaration: ToolDeclaration
       isAvailable: Session -> bool
       bind: CallId -> ToolRequest -> Result<string * ReplayPolicy * string option, string>
-      reconcile: (AttemptContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<AgentContent option>>) option
-      execute: AttemptContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<AgentContent option>> }
+      reconcile: (AttemptContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<ToolOutput>>) option
+      execute: AttemptContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<ToolOutput>> }
 
 type ToolPublicationPolicy =
     { alwaysOffered: Set<string>
@@ -197,7 +197,7 @@ type private PreparedEstimate = { key: PreparationKey; tokens: int64 }
 
 type private AttemptResult =
     | ModelResult of CallOutcome<TurnResponse> * Task option
-    | ToolResult of CallOutcome<AgentContent option> * Task option
+    | ToolResult of CallOutcome<ToolOutput> * Task option
     | ChildReplyResult of AgentContent
 
 type private CommittedResult =
@@ -247,7 +247,11 @@ type Execution(store: Store, settings: ExecutionSettings) =
           execute =
             fun _ _ _ ->
                 Task.FromResult(
-                    CallOutcome.Returned(Some(Content.text settings.contentLimits "Goal decision received." |> require))
+                    CallOutcome.Returned(
+                        ToolOutput.Content(
+                            Some(Content.text settings.contentLimits "Goal decision received." |> require)
+                        )
+                    )
                 ) }
 
     let adapters = goalTool :: settings.tools
@@ -382,7 +386,11 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
         executeWithDeadline context cancellation (fun token ->
             match call.target with
-            | CallTarget.Reply(body, _) -> settings.reply call attempt body token
+            | CallTarget.Reply(body, _) ->
+                task {
+                    let! outcome = settings.reply call attempt body token
+                    return CallOutcome.map ToolOutput.Content outcome
+                }
             | CallTarget.Tool(tool, _) ->
                 match Map.tryFind tool.name tools with
                 | Some adapter when ToolAdapter.matches call tool adapter ->
@@ -570,31 +578,22 @@ type Execution(store: Store, settings: ExecutionSettings) =
                 detail = present value.detail }
 
         match outcome with
-        | CallOutcome.Returned(Some body) ->
-            let body =
-                match call.target with
-                | CallTarget.Tool(tool, _) when tool.name = "check" ->
-                    // The receipt is Runtime evidence; only its details are model content.
-                    let report = CheckResults.decode settings.contentLimits body
+        | CallOutcome.Returned(ToolOutput.Content body) ->
+            CallOutcome.Returned(ToolOutput.Content(Option.map present body))
+        | CallOutcome.Returned(ToolOutput.Check report) ->
+            let headerBytes =
+                CheckResults.header (Some call.id) report |> ExactText.utf8ByteLength
 
-                    let receiptBytes =
-                        match AgentContent.parts body with
-                        | ContentPart.Text receipt :: _ -> ExactText.utf8ByteLength receipt
-                        | _ -> 0L
+            let limits =
+                { settings.contentLimits with
+                    maxParts = max 1 (settings.contentLimits.maxParts - 1)
+                    maxInlineUtf8Bytes = max 0L (settings.contentLimits.maxInlineUtf8Bytes - headerBytes) }
 
-                    let details =
-                        store.PresentContent(
-                            settings.contentLimits,
-                            max 0L (settings.inlineResultBytes - receiptBytes),
-                            report.details
-                        )
-                        |> require
+            let details =
+                store.PresentContent(limits, max 0L (settings.inlineResultBytes - headerBytes), report.details)
+                |> require
 
-                    CheckResults.content settings.contentLimits { report with details = details }
-                | _ -> present body
-
-            CallOutcome.Returned(Some body)
-        | CallOutcome.Returned None -> outcome
+            CallOutcome.Returned(ToolOutput.Check { report with details = details })
         | CallOutcome.Refused value -> CallOutcome.Refused(presentProblem value)
         | CallOutcome.Failed value -> CallOutcome.Failed(presentProblem value)
         | CallOutcome.Indeterminate value -> CallOutcome.Indeterminate(presentProblem value)
@@ -812,7 +811,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
             // The Call records admission settings; a retry may select another model.
             |> Option.exists (fun request ->
                 call.adapterFingerprint = (modelFor { request with binding = call.binding }).adapter)
-        | CallTarget.Reply _ -> call.adapterFingerprint = "reply:v1"
+        | CallTarget.Reply _ -> call.adapterFingerprint = "reply"
         | CallTarget.Tool(tool, _) -> tools |> Map.tryFind tool.name |> Option.exists (ToolAdapter.matches call tool)
 
     let physicallyEligible (call: Call) =

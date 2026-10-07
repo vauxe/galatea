@@ -13,7 +13,7 @@ module internal ProviderFactory =
         let capabilities = configuration.capabilities
 
         Canonical.encodeFields
-            [ "native-provider-v3-codex-session"
+            [ "model-provider"
               ProviderKind.name configuration.kind
               configuration.model
               configuration.baseUrl

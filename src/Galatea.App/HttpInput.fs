@@ -25,6 +25,10 @@ module internal HttpInput =
         let shutdown = new CancellationTokenSource()
         let clients = ConcurrentDictionary<Guid, ClientOutput>()
         let active = ConcurrentDictionary<Guid, Task>()
+
+        let fatal =
+            TaskCompletionSource<exn>(TaskCreationOptions.RunContinuationsAsynchronously)
+
         let mutable requests = 0
         let mutable streams = 0
         let mutable closing = false
@@ -172,6 +176,10 @@ module internal HttpInput =
                     | :? HttpListenerException
                     | :? IOException
                     | :? ObjectDisposedException -> ()
+                    | failure ->
+                        fatal.TrySetResult failure |> ignore
+                        handlers.failed failure
+                        shutdown.Cancel()
                 finally
                     lock publicationGate (fun () -> clients.TryRemove id |> ignore)
 
@@ -332,6 +340,10 @@ module internal HttpInput =
                     linked.Cancel()
                     do! idleMonitor
                     do! complete ()
+
+                    if fatal.Task.IsCompletedSuccessfully then
+                        raise fatal.Task.Result
+
                     failure |> Option.iter raise
                 }
 

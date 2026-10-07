@@ -208,7 +208,9 @@ let tests =
                             let admitted = admit store root "owner" [ "delegate" ]
 
                             let declaration =
-                                (tool "delegate" (fun _ _ _ -> Task.FromResult(CallOutcome.Returned None))).declaration
+                                (tool "delegate" (fun _ _ _ ->
+                                    Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))))
+                                    .declaration
 
                             let _, parentAttempt = claimOwnerTurn store admitted.session [ declaration ]
 
@@ -238,7 +240,12 @@ let tests =
                                 )
                                 |> ok
 
-                            store.CompleteCall(limits, sourceAttempt.id, CallOutcome.Returned None, now ())
+                            store.CompleteCall(
+                                limits,
+                                sourceAttempt.id,
+                                CallOutcome.Returned(ToolOutput.Content None),
+                                now ()
+                            )
                             |> ok
                             |> ignore
 
@@ -487,7 +494,9 @@ let tests =
                                 Interlocked.Increment(&providerCalls) |> ignore
                                 response [ native "record" ])
 
-                        let record = tool "record" (fun _ _ _ -> Task.FromResult(CallOutcome.Returned None))
+                        let record =
+                            tool "record" (fun _ _ _ -> Task.FromResult(CallOutcome.Returned(ToolOutput.Content None)))
+
                         let execution = Execution(store, settings adapter [ record ])
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
 
@@ -567,7 +576,8 @@ let tests =
                                 if unavailable then
                                     File.WriteAllText(Path.Combine(root, "content"), "cannot create directory")
 
-                                let returned = String.replicate 40000 "x"
+                                // Check details fit alone, but their rendered receipt crosses the inline limit.
+                                let returned = String.replicate (if name = "check" then 16300 else 40000) "x"
                                 let mutable executed = 0
                                 let mutable turns = 0
                                 let references = ResizeArray<ExactContentRef>()
@@ -596,22 +606,25 @@ let tests =
 
                                         let value =
                                             if name = "check" then
-                                                CheckResults.content
-                                                    limits
+                                                ToolOutput.Check
                                                     { requirement = "artifact"
                                                       version = Some(ContentDigest.compute [| 1uy |])
                                                       verdict = CheckVerdict.Pass
                                                       details = body returned }
                                             else
-                                                body returned
+                                                ToolOutput.Content(Some(body returned))
 
-                                        Task.FromResult(CallOutcome.Returned(Some value)))
+                                        Task.FromResult(CallOutcome.Returned value))
 
                                 run store (settings adapter [ action ]) receipt.session
                                 Expect.equal executed 1 "retention failure never repeats the action"
                                 Expect.isNonEmpty references "the model actually receives a reference"
                                 let reference = references[0]
-                                Expect.equal (ExactContentRef.byteLength reference) 40000L "exact size"
+
+                                Expect.equal
+                                    (ExactContentRef.byteLength reference)
+                                    (int64 returned.Length)
+                                    "exact size"
 
                                 Expect.equal
                                     (ExactContentRef.digest reference)
@@ -635,17 +648,16 @@ let tests =
                                         match attempt.outcome with
                                         | Some(CallOutcome.Returned(AttemptOutput.Content(Some value))) ->
                                             not (AgentContent.references value).IsEmpty
+                                        | Some(CallOutcome.Returned(AttemptOutput.Check report)) ->
+                                            not (AgentContent.references report.details).IsEmpty
                                         | _ -> false)
 
                                 Expect.isSome attempt.outcome "returned outcome committed with reference"
 
                                 if name = "check" then
                                     match attempt.outcome with
-                                    | Some(CallOutcome.Returned(AttemptOutput.Content(Some value))) ->
-                                        Expect.equal
-                                            (CheckResults.decode limits value).verdict
-                                            CheckVerdict.Pass
-                                            "receipt survives retention"
+                                    | Some(CallOutcome.Returned(AttemptOutput.Check report)) ->
+                                        Expect.equal report.verdict CheckVerdict.Pass "receipt survives retention"
                                     | _ -> failtest "check outcome missing")
                 testCase "a binding change during composition is applied before the next dispatch"
                 <| fun () ->
@@ -959,7 +971,12 @@ let tests =
                                 tool "tools" (fun context _ _ ->
                                     discoveries <- discoveries + 1
                                     store.SelectTools(context.callId, selected) |> ok
-                                    Task.FromResult(CallOutcome.Returned(Some(body "Tool selection recorded."))))
+
+                                    Task.FromResult(
+                                        CallOutcome.Returned(
+                                            ToolOutput.Content(Some(body "Tool selection recorded."))
+                                        )
+                                    ))
 
                             let tools = discovery :: actions
                             let receipt = admit store root "first" (tools |> List.map _.declaration.name)
@@ -1227,12 +1244,7 @@ let tests =
                               verdict = CheckVerdict.Pass
                               details = body "The artifact passed after the first response attempt." }
 
-                        store.CompleteCall(
-                            limits,
-                            checking.id,
-                            CallOutcome.Returned(Some(CheckResults.content limits report)),
-                            now ()
-                        )
+                        store.CompleteCall(limits, checking.id, CallOutcome.Returned(ToolOutput.Check report), now ())
                         |> ok
                         |> ignore
 
@@ -1267,7 +1279,13 @@ let tests =
                         let decision = List.exactlyOne decisions
                         let _, deciding = store.ClaimCall(limits, decision.id, now ()) |> ok
 
-                        store.CompleteCall(limits, deciding.id, CallOutcome.Returned None, now (), goalBinding = bind)
+                        store.CompleteCall(
+                            limits,
+                            deciding.id,
+                            CallOutcome.Returned(ToolOutput.Content None),
+                            now (),
+                            goalBinding = bind
+                        )
                         |> ok
                         |> ignore
 
@@ -1494,7 +1512,9 @@ let tests =
                                 )
                                 |> ok
 
-                                Task.FromResult(CallOutcome.Returned(Some(body ("Timer pending: " + timerId)))))
+                                Task.FromResult(
+                                    CallOutcome.Returned(ToolOutput.Content(Some(body ("Timer pending: " + timerId))))
+                                ))
 
                         let configuration = settings adapter [ timer ]
                         run store configuration receipt.session

@@ -60,42 +60,15 @@ module TerminalClient =
             let mutable app: UiApp option = None
             let mutable palette = TerminalTheme.create None
             let mutable stopped = false
-            let mutable dismissReference: (unit -> unit) = ignore
-            let mutable updateReference: (unit -> unit) = ignore
-            let mutable referenceSearchGeneration = 0L
             let invalidate () = app |> Option.iter _.Invalidate()
 
-            let updateInteraction change =
-                act (ClientAction.UpdateInteraction(change state.interaction))
+            let reconcile () = act ClientAction.RefreshLayout
 
-            let reconcile () = updateInteraction id
+            let focusOrigin = ClientNavigation.origin
 
-            let focusOrigin (state: ClientState) =
-                { key =
-                    if state.interaction.terminal.FocusedKey = "" then
-                        None
-                    else
-                        Some state.interaction.terminal.FocusedKey
-                  region =
-                    if state.interaction.terminal.FocusedRegion = "" then
-                        "composer"
-                    else
-                        state.interaction.terminal.FocusedRegion }
-
-            let restoreFocus (origin: ClientFocus) =
+            let restoreFocus origin =
                 app
-                |> Option.iter (fun value ->
-                    value.FocusBy(fun targets ->
-                        targets
-                        |> List.tryFind (fun target -> target.Region = origin.region && Some target.Key = origin.key)
-                        |> Option.orElseWith (fun () ->
-                            let region =
-                                if targets |> List.exists (fun target -> target.Region = origin.region) then
-                                    origin.region
-                                else
-                                    "composer"
-
-                            targets |> List.tryFind (regionStart region))))
+                |> Option.iter (fun value -> value.FocusBy(ClientNavigation.resolveFocus origin))
 
             let focus name =
                 restoreFocus { key = None; region = name }
@@ -115,29 +88,8 @@ module TerminalClient =
                 state.interaction.editors.TryFind key
                 |> Option.defaultWith (fun () -> TextEditor())
 
-            let setEditor key (value: TextEditor) =
-                updateInteraction (fun current ->
-                    let previous = current.editors.TryFind key
-                    let edited = previous |> Option.forall (fun editor -> editor.Text <> value.Text)
-
-                    let completion =
-                        current.completions.TryFind key
-                        |> Option.defaultWith (fun () -> CommandCompletion())
-
-                    { current with
-                        editors = current.editors.Add(key, value)
-                        historyPositions =
-                            if edited then
-                                current.historyPositions.Remove key
-                            else
-                                current.historyPositions
-                        completions =
-                            if edited then
-                                current.completions.Add(key, completion.TextChanged(value.Text))
-                            else
-                                current.completions })
-
-                updateReference ()
+            let setEditor key value =
+                act (ClientAction.SetEditor(key, value))
 
             let composerKey target shell =
                 target + (if shell then ":shell" else ":message")
@@ -151,88 +103,20 @@ module TerminalClient =
             let replace key text =
                 setEditor key ((editorFor key).Replace text)
 
-            let inputHistory shell =
-                let retained =
-                    (ClientState.conversation state).items
-                    |> Map.toSeq
-                    |> Seq.map snd
-                    |> Seq.choose (fun item -> item.recordPosition |> Option.map (fun position -> position, item))
-                    |> Seq.sortByDescending fst
-                    |> Seq.map snd
-                    |> Seq.choose (fun item ->
-                        if shell then
-                            item.metadata
-                            |> Option.map (ClientJson.text "command")
-                            |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                        elif item.kind = "user" then
-                            item.fullText.TryFind "text"
-                            |> Option.orElseWith (fun () ->
-                                if
-                                    item.availability = Some "chunked"
-                                    || item.availability = Some "unavailable"
-                                    || (item.parts |> List.exists (fun part -> part.kind <> "text"))
-                                then
-                                    None
-                                else
-                                    Some item.text)
-                        else
-                            None)
-                    |> Seq.toList
-
-                let local =
-                    match state.interaction.shellHistory.TryFind state.selected with
-                    | Some commands when shell -> commands
-                    | _ -> []
-
-                local @ retained
-                |> List.filter (String.IsNullOrEmpty >> not)
-                |> List.distinct
-                |> List.toArray
-
             let browseInput direction =
                 lock gate (fun () ->
-                    let shell = (ClientState.conversation state).shellMode
-                    let key = composerKey state.selected shell
-                    let editor = currentEditor ()
-
-                    let navigation =
-                        match state.interaction.historyPositions.TryFind key with
-                        | Some(entries, index) when
-                            not editor.HasSelection
-                            && (if direction > 0 then
-                                    editor.Cursor = 0
-                                else
-                                    editor.Cursor = editor.Length)
-                            && index >= 0
-                            && index < entries.Length
-                            && editor.Text = entries[index]
-                            ->
-                            Some(entries, index)
-                        | _ when direction > 0 && editor.Length = 0 && not editor.HasSelection ->
-                            Some(inputHistory shell, -1)
-                        | _ -> None
-
-                    match navigation with
-                    | Some(entries, index) when entries.Length > 0 ->
-                        let next = min (entries.Length - 1) (index + direction)
-                        replace key (if next < 0 then "" else entries[next])
-
-                        if next >= 0 then
-                            updateInteraction (fun current ->
-                                { current with
-                                    historyPositions = current.historyPositions.Add(key, (entries, next)) })
-
+                    if ClientState.canBrowseInput direction state then
+                        act (ClientAction.BrowseInput direction)
                         true
-                    | _ -> false)
+                    else
+                        false)
 
             let readerFor target =
                 state.interaction.readers.TryFind target
                 |> Option.defaultWith (fun () -> TranscriptState())
 
             let setReader target value =
-                updateInteraction (fun current ->
-                    { current with
-                        readers = current.readers.Add(target, value) })
+                act (ClientAction.SetReader(target, value))
 
 
             let append target text =
@@ -260,10 +144,7 @@ module TerminalClient =
 
             let dismissPanel () =
                 match state.panel with
-                | Some panel ->
-                    if panel.name = "reference" then
-                        dismissReference ()
-
+                | Some _ ->
                     act ClientAction.ClosePanel
                     true
                 | None when state.workView = ClientWorkView.Settings ->
@@ -291,29 +172,9 @@ module TerminalClient =
                 | None -> act (ClientAction.Notice "This link is not a web address or a workspace file location.")
 
             let revealResult id =
-                state.panel
-                |> Option.iter (fun panel ->
-                    updateInteraction (fun current ->
-                        { current with
-                            searchReturn =
-                                Some(
-                                    state.selected,
-                                    panel,
-                                    (readerFor state.selected).Bookmark(),
-                                    (ClientState.conversation state).expanded
-                                ) }))
+                act (ClientAction.RevealSearchResult id)
 
-                act ClientAction.ClosePanel
-                focus "conversation"
-                act (ClientAction.LoadHistory(None, Some id))
-
-            let returnToSearch () =
-                match state.interaction.searchReturn with
-                | Some(target, panel, bookmark, _) when target = state.selected ->
-                    act (ClientAction.RestorePanel panel)
-                    setReader target ((readerFor target).RestoreBookmark bookmark)
-                    updateInteraction (fun current -> { current with searchReturn = None })
-                | _ -> ()
+            let returnToSearch () = act ClientAction.ReturnToSearch
 
             let panels () =
                 let key = state.selected
@@ -325,17 +186,7 @@ module TerminalClient =
                         TerminalPanels
                             { target = key
                               current = (fun () -> state)
-                              dispatch =
-                                (fun action ->
-                                    match action with
-                                    | ClientAction.UpdatePanel _
-                                    | ClientAction.UpdateInteraction _ -> act action
-                                    | ClientAction.ClosePanel when
-                                        state.panel |> Option.exists (fun panel -> panel.name = "reference")
-                                        ->
-                                        dismissReference ()
-                                        act action
-                                    | _ -> act action)
+                              dispatch = act
                               append = append
                               palette = (fun () -> palette)
                               openLink = openLink
@@ -347,48 +198,6 @@ module TerminalClient =
 
                     panelInstance <- Some(key, created)
                     created
-
-            dismissReference <- fun () -> updateInteraction (fun current -> { current with referenceOrigin = None })
-
-            updateReference <-
-                fun () ->
-                    match state.interaction.referenceOrigin, state.panel with
-                    | Some(target, start), Some panel when panel.name = "reference" && target = state.selected ->
-                        let editor = currentEditor ()
-
-                        if
-                            editor.Cursor <= start
-                            || start >= editor.Length
-                            || editor.Text[start] <> '@'
-                            || editor.Text.Substring(start, editor.Cursor - start)
-                               |> Seq.exists Char.IsWhiteSpace
-                        then
-                            dismissReference ()
-                            act ClientAction.ClosePanel
-                        else
-                            let query = editor.Text.Substring(start + 1, editor.Cursor - start - 1)
-
-                            if (panels ()).ReferenceQuery <> query then
-                                (panels ()).ReferenceQuery <- query
-                                referenceSearchGeneration <- referenceSearchGeneration + 1L
-                                let generation = referenceSearchGeneration
-
-                                task {
-                                    try
-                                        do! Task.Delay(120, lifetime.Token)
-
-                                        lock gate (fun () ->
-                                            if
-                                                generation = referenceSearchGeneration
-                                                && state.selected = target
-                                                && state.panel |> Option.exists (fun panel -> panel.name = "reference")
-                                            then
-                                                (panels ()).SearchReference())
-                                    with :? OperationCanceledException ->
-                                        ()
-                                }
-                                |> ignore
-                    | _ -> ()
 
             let mutable sender: OrderedConnectionSender<IClientConnection> option = None
             let mutable copySequence = 0L
@@ -569,6 +378,15 @@ module TerminalClient =
 
             let execute effect =
                 match effect with
+                | ClientEffect.DelayReferenceSearch(target, key, version, query) ->
+                    task {
+                        try
+                            do! Task.Delay(120, lifetime.Token)
+                            post (ClientEvent.ReferenceSearchDue(target, key, version, query))
+                        with :? OperationCanceledException ->
+                            ()
+                    }
+                    |> ignore
                 | ClientEffect.Send request ->
                     match sender with
                     | Some writer when writer.TrySend request -> ()
@@ -644,7 +462,9 @@ module TerminalClient =
 
                             let event =
                                 match event with
-                                | ClientEvent.Act(ClientAction.SubmitDraft _) when quitting ->
+                                | ClientEvent.Act(ClientAction.SubmitDraft _ | ClientAction.SubmitComposer) when
+                                    quitting
+                                    ->
                                     ClientEvent.Act(
                                         ClientAction.Notice "Exit is in progress; the draft has been kept."
                                     )
@@ -663,13 +483,7 @@ module TerminalClient =
             sender <- Some(createSender connection)
 
             match preferencesPath with
-            | Some path ->
-                match ClientPreferences.load path with
-                | Ok loaded -> updateInteraction (fun current -> { current with preferences = loaded })
-                | Error problem ->
-                    updateInteraction (fun current ->
-                        { current with
-                            preferencesNotice = Some problem })
+            | Some path -> act (ClientAction.LoadPreferences(ClientPreferences.load path))
             | None -> ()
 
             let loadConfiguration () = act (ClientState.queryConfiguration ())
@@ -753,9 +567,7 @@ module TerminalClient =
                         saved.Update(current.Text, current.Cursor, commandChoices)
 
                     let changeCompletion change =
-                        updateInteraction (fun current ->
-                            { current with
-                                completions = current.completions.Add(editorKey, change (completion ())) })
+                        act (ClientAction.SetCompletion(editorKey, change (completion ())))
 
 
                     let completionVisible () =
@@ -1016,8 +828,6 @@ module TerminalClient =
                         |> Option.orElse (List.tryHead candidates)
 
                     let acceptReference () =
-                        referenceSearchGeneration <- referenceSearchGeneration + 1L
-
                         referenceSelected ()
                         |> Option.iter (fun item ->
                             act (
@@ -1031,7 +841,6 @@ module TerminalClient =
                     let submitMessage () =
                         let current = ClientState.conversation state
                         let active = currentEditor ()
-                        let body = active.Text
 
                         let blockingPanel =
                             state.panel
@@ -1041,63 +850,22 @@ module TerminalClient =
                         match blockingPanel with
                         | Some panel when panel.name = "reference" -> (panels ()).SearchReference()
                         | Some _ -> ()
-                        | None when not current.shellMode && body.StartsWith("/rename ", StringComparison.Ordinal) ->
-                            ClientCommands.parse body |> Option.iter act
-
+                        | None when
+                            not current.shellMode
+                            && active.Text.StartsWith("/rename ", StringComparison.Ordinal)
+                            ->
+                            act ClientAction.SubmitComposer
                             changeCompletion (fun value -> value.Dismiss())
                         | None when completionVisible () -> acceptCompletion (completion ()).Selected
                         | None when not current.shellMode && (completion ()).Exact.IsSome ->
                             acceptCompletion (completion ()).Exact
-                        | None when body.EndsWith('\\') -> setCurrentEditor ((active.DeleteBackward()).Insert "\n")
-                        | None when
-                            not (String.IsNullOrWhiteSpace body)
-                            || not current.references.IsEmpty
-                            || ClientState.hasPendingCapture state.selected state
-                            ->
-                            if current.shellMode then
-                                if current.shellRunning.IsNone then
-                                    let target, key, id =
-                                        state.selected, currentEditorKey (), Guid.NewGuid().ToString("N")
-
-                                    act (ClientAction.RunShell(id, body))
-
-                                    if state.conversations[target].shellRunning = Some id then
-                                        replace key ""
-                            else
-                                match ClientCommands.parse body with
-                                | Some action ->
-                                    act action
-
-                                    match action with
-                                    | ClientAction.RenameSession _ -> ()
-                                    | _ -> replace (currentEditorKey ()) ""
-                                | None when body.StartsWith('/') ->
-                                    act (
-                                        ClientAction.Notice
-                                            "Unknown command. Edit the command or remove / to send a message."
-                                    )
-                                | None when (CommandAvailability.messageReason state).IsNone ->
-                                    act (
-                                        ClientAction.SubmitDraft(
-                                            Guid.NewGuid().ToString("N"),
-                                            state.selected,
-                                            currentEditorKey (),
-                                            body,
-                                            active.Version,
-                                            current.references
-                                        )
-                                    )
-                                | _ ->
-                                    CommandAvailability.messageReason state
-                                    |> Option.iter (ClientAction.Notice >> act)
-                        | None -> ()
+                        | None -> act ClientAction.SubmitComposer
 
                     let submit () =
                         if state.panel |> Option.exists (fun panel -> panel.name = "reference") then
                             if ClientState.hasPendingCapture state.selected state then
                                 act (ClientAction.Progress "Attaching reference…")
                             elif (referenceCandidates ()).IsEmpty then
-                                referenceSearchGeneration <- referenceSearchGeneration + 1L
                                 (panels ()).SearchReference()
                             else
                                 acceptReference ()
@@ -1238,33 +1006,7 @@ module TerminalClient =
                                     not (TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name)
                                     ->
                                     ()
-                                | _ ->
-                                    let active = currentEditor ()
-                                    let current = ClientState.conversation state
-                                    let position = active.Cursor
-                                    let before = active.Text.Substring(0, position)
-
-                                    let canComplete =
-                                        not active.HasSelection
-                                        && not current.shellMode
-                                        && (position = 0 || Char.IsWhiteSpace before[before.Length - 1])
-                                        && (before.Split("```").Length % 2 = 1)
-                                        && (before.Split('`').Length % 2 = 1)
-
-                                    if part = "!" && position = 0 && not current.shellMode then
-                                        act (ClientAction.SetShellMode true)
-                                    elif part = "@" && canComplete then
-                                        setCurrentEditor (active.Insert part)
-
-                                        updateInteraction (fun current ->
-                                            { current with
-                                                referenceOrigin = Some(state.selected, position) })
-
-                                        (panels ()).ReferenceQuery <- ""
-                                        act (ClientAction.OpenPanel "reference")
-                                        focus "composer"
-                                    else
-                                        setCurrentEditor (active.Insert part)
+                                | _ -> act (ClientAction.InsertComposerText part)
 
                                 true)
 
@@ -1295,7 +1037,6 @@ module TerminalClient =
                                     )
                                 else
                                     if state.panel |> Option.exists (fun panel -> panel.name = "reference") then
-                                        dismissReference ()
                                         act ClientAction.ClosePanel
 
                                     setEditor (editor.Insert(pasted.Replace("\r\n", "\n").Replace("\r", "\n")))
@@ -1689,7 +1430,7 @@ module TerminalClient =
                             [ sessionsHint ()
                               if
                                   editor.Length = 0
-                                  && (inputHistory false).Length > 0
+                                  && (ClientState.inputHistory false state).Length > 0
                                   && not (ClientPreferences.usesChord snapshot.interaction.preferences "Up")
                               then
                                   Some(
@@ -2172,8 +1913,7 @@ module TerminalClient =
                                 SimpleSymbols = state.interaction.preferences.simpleSymbols }),
                     gate = gate,
                     interaction = (fun () -> state.interaction.terminal),
-                    onInteractionChange =
-                        (fun value -> updateInteraction (fun current -> { current with terminal = value }))
+                    onInteractionChange = (fun value -> act (ClientAction.TerminalInteractionChanged value))
                 )
 
             // A control that disappears hands focus to its region, then to the composer.
@@ -2184,20 +1924,13 @@ module TerminalClient =
                     let prepared = ClientPresentation.prepareReaderLayouts bounds state
 
                     if not (obj.ReferenceEquals(prepared, state)) then
-                        act (ClientAction.UpdateInteraction prepared.interaction)
+                        act (ClientAction.SetReaderLayouts prepared.interaction.readers)
 
             ui.FocusChanged <-
                 fun target ->
                     lock gate (fun () ->
                         target
-                        |> Option.iter (fun target ->
-                            updateInteraction (fun current ->
-                                { current with
-                                    lastReadingRegion =
-                                        if target.Region = "reader" || target.Region = "conversation" then
-                                            current.lastReadingRegion.Add(state.selected, target.Region)
-                                        else
-                                            current.lastReadingRegion })))
+                        |> Option.iter (fun target -> act (ClientAction.ReadingRegionChanged target.Region)))
 
             use _resizeSubscription = device.Resized.Subscribe(fun _ -> lock gate reconcile)
             reconcile ()

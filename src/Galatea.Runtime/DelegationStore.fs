@@ -26,7 +26,7 @@ module internal Delegation =
     let validateDeadline parent child =
         match parent, child with
         | Some(Instant bound), Some(Instant due) when due <= bound -> ()
-        | Some _, _ -> invalidOp "A child must retain or shorten its inherited deadline."
+        | Some _, _ -> Dispatch.reject "A child must retain or shorten its inherited deadline."
         | _ -> ()
 
     let deadline transaction (session: Session) =
@@ -45,13 +45,13 @@ module internal Delegation =
 
     let validateBrief transaction (brief: DelegationBrief) =
         Goals.validateDefinition transaction.checks (goalDefinition brief)
-        |> Database.require
+        |> Dispatch.require
 
         if
             not brief.requiredChecks.IsEmpty
             && not (Set.contains "check" brief.binding.tools)
         then
-            invalidOp "Required checks need the check tool in the child's scope."
+            Dispatch.reject "Required checks need the check tool in the child's scope."
 
     let validateReferences transaction parent body =
         for reference in AgentContent.references body do
@@ -64,31 +64,31 @@ module internal Delegation =
                 |> unbox<int64>
 
             if granted = 0L then
-                invalidOp "The parent cannot grant content it cannot read."
+                Dispatch.reject "The parent cannot grant content it cannot read."
 
     let admittedSource transaction names callId =
         let call, state = callIn transaction callId
 
         if state <> "running" || callCancelled transaction call then
-            invalidOp "This delegation Call can no longer change work."
+            Dispatch.reject "This delegation Call can no longer change work."
 
         match call.target with
         | CallTarget.Tool(tool, _) when Set.contains tool.name names -> call
-        | _ -> invalidOp "Delegation requires an admitted delegate Call."
+        | _ -> Dispatch.reject "Delegation requires an admitted delegate Call."
 
     let target transaction source handle =
         let caller = admittedSource transaction (set [ "delegate" ]) source
 
         let child =
             sessionIn transaction (childId handle)
-            |> Option.defaultWith (fun () -> invalidOp "Child is unavailable.")
+            |> Option.defaultWith (fun () -> Dispatch.reject "Child is unavailable.")
 
         if
             child.assignment
             |> Option.exists (fun assignment -> assignment.parent = caller.session && assignment.call = handle)
             |> not
         then
-            invalidOp "Only this child's parent can steer or cancel it."
+            Dispatch.reject "Only this child's parent can steer or cancel it."
 
         child
 
@@ -96,7 +96,7 @@ module internal Delegation =
         let child = target transaction source handle
 
         if child.assignment.Value.review.IsSome then
-            invalidOp "Configured reviews do not accept producer guidance or assignment revisions."
+            Dispatch.reject "Configured reviews do not accept producer guidance or assignment revisions."
 
         child
 
@@ -320,12 +320,12 @@ module DelegationStore =
                      | CallTarget.Reply(content, _) -> content <> body
                      | _ -> true)
                 then
-                    invalidOp "Reply content must match its recorded Call."
+                    Dispatch.reject "Reply content must match its recorded Call."
 
                 let child = sessionIn transaction call.session |> Option.get
 
                 match child.assignment with
-                | None -> invalidOp "This reply belongs to a root Session."
+                | None -> Dispatch.reject "This reply belongs to a root Session."
                 | Some assignment ->
                     let _, completed =
                         completeIn
@@ -345,7 +345,7 @@ module DelegationStore =
                         |> unbox<int64>
 
                     if exists = 0L then
-                        ContentPart.validateAll limits (AgentContent.parts body) |> Database.require
+                        ContentPart.validateAll limits (AgentContent.parts body) |> Dispatch.require
 
                         let pending =
                             scalar
@@ -355,7 +355,7 @@ module DelegationStore =
                             |> unbox<int64>
 
                         if assignment.review.IsNone && pending >= int64 transaction.limits.maxPendingInputs then
-                            invalidOp "Parent input capacity is full."
+                            Dispatch.reject "Parent input capacity is full."
 
                         let input =
                             { id = id
@@ -582,7 +582,7 @@ module DelegationStore =
                             match assignment.review, reviewResult with
                             | Some subject, Some(verdict, _) ->
                                 CheckResults.content
-                                    limits
+                                    (Some assignment.call)
                                     { requirement = subject.requirement
                                       version = Some subject.version
                                       verdict = verdict
@@ -616,10 +616,7 @@ module DelegationStore =
                                   channel = child.channel
                                   origin = InputOrigin.Session child.id }
                               kind = InputKind.Completion
-                              content =
-                                match assignment.review with
-                                | Some _ -> CheckResults.identifyCall limits assignment.call report
-                                | None -> report }
+                              content = report }
 
                         appendInput transaction input "child-report"
 
@@ -698,10 +695,10 @@ module DelegationStore =
                         arguments.RootElement.GetProperty("name").GetString() <> subject.requirement
                         || not (Set.contains subject.requirement transaction.checks)
                     then
-                        invalidOp "The review subject must match its configured check."
+                        Dispatch.reject "The review subject must match its configured check."
 
                     if brief.goal || not brief.requiredChecks.IsEmpty then
-                        invalidOp "A configured review cannot recursively require further checks."
+                        Dispatch.reject "A configured review cannot recursively require further checks."
                 | _ -> ()
 
                 let id = Delegation.childId sourceCall
@@ -715,7 +712,7 @@ module DelegationStore =
                             [ "@call", box (CallId.toText sourceCall) ]
 
                     if saved <> box (Delegation.meaning (brief, review)) then
-                        invalidOp "This Call already created a different assignment."
+                        Dispatch.reject "This Call already created a different assignment."
 
                     id
                 | None ->
@@ -724,7 +721,7 @@ module DelegationStore =
                     Authority.validateChild parent.binding brief.binding
 
                     if String.IsNullOrWhiteSpace(ExactText.value brief.objective) then
-                        invalidOp "A child requires an objective."
+                        Dispatch.reject "A child requires an objective."
 
                     Delegation.validateBrief transaction brief
                     Delegation.validateDeadline (Delegation.deadline transaction parent) brief.deadline
@@ -734,7 +731,7 @@ module DelegationStore =
                         |> unbox<int64>
 
                     if count >= int64 transaction.limits.maxSubagents then
-                        invalidOp "Child Session capacity is full."
+                        Dispatch.reject "Child Session capacity is full."
 
                     if review.IsSome then
                         grantContent transaction parent.id source.position brief.inputs
@@ -833,7 +830,7 @@ module DelegationStore =
             this.Transact(fun transaction ->
                 let child = Delegation.steerTarget transaction sourceCall handle
 
-                ContentPart.validateAll limits (AgentContent.parts body) |> Database.require
+                ContentPart.validateAll limits (AgentContent.parts body) |> Dispatch.require
                 let parent = child.assignment.Value.parent
                 let id = InputId.derive [ CallId.toText sourceCall; "steer" ] |> Database.require
 
@@ -848,11 +845,11 @@ module DelegationStore =
                     |> List.tryHead
 
                 match existing with
-                | Some saved when saved <> meaning -> invalidOp "This Call already sent different guidance."
+                | Some saved when saved <> meaning -> Dispatch.reject "This Call already sent different guidance."
                 | Some _ -> ()
                 | None ->
                     if (dispatchControlsIn transaction child.id).ended then
-                        invalidOp "The child has ended."
+                        Dispatch.reject "The child has ended."
 
                     Delegation.validateReferences transaction parent body
 
@@ -881,12 +878,12 @@ module DelegationStore =
                                 deadline = revision.deadline |> Option.orElse previous.deadline }
 
                         if String.IsNullOrWhiteSpace(ExactText.value brief.objective) then
-                            invalidOp "A child requires an objective."
+                            Dispatch.reject "A child requires an objective."
 
                         Delegation.validateBrief transaction brief
 
                         if not (Set.isSubset previous.requiredChecks brief.requiredChecks) then
-                            invalidOp "A revision cannot remove assigned requirements."
+                            Dispatch.reject "A revision cannot remove assigned requirements."
 
                         let caller = Delegation.admittedSource transaction (set [ "delegate" ]) sourceCall
                         Authority.validateChild previous.binding binding
@@ -940,7 +937,7 @@ module DelegationStore =
                         |> unbox<int64>
 
                     if pending >= int64 transaction.limits.maxPendingInputs then
-                        invalidOp "Child input capacity is full."
+                        Dispatch.reject "Child input capacity is full."
 
                     let input =
                         { id = id
