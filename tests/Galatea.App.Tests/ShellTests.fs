@@ -152,12 +152,21 @@ let private withWorkerOptions maximumOutput terminationIsConclusive test =
                     state.childPid
                     |> Option.iter (fun pid -> ShellWorkerProcess.signalGroup pid 9 |> ignore)
 
-                    if ShellWorkerProcess.workerAlive state then
-                        use worker = Process.GetProcessById state.workerPid
+                    if state.workerPid > 0 then
+                        try
+                            use worker = Process.GetProcessById state.workerPid
 
-                        if not (worker.WaitForExit 2000) then
-                            worker.Kill true
-                            worker.WaitForExit()
+                            if
+                                ShellWorkerProcess.processStartTicks worker = state.workerStartTicks
+                                && not (worker.WaitForExit 2000)
+                            then
+                                worker.Kill true
+                                worker.WaitForExit()
+                        with
+                        | :? ArgumentException
+                        | :? FileNotFoundException
+                        | :? DirectoryNotFoundException
+                        | :? InvalidOperationException -> () // The worker can exit during cleanup.
     finally
         Directory.Delete(root, true)
 
@@ -203,7 +212,12 @@ let private childOwner fixture =
         )
         |> ok
 
-    fixture.store.CompleteCall(limits, attempt.id, CallOutcome.Returned(Some(body "pending child")), now ())
+    fixture.store.CompleteCall(
+        limits,
+        attempt.id,
+        CallOutcome.Returned(ToolOutput.Content(Some(body "pending child"))),
+        now ()
+    )
     |> ok
     |> ignore
 

@@ -184,7 +184,9 @@ let tests =
                                 limits,
                                 attempt.id,
                                 CallOutcome.Returned(
-                                    Some(AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok)
+                                    ToolOutput.Content(
+                                        Some(AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok)
+                                    )
                                 ),
                                 now ()
                             )
@@ -217,7 +219,7 @@ let tests =
                                     store.CompleteCall(
                                         limits,
                                         attempt.id,
-                                        CallOutcome.Returned(Some(body "Child is pending.")),
+                                        CallOutcome.Returned(ToolOutput.Content(Some(body "Child is pending."))),
                                         now ()
                                     )
                                     |> ok
@@ -254,7 +256,8 @@ let tests =
                                                 value
                                             )
 
-                                            return CallOutcome.Returned(Some(body "Artifact written."))
+                                            return
+                                                CallOutcome.Returned(ToolOutput.Content(Some(body "Artifact written.")))
                                         } }
 
                             let childModel =
@@ -358,7 +361,12 @@ let tests =
                                             |> int)
 
                                     File.WriteAllText(totalPath, string (original + parts))
-                                    Task.FromResult(CallOutcome.Returned(Some(body "Combined artifact written."))) }
+
+                                    Task.FromResult(
+                                        CallOutcome.Returned(
+                                            ToolOutput.Content(Some(body "Combined artifact written."))
+                                        )
+                                    ) }
 
                         let check =
                             { declaration = declaration "check"
@@ -377,7 +385,7 @@ let tests =
                                                 CheckVerdict.Fail
                                           details = body "Read the combined file and compared its integer with 42." }
 
-                                    Task.FromResult(CallOutcome.Returned(Some(CheckResults.content limits report))) }
+                                    Task.FromResult(CallOutcome.Returned(ToolOutput.Check report)) }
 
                         let mutable summaries = 0
 

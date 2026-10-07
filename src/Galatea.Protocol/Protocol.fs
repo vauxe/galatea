@@ -119,7 +119,8 @@ type Request =
     | Execute of id: string * operation: RequestOperation * arguments: JsonElement
     | Sessions of id: string * query: SessionsQuery
     | Rename of id: string * request: RenameRequest
-    | Goal of id: string * request: GoalRequest
+    | Control of id: string * request: ControlRequest
+    | ReadHistory of id: string * request: HistoryRead
 
 module Request =
     let id =
@@ -128,7 +129,8 @@ module Request =
         | Request.Execute(id, _, _)
         | Request.Sessions(id, _)
         | Request.Rename(id, _)
-        | Request.Goal(id, _) -> id
+        | Request.Control(id, _)
+        | Request.ReadHistory(id, _) -> id
 
     /// Payloads contain operation data only. The encoder owns kind and id.
     let payload operation (value: JsonElement) =
@@ -162,15 +164,20 @@ module Request =
         let payload = JsonSerializer.SerializeToElement root
 
         match request with
-        | RequestOperation.Control ControlOperation.Goal -> Request.Goal(id, GoalRequest.ofJson payload)
+        | RequestOperation.Control _ -> Request.Control(id, ControlRequest.ofJson (operationName request) payload)
+        | RequestOperation.Recall ->
+            match HistoryRead.tryDecode payload with
+            | Some read -> Request.ReadHistory(id, read)
+            | None -> Request.Execute(id, request, payload)
         | _ -> Request.Execute(id, request, payload)
 
     let responseKind =
         function
-        | Request.Goal _
+        | Request.Control _
         | Request.Message _
         | Request.Execute(_, RequestOperation.Control _, _) -> "accepted"
         | Request.Execute(_, operation, _) -> let kind, _, _ = RequestOperation.wire operation in kind
+        | Request.ReadHistory _ -> "recall"
         | Request.Sessions _ -> "sessions"
         | Request.Rename _ -> "renamed"
 
@@ -421,7 +428,11 @@ module Protocol =
                 let operation = RequestOperation.parse kind name
 
                 match operation with
-                | RequestOperation.Control ControlOperation.Goal -> Ok(Request.Goal(id, GoalRequest.ofJson root))
+                | RequestOperation.Control _ -> Ok(Request.Control(id, ControlRequest.ofJson name root))
+                | RequestOperation.Recall ->
+                    match HistoryRead.tryDecode root with
+                    | Some read -> Ok(Request.ReadHistory(id, read))
+                    | None -> Ok(Request.Execute(id, operation, Request.payload operation root))
                 | _ -> Ok(Request.Execute(id, operation, Request.payload operation root))
             | "rename" ->
                 if

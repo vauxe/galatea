@@ -40,14 +40,14 @@ module internal Authority =
             || not (covered parent.readScope child.readScope)
             || not (covered parent.writeScope child.writeScope)
         then
-            invalidOp "A child cannot widen inherited tools or file authority."
+            Dispatch.reject "A child cannot widen inherited tools or file authority."
 
         if
             not (Path.IsPathFullyQualified child.workingDirectory)
             || (child.workingDirectory <> parent.workingDirectory
                 && not (covered parent.readScope [ child.workingDirectory ]))
         then
-            invalidOp "The child working directory is outside inherited authority."
+            Dispatch.reject "The child working directory is outside inherited authority."
 
         if String.IsNullOrWhiteSpace child.model || child.dialect <> parent.dialect then
-            invalidOp "This delegation requires a model binding available to the parent."
+            Dispatch.reject "This delegation requires a model binding available to the parent."

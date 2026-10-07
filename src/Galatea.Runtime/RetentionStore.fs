@@ -42,7 +42,7 @@ module RetentionStore =
                     let committed =
                         this.Transact(fun transaction ->
                             if maximumBytes < 0L || maximumRecords < 1 || maximumRecords > 1024 then
-                                invalidOp "Retention bounds are invalid."
+                                Dispatch.reject "Retention bounds are invalid."
 
                             let mutable retained = retainedBytes transaction - pruneContext transaction
 

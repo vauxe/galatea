@@ -34,19 +34,19 @@ module DeferredStore =
                 match existing with
                 | Some(kind, savedDue, saved) ->
                     if kind <> "timer" || savedDue <> due || saved <> meaning then
-                        invalidOp "This Call already scheduled different work."
+                        Dispatch.reject "This Call already scheduled different work."
                 | None ->
                     let controls = dispatchControlsIn transaction call.session
 
                     if state <> "running" || controls.ended || call.position < controls.cancelPosition then
-                        invalidOp "This Call can no longer schedule work."
+                        Dispatch.reject "This Call can no longer schedule work."
 
                     match call.target with
                     | CallTarget.Tool(tool, _) when tool.name = "timer" -> ()
-                    | _ -> invalidOp "A timer must originate from its admitted tool Call."
+                    | _ -> Dispatch.reject "A timer must originate from its admitted tool Call."
 
                     if due < 0L then
-                        invalidOp "Timer due time must be a UTC instant."
+                        Dispatch.reject "Timer due time must be a UTC instant."
 
                     execute
                         transaction
@@ -67,14 +67,14 @@ module DeferredStore =
 
                 match source.target with
                 | CallTarget.Tool(tool, _) when tool.name = "timer" -> ()
-                | _ -> invalidOp "Timer cancellation requires its admitted tool Call."
+                | _ -> Dispatch.reject "Timer cancellation requires its admitted tool Call."
 
                 if
                     state <> "running"
                     || controls.ended
                     || source.position < controls.cancelPosition
                 then
-                    invalidOp "This Call can no longer cancel a timer."
+                    Dispatch.reject "This Call can no longer cancel a timer."
 
                 let target =
                     query
@@ -86,8 +86,8 @@ module DeferredStore =
 
                 match target with
                 | Some(owner, _) when owner <> SessionId.toText source.session ->
-                    invalidOp "Timer belongs to another Session."
-                | None -> invalidOp "Timer is unavailable."
+                    Dispatch.reject "Timer belongs to another Session."
+                | None -> Dispatch.reject "Timer is unavailable."
                 | Some(_, "delivered") -> "delivered"
                 | Some _ ->
                     execute

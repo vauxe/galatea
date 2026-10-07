@@ -66,20 +66,20 @@ module RecallStore =
                     || maximumBytes > 16_384
                     || offset < 0L
                 then
-                    invalidOp "Recall bounds are invalid."
+                    Dispatch.reject "Recall bounds are invalid."
 
                 if offset <> 0L && filter.identity.IsNone then
-                    invalidOp "A byte offset requires one record identity."
+                    Dispatch.reject "A byte offset requires one record identity."
 
                 if filter.scope <> "history" && filter.scope <> "content" then
-                    invalidOp "Recall scope must be history or content."
+                    Dispatch.reject "Recall scope must be history or content."
 
                 if
                     filter.fromTime.IsSome
                     && filter.untilTime.IsSome
                     && filter.fromTime.Value > filter.untilTime.Value
                 then
-                    invalidOp "Recall time bounds are reversed."
+                    Dispatch.reject "Recall time bounds are reversed."
 
                 let identity =
                     Serialization.encode (session, filter, offset, maximumBytes)
@@ -102,7 +102,7 @@ module RecallStore =
                             || parsed.after < 0L
                             || parsed.after > parsed.snapshot
                         then
-                            invalidOp "Recall cursor does not match this query."
+                            Dispatch.reject "Recall cursor does not match this query."
 
                         parsed
                     | None ->
@@ -227,7 +227,7 @@ module RecallStore =
 
                     if matches then
                         if offset > entry.byteLength then
-                            invalidOp "Byte offset is beyond this record."
+                            Dispatch.reject "Byte offset is beyond this record."
 
                         entries.Add entry
 

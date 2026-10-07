@@ -28,7 +28,7 @@ module MessageReceipt =
                     reader.GetString 2 <> meaning
                     || (expectedSession |> Option.exists ((<>) session))
                 then
-                    invalidOp mismatch
+                    Dispatch.reject mismatch
 
                 { input = inputId
                   session = session
@@ -76,7 +76,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
         with get () = lock gate (fun () -> childReportCursor)
         and set value = lock gate (fun () -> childReportCursor <- value)
 
-    member internal _.Directory =
+    member _.Directory =
         Path.GetDirectoryName(connection.DataSource)
         |> Option.ofObj
         |> Option.defaultWith (fun () -> invalidOp "Store path has no directory.")
@@ -123,9 +123,8 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
                 Ok result
             with
             | :? DispatchException as failure -> Error failure.Error
-            | :? SqliteException as failure -> raise (StoreFailure failure)
-            | :? InvalidOperationException as failure -> Error(DispatchError.Rejected failure.Message)
-            | :? System.Text.Json.JsonException as failure -> raise (StoreFailure failure))
+            | :? StoreFailure -> reraise ()
+            | failure -> raise (StoreFailure failure))
 
     member internal this.Transact(body) =
         this.TransactDispatch(body) |> Result.mapError DispatchError.message

@@ -13,7 +13,7 @@ It includes configuration, optional user instructions, history, provider envelop
 
 App initializes missing data.
 App validates configuration.
-Runtime validates the exact store schema, including its fixed `record_format` value of `1`.
+Runtime validates the exact [store schema](layout-and-config.md#store-and-backup).
 If the schema differs, Runtime refuses the store before it writes runtime records.
 After successful validation, Runtime records abandoned running Attempts as indeterminate.
 

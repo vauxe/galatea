@@ -534,7 +534,7 @@ module Skills =
                                         cancellation.ThrowIfCancellationRequested()
 
                                         match invoke maximumBytes limits store skills call.arguments with
-                                        | Ok content -> return CallOutcome.Returned(Some content)
+                                        | Ok content -> return CallOutcome.Returned(ToolOutput.Content(Some content))
                                         | Error reason -> return CallOutcome.Refused(diagnostic limits reason)
                                     } }
                   catalog =

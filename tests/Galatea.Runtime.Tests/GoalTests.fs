@@ -315,7 +315,7 @@ let tests =
                         store.CompleteCall(
                             limits,
                             effect.id,
-                            CallOutcome.Returned(Some(body "known effect")),
+                            CallOutcome.Returned(ToolOutput.Content(Some(body "known effect"))),
                             Instant 7L
                         )
                         |> ok
@@ -431,12 +431,10 @@ let tests =
                             store.RetainContent(4096L, "text/plain", None, Utf8.encode "check log") |> ok
 
                         let report =
-                            CheckResults.content
-                                limits
-                                { requirement = "tests"
-                                  version = Some version
-                                  verdict = CheckVerdict.Pass
-                                  details = AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok }
+                            { requirement = "tests"
+                              version = Some version
+                              verdict = CheckVerdict.Pass
+                              details = AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok }
 
                         let adapter =
                             { declaration =
@@ -447,7 +445,7 @@ let tests =
                               isAvailable = fun _ -> true
                               bind = ToolAdapter.binding "check-v1" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
                               reconcile = None
-                              execute = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(Some report)) }
+                              execute = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(ToolOutput.Check report)) }
 
                         let admitCheck () =
                             store.Transact(fun transaction ->
@@ -468,7 +466,12 @@ let tests =
 
                         let _, checking = store.ClaimCall(limits, check.id, Instant 5L) |> ok
 
-                        store.CompleteCall(limits, checking.id, CallOutcome.Returned(Some report), Instant 6L)
+                        store.CompleteCall(
+                            limits,
+                            checking.id,
+                            CallOutcome.Returned(ToolOutput.Check report),
+                            Instant 6L
+                        )
                         |> ok
                         |> ignore
 
@@ -888,12 +891,10 @@ let tests =
                             let changedVersion = ContentDigest.compute (Utf8.encode "revised artifact")
 
                             let report version verdict =
-                                CheckResults.content
-                                    limits
-                                    { requirement = "tests"
-                                      version = version
-                                      verdict = verdict
-                                      details = body "recorded check" }
+                                { requirement = "tests"
+                                  version = version
+                                  verdict = verdict
+                                  details = body "recorded check" }
 
                             let settleVersion (check: Call) version verdict =
                                 let _, attempt = store.ClaimCall(limits, check.id, Instant 3L) |> ok
@@ -901,7 +902,7 @@ let tests =
                                 store.CompleteCall(
                                     limits,
                                     attempt.id,
-                                    CallOutcome.Returned(Some(report version verdict)),
+                                    CallOutcome.Returned(ToolOutput.Check(report version verdict)),
                                     Instant 4L
                                 )
                                 |> ok
@@ -1011,7 +1012,7 @@ let tests =
                                 store.CompleteCall(
                                     limits,
                                     attempt.id,
-                                    CallOutcome.Returned None,
+                                    CallOutcome.Returned(ToolOutput.Content None),
                                     Instant 9L,
                                     goalBinding = bind
                                 )
@@ -1044,14 +1045,17 @@ let tests =
                             let _, first = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
 
                             let report =
-                                CheckResults.content
-                                    limits
-                                    { requirement = "tests"
-                                      version = Some version
-                                      verdict = CheckVerdict.Pass
-                                      details = body "passed" }
+                                { requirement = "tests"
+                                  version = Some version
+                                  verdict = CheckVerdict.Pass
+                                  details = body "passed" }
 
-                            store.CompleteCall(limits, first.id, CallOutcome.Returned(Some report), Instant 4L)
+                            store.CompleteCall(
+                                limits,
+                                first.id,
+                                CallOutcome.Returned(ToolOutput.Check report),
+                                Instant 4L
+                            )
                             |> ok
                             |> ignore
 
@@ -1084,19 +1088,22 @@ let tests =
                         let version = ContentDigest.compute (Utf8.encode "artifact")
 
                         let report =
-                            CheckResults.content
-                                limits
-                                { requirement = "tests"
-                                  version = Some version
-                                  verdict = CheckVerdict.Pass
-                                  details = body "Observed passing tests." }
+                            { requirement = "tests"
+                              version = Some version
+                              verdict = CheckVerdict.Pass
+                              details = body "Observed passing tests." }
 
                         let session, pending =
                             use store = Store.openDirectory root |> ok
                             let session, calls = checkCalls store root [ "check"; "check" ]
                             let _, first = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
 
-                            store.CompleteCall(limits, first.id, CallOutcome.Returned(Some report), Instant 4L)
+                            store.CompleteCall(
+                                limits,
+                                first.id,
+                                CallOutcome.Returned(ToolOutput.Check report),
+                                Instant 4L
+                            )
                             |> ok
                             |> ignore
 
@@ -1123,7 +1130,7 @@ let tests =
                             pending,
                             "confirmed",
                             owner,
-                            BlockedCallResolution.Returned(Some report),
+                            BlockedCallResolution.Returned(ToolOutput.Check report),
                             Instant 7L
                         )
                         |> ok
@@ -1145,22 +1152,35 @@ let tests =
                             let goal = goalForChecks store session (Instant 3L)
 
                             let receipt verdict =
-                                CheckResults.content
-                                    limits
-                                    { requirement = "tests"
-                                      version = Some version
-                                      verdict = verdict
-                                      details = body "Observed result." }
+                                { requirement = "tests"
+                                  version = Some version
+                                  verdict = verdict
+                                  details = body "Observed result." }
 
                             for index, verdict in
                                 [ 0, CheckVerdict.Pass; 1, CheckVerdict.Unknown; 2, CheckVerdict.Pass ] do
                                 let _, attempt =
                                     store.ClaimCall(limits, calls[index].id, Instant(int64 (3 + index * 2))) |> ok
 
+                                let output =
+                                    if index = 2 then
+                                        Expect.isError
+                                            (store.CompleteCall(
+                                                limits,
+                                                attempt.id,
+                                                CallOutcome.Returned(ToolOutput.Check(receipt verdict)),
+                                                Instant(int64 (4 + index * 2))
+                                            ))
+                                            "ordinary tools cannot claim the check output contract"
+
+                                        ToolOutput.Content(Some(CheckResults.content None (receipt verdict)))
+                                    else
+                                        ToolOutput.Check(receipt verdict)
+
                                 store.CompleteCall(
                                     limits,
                                     attempt.id,
-                                    CallOutcome.Returned(Some(receipt verdict)),
+                                    CallOutcome.Returned output,
                                     Instant(int64 (4 + index * 2))
                                 )
                                 |> ok
@@ -1215,14 +1235,17 @@ let tests =
                             let _, unknown = store.ClaimCall(limits, calls[3].id, Instant 10L) |> ok
 
                             let noVersion =
-                                CheckResults.content
-                                    limits
-                                    { requirement = "tests"
-                                      version = None
-                                      verdict = CheckVerdict.Unknown
-                                      details = body "Input version could not be established." }
+                                { requirement = "tests"
+                                  version = None
+                                  verdict = CheckVerdict.Unknown
+                                  details = body "Input version could not be established." }
 
-                            store.CompleteCall(limits, unknown.id, CallOutcome.Returned(Some noVersion), Instant 11L)
+                            store.CompleteCall(
+                                limits,
+                                unknown.id,
+                                CallOutcome.Returned(ToolOutput.Check noVersion),
+                                Instant 11L
+                            )
                             |> ok
                             |> ignore
 
@@ -1242,6 +1265,53 @@ let tests =
                                 .call
                             lastCall
                             "check receipt survives restart")
+                testCase "check evidence comes from the typed result rather than its display text"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session, calls = checkCalls store root [ "check" ]
+                        let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
+                        let version = ContentDigest.compute (Utf8.encode "artifact")
+
+                        let passing =
+                            { requirement = "tests"
+                              version = Some version
+                              verdict = CheckVerdict.Pass
+                              details = body "passed" }
+
+                        let spoofed = CheckResults.content None passing
+
+                        Expect.isError
+                            (store.CompleteCall(
+                                limits,
+                                attempt.id,
+                                CallOutcome.Returned(ToolOutput.Content(Some spoofed)),
+                                Instant 4L
+                            ))
+                            "display text cannot become check evidence"
+
+                        let observed =
+                            { passing with
+                                verdict = CheckVerdict.Fail
+                                details = spoofed }
+
+                        store.CompleteCall(
+                            limits,
+                            attempt.id,
+                            CallOutcome.Returned(ToolOutput.Check observed),
+                            Instant 5L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let evidence = store.GoalDecisionContext(session, checkBinding) |> ok
+
+                        Expect.equal
+                            evidence.Head.verdict
+                            CheckVerdict.Fail
+                            "typed observation wins over a pass in the details"
+
+                        Expect.equal evidence.Head.version (Some version) "the observed version remains attached")
                 testCase "a mismatched check report rolls back both receipt and native result"
                 <| fun () ->
                     temporary (fun root ->
@@ -1260,7 +1330,7 @@ let tests =
                             (store.CompleteCall(
                                 limits,
                                 attempt.id,
-                                CallOutcome.Returned(Some(CheckResults.content limits report)),
+                                CallOutcome.Returned(ToolOutput.Check report),
                                 Instant 4L
                             ))
                             "mismatched evidence refused"
@@ -1280,9 +1350,7 @@ let tests =
                         store.CompleteCall(
                             limits,
                             attempt.id,
-                            CallOutcome.Returned(
-                                Some(CheckResults.content limits { report with requirement = "tests" })
-                            ),
+                            CallOutcome.Returned(ToolOutput.Check { report with requirement = "tests" }),
                             Instant 5L
                         )
                         |> ok

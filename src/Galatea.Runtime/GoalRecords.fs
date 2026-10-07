@@ -70,7 +70,7 @@ module internal GoalRecords =
                   parent = parent
                   target = CallTarget.Reply(content limits (ExactText.value goal.reason), Some goal)
                   binding = current.binding
-                  adapterFingerprint = "reply:v1"
+                  adapterFingerprint = "reply"
                   replayPolicy =
                     if current.assignment.IsSome then
                         ReplayPolicy.Repeatable
@@ -100,17 +100,17 @@ module internal GoalRecords =
         match definition with
         | None -> cancel transaction limits source.session "Automatic pursuit was cleared."
         | Some definition ->
-            Goals.validateDefinition transaction.checks definition |> Database.require
+            Goals.validateDefinition transaction.checks definition |> Dispatch.require
             let session = sessionIn transaction source.session |> Option.get
 
             match session.assignment with
             | Some assignment ->
                 if not (Set.isSubset assignment.brief.requiredChecks definition.requiredChecks) then
-                    invalidOp "A child goal cannot remove assigned requirements."
+                    Dispatch.reject "A child goal cannot remove assigned requirements."
 
                 match assignment.brief.deadline, definition.deadline with
                 | Some bound, Some due when due <= bound -> ()
-                | Some _, _ -> invalidOp "A child goal cannot extend its assignment deadline."
+                | Some _, _ -> Dispatch.reject "A child goal cannot extend its assignment deadline."
                 | _ -> ()
             | None -> ()
 

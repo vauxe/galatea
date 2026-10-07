@@ -54,7 +54,106 @@ let tests =
         "client architecture state"
         [ testList
               "unit"
-              [ testCase "Session queries and events share version ordering across reconnect"
+              [ testCase "reference entry and dismissal are complete client transitions"
+                <| fun () ->
+                    let step action state =
+                        ClientTransition.update 100 30 (ClientEvent.Act action) state |> fst
+
+                    let initial = ClientState.create "/project" "main"
+                    let opened = initial |> step (ClientAction.InsertComposerText "@")
+
+                    Expect.equal
+                        (opened.panel |> Option.map _.name)
+                        (Some "reference")
+                        "typing a marker opens the picker"
+
+                    Expect.equal
+                        opened.interaction.referenceOrigin
+                        (Some("main", 0))
+                        "the transition owns the insertion origin"
+
+                    Expect.equal opened.interaction.editors["main:message"].Text "@" "the marker is inserted once"
+                    let closed = opened |> step ClientAction.ClosePanel
+                    Expect.isNone closed.interaction.referenceOrigin "every close path clears the origin"
+                    Expect.equal closed.interaction.editors["main:message"].Text "@" "closing preserves the draft"
+
+                    let quoted =
+                        initial
+                        |> step (ClientAction.SetEditor("main:message", TextEditor("`")))
+                        |> step (ClientAction.InsertComposerText "@")
+
+                    Expect.isNone quoted.panel "a marker inside code is ordinary text"
+                    let shell = initial |> step (ClientAction.InsertComposerText "!")
+                    Expect.isTrue (ClientState.conversation shell).shellMode "shell prefix changes the input mode"
+
+                testCase "search reveal and return preserve the originating panel and draft without host callbacks"
+                <| fun () ->
+                    let step action state =
+                        ClientTransition.update 100 30 (ClientEvent.Act action) state |> fst
+
+                    let initial, _ =
+                        ClientTransition.update
+                            100
+                            30
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create "/project" "main")
+
+                    let opened =
+                        initial
+                        |> step (ClientAction.SetEditor("main:message", TextEditor("unsent")))
+                        |> step (ClientAction.OpenPanel "sessions")
+
+                    let revealed = opened |> step (ClientAction.RevealSearchResult "record")
+                    Expect.isNone revealed.panel "revealing closes the panel"
+                    Expect.isSome revealed.interaction.searchReturn "return state is captured atomically"
+                    let returned = revealed |> step ClientAction.ReturnToSearch
+
+                    Expect.equal
+                        (returned.panel |> Option.map _.name)
+                        (Some "sessions")
+                        "return restores the source panel"
+
+                    Expect.isNone returned.interaction.searchReturn "return state is consumed"
+
+                    Expect.equal
+                        returned.interaction.editors["main:message"].Text
+                        "unsent"
+                        "navigation preserves the draft"
+
+                    let switched =
+                        revealed
+                        |> step (ClientAction.NewSession "other")
+                        |> step ClientAction.ReturnToSearch
+
+                    Expect.equal switched.selected "other" "an obsolete return cannot switch a new conversation"
+                    Expect.isNone switched.panel "an obsolete return cannot restore another panel"
+
+                testCase "ended Session admission preserves the composer across submission paths"
+                <| fun () ->
+                    let state = ClientState.create "/project" "main"
+
+                    let state, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session { session with state = "ended" }))
+                            state
+
+                    let state, _ =
+                        apply (ClientAction.SetEditor("main:message", TextEditor("keep this draft"))) state
+
+                    for action in
+                        [ ClientAction.SubmitComposer
+                          ClientAction.SendMessage("direct", "keep this draft") ] do
+                        let rejected, effects = apply action state
+                        Expect.isEmpty effects "ended Sessions never send a message"
+
+                        Expect.equal
+                            rejected.interaction.editors["main:message"].Text
+                            "keep this draft"
+                            "refusal preserves the draft"
+
+                        Expect.isSome (CommandAvailability.messageReason rejected) "the hint shares the admission rule"
+
+                testCase "Session queries and events share version ordering across reconnect"
                 <| fun _ ->
                     let receive snapshot state =
                         ClientState.update (ClientEvent.Received(Notification.Session snapshot)) state

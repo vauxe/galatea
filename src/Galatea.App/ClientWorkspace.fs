@@ -664,8 +664,9 @@ module internal ClientWorkspace =
 
             AgentContent.tryCreate limits (AgentContent.parts body @ parts)
             |> Result.mapError (sprintf "%A")
-        with failure ->
-            Error failure.Message
+        with
+        | :? StoreFailure -> reraise ()
+        | failure -> Error failure.Message
 
     let private previewLineOffset (path: string) line =
         if line < 1 then
@@ -1097,5 +1098,6 @@ module internal ClientWorkspace =
                 | WorkspaceOperation.Capture -> captured limits store authority workdir readScope request
 
             Ok output
-        with failure ->
-            Error failure.Message
+        with
+        | :? StoreFailure -> reraise ()
+        | failure -> Error failure.Message

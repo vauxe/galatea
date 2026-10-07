@@ -44,7 +44,10 @@ Protocol owns the shared `SessionsQuery`, `HistoryItem`, and `HistoryPart` wire
 contracts. App converts retained records into these types. Tui converts them
 into presentation state. Operation-specific workspace payloads and history
 metadata remain JSON values.
-Protocol decodes fixed operations into shared types. Their arguments remain JSON values validated by the owning handler.
+Protocol decodes operation identities into shared types. Rename, goal, and fixed history-read requests also carry typed arguments.
+Other arguments remain JSON values validated by the owning handler.
+`HistoryRead` carries conversation queries, content byte ranges, or record text ranges.
+Its decoder validates range bounds and preserves 64-bit offsets before backend dispatch.
 The encoder supplies `kind`, `id`, and the operation field from the typed request.
 The decoder removes these fields from the argument object.
 `RenameRequest` carries the Session ID and title.
@@ -400,6 +403,21 @@ The tool selection remains saved when scope narrows; only tools available under
 the current scope are offered or executed. While a model request runs, the
 backend refuses this control. Retrying an accepted request returns its original
 receipt without reapplying it over later changes.
+
+A `resolve` control names a blocked `call`, a `resolution`, and nonempty evidence in `text`.
+The resolution is `retry`, `returned`, or `failed`.
+For a returned check result, include a `check` object with `requirement`, `verdict`, and optional `version`.
+The verdict is `pass`, `fail`, or `unknown`. A passing verdict requires the checked input's SHA-256 digest in `version`.
+The `text` field carries the observed details. Runtime validates the requirement against the admitted Call and configured checks.
+Other resolutions reject `check` fields. Ordinary tool results omit `check`.
+
+```json
+{"kind":"control","id":"resolve-1","control":"resolve","call":"call_<digest>","resolution":"returned","text":"The check could not observe the final output.","check":{"requirement":"tests","verdict":"unknown"}}
+```
+
+Controls decode into shared operation types before App admission.
+Malformed or unknown control fields produce a correlated request error.
+Storage failures end the backend and stop scheduling, including failures discovered by a client request.
 
 Controls and `recall` may use a selector or a Session identity.
 

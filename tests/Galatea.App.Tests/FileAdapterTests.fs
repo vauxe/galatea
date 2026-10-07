@@ -105,7 +105,7 @@ let tests =
                                            max_bytes = count |})
                                 |> fun pending -> pending.GetAwaiter().GetResult()
                             with
-                            | CallOutcome.Returned(Some content) -> AgentContent.parts content
+                            | CallOutcome.Returned(ToolOutput.Content(Some content)) -> AgentContent.parts content
                             | value -> failtestf "Expected retained image: %A" value
 
                         let complete = read 256
@@ -164,7 +164,7 @@ let tests =
                         use start = new ManualResetEventSlim(false)
 
                         let launch oldText newText =
-                            Task.Run<CallOutcome<AgentContent option>>(fun () ->
+                            Task.Run<CallOutcome<ToolOutput>>(fun () ->
                                 task {
                                     start.Wait()
                                     return! invoke "apply_patch" (box (patch oldText newText))

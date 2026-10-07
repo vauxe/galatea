@@ -3,15 +3,7 @@ namespace Galatea.Tui
 /// Explain local prerequisites without hiding commands or predicting backend admission.
 module CommandAvailability =
     let messageReason (state: ClientState) =
-        if not state.connected then
-            Some "Disconnected; reconnect before sending."
-        elif
-            ClientState.selectedSession state
-            |> Option.exists (fun session -> session.state = "ended")
-        then
-            Some "This Session has ended. Start a new conversation to send a message."
-        else
-            None
+        ClientState.messageReason state.selected state
 
     let reason (state: ClientState) action =
         let view = ClientState.conversation state

@@ -29,7 +29,89 @@ let tests =
         "client admission"
         [ testList
               "unit"
-              [ testCase "message text limit counts UTF-8 bytes at the boundary"
+              [ testCase "composer submission owns identity and preserves refused edits"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "main"
+
+                    let edited, _ =
+                        apply (ClientAction.SetEditor("main:message", TextEditor("hello"))) initial
+
+                    let accepted, effects = apply ClientAction.SubmitComposer edited
+                    let replayed, replayEffects = apply ClientAction.SubmitComposer edited
+
+                    Expect.equal
+                        accepted.requestSequence
+                        replayed.requestSequence
+                        "identity allocation is deterministic"
+
+                    let encoded effects =
+                        effects
+                        |> List.choose (function
+                            | ClientEffect.Send request -> Some(ClientProtocol.encode request)
+                            | _ -> None)
+
+                    Expect.equal (encoded effects) (encoded replayEffects) "replay sends the same request"
+
+                    Expect.equal
+                        accepted.interaction.editors["main:message"].Text
+                        ""
+                        "acceptance clears the captured draft"
+
+                    let refused, effects =
+                        apply ClientAction.SubmitComposer { edited with connected = false }
+
+                    Expect.isEmpty effects "disconnection refuses admission"
+                    Expect.equal refused.interaction.editors["main:message"].Text "hello" "refusal preserves the draft"
+
+                testCase "reference search debounce cannot act on a newer editor revision"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "main"
+                    let opened, _ = apply (ClientAction.OpenPanel "reference") initial
+
+                    let opened =
+                        { opened with
+                            interaction =
+                                { opened.interaction with
+                                    referenceOrigin = Some("main", 0) } }
+
+                    let first, effects =
+                        apply (ClientAction.SetEditor("main:message", TextEditor("@old"))) opened
+
+                    let due =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.DelayReferenceSearch(target, key, version, query) ->
+                                Some(ClientEvent.ReferenceSearchDue(target, key, version, query))
+                            | _ -> None)
+
+                    let changed, _ =
+                        apply
+                            (ClientAction.SetEditor(
+                                "main:message",
+                                first.interaction.editors["main:message"].Replace "@new"
+                            ))
+                            first
+
+                    let unchanged, staleEffects = ClientState.update due changed
+                    Expect.isEmpty staleEffects "old timer cannot start a request"
+
+                    Expect.equal
+                        (ClientState.panelModel unchanged).referenceQuery
+                        "new"
+                        "old query cannot replace new input"
+
+                    let dismissed, _ =
+                        apply
+                            (ClientAction.SetEditor(
+                                "main:message",
+                                changed.interaction.editors["main:message"].Replace "plain text"
+                            ))
+                            changed
+
+                    Expect.isNone dismissed.panel "removing the reference token closes its picker"
+                    Expect.isNone dismissed.interaction.referenceOrigin "the reference origin ends with the token"
+
+                testCase "message text limit counts UTF-8 bytes at the boundary"
                 <| fun () ->
                     let cases =
                         [ String.replicate 65_536 "a", true

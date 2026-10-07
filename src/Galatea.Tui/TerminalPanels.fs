@@ -294,7 +294,7 @@ module TerminalPanelState =
                         elif ClientJson.field "text" data |> Option.isSome then
                             ClientJson.text "path" data, ClientJson.text "text" data
                         else
-                            ClientJson.text "path" data, model.gitDiffText
+                            ClientJson.text "path" data, model.gitDiff.text
 
                     let key = target + ":reader"
                     let saved = readers.TryFind key |> Option.defaultWith (fun () -> TranscriptState())
@@ -415,17 +415,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             projection, text
 
-    let updateInteraction transform =
-        dispatch (ClientAction.UpdateInteraction(transform (current ()).interaction))
-
     let panelEditor key =
         (current ()).interaction.editors.TryFind key
         |> Option.defaultWith (fun () -> TextEditor())
 
     let setPanelEditor key editor =
-        updateInteraction (fun interaction ->
-            { interaction with
-                editors = interaction.editors.Add(key, editor) })
+        dispatch (ClientAction.SetEditor(key, editor))
 
     let configurePanelEditor editor onChange (bindings: Bindings) =
         let dismiss () =
@@ -449,9 +444,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
         (current ()).interaction.readers.TryFind key
 
     let replaceReader key reader =
-        updateInteraction (fun interaction ->
-            { interaction with
-                readers = interaction.readers.Add(key, reader) })
+        dispatch (ClientAction.SetReader(key, reader))
 
     let model () =
         (current ()).panelModels.TryFind actions.target
@@ -489,35 +482,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
         and set value = change (TerminalPanelAction.SetReferenceQuery value)
 
     member _.SearchReference() =
-        let state = current ()
-
-        if state.selected = actions.target then
-            let value = model ()
-
-            let fileSearch =
-                if state.panel |> Option.exists (fun panel -> panel.name = "reference") then
-                    value.referenceQuery
-                else
-                    value.path
-
-            let owner = state.selected + "\u0000" + (ClientState.conversation state).workdir
-
-            let fileSearchDirectory =
-                if value.workspaceOwner <> owner || value.directoryRoot = "" then
-                    "."
-                else
-                    value.directoryRoot
-
-            change (TerminalPanelAction.SetFileSearch(fileSearch, fileSearchDirectory))
-
-            dispatch (
-                ClientState.query
-                    (RequestOperation.Workspace WorkspaceOperation.Search)
-                    "search"
-                    [ "path", ClientJson.value fileSearchDirectory
-                      "query", ClientJson.value fileSearch ]
-                    state
-            )
+        dispatch (ClientAction.SearchReferences actions.target)
 
     member this.Render
         (
@@ -556,9 +521,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let expandedDirectories = panelState.expandedDirectories
         let directoryRoot = panelState.directoryRoot
         let gitStatusCursor = panelState.gitStatusCursor
-        let gitDiffText = panelState.gitDiffText
-        let gitDiffEnd = panelState.gitDiffEnd
-        let gitDiffTotal = panelState.gitDiffTotal
+        let gitDiffText = panelState.gitDiff.text
+        let gitDiffEnd = panelState.gitDiff.endOffset
+        let gitDiffTotal = panelState.gitDiff.totalBytes
         let contextText = panelState.contextText
         let contextId = panelState.contextId
         let contextSelected = panelState.contextSelected
@@ -693,9 +658,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 |> Option.defaultWith (fun () -> TextEditor value)
 
             let onChange (next: TextEditor) =
-                updateInteraction (fun interaction ->
-                    { interaction with
-                        panelEditors = interaction.panelEditors.Add(key, next) })
+                dispatch (ClientAction.SetPanelEditor(key, next))
 
                 if next.Text <> value then
                     changed next.Text
@@ -790,7 +753,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                  @ (if offset = 0L then
                         []
                     else
-                        [ str "expected_version" (model ()).gitDiffVersion ]))
+                        [ str "expected_version" (model ()).gitDiff.version ]))
 
         let control name data =
             let state = current ()
@@ -984,11 +947,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 |> Option.defaultValue state.interaction.preferences
 
             let editPreferences change =
-                updateInteraction (fun current ->
-                    let latest = current.preferencesDraft |> Option.defaultValue current.preferences
+                let interaction = (current ()).interaction
 
-                    { current with
-                        preferencesDraft = Some(change latest) })
+                let latest =
+                    interaction.preferencesDraft |> Option.defaultValue interaction.preferences
+
+                dispatch (ClientAction.EditPreferences(Some(change latest)))
 
 
             let capabilities = defaultArg capabilities TerminalCapabilities.Unknown
@@ -1070,8 +1034,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                           |> Option.defaultValue latest.interaction.preferences
 
                       dispatch (ClientAction.ChangePreferences(value, defaultArg persistPreferences false)))
-                  button "Discard changes" (fun () ->
-                      updateInteraction (fun current -> { current with preferencesDraft = None }))
+                  button "Discard changes" (fun () -> dispatch (ClientAction.EditPreferences None))
                   for name in ClientPreferences.statusOptions do
                       Ui.flow
                           [ button
@@ -1105,9 +1068,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                           fun index ->
                               let action = ClientPreferences.actions[index].id
 
-                              updateInteraction (fun interaction ->
-                                  { interaction with
-                                      preferenceAction = action })
+                              dispatch (ClientAction.SelectPreferenceAction action)
 
                               let latest = current ()
 
@@ -3030,37 +2991,53 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                 rows.Add(entry "Resolution evidence" (draftFor "Resolution evidence") (setDraft "Resolution evidence"))
 
-                let resolve resolution =
-                    let latest = current ()
+                let check =
+                    call
+                    |> Option.map (fun call -> call.target = "check")
+                    |> Option.defaultWith (fun () ->
+                        retained
+                        |> List.exists (fun item ->
+                            item.call = Some selectedCall && item.kind = "tool" && item.label = "check"))
 
-                    let stillBlocked =
-                        match latest.calls.TryFind selectedCall with
-                        | Some currentCall -> currentCall.state = "blocked"
-                        | None ->
-                            ClientState.selectedSession latest
-                            |> Option.exists (fun selected -> List.contains selectedCall selected.blocked_calls)
+                let checkField label =
+                    (model ()).fieldDrafts.TryFind(state.selected, "call", selectedCall, label)
+                    |> Option.defaultValue ""
 
-                    if not stillBlocked then
-                        dispatch (ClientAction.Notice "This Call is no longer blocked. Review its current state.")
-                    elif String.IsNullOrWhiteSpace(evidence ()) then
-                        dispatch (ClientAction.Notice "Enter evidence or returned content before resolving the Call.")
-                    else
-                        dispatch (
-                            ClientAction.CreateRequest(
-                                (RequestOperation.Control ControlOperation.Resolve),
-                                "resolve",
-                                [ str "call" selectedCall
-                                  str "resolution" resolution
-                                  str "text" (evidence ()) ]
-                            )
-                        )
+                if check then
+                    rows.Add(entry "Check name" (draftFor "Check name") (setDraft "Check name"))
+                    rows.Add(entry "Input digest" (draftFor "Input digest") (setDraft "Input digest"))
+
+                    rows.Add(
+                        text
+                            "Use the configured check name and the digest of the checked input. Passing results require a digest."
+                    )
+
+                let resolve result =
+                    dispatch (ClientAction.ResolveCall(selectedCall, result))
+
+                let returnCheck verdict =
+                    resolve (
+                        Resolution.Check
+                            { requirement = checkField "Check name"
+                              version =
+                                checkField "Input digest"
+                                |> fun value -> if String.IsNullOrWhiteSpace value then None else Some value
+                              verdict = verdict
+                              details = evidence () }
+                    )
 
                 rows.Add(
                     buttons
-                        [ button "Retry" (fun () -> resolve "retry")
-                          button "Return result" (fun () -> resolve "returned")
-                          button "Mark failed" (fun () -> resolve "failed") ]
+                        [ button "Retry" (fun () -> resolve (Resolution.Retry(evidence ())))
+                          if check then
+                              button "Record pass" (fun () -> returnCheck "pass")
+                              button "Record fail" (fun () -> returnCheck "fail")
+                              button "Record unknown" (fun () -> returnCheck "unknown")
+                          else
+                              button "Return result" (fun () -> resolve (Resolution.Returned(evidence ())))
+                          button "Mark failed" (fun () -> resolve (Resolution.Failed(evidence ()))) ]
                 )
+
         | "goal" ->
             let snapshot = ClientState.selectedSession state
             let goal = snapshot |> Option.bind _.goal

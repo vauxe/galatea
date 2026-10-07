@@ -20,6 +20,19 @@ module ClientNavigation =
             else
                 terminal.FocusedRegion }
 
+    let resolveFocus (origin: ClientFocus) (targets: FocusTarget list) =
+        targets
+        |> List.tryFind (fun target -> target.Region = origin.region && Some target.Key = origin.key)
+        |> Option.orElseWith (fun () ->
+            let region =
+                if targets |> List.exists (fun target -> target.Region = origin.region) then
+                    origin.region
+                else
+                    "composer"
+
+            targets
+            |> List.tryFind (fun target -> target.Region = region && (region <> "composer" || target.IsEditor)))
+
     let private rememberBrowserFocus (before: ClientState) (next: ClientState) =
         match before.panel with
         | Some panel when
@@ -336,7 +349,13 @@ module ClientNavigation =
             | _ -> next
 
         let result =
-            if returning.IsSome then
+            if
+                (match event with
+                 | ClientEvent.Act(ClientAction.RevealSearchResult _) -> true
+                 | _ -> false)
+            then
+                next |> clearOrigin |> region "conversation"
+            elif returning.IsSome then
                 requestFocus (snd returning.Value) next
             elif before.selected <> next.selected || oldReader.shellMode <> newReader.shellMode then
                 next |> clearOrigin |> region (if newPanel.IsSome then "panel" else "composer")

@@ -64,6 +64,9 @@ let private run (directory: string) text =
 
     parseLines (output.ToString())
 
+let private runLifecycle scheduler transport busy cleanup token =
+    AgentHost.runLifecycle scheduler (fun _ cancellation -> transport cancellation) busy cleanup token
+
 let tests =
     testList
         "native"
@@ -79,7 +82,7 @@ let tests =
                         let mutable accepting = false
 
                         let result =
-                            AgentHost.runLifecycle
+                            runLifecycle
                                 start
                                 (fun _ ->
                                     accepting <- true
@@ -108,7 +111,7 @@ let tests =
                     let mutable cleanedAfterJoin = false
 
                     let host =
-                        AgentHost.runLifecycle
+                        runLifecycle
                             (fun _ -> scheduler.Task)
                             (fun token ->
                                 task {
@@ -143,7 +146,7 @@ let tests =
                     let mutable joined = false
 
                     let result =
-                        AgentHost.runLifecycle
+                        runLifecycle
                             (fun token ->
                                 task {
                                     try
@@ -169,7 +172,7 @@ let tests =
                         let mutable joined = false
 
                         let host =
-                            AgentHost.runLifecycle
+                            runLifecycle
                                 (fun token ->
                                     task {
                                         use _callback =
@@ -211,7 +214,7 @@ let tests =
                         let mutable transportJoined = false
 
                         let host =
-                            AgentHost.runLifecycle
+                            runLifecycle
                                 (fun token ->
                                     task {
                                         try
@@ -263,7 +266,7 @@ let tests =
                     let mutable accepting = false
 
                     let result =
-                        AgentHost.runLifecycle
+                        runLifecycle
                             (fun _ -> Task.FromResult())
                             (fun _ ->
                                 accepting <- true

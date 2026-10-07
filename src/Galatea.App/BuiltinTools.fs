@@ -23,16 +23,7 @@ module internal BuiltinTools =
         |> ContentDigest.toText
 
     let declaration name description schema =
-        let hash =
-            Canonical.encodeFields [ name; description; schema ]
-            |> Utf8.encode
-            |> ContentDigest.compute
-            |> ContentDigest.toText
-
-        { name = name
-          description = description
-          inputSchema = ExactText.tryCreate 65_536L schema |> require
-          contractKey = hash }
+        ToolDeclaration.create name description (ExactText.tryCreate 65_536L schema |> require)
 
     let create contentLimits (store: Store) (catalog: unit -> ToolAdapter list) =
         let status =
@@ -109,15 +100,15 @@ module internal BuiltinTools =
 
                           return
                               CallOutcome.Returned(
-                                  Some(
-                                      store.TransactWithContent(fun transaction ->
-                                          store.TextContentIn(
-                                              transaction,
+                                  ToolOutput.Content(
+                                      Some(
+                                          store.TextContent(
                                               contentLimits,
                                               "application/json",
                                               JsonSerializer.Serialize value
-                                          ))
-                                      |> require
+                                          )
+                                          |> require
+                                      )
                                   )
                               )
                   } } ]

@@ -151,7 +151,14 @@ let private stage (store: Store) session declarations output =
 
 let private finish (store: Store) (call: Call) =
     let _, attempt = store.ClaimCall(limits, call.id, Instant 4L) |> ok
-    store.CompleteCall(limits, attempt.id, CallOutcome.Returned None, Instant 5L, goalBinding = bind)
+
+    store.CompleteCall(
+        limits,
+        attempt.id,
+        CallOutcome.Returned(ToolOutput.Content None),
+        Instant 5L,
+        goalBinding = bind
+    )
 
 let private recordDecision store session raw =
     let _, calls = stage store session [ GoalTool.declaration ] (decide raw)
@@ -184,7 +191,12 @@ let private internalCall (store: Store) session identity target =
 let private completeInternal (store: Store) (call: Call) =
     let _, attempt = store.ClaimCall(limits, call.id, Instant 6L) |> ok
 
-    store.CompleteCall(limits, attempt.id, CallOutcome.Returned(Some(body "Result obtained")), Instant 7L)
+    store.CompleteCall(
+        limits,
+        attempt.id,
+        CallOutcome.Returned(ToolOutput.Content(Some(body "Result obtained"))),
+        Instant 7L
+    )
     |> ok
     |> ignore
 
@@ -320,7 +332,7 @@ let tests =
                         store.CompleteCall(
                             limits,
                             work.id,
-                            CallOutcome.Returned(Some(body "Result obtained")),
+                            CallOutcome.Returned(ToolOutput.Content(Some(body "Result obtained"))),
                             Instant 7L
                         )
                         |> ok
@@ -396,9 +408,17 @@ let tests =
                             )
 
                         Expect.isFalse execution.IsBusy "waiting plus blocked work does not spin the host")
-                testCase "goal protocol v2 rejects obsolete actions and extra fields"
+                testCase "goal contract rejects obsolete actions and extra fields"
                 <| fun () ->
-                    Expect.equal GoalTool.fingerprint "goal-decide:v2" "the changed contract has a new fingerprint"
+                    let declaration = GoalTool.declaration
+
+                    let changed =
+                        ToolDeclaration.create declaration.name declaration.description (text "{}")
+
+                    Expect.notEqual
+                        changed.contractKey
+                        GoalTool.fingerprint
+                        "a changed schema changes the contract identity"
 
                     for raw in
                         [ """{"action":"continue","reason":"More work","next":"Inspect"}"""
@@ -485,7 +505,9 @@ let tests =
                               isAvailable = fun _ -> true
                               bind = ToolAdapter.binding "job" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
                               reconcile = None
-                              execute = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(Some(body "Observed."))) }
+                              execute =
+                                fun _ _ _ ->
+                                    Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some(body "Observed.")))) }
 
                         let config =
                             settings
@@ -772,7 +794,7 @@ let tests =
                             (store.CompleteCall(
                                 limits,
                                 attempt.id,
-                                CallOutcome.Returned None,
+                                CallOutcome.Returned(ToolOutput.Content None),
                                 Instant 5L,
                                 goalBinding = bind
                             ))
@@ -934,7 +956,7 @@ let tests =
                                 (store.CompleteCall(
                                     limits,
                                     attempt.id,
-                                    CallOutcome.Returned None,
+                                    CallOutcome.Returned(ToolOutput.Content None),
                                     Instant 5L,
                                     goalBinding = bind
                                 ))

@@ -105,12 +105,12 @@ Runtime records its own actions, such as timer notifications, with their actual
 source. It does not attribute these actions to a user. Request text cannot
 establish identity or grant authority. Stored timestamps use UTC.
 
-Persisted store formats have no migration layer or compatibility guarantee
-between builds. The SQL schema includes a fixed record-format constraint.
-Before it opens a store, Runtime compares its exact schema with the expected
-schema. Runtime parses records with the current types. A schema or format
-mismatch fails without changes to the store. Restart and backup recovery
-require the same format.
+Persisted records have no migration layer or compatibility guarantee between builds.
+Before it opens a store, Runtime compares its exact SQL schema with the expected schema.
+A schema mismatch fails without changes to the store.
+Runtime parses records with the current types when reading them; malformed records cause a store failure.
+These contracts use their actual structures, without separately numbered formats.
+Restart and backup recovery require compatible data and adapter bindings.
 
 ## From input to result
 

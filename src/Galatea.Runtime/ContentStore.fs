@@ -82,6 +82,9 @@ module ContentStore =
         reference
 
     type Store with
+        member this.TextContent(limits, mediaType, value) =
+            this.TransactWithContent(fun transaction -> this.TextContentIn(transaction, limits, mediaType, value))
+
         member this.RetainContent(maximumBytes, mediaType, preview, bytes: byte[]) =
             this.WithContentLock(fun () ->
                 try

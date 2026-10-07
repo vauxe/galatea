@@ -347,6 +347,21 @@ type GoalEdit =
     member this.NeedsReview(revision) =
         this.isEditing && this.baseRevision <> revision
 
+type GitDiffState =
+    { path: string
+      version: string
+      text: string
+      endOffset: int64
+      totalBytes: int64 }
+
+module GitDiffState =
+    let empty =
+        { path = ""
+          version = ""
+          text = ""
+          endOffset = 0L
+          totalBytes = 0L }
+
 /// Local panel interaction state. The keyed model belongs to the client, not to a rendered widget.
 type TerminalPanelModel =
     { fields: Map<string, string>
@@ -368,11 +383,7 @@ type TerminalPanelModel =
       sessionAppendPage: bool
       focusedSessionId: string option
       gitStatusCursor: string
-      gitDiffPath: string
-      gitDiffVersion: string
-      gitDiffText: string
-      gitDiffEnd: int64
-      gitDiffTotal: int64
+      gitDiff: GitDiffState
       contextText: string
       contextId: string
       contextSelected: bool
@@ -459,11 +470,7 @@ module TerminalPanelModel =
           sessionAppendPage = false
           focusedSessionId = None
           gitStatusCursor = ""
-          gitDiffPath = ""
-          gitDiffVersion = ""
-          gitDiffText = ""
-          gitDiffEnd = 0L
-          gitDiffTotal = 0L
+          gitDiff = GitDiffState.empty
           contextText = ""
           contextId = ""
           contextSelected = false
@@ -572,11 +579,7 @@ module TerminalPanelModel =
         | TerminalPanelAction.PrepareGitStatusPage -> { model with gitStatusAppend = true }
         | TerminalPanelAction.PrepareGitDiff file ->
             { model with
-                gitDiffPath = file
-                gitDiffVersion = ""
-                gitDiffText = ""
-                gitDiffEnd = 0L
-                gitDiffTotal = 0L }
+                gitDiff = { GitDiffState.empty with path = file } }
         | TerminalPanelAction.SetFileSearch(query, directory) ->
             { model with
                 fileSearch = query
@@ -597,11 +600,7 @@ module TerminalPanelModel =
             directoryAppend = false
             directoryRequests = Map.empty
             gitStatusCursor = ""
-            gitDiffPath = ""
-            gitDiffVersion = ""
-            gitDiffText = ""
-            gitDiffEnd = 0L
-            gitDiffTotal = 0L
+            gitDiff = GitDiffState.empty
             path = "."
             fileSearch = ""
             fileSearchDirectory = "."
@@ -676,20 +675,23 @@ module TerminalPanelModel =
                 let next =
                     if start = 0L then
                         { model with
-                            gitDiffPath = file
-                            gitDiffVersion = version
-                            gitDiffText = text
-                            gitDiffEnd = ClientJson.number "range_end" data
-                            gitDiffTotal = ClientJson.number "total_bytes" data }
+                            gitDiff =
+                                { path = file
+                                  version = version
+                                  text = text
+                                  endOffset = ClientJson.number "range_end" data
+                                  totalBytes = ClientJson.number "total_bytes" data } }
                     elif
-                        file = model.gitDiffPath
-                        && version = model.gitDiffVersion
-                        && start = model.gitDiffEnd
+                        file = model.gitDiff.path
+                        && version = model.gitDiff.version
+                        && start = model.gitDiff.endOffset
                     then
                         { model with
-                            gitDiffText = model.gitDiffText + text
-                            gitDiffEnd = ClientJson.number "range_end" data
-                            gitDiffTotal = ClientJson.number "total_bytes" data }
+                            gitDiff =
+                                { model.gitDiff with
+                                    text = model.gitDiff.text + text
+                                    endOffset = ClientJson.number "range_end" data
+                                    totalBytes = ClientJson.number "total_bytes" data } }
                     else
                         model
 
@@ -892,7 +894,24 @@ type ClientAction =
     | OpenAttention
     | OpenCall of string
     | OpenEvidence of string
-    | UpdateInteraction of TerminalInteractionState
+    | SetEditor of key: string * editor: TextEditor
+    | SearchReferences of target: string
+    | BrowseInput of direction: int
+    | SubmitComposer
+    | RefreshLayout
+    | SetReader of key: string * reader: TranscriptState
+    | SetReaderLayouts of Map<string, TranscriptState>
+    | SetPanelEditor of key: (string * string * string * string) * editor: TextEditor
+    | SetCompletion of key: string * completion: CommandCompletion
+    | LoadPreferences of Result<ClientPreferences, string>
+    | EditPreferences of ClientPreferences option
+    | SelectPreferenceAction of string
+    | TerminalInteractionChanged of UiInteractionState
+    | ReadingRegionChanged of string
+    | RevealSearchResult of string
+    | ReturnToSearch
+    | InsertComposerText of string
+    | ResolveCall of call: string * result: Resolution
     | UpdatePanel of target: string * TerminalPanelAction
     | ClosePanel
     | RestorePanel of ClientPanel
@@ -952,6 +971,7 @@ type ClientEvent =
     | Received of Notification
     | Disconnected of string
     | Reconnected
+    | ReferenceSearchDue of target: string * editorKey: string * version: int64 * query: string
     | SelectionCopied of readerKey: string * snapshot: TranscriptState
     | PreferencesSaved of operation: string * Result<unit, string>
     | ShellOutput of target: string * id: string * text: string
@@ -960,6 +980,7 @@ type ClientEvent =
 
 [<RequireQualifiedAccess>]
 type ClientEffect =
+    | DelayReferenceSearch of target: string * editorKey: string * version: int64 * query: string
     | SavePreferences of operation: string * ClientPreferences
     | Send of Request
     | Copy of string
@@ -968,6 +989,124 @@ type ClientEffect =
     | InterruptShell of string
     | ReadGitBranch of target: string * id: string * directory: string
     | Quit
+
+type ClientCommand =
+    { name: string
+      purpose: string
+      slash: string option
+      action: ClientAction }
+
+module ClientCommands =
+    let registry =
+        [ { name = "New session"
+            purpose = "Start a new conversation; keep history and running work"
+            slash = Some "/clear"
+            action = ClientAction.NewSession "" }
+          { name = "Sessions"
+            purpose = "Find a root or child conversation"
+            slash = Some "/sessions"
+            action = ClientAction.OpenPanel "sessions" }
+          { name = "Rename session"
+            purpose = "Give the current Session a title"
+            slash = Some "/rename"
+            action = ClientAction.OpenPanel "rename" }
+          { name = "Workspace"
+            purpose = "Open the last inspected file or browse files"
+            slash = None
+            action = ClientAction.OpenWorkspace }
+          { name = "Files"
+            purpose = "Browse workspace files"
+            slash = None
+            action = ClientAction.OpenPanel "files" }
+          { name = "Changes"
+            purpose = "Review Git changes"
+            slash = Some "/diff"
+            action = ClientAction.OpenPanel "changes" }
+          { name = "Status"
+            purpose = "Inspect current Session, connection, model, and usage"
+            slash = Some "/status"
+            action = ClientAction.OpenPanel "status" }
+          { name = "Tools and access"
+            purpose = "Inspect selected tools, availability, and access"
+            slash = Some "/tools"
+            action = ClientAction.OpenPanel "tools" }
+          { name = "Warnings"
+            purpose = "Inspect unresolved notices and failures"
+            slash = Some "/warnings"
+            action = ClientAction.OpenPanel "notice" }
+          { name = "Search"
+            purpose = "Find messages in this conversation"
+            slash = Some "/search"
+            action = ClientAction.OpenPanel "search" }
+          { name = "Model"
+            purpose = "Choose model and reasoning effort"
+            slash = Some "/model"
+            action = ClientAction.OpenPanel "model" }
+          { name = "Settings"
+            purpose = "Session, defaults, and interface preferences"
+            slash = Some "/settings"
+            action = ClientAction.OpenSettings }
+          { name = "Copy reply"
+            purpose = "Copy last reply"
+            slash = Some "/copy"
+            action = ClientAction.CopyLatest }
+          { name = "Shell"
+            purpose = "Run your own local command"
+            slash = None
+            action = ClientAction.SetShellMode true }
+          { name = "Message"
+            purpose = "Return to agent messages"
+            slash = None
+            action = ClientAction.SetShellMode false }
+          { name = "Pause"
+            purpose = "Stop starting new agent work"
+            slash = None
+            action = ClientAction.OpenPanel "pause" }
+          { name = "Resume"
+            purpose = "Continue paused agent work"
+            slash = None
+            action = ClientAction.OpenPanel "resume" }
+          { name = "Stop"
+            purpose = "Cancel agent execution"
+            slash = None
+            action = ClientAction.OpenPanel "cancel" }
+          { name = "Close session"
+            purpose = "End this Session"
+            slash = None
+            action = ClientAction.OpenPanel "close" }
+          { name = "Goal"
+            purpose = "Set or clear automatic continuation"
+            slash = Some "/goal"
+            action = ClientAction.OpenPanel "goal" }
+          { name = "Budget"
+            purpose = "Set the Session token budget"
+            slash = None
+            action = ClientAction.OpenPanel "budget" }
+          { name = "Compact context"
+            purpose = "Summarize model context"
+            slash = Some "/compact"
+            action = ClientAction.OpenPanel "compact" }
+          { name = "Help"
+            purpose = "Keys and interaction guidance"
+            slash = Some "/help"
+            action = ClientAction.OpenPanel "help" }
+          { name = "Quit"
+            purpose = "Leave this client; agent work continues"
+            slash = Some "/quit"
+            action = ClientAction.Quit } ]
+
+    let parse (text: string) =
+        let command = text.Trim()
+
+        if command.StartsWith("/rename ", StringComparison.Ordinal) then
+            Some(ClientAction.RenameSession(command.Substring(8)))
+        else
+            registry
+            |> List.tryPick (fun entry ->
+                if entry.slash = Some command then
+                    Some entry.action
+                else
+                    None)
 
 module ClientState =
     let accepts event (state: ClientState) =
@@ -1007,7 +1146,7 @@ module ClientState =
         |> Map.exists (fun _ pending ->
             pending.target = target
             && match pending.request with
-               | Request.Execute(_, RequestOperation.Control ControlOperation.Cancel, _) -> true
+               | Request.Control(_, ControlRequest.Cancel _) -> true
                | _ -> false)
 
     let isRestored id (state: ClientState) =
@@ -1026,14 +1165,20 @@ module ClientState =
 
         match pending.request with
         | Request.Message message -> "message:" + pending.target + ":" + message.id
+        | Request.ReadHistory(_, read) ->
+            let source =
+                match read.view with
+                | HistoryReadView.ContentBytes(digest, _) -> [ digest ]
+                | HistoryReadView.RecordText(record, entry, field, _) -> [ record; defaultArg entry ""; field ]
+                | HistoryReadView.Conversation _ -> []
+
+            owner + ":" + JsonSerializer.Serialize source
         | Request.Execute(_, _, body) ->
             let fields, source =
                 match pending.operation, ClientJson.field "source" body with
                 | "capture", Some source ->
                     [ "kind"; "id"; "path"; "field"; "base"; "target"; "range_start"; "range_end" ], source
                 | "capture", None -> [ "path"; "offset"; "maximum_bytes" ], body
-                | "content_bytes", _ -> [ "digest" ], body
-                | "record_text", _ -> [ "entry"; "record"; "field" ], body
                 | _ -> [], body
 
             if fields.IsEmpty then
@@ -1073,6 +1218,7 @@ module ClientState =
 
     let private localAction =
         function
+        | ClientAction.ResolveCall _ -> Some "resolve"
         | ClientAction.RenameSession _ -> Some "rename"
         | ClientAction.SendMessage _
         | ClientAction.SubmitDraft _ -> Some "message"
@@ -1562,9 +1708,7 @@ module ClientState =
                                           notice = None } })
                         next
                 | Request.Execute(_, RequestOperation.Settings _, _), ("get" | "set_defaults")
-                | Request.Execute(_, RequestOperation.Control _, _), "control" when
-                    next.workView = ClientWorkView.Settings && next.panel.IsNone
-                    ->
+                | Request.Control _, "control" when next.workView = ClientWorkView.Settings && next.panel.IsNone ->
                     { next with
                         settings =
                             { next.settings with
@@ -1742,9 +1886,9 @@ module ClientState =
 
     let private currentHistory target id request state =
         match state.conversations.TryFind target, request with
-        | Some view, Request.Execute(_, RequestOperation.Recall, body) ->
+        | Some view, Request.ReadHistory(_, read) ->
             view.historyRequest |> Option.exists (fun (active, _) -> active = id)
-            && view.session = Some(ClientJson.text "session_id" body)
+            && view.session = Some read.session
         | _ -> false
 
     let private item id kind label text source state =
@@ -1901,6 +2045,78 @@ module ClientState =
           contentSlices = Map.empty
           metadata = entry.metadata }
 
+    let inputHistory shell state =
+        let retained =
+            (conversation state).items
+            |> Map.toSeq
+            |> Seq.map snd
+            |> Seq.choose (fun item -> item.recordPosition |> Option.map (fun position -> position, item))
+            |> Seq.sortByDescending fst
+            |> Seq.map snd
+            |> Seq.choose (fun item ->
+                if shell then
+                    item.metadata
+                    |> Option.map (ClientJson.text "command")
+                    |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                elif item.kind = "user" then
+                    item.fullText.TryFind "text"
+                    |> Option.orElseWith (fun () ->
+                        if
+                            item.availability = Some "chunked"
+                            || item.availability = Some "unavailable"
+                            || (item.parts |> List.exists (fun part -> part.kind <> "text"))
+                        then
+                            None
+                        else
+                            Some item.text)
+                else
+                    None)
+            |> Seq.toList
+
+        let local =
+            match state.interaction.shellHistory.TryFind state.selected with
+            | Some commands when shell -> commands
+            | _ -> []
+
+        local @ retained
+        |> List.filter (String.IsNullOrEmpty >> not)
+        |> List.distinct
+        |> List.toArray
+
+    let private inputNavigation direction state =
+        let shell = (conversation state).shellMode
+        let key = state.selected + (if shell then ":shell" else ":message")
+
+        let editor =
+            state.interaction.editors.TryFind key
+            |> Option.defaultWith (fun () -> TextEditor())
+
+        let navigation =
+            match state.interaction.historyPositions.TryFind key with
+            | Some(entries, index) when
+                not editor.HasSelection
+                && (if direction > 0 then
+                        editor.Cursor = 0
+                    else
+                        editor.Cursor = editor.Length)
+                && index >= 0
+                && index < entries.Length
+                && editor.Text = entries[index]
+                ->
+                Some(entries, index)
+            | _ when direction > 0 && editor.Length = 0 && not editor.HasSelection -> Some(inputHistory shell state, -1)
+            | _ -> None
+
+        navigation
+        |> Option.bind (fun (entries, index) ->
+            if entries.Length = 0 then
+                None
+            else
+                Some(key, entries, min (entries.Length - 1) (index + direction)))
+
+    let canBrowseInput direction state =
+        (inputNavigation direction state).IsSome
+
     let private updateEditor (key: string) (change: TextEditor -> TextEditor) (state: ClientState) =
         let current =
             state.interaction.editors.TryFind key
@@ -2022,6 +2238,17 @@ module ClientState =
                     editor)
             state
 
+    let messageReason target (state: ClientState) =
+        if not state.connected then
+            Some "Disconnected; reconnect before sending."
+        elif
+            selectedSession { state with selected = target }
+            |> Option.exists (fun session -> session.state = "ended")
+        then
+            Some "This Session has ended. Start a new conversation to send a message."
+        else
+            None
+
     let private beginMessage
         (target: string)
         (references: CapturedReference list)
@@ -2036,9 +2263,9 @@ module ClientState =
             { state with
                 feedback = localFeedback "message" "The originating conversation is unavailable." state },
             []
-        | Some _ when not state.connected ->
+        | Some _ when (messageReason target state).IsSome ->
             { state with
-                feedback = localFeedback "message" "Disconnected; the draft has not been sent." state },
+                feedback = localFeedback "message" (messageReason target state).Value state },
             []
         | Some _ when not contextOnly && hasPendingCapture target state ->
             { state with
@@ -2556,7 +2783,317 @@ module ClientState =
             | ClientAction.OpenEvidence record ->
                 let next, _ = update (ClientEvent.Act ClientAction.ShowConversation) state
                 update (ClientEvent.Act(ClientAction.LoadHistory(None, Some record))) next
-            | ClientAction.UpdateInteraction interaction -> { state with interaction = interaction }, []
+            | ClientAction.BrowseInput direction ->
+                match inputNavigation direction state with
+                | None -> state, []
+                | Some(key, entries, index) ->
+                    let next =
+                        updateEditor key (fun editor -> editor.Replace(if index < 0 then "" else entries[index])) state
+
+                    if index < 0 then
+                        next, []
+                    else
+                        { next with
+                            interaction =
+                                { next.interaction with
+                                    historyPositions = next.interaction.historyPositions.Add(key, (entries, index)) } },
+                        []
+            | ClientAction.SetEditor(key, editor) ->
+                let next = updateEditor key (fun _ -> editor) state
+
+                match next.interaction.referenceOrigin, next.panel with
+                | Some(target, start), Some panel when
+                    panel.name = "reference" && target = next.selected && key = target + ":message"
+                    ->
+                    if
+                        editor.Cursor <= start
+                        || start >= editor.Length
+                        || editor.Text[start] <> '@'
+                        || editor.Text.Substring(start, editor.Cursor - start)
+                           |> Seq.exists Char.IsWhiteSpace
+                    then
+                        update
+                            (ClientEvent.Act ClientAction.ClosePanel)
+                            { next with
+                                interaction =
+                                    { next.interaction with
+                                        referenceOrigin = None } }
+                    else
+                        let query = editor.Text.Substring(start + 1, editor.Cursor - start - 1)
+                        let model = panelModel next
+
+                        if model.referenceQuery = query then
+                            next, []
+                        else
+                            { next with
+                                panelModels = next.panelModels.Add(target, { model with referenceQuery = query }) },
+                            [ ClientEffect.DelayReferenceSearch(target, key, editor.Version, query) ]
+                | _ -> next, []
+            | ClientAction.SearchReferences target ->
+                if target <> state.selected then
+                    state, []
+                else
+                    let model = panelModel state
+
+                    let queryText =
+                        if state.panel |> Option.exists (fun panel -> panel.name = "reference") then
+                            model.referenceQuery
+                        else
+                            model.path
+
+                    let owner = target + "\u0000" + (conversation state).workdir
+
+                    let directory =
+                        if model.workspaceOwner <> owner || model.directoryRoot = "" then
+                            "."
+                        else
+                            model.directoryRoot
+
+                    let next =
+                        { state with
+                            panelModels =
+                                state.panelModels.Add(
+                                    target,
+                                    TerminalPanelModel.update
+                                        (TerminalPanelAction.SetFileSearch(queryText, directory))
+                                        model
+                                ) }
+
+                    update
+                        (ClientEvent.Act(
+                            query
+                                (RequestOperation.Workspace WorkspaceOperation.Search)
+                                "search"
+                                [ "path", ClientJson.value directory; "query", ClientJson.value queryText ]
+                                next
+                        ))
+                        next
+            | ClientAction.SubmitComposer ->
+                let view = conversation state
+                let key = state.selected + (if view.shellMode then ":shell" else ":message")
+
+                let editor =
+                    state.interaction.editors.TryFind key
+                    |> Option.defaultWith (fun () -> TextEditor())
+
+                let text = editor.Text
+                let dispatch action next = update (ClientEvent.Act action) next
+
+                if text.EndsWith('\\') then
+                    updateEditor key (fun value -> value.DeleteBackward().Insert "\n") state, []
+                elif
+                    String.IsNullOrWhiteSpace text
+                    && view.references.IsEmpty
+                    && not (hasPendingCapture state.selected state)
+                then
+                    state, []
+                elif view.shellMode then
+                    if view.shellRunning.IsSome then
+                        state, []
+                    else
+                        let id, next = requestId state
+                        let next, effects = dispatch (ClientAction.RunShell(id, text)) next
+
+                        if next.conversations[state.selected].shellRunning = Some id then
+                            updateEditor key (fun value -> value.Replace "") next, effects
+                        else
+                            next, effects
+                else
+                    match ClientCommands.parse text with
+                    | Some action ->
+                        let action, next =
+                            match action with
+                            | ClientAction.NewSession _ ->
+                                let id, next = requestId state
+                                ClientAction.NewSession id, next
+                            | _ -> action, state
+
+                        let next, effects = dispatch action next
+
+                        match action with
+                        | ClientAction.RenameSession _ -> next, effects
+                        | _ -> updateEditor key (fun value -> value.Replace "") next, effects
+                    | None when text.StartsWith('/') ->
+                        dispatch
+                            (ClientAction.Notice "Unknown command. Edit the command or remove / to send a message.")
+                            state
+                    | None ->
+                        let id, next = requestId state
+
+                        dispatch
+                            (ClientAction.SubmitDraft(id, state.selected, key, text, editor.Version, view.references))
+                            next
+            | ClientAction.RefreshLayout -> state, []
+            | ClientAction.SetReader(key, reader) ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            readers = state.interaction.readers.Add(key, reader) } },
+                []
+            | ClientAction.SetReaderLayouts readers ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            readers = readers } },
+                []
+            | ClientAction.SetPanelEditor(key, editor) ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            panelEditors = state.interaction.panelEditors.Add(key, editor) } },
+                []
+            | ClientAction.SetCompletion(key, completion) ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            completions = state.interaction.completions.Add(key, completion) } },
+                []
+            | ClientAction.LoadPreferences result ->
+                let interaction =
+                    match result with
+                    | Ok preferences ->
+                        { state.interaction with
+                            preferences = preferences
+                            preferencesNotice = None }
+                    | Error problem ->
+                        { state.interaction with
+                            preferencesNotice = Some problem }
+
+                { state with interaction = interaction }, []
+            | ClientAction.EditPreferences draft ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            preferencesDraft = draft } },
+                []
+            | ClientAction.SelectPreferenceAction action ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            preferenceAction = action } },
+                []
+            | ClientAction.TerminalInteractionChanged terminal ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            terminal = terminal } },
+                []
+            | ClientAction.ReadingRegionChanged region ->
+                if region = "reader" || region = "conversation" then
+                    { state with
+                        interaction =
+                            { state.interaction with
+                                lastReadingRegion = state.interaction.lastReadingRegion.Add(state.selected, region) } },
+                    []
+                else
+                    state, []
+            | ClientAction.RevealSearchResult id ->
+                let reader =
+                    state.interaction.readers.TryFind state.selected
+                    |> Option.defaultWith (fun () -> TranscriptState())
+
+                let returning =
+                    state.panel
+                    |> Option.map (fun panel -> state.selected, panel, reader.Bookmark(), (conversation state).expanded)
+
+                let next =
+                    { state with
+                        interaction =
+                            { state.interaction with
+                                searchReturn = returning } }
+
+                let next, effects = update (ClientEvent.Act ClientAction.ClosePanel) next
+
+                let next, loading =
+                    update (ClientEvent.Act(ClientAction.LoadHistory(None, Some id))) next
+
+                next, effects @ loading
+            | ClientAction.ReturnToSearch ->
+                match state.interaction.searchReturn with
+                | Some(target, panel, bookmark, _) when target = state.selected ->
+                    let next, effects = update (ClientEvent.Act(ClientAction.RestorePanel panel)) state
+
+                    let reader =
+                        next.interaction.readers.TryFind target
+                        |> Option.defaultWith (fun () -> TranscriptState())
+
+                    { next with
+                        interaction =
+                            { next.interaction with
+                                readers = next.interaction.readers.Add(target, reader.RestoreBookmark bookmark)
+                                searchReturn = None } },
+                    effects
+                | _ -> state, []
+            | ClientAction.InsertComposerText part ->
+                let view = conversation state
+                let key = state.selected + (if view.shellMode then ":shell" else ":message")
+
+                let editor =
+                    state.interaction.editors.TryFind key
+                    |> Option.defaultWith (fun () -> TextEditor())
+
+                let position = editor.Cursor
+                let before = editor.Text.Substring(0, position)
+
+                let canComplete =
+                    not editor.HasSelection
+                    && not view.shellMode
+                    && (position = 0 || Char.IsWhiteSpace before[before.Length - 1])
+                    && before.Split("```").Length % 2 = 1
+                    && before.Split('`').Length % 2 = 1
+
+                if part = "!" && position = 0 && not view.shellMode then
+                    update (ClientEvent.Act(ClientAction.SetShellMode true)) state
+                else
+                    let next, effects =
+                        update (ClientEvent.Act(ClientAction.SetEditor(key, editor.Insert part))) state
+
+                    if part = "@" && canComplete then
+                        let model = panelModel next
+
+                        let next =
+                            { next with
+                                interaction =
+                                    { next.interaction with
+                                        referenceOrigin = Some(next.selected, position) }
+                                panelModels = next.panelModels.Add(next.selected, { model with referenceQuery = "" }) }
+
+                        let next, opening =
+                            update (ClientEvent.Act(ClientAction.OpenPanel "reference")) next
+
+                        next, effects @ opening
+                    else
+                        next, effects
+            | ClientAction.ResolveCall(call, result) ->
+                let blocked =
+                    match state.calls.TryFind call with
+                    | Some current -> current.state = "blocked"
+                    | None ->
+                        selectedSession state
+                        |> Option.exists (fun session -> List.contains call session.blocked_calls)
+
+                let evidence =
+                    match result with
+                    | Resolution.Retry value
+                    | Resolution.Returned value
+                    | Resolution.Failed value -> value
+                    | Resolution.Check check -> check.details
+
+                if not blocked then
+                    update
+                        (ClientEvent.Act(
+                            ClientAction.Notice "This Call is no longer blocked. Review its current state."
+                        ))
+                        state
+                elif String.IsNullOrWhiteSpace evidence then
+                    update
+                        (ClientEvent.Act(
+                            ClientAction.Notice "Enter evidence or returned content before resolving the Call."
+                        ))
+                        state
+                else
+                    let id, next = requestId state
+                    sendRequest "resolve" (Request.Control(id, ControlRequest.Resolve(call, result))) next
             | ClientAction.UpdatePanel(target, action) ->
                 let model =
                     state.panelModels.TryFind target |> Option.defaultValue TerminalPanelModel.empty
@@ -2592,6 +3129,9 @@ module ClientState =
                 let closed =
                     { state with
                         panel = None
+                        interaction =
+                            { state.interaction with
+                                referenceOrigin = None }
                         panelModels =
                             state.panelModels.Add(
                                 state.selected,
@@ -3074,7 +3614,7 @@ module ClientState =
                                               requirements = requirements
                                               deadline = utc } }
 
-                                send state.selected "goal" (Request.Goal(id, request)) next
+                                send state.selected "goal" (Request.Control(id, ControlRequest.Goal request)) next
             | ClientAction.QuerySessions query ->
                 let id, next = requestId state
                 sendRequest "sessions" (Request.Sessions(id, query)) next
@@ -3458,6 +3998,26 @@ module ClientState =
                      else
                          [])
             | ClientAction.Quit -> state, [ ClientEffect.Quit ]
+        | ClientEvent.ReferenceSearchDue(target, key, version, queryText) ->
+            let model = panelModel state
+
+            if
+                target = state.selected
+                && state.panel |> Option.exists (fun panel -> panel.name = "reference")
+                && state.interaction.referenceOrigin
+                   |> Option.exists (fun (owner, _) -> owner = target)
+                && state.interaction.editors.TryFind key
+                   |> Option.exists (fun editor -> editor.Version = version)
+                && model.referenceQuery = queryText
+                && not (
+                    model.fileSearch = queryText
+                    && (state.panel |> Option.exists (fun panel -> panel.request.IsSome)
+                        || model.fileSearchResult |> Option.exists (fun (query, _) -> query = queryText))
+                )
+            then
+                update (ClientEvent.Act(ClientAction.SearchReferences target)) state
+            else
+                state, []
         | ClientEvent.SelectionCopied(key, snapshot) ->
             { state with
                 interaction =
@@ -4073,7 +4633,7 @@ module ClientState =
                                 |> List.fold (fun drafts id -> drafts.Remove id) next.submittedDrafts
                             retainedNewerDrafts = markRetainedAdmission message.id "refused" next.retainedNewerDrafts },
                         []
-                    | Request.Goal _ ->
+                    | Request.Control(_, ControlRequest.Goal _) ->
                         { next with
                             metadataRefresh = (next.metadataRefresh @ [ request.target ]) |> List.distinct },
                         []
@@ -4475,8 +5035,8 @@ module ClientState =
 
                         let paging =
                             match pending.request with
-                            | Request.Execute(_, RequestOperation.Recall, body) ->
-                                ClientJson.field "cursor" body |> Option.isSome
+                            | Request.ReadHistory(_, { view = HistoryReadView.Conversation query }) ->
+                                query.cursor.IsSome
                             | _ -> false
 
                         change
@@ -4920,121 +5480,3 @@ module ClientState =
                     sessions = sessions
                     attention = attention },
                 []
-
-type ClientCommand =
-    { name: string
-      purpose: string
-      slash: string option
-      action: ClientAction }
-
-module ClientCommands =
-    let registry =
-        [ { name = "New session"
-            purpose = "Start a new conversation; keep history and running work"
-            slash = Some "/clear"
-            action = ClientAction.NewSession "" }
-          { name = "Sessions"
-            purpose = "Find a root or child conversation"
-            slash = Some "/sessions"
-            action = ClientAction.OpenPanel "sessions" }
-          { name = "Rename session"
-            purpose = "Give the current Session a title"
-            slash = Some "/rename"
-            action = ClientAction.OpenPanel "rename" }
-          { name = "Workspace"
-            purpose = "Open the last inspected file or browse files"
-            slash = None
-            action = ClientAction.OpenWorkspace }
-          { name = "Files"
-            purpose = "Browse workspace files"
-            slash = None
-            action = ClientAction.OpenPanel "files" }
-          { name = "Changes"
-            purpose = "Review Git changes"
-            slash = Some "/diff"
-            action = ClientAction.OpenPanel "changes" }
-          { name = "Status"
-            purpose = "Inspect current Session, connection, model, and usage"
-            slash = Some "/status"
-            action = ClientAction.OpenPanel "status" }
-          { name = "Tools and access"
-            purpose = "Inspect selected tools, availability, and access"
-            slash = Some "/tools"
-            action = ClientAction.OpenPanel "tools" }
-          { name = "Warnings"
-            purpose = "Inspect unresolved notices and failures"
-            slash = Some "/warnings"
-            action = ClientAction.OpenPanel "notice" }
-          { name = "Search"
-            purpose = "Find messages in this conversation"
-            slash = Some "/search"
-            action = ClientAction.OpenPanel "search" }
-          { name = "Model"
-            purpose = "Choose model and reasoning effort"
-            slash = Some "/model"
-            action = ClientAction.OpenPanel "model" }
-          { name = "Settings"
-            purpose = "Session, defaults, and interface preferences"
-            slash = Some "/settings"
-            action = ClientAction.OpenSettings }
-          { name = "Copy reply"
-            purpose = "Copy last reply"
-            slash = Some "/copy"
-            action = ClientAction.CopyLatest }
-          { name = "Shell"
-            purpose = "Run your own local command"
-            slash = None
-            action = ClientAction.SetShellMode true }
-          { name = "Message"
-            purpose = "Return to agent messages"
-            slash = None
-            action = ClientAction.SetShellMode false }
-          { name = "Pause"
-            purpose = "Stop starting new agent work"
-            slash = None
-            action = ClientAction.OpenPanel "pause" }
-          { name = "Resume"
-            purpose = "Continue paused agent work"
-            slash = None
-            action = ClientAction.OpenPanel "resume" }
-          { name = "Stop"
-            purpose = "Cancel agent execution"
-            slash = None
-            action = ClientAction.OpenPanel "cancel" }
-          { name = "Close session"
-            purpose = "End this Session"
-            slash = None
-            action = ClientAction.OpenPanel "close" }
-          { name = "Goal"
-            purpose = "Set or clear automatic continuation"
-            slash = Some "/goal"
-            action = ClientAction.OpenPanel "goal" }
-          { name = "Budget"
-            purpose = "Set the Session token budget"
-            slash = None
-            action = ClientAction.OpenPanel "budget" }
-          { name = "Compact context"
-            purpose = "Summarize model context"
-            slash = Some "/compact"
-            action = ClientAction.OpenPanel "compact" }
-          { name = "Help"
-            purpose = "Keys and interaction guidance"
-            slash = Some "/help"
-            action = ClientAction.OpenPanel "help" }
-          { name = "Quit"
-            purpose = "Leave this client; agent work continues"
-            slash = Some "/quit"
-            action = ClientAction.Quit } ]
-
-    let parse (text: string) =
-        let command = text.Trim()
-
-        if command.StartsWith("/rename ", StringComparison.Ordinal) then
-            Some(ClientAction.RenameSession(command.Substring(8)))
-        else
-            registry
-            |> List.tryPick (fun entry ->
-                if entry.slash = Some command then
-                    Some entry.action
-                else
-                    None)

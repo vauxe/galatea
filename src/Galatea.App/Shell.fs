@@ -238,7 +238,7 @@ module Shell =
                 CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
             | Ok snapshot ->
                 match resultContent contentLimits store snapshot with
-                | Ok content -> CallOutcome.Returned(Some content)
+                | Ok content -> CallOutcome.Returned(ToolOutput.Content(Some content))
                 | Error failure -> CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
 
         let invoke context action input cancellation =

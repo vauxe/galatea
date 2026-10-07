@@ -40,61 +40,25 @@ module CheckResults =
 
         $"Return only a JSON object with %s{reviewVerdictField} (%s{verdicts}) and a nonempty %s{reviewReasonField}. Return unknown if the evidence is insufficient."
 
-    let content limits (report: CheckReport) =
-        let header =
-            { kind = "check-result"
-              requirement = report.requirement
-              version = report.version |> Option.map ContentDigest.toText
-              verdict = verdict report.verdict
-              call = None }
-            |> Serialization.encode
-            |> Utf8.decode
-            |> ExactText.tryCreate limits.maxInlineUtf8Bytes
-            |> require
-
-        AgentContent.tryCreate limits (ContentPart.Text header :: AgentContent.parts report.details)
+    let header call (report: CheckReport) =
+        { kind = "check-result"
+          requirement = report.requirement
+          version = report.version |> Option.map ContentDigest.toText
+          verdict = verdict report.verdict
+          call = call |> Option.map CallId.toText }
+        |> Serialization.encode
+        |> Utf8.decode
+        |> ExactText.tryCreate Int64.MaxValue
         |> require
 
-    let receipt body =
-        match AgentContent.parts body with
-        | ContentPart.Text header :: _ ->
-            let header = Serialization.decode<Header> (Utf8.encode (ExactText.value header))
-
-            if header.kind <> "check-result" || String.IsNullOrWhiteSpace header.requirement then
-                invalidOp "The check result has no valid requirement."
-
-            if header.verdict = "pass" && header.version.IsNone then
-                invalidOp "A passing check must identify its input version."
-
-            header.requirement,
-            header.version |> Option.map (ContentDigest.tryParse >> require),
-            parseVerdict header.verdict
-        | _ -> invalidOp "The check result has no receipt."
-
-    let decode limits body =
-        ContentPart.validateAll limits (AgentContent.parts body) |> require
-        let requirement, version, verdict = receipt body
-
-        { requirement = requirement
-          version = version
-          verdict = verdict
-          details = AgentContent.parts body |> List.tail |> AgentContent.tryCreate limits |> require }
-
-    let identifyCall limits call body =
-        let requirement, version, result = receipt body
-
-        let header =
-            { kind = "check-result"
-              requirement = requirement
-              version = version |> Option.map ContentDigest.toText
-              verdict = verdict result
-              call = Some(CallId.toText call) }
-            |> Serialization.encode
-            |> Utf8.decode
-            |> ExactText.tryCreate limits.maxInlineUtf8Bytes
-            |> require
-
-        AgentContent.tryCreate limits (ContentPart.Text header :: (AgentContent.parts body |> List.tail))
+    let content call (report: CheckReport) =
+        // Compose Runtime metadata with details whose presentation already owns its limits.
+        AgentContent.tryCreate
+            { maxParts = Int32.MaxValue
+              maxInlineUtf8Bytes = Int64.MaxValue
+              maxReferencedBytes = Int64.MaxValue
+              maxPreviewUtf8Bytes = Int64.MaxValue }
+            (ContentPart.Text(header call report) :: AgentContent.parts report.details)
         |> require
 
     let reviewVerdict limits (response: TurnResponse option) =

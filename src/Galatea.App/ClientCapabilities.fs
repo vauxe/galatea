@@ -271,5 +271,6 @@ module ClientCapabilities =
                 invalidOp "Capability binding or entry exceeds the inspection output limit."
 
             Ok result
-        with failure ->
-            Error failure.Message
+        with
+        | :? StoreFailure -> reraise ()
+        | failure -> Error failure.Message

@@ -622,9 +622,9 @@ let tests =
 
                         let handle =
                             match outcome with
-                            | CallOutcome.Returned(Some receipt) ->
+                            | CallOutcome.Returned(ToolOutput.Check report) ->
                                 let details =
-                                    (CheckResults.decode limits receipt).details
+                                    report.details
                                     |> AgentContent.parts
                                     |> List.choose (function
                                         | ContentPart.Text value -> Some(ExactText.value value)
