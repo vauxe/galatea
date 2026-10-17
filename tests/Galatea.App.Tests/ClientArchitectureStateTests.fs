@@ -54,7 +54,43 @@ let tests =
         "client architecture state"
         [ testList
               "unit"
-              [ testCase "reference entry and dismissal are complete client transitions"
+              [ testCase "Session workdir snapshots invalidate covered workspace requests"
+                <| fun () ->
+                    let step event state =
+                        ClientTransition.update 100 30 event state |> fst
+
+                    let initial =
+                        ClientState.create "/project" "main"
+                        |> step (ClientEvent.Received(Notification.Session session))
+
+                    let opened = initial |> step (ClientEvent.Act(ClientAction.OpenPanel "changes"))
+                    let id = opened.panel.Value.request.Value
+                    let covered = opened |> step (ClientEvent.Act(ClientAction.OpenPanel "status"))
+
+                    let changed =
+                        { session with
+                            revision = 1L
+                            binding =
+                                { session.binding with
+                                    workdir = "/other" } }
+
+                    let moved = covered |> step (ClientEvent.Received(Notification.Session changed))
+                    Expect.isFalse (moved.pending.ContainsKey id) "snapshot retires old binding requests"
+
+                    let late =
+                        moved
+                        |> step (ClientEvent.Received(Notification.Query("workspace", id, ClientJson.empty)))
+
+                    let restored = late |> step (ClientEvent.Act ClientAction.ClosePanel)
+
+                    Expect.isEmpty
+                        (ClientState.panelModel restored).gitStatusEntries
+                        "late result cannot repopulate workspace cache"
+
+                    Expect.isNone restored.panel.Value.request "covered request is cleared"
+                    Expect.isNone restored.panel.Value.data "Back cannot restore old binding data"
+
+                testCase "reference entry and dismissal are complete client transitions"
                 <| fun () ->
                     let step action state =
                         ClientTransition.update 100 30 (ClientEvent.Act action) state |> fst
@@ -1647,7 +1683,7 @@ let tests =
                         Request.Execute(
                             id,
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
                         )
 
                     let initial = ClientState.create "/project" "main"
@@ -1663,7 +1699,10 @@ let tests =
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
                     Expect.equal waiting.panel.Value.request (Some id) "capture request belongs to panel"
 
-                    use payload = JsonDocument.Parse "{\"token\":\"token-1\",\"path\":\"/tmp/a\"}"
+                    use payload =
+                        JsonDocument.Parse(
+                            (WorkspaceResponseFixtures.captureFile "token-1" "/project/file" "content").GetRawText()
+                        )
 
                     let received, effects =
                         ClientState.update
@@ -1721,7 +1760,7 @@ let tests =
                         Request.Execute(
                             "stale-capture",
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.empty
+                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -1732,7 +1771,10 @@ let tests =
                                 { waiting.interaction with
                                     editors = Map.ofList [ "main:message", editor.Insert "-new" ] } }
 
-                    use payload = JsonDocument.Parse "{\"token\":\"late-token\",\"path\":\"file\"}"
+                    use payload =
+                        JsonDocument.Parse(
+                            (WorkspaceResponseFixtures.captureFile "late-token" "/project/file" "content").GetRawText()
+                        )
 
                     let received, _ =
                         ClientState.update
@@ -1770,7 +1812,7 @@ let tests =
                         Request.Execute(
                             "capture-1",
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -1805,7 +1847,10 @@ let tests =
                         "notice explains the capture wait"
 
                     use payload =
-                        JsonDocument.Parse "{\"token\":\"captured-token\",\"path\":\"/project/new.txt\"}"
+                        JsonDocument.Parse(
+                            (WorkspaceResponseFixtures.captureFile "captured-token" "/project/file" "content")
+                                .GetRawText()
+                        )
 
                     let captured, _ =
                         ClientState.update
@@ -1843,7 +1888,7 @@ let tests =
                         Request.Execute(
                             "capture-main",
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
                         )
 
                     let initial = ClientState.create "/project" "main"
@@ -1882,7 +1927,7 @@ let tests =
                         Request.Execute(
                             "capture-empty",
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -1926,7 +1971,7 @@ let tests =
                         Request.Execute(
                             "capture-failed",
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -1979,7 +2024,7 @@ let tests =
                         Request.Execute(
                             "old-capture",
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -1987,7 +2032,9 @@ let tests =
                     let reopened, _ = apply (ClientAction.OpenPanel "reference") closed
 
                     use payload =
-                        JsonDocument.Parse "{\"token\":\"old-token\",\"path\":\"/project/old.txt\"}"
+                        JsonDocument.Parse(
+                            (WorkspaceResponseFixtures.captureFile "old-token" "/project/file" "content").GetRawText()
+                        )
 
                     let received, _ =
                         ClientState.update

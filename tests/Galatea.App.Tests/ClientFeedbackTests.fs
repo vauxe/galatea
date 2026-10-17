@@ -30,26 +30,89 @@ let private query text state =
 
 let private capture id state =
     let request =
-        Request.create id (RequestOperation.Workspace WorkspaceOperation.Capture) []
+        Request.create id (RequestOperation.Workspace WorkspaceOperation.Capture) [ "path", ClientJson.value "file" ]
 
     act (ClientAction.SendRequest("capture", request)) state
 
 let private captured id token state =
-    event (Notification.Query("workspace", id, ClientJson.objectValue [ "token", ClientJson.value token ])) state
+    let payload =
+        match state.pending[id].request with
+        | Request.Execute(_, _, request) ->
+            match ClientJson.field "text" request with
+            | Some _ ->
+                WorkspaceResponseFixtures.captureText
+                    token
+                    (ClientJson.text "text" request)
+                    (request.GetProperty "source")
+            | None ->
+                let path = System.IO.Path.GetFullPath(ClientJson.text "path" request, "/project")
+                WorkspaceResponseFixtures.captureFile token path "content"
+        | _ -> failtest "Expected capture request."
+
+    event (Notification.Query("workspace", id, payload)) state
 
 let tests =
     testList
         "client feedback"
         [ testList
               "unit"
-              [ testCase "capture validation failure retains its target through progress and resolves on retry"
+              [ testCase "history budget condition updates while hidden and clears on recovery"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "main"
+                    let warned = event (Notification.HistoryLimit(Some 120L)) initial
+                    Expect.stringContains warned.notice.Value "120 bytes" "budget condition is visible"
+                    let hidden = act ClientAction.DismissNotice warned
+                    let updated = event (Notification.HistoryLimit(Some 240L)) hidden
+                    Expect.isNone updated.notice "updates preserve explicit dismissal"
+                    Expect.stringContains (ClientState.noticeDetails updated) "240 bytes" "Warnings shows current size"
+                    Expect.equal updated.feedback.conditions.Count 1 "one condition survives repeated reports"
+                    let recovered = event (Notification.HistoryLimit None) updated
+                    Expect.isEmpty recovered.feedback.conditions "recovery removes condition from Warnings"
+                    let recurring = event (Notification.HistoryLimit(Some 360L)) recovered
+                    Expect.stringContains recurring.notice.Value "360 bytes" "a later incident is announced"
+
+                testCase "reconnect snapshot clears resolved history budget without hiding other failures"
+                <| fun () ->
+                    let warned =
+                        ClientState.create "/project" "main"
+                        |> event (Notification.HistoryLimit(Some 120L))
+
+                    let disconnected =
+                        ClientState.update (ClientEvent.Disconnected "offline") warned |> fst
+
+                    let reconnected = ClientState.update ClientEvent.Reconnected disconnected |> fst
+
+                    let failed =
+                        event
+                            (Notification.Problem
+                                { id = None
+                                  text = "Independent failure" })
+                            reconnected
+
+                    let synced = event (Notification.HistoryLimit None) failed
+
+                    Expect.isFalse
+                        (synced.feedback.conditions.ContainsKey "history_limit")
+                        "snapshot resolves missed recovery"
+
+                    Expect.stringContains
+                        (ClientState.noticeDetails synced)
+                        "Independent failure"
+                        "other conditions remain"
+
+                testCase "capture validation failure retains its target through progress and resolves on retry"
                 <| fun _ ->
                     let requested = ClientState.create "/project" "main" |> capture "capture-first"
                     let elsewhere = requested |> act (ClientAction.NewSession "other")
                     let failed = elsewhere |> captured "capture-first" ""
                     let condition = failed.feedback.conditions |> Map.toList |> List.exactlyOne |> snd
                     Expect.equal condition.target (Some "main") "failure belongs to the requesting Session"
-                    Expect.stringContains condition.text "no capture token" "validation failure remains inspectable"
+
+                    Expect.stringContains
+                        condition.text
+                        "Malformed workspace response"
+                        "validation failure remains inspectable"
+
                     let progressed = failed |> act (ClientAction.Progress "Loading another view")
                     Expect.equal progressed.notice failed.notice "routine progress cannot erase validation failure"
 
@@ -85,7 +148,8 @@ let tests =
                             Request.create
                                 id
                                 (RequestOperation.Workspace WorkspaceOperation.Capture)
-                                [ "path", ClientJson.value path; "expected_version", ClientJson.value id ]
+                                [ "path", ClientJson.value path
+                                  "expected_version", ClientJson.value (WorkspaceResponseFixtures.digest "content") ]
 
                         act (ClientAction.SendRequest("capture", request)) state
 
@@ -105,7 +169,7 @@ let tests =
                         failed |> captureFile "a-retry" "a.txt" |> captured "a-retry" "token-a"
 
                     Expect.equal retried.feedback.conditions.Count 1 "retry resolves only A"
-                    Expect.stringContains retried.notice.Value "no capture token" "B remains unresolved"
+                    Expect.stringContains retried.notice.Value "Malformed workspace response" "B remains unresolved"
 
                     let captureText id version reversed state =
                         let fields =
@@ -134,7 +198,10 @@ let tests =
                         1
                         "changed text and source version retain retry ownership"
 
-                    Expect.stringContains textRetried.notice.Value "no capture token" "B remains after C retry"
+                    Expect.stringContains
+                        textRetried.notice.Value
+                        "Malformed workspace response"
+                        "B remains after C retry"
 
                 testCase "successful rename clears its validation without clearing unrelated feedback"
                 <| fun _ ->
@@ -223,7 +290,20 @@ let tests =
                     Expect.equal stillFailed.notice (Some "beta refused") "old success cannot resolve newer condition"
 
                     let resolved =
-                        event (Notification.Query("workspace", thirdId, ClientJson.objectValue [])) stillFailed
+                        event
+                            (Notification.Query(
+                                "workspace",
+                                thirdId,
+                                System.Text.Json.JsonSerializer.SerializeToElement
+                                    {| hits = [||]
+                                       continuation = (None: string option)
+                                       complete = true
+                                       skipped_excluded = 0
+                                       skipped_links = 0
+                                       skipped_binary = 0
+                                       skipped_oversized = 0 |}
+                            ))
+                            stillFailed
 
                     Expect.isEmpty resolved.feedback.conditions "successful current retry resolves owned condition"
 
@@ -295,17 +375,17 @@ let tests =
                         ClientFeedback.empty
                         |> ClientFeedback.report "source" "op1" (Some "main") "blocked"
 
-                    let first, _ = ClientFeedback.select "main" first
+                    let first = ClientFeedback.select "main" first
                     let dismissed = ClientFeedback.dismiss first
 
                     let repeat =
                         ClientFeedback.report "source" "op1" (Some "main") "still blocked" dismissed
 
-                    let _, notice = ClientFeedback.select "main" repeat
-                    Expect.isNone notice "same condition remains dismissed"
+                    let selected = ClientFeedback.select "main" repeat
+                    Expect.isNone selected.notice "same condition remains dismissed"
                     let next = ClientFeedback.report "source" "op2" (Some "main") "blocked again" repeat
-                    let _, notice = ClientFeedback.select "main" next
-                    Expect.equal notice (Some "blocked again") "new operation may announce a failure"
+                    let selected = ClientFeedback.select "main" next
+                    Expect.equal selected.notice (Some "blocked again") "new operation may announce a failure"
 
                 testCase "preference results correlate to latest save without rolling back local appearance"
                 <| fun _ ->

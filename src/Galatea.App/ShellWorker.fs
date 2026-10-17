@@ -416,7 +416,9 @@ module internal ShellWorker =
                                 worker.StandardError.Dispose()
                                 let! observed = snapshot cancellation directory actionId waitMs false
                                 return Ok observed
-                        with failure ->
+                        with
+                        | :? StoreFailure as failure -> return raise failure
+                        | failure ->
                             if not workerStarted then
                                 try
                                     setLost directory ("shell launch failed: " + failure.Message)
@@ -502,8 +504,9 @@ module internal ShellWorker =
 
                                 let! observed = waitUntil cancellation waitMs predicate directory
                                 return Ok(observationFor limits directory actionId observed)
-                        with failure ->
-                            return Error(ShellBackendFailure.Indeterminate failure.Message)
+                        with
+                        | :? StoreFailure as failure -> return raise failure
+                        | failure -> return Error(ShellBackendFailure.Indeterminate failure.Message)
             }
 
         member _.TerminateAsync(actionId: CallId, session: string, waitMs: int, cancellation: CancellationToken) =
@@ -571,8 +574,9 @@ module internal ShellWorker =
                                             ShellBackendFailure.Indeterminate
                                                 "sandbox command termination could not be confirmed"
                                         )
-                        with failure ->
-                            return Error(ShellBackendFailure.Indeterminate failure.Message)
+                        with
+                        | :? StoreFailure as failure -> return raise failure
+                        | failure -> return Error(ShellBackendFailure.Indeterminate failure.Message)
             }
 
         member _.SessionExists(session: string) =
@@ -601,8 +605,9 @@ module internal ShellWorker =
                     try
                         let! observed = snapshot cancellation directory actionId waitMs true
                         return Ok observed
-                    with failure ->
-                        return Error(ShellBackendFailure.Indeterminate failure.Message)
+                    with
+                    | :? StoreFailure as failure -> return raise failure
+                    | failure -> return Error(ShellBackendFailure.Indeterminate failure.Message)
             }
 
         member _.CompletionAsync(actionId: CallId, session: string, cancellation: CancellationToken) =
@@ -647,6 +652,7 @@ module internal ShellWorker =
                             |> Durable.writeJsonReplacing (observationPath directory (CallId.toText actionId))
 
                             return Ok(Some(observationFor limits directory actionId state))
-                    with failure ->
-                        return Error(ShellBackendFailure.Indeterminate failure.Message)
+                    with
+                    | :? StoreFailure as failure -> return raise failure
+                    | failure -> return Error(ShellBackendFailure.Indeterminate failure.Message)
             }

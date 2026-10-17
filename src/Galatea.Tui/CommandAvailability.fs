@@ -2,10 +2,10 @@ namespace Galatea.Tui
 
 /// Explain local prerequisites without hiding commands or predicting backend admission.
 module CommandAvailability =
-    let messageReason (state: ClientState) =
+    let messageReason (state: ClientSnapshot) =
         ClientState.messageReason state.selected state
 
-    let reason (state: ClientState) action =
+    let reason (state: ClientSnapshot) action =
         let view = ClientState.conversation state
 
         match action with

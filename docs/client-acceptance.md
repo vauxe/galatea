@@ -14,6 +14,11 @@ commands and CI gates belong to [AGENTS.md](../AGENTS.md#build-test-and-run).
 ## Tests
 
 Preserve coverage for implemented behavior and failure contracts.
+For workspace text, test malformed ranges, UTF-8 alignment, version changes, duplicate replies, and independent picker and reader ownership.
+For lists, test multiple pages, covered responses, Back navigation, stale cursors, and changed Git versions.
+Reject malformed directory, search, and capture responses before they change accepted data or drafts.
+Check real backend workspace responses against the shared validators.
+Invalid replies must preserve content and report failure, including replies to saved return panels.
 Shared terminal fixtures live under `tests/TerminalSupport`.
 The App test harness supplies an in-process stdio transport.
 Test host liveness between a committed Call claim and worker registration.

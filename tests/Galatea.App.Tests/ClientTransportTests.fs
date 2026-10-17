@@ -586,6 +586,31 @@ let tests =
                             """{"kind":"message","id":"two","session":"root","session_id":"child","text":"x"}""")
                         "mutually exclusive targets are enforced"
 
+                testCase "history budget state crosses the codec without request correlation"
+                <| fun () ->
+                    for retained in [ None; Some 0L; Some Int64.MaxValue ] do
+                        let notification = Notification.HistoryLimit retained
+                        let encoded = Protocol.encode notification
+                        let decoded = ClientProtocol.decode 4096 encoded |> ok
+                        Expect.equal decoded notification "current and cleared budget state survive"
+                        Expect.isNone (Response.key decoded) "budget state cannot complete a request"
+
+                        use document = JsonDocument.Parse encoded
+
+                        Expect.equal
+                            (document.RootElement.GetProperty("retained_bytes").ValueKind = JsonValueKind.Null)
+                            retained.IsNone
+                            "cleared state has an explicit null value"
+
+                    for field in
+                        [ ""
+                          ",\"retained_bytes\":-1"
+                          ",\"retained_bytes\":\"12\""
+                          ",\"retained_bytes\":1.5" ] do
+                        Expect.isError
+                            (ClientProtocol.decode 4096 ("{\"kind\":\"history_limit\"" + field + "}"))
+                            "malformed budget state is rejected"
+
                 testCase "every query notification kind crosses the client codec"
                 <| fun () ->
                     for name in [ "sessions"; "recall"; "workspace"; "settings" ] do
@@ -809,6 +834,13 @@ let tests =
                                 let receivedA =
                                     receive readerA (fun items -> saw "accepted" items && saw "reply" items)
 
+                                Expect.equal
+                                    ((receivedA |> List.find (fun item -> kind item = "history_limit"))
+                                        .GetProperty("retained_bytes")
+                                        .ValueKind)
+                                    JsonValueKind.Null
+                                    "initial connection explicitly clears any history budget condition"
+
                                 let accepted = receivedA |> List.find (fun item -> kind item = "accepted")
                                 send second """{"kind":"sessions","id":"query-b"}"""
 
@@ -865,7 +897,16 @@ let tests =
                             Expect.isFalse server.IsCompleted "disconnecting all clients does not stop serve"
                             use reopened = connect path
                             let reader = LineReader(reopened, 16_777_216)
-                            let initial = receive reader (saw "session")
+
+                            let initial =
+                                receive reader (fun items -> saw "session" items && saw "history_limit" items)
+
+                            Expect.equal
+                                ((initial |> List.find (fun item -> kind item = "history_limit"))
+                                    .GetProperty("retained_bytes")
+                                    .ValueKind)
+                                JsonValueKind.Null
+                                "reconnect explicitly synchronizes the cleared history budget condition"
 
                             Expect.equal
                                 ((initial |> List.find (fun item -> kind item = "session"))

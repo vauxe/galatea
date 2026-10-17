@@ -2391,7 +2391,7 @@ let tests =
                                 writer
                                 "workspace"
                                 (Request.id files)
-                                """{"path":".","items":[],"cursor":null}"""
+                                ((WorkspaceResponseFixtures.emptyDirectory (Path.GetTempPath())).GetRawText())
                                 cancellation.Token
 
                             presentation.WaitFor("Options", cancellation.Token).GetAwaiter().GetResult()
@@ -2435,9 +2435,18 @@ let tests =
 
                             let searchBody =
                                 JsonSerializer.Serialize
-                                    {| hits =
+                                    {| complete = true
+                                       skipped_excluded = 0
+                                       skipped_links = 0
+                                       skipped_binary = 0
+                                       skipped_oversized = 0
+                                       hits =
                                         [| {| path = file
-                                              preview = "reference text" |} |]
+                                              preview = "reference text"
+                                              kind = "File"
+                                              line = (None: int option)
+                                              column = (None: int option)
+                                              preview_truncated = false |} |]
                                        continuation = "" |}
 
                             sendQuery writer "workspace" (Request.id search) searchBody cancellation.Token
@@ -2463,12 +2472,7 @@ let tests =
                             | _ -> failtest "Expected capture."
 
                             let captureBody =
-                                JsonSerializer.Serialize
-                                    {| token = "capture-1"
-                                       path = file
-                                       media_type = "text/plain"
-                                       byte_length = 14
-                                       preview = "reference text" |}
+                                (WorkspaceResponseFixtures.captureFile "capture-1" file "reference text").GetRawText()
 
                             sendQuery writer "workspace" (Request.id captured) captureBody cancellation.Token
                             presentation.WaitFor("References (1)", cancellation.Token).GetAwaiter().GetResult()
@@ -2617,10 +2621,16 @@ let tests =
                             let changesBody =
                                 JsonSerializer.Serialize
                                     {| repository = Path.GetTempPath()
+                                       complete = true
+                                       source_version = "status-v1"
+                                       total_entries = 1
                                        entries =
                                         [| {| path = file
-                                              index = ""
-                                              worktree = "M" |} |]
+                                              index = " "
+                                              worktree = "M"
+                                              untracked = false
+                                              conflicted = false
+                                              renamed_from = (None: string option) |} |]
                                        cursor = "" |}
 
                             sendQuery writer "workspace" (Request.id changes) changesBody cancellation.Token
@@ -2733,12 +2743,7 @@ let tests =
                                      | _ -> false)
 
                             let secondCaptureBody =
-                                JsonSerializer.Serialize
-                                    {| token = "capture-2"
-                                       path = file
-                                       media_type = "text/plain"
-                                       byte_length = 14
-                                       preview = "reference text" |}
+                                (WorkspaceResponseFixtures.captureFile "capture-2" file "reference text").GetRawText()
 
                             sendQuery writer "workspace" (Request.id secondCapture) secondCaptureBody cancellation.Token
                             presentation.WaitFor("References (1)", cancellation.Token).GetAwaiter().GetResult()

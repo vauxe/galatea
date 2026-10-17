@@ -141,6 +141,7 @@ and cancellation token. It reports one outcome:
 Adapters validate arguments before execution and return complete results afterward.
 Runtime applies content limits to result presentation.
 Ledger failures stop dispatch.
+Adapters propagate `StoreFailure`; they must not convert it into an external outcome.
 
 `ToolOutput.Content` carries optional ordinary content. `ToolOutput.Check` carries a `CheckReport` with its requirement, version, verdict, and details.
 Runtime saves the check fields independently of displayed text and applies presentation retention to the details.
@@ -161,7 +162,7 @@ problem to the model as a result. The model can then correct the request.
 indeterminate outcome, `AtMostOnce` requires a reconciliation function.
 Without that function, the Call becomes blocked. Reconciliation observes the
 original action's external result without repeating the action.
-Runtime treats adapter exceptions and expired waits as indeterminate outcomes.
+Except for ledger failures, Runtime treats adapter exceptions and expired waits as indeterminate outcomes.
 Runtime accepts a late return only while that exact Attempt remains running.
 
 An exclusion key serializes Calls that share a stateful resource.

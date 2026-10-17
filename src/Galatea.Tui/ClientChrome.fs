@@ -51,7 +51,7 @@ module ClientChrome =
     let abbreviate columns text =
         abbreviateWithSymbols false columns text
 
-    let private shortId (state: ClientState) (id: string) =
+    let private shortId (state: ClientSnapshot) (id: string) =
         let candidates = state.sessions |> Map.toList |> List.map fst
 
         let length =
@@ -65,7 +65,7 @@ module ClientChrome =
 
         id.Substring(0, length)
 
-    let identity columns (state: ClientState) =
+    let identity columns (state: ClientSnapshot) =
         let abbreviate = abbreviateWithSymbols state.interaction.preferences.simpleSymbols
         let conversation = ClientState.conversation state
 
@@ -104,10 +104,10 @@ module ClientChrome =
 
                     if name = "" then suffix else name + " " + suffix
 
-    let private selected (state: ClientState) =
+    let private selected (state: ClientSnapshot) =
         (ClientState.conversation state).session |> Option.bind state.sessions.TryFind
 
-    let execution (state: ClientState) =
+    let execution (state: ClientSnapshot) =
         let agent =
             selected state
             |> Option.map _.state
@@ -136,7 +136,7 @@ module ClientChrome =
             agent
 
     /// The activity identity changes only when the observed work changes, not on each delta.
-    let activity (state: ClientState) =
+    let activity (state: ClientSnapshot) =
         let view = ClientState.conversation state
 
         match view.shellRunning with
@@ -184,7 +184,7 @@ module ClientChrome =
         else
             values |> List.map singleLine |> String.concat ", "
 
-    let details (state: ClientState) =
+    let details (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
         let session = selected state
         let stale = if state.connected then "" else "Last known "
@@ -367,7 +367,7 @@ module ClientChrome =
           minimum: int
           whole: bool }
 
-    let private statusParts columns mainActivityVisible (state: ClientState) =
+    let private statusParts columns mainActivityVisible (state: ClientSnapshot) =
         let simple = state.interaction.preferences.simpleSymbols
         let abbreviate = abbreviateWithSymbols simple
         let separator = if simple then "; " else " · "

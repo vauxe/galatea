@@ -16,6 +16,7 @@ let main argv =
                 [ SessionListPanelTests.tests
                   StatusTests.tests
                   ClientWorkspaceTests.tests
+                  ClientWorkspaceReadTests.tests
                   ClientSettingsTests.tests
                   ClientCapabilitiesTests.tests
                   ClientPreferencesTests.tests

@@ -33,6 +33,7 @@ Retention counts shared payloads and removes entries after their last retained o
 The host scheduler waits for committed changes, worker completion, or the nearest scheduled transition.
 Timer and command results keep their successful outcome when their content exceeds presentation limits.
 Ledger failures inside adapters and client admission propagate to host shutdown.
+Command checks and durable shell observations preserve this failure boundary instead of reporting ledger failures as uncertain command outcomes.
 HTTP request failures signal the host before transport cleanup, so active requests cannot delay scheduler cancellation.
 Expected transaction rejections use a dedicated exception. Unexpected logic exceptions remain fatal store failures.
 App no longer has access to Runtime transaction internals.
@@ -45,10 +46,13 @@ Scheduling and the context display reuse the estimate calculated during request 
 It does not read instruction files or estimate newly pending input for each query.
 
 Ended Sessions release context protection during retention; pending effects and delivery dependencies remain protected.
+The running scheduler continues bounded payload cleanup and reports budgets blocked by protected history, including on client connection.
+Online cleanup preserves unadmitted client captures; content collection remains a startup and shutdown operation.
 Deadline checks share one calculation across claiming, execution, delegation, and review.
 Timer due times and goal deadlines share strict UTC parsing.
 Tool discovery and automatic publication share count and byte limits.
 Range reads reuse one verified content object up to 64 MiB per Store, with file-metadata checks and copied output ranges.
+Protocol validates retained byte slices once; client state checks request ownership, and views use typed slices.
 Text search stops at the hit limit. File previews align UTF-8 boundaries and report the actual range for capture.
 MCP availability uses Session identity and permits only root Sessions.
 
@@ -124,10 +128,17 @@ Transport latency and resource use have no recorded benchmark.
 Effects control connections, processes, clipboard operations, and preference writes.
 Terminal input and backend notifications enter one serialized host update path.
 Rendering does not change the client snapshot.
+
+Conversation merging, request ownership, and retained-read transitions have separate modules operating on the shared `ClientSnapshot`.
+Displayed notices derive directly from feedback. Output previews and copying share strict command-output boundaries.
+
 Composer edits, history navigation, submission, and reference-search decisions run through the pure transition.
 Reference-search timers report captured editor revisions; stale results cannot start requests.
 Search reveal, return, reference entry, and dismissal are state actions. The host cannot replace the complete interaction state.
-Git diff identity and accumulated bytes share one panel value.
+Each panel or reader owns its Git diff identity and accumulated bytes.
+List responses use their saved request cursors to update accumulated rows once.
+Return navigation does not replay a page. Covered panels retain their response ownership.
+Workspace page and capture validation precedes state changes, including saved navigation state.
 Semantic focus selection uses the shared navigation policy.
 [Galatea.Terminal](../src/Galatea.Terminal/README.md) supplies terminal primitives. The project does not depend on Hex1b.
 
@@ -192,11 +203,25 @@ They do not establish current end-to-end latency. Responsiveness across differen
 
 ## Verification
 
-Lint, build, unit, integration, and e2e checks passed on 2026-10-07 on the working tree based on `b2fe488`.
-**944 cases passed: Core 17, Runtime 196, App 628, and Terminal 103.**
-The complete `check` target passed.
-After the final client recovery adjustment, App unit and e2e tests passed again after rebuilding.
-Formatting and Tui analyzer checks also passed for that adjustment.
+Lint, build, unit, integration, and e2e checks passed on 2026-10-18 on the working tree based on `62014e6`.
+**982 cases passed: Core 17, Runtime 198, App 664, and Terminal 103.**
+Verification uses one complete `check` run on the final code.
+New regressions cover fatal command-result retention failures and strict retained-slice decoding, including preservation of previews after malformed copy responses.
+Scheduler tests cover multiple retention batches, protected-budget notices, periodic retries, and preservation of unadmitted client captures.
+Budget regressions cover changed usage, recovery notifications, and current state after reconnect.
+Client regressions preserve dismissal during a continuing condition and remove resolved conditions from Warnings.
+Client tests cover malformed output coordinates, unchanged source text, and shared output selection for display and copying.
+Workspace regressions cover malformed text responses, UTF-8 boundaries, diff continuations, changed versions, and independent picker and reader content.
+They also cover saved-panel failures and capture provenance from nested context menus.
+List regressions cover pagination across Back, covered responses, duplicate receipts, stale cursors, changed Git versions, and normalized directory paths.
+They also cover closed-picker responses and independent directory requests from covered Files panels, including requests for the same path.
+Navigation regressions retire directory reads after returning to the conversation, switching Sessions, or abandoning covered panels.
+They preserve covered-picker insertion ownership and reject superseded directory responses.
+Binding regressions retire workspace requests and clear active and saved views, including when the user changes back to the original directory.
+Response tests reject incomplete capture metadata and preserve valid whitespace filenames.
+Retained-content tests reject missing, invalid, and empty media types.
+Backend workspace tests validate real responses against the shared decoders and validators.
+
 The format-number cleanup retains backup integrity, shell recovery, search pagination, and declaration-derived contract checks.
 New regressions separate typed check evidence from display text and reject check outputs from ordinary tools.
 They cover structured operator evidence, receipt presentation limits, fatal internal exceptions, and unchanged incompatible stores after refusal.
