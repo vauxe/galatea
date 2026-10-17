@@ -679,12 +679,17 @@ By default, it is unset.
 It counts retained record payloads, excluding durable metadata, notes, and content files.
 A pass runs at startup before scheduling begins, and again after execution cleanup at shutdown.
 Each pass removes at most 128 eligible payloads.
-Protected context and bounded passes can leave usage above the limit.
+
+During operation, the scheduler continues payload passes until usage meets the limit or no eligible payload remains.
+It yields between batches and checks again after one minute.
+Protected context can leave usage above the limit.
+The host reports changes to that condition, including recovery, and sends its current state when clients connect.
 See [retention](memory.md#retention) for the protection rules.
 
-If no work can produce an uncommitted result, content cleanup can run.
+Content cleanup runs only at startup and shutdown, when no work can produce an uncommitted result.
 It removes unreferenced bytes and recognized orphan files in bounded passes.
 The database records unavailability before files are deleted.
+Online passes preserve content captured by clients before message admission.
 `recall` retains identities, source, outcome, usage, original length, and digest after payload removal, and reports the detail as `unavailable`.
 
 ## Store and backup

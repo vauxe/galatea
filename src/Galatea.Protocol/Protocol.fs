@@ -252,6 +252,7 @@ type Notification =
     | Goal of session: string * sequence: int64 * snapshot: GoalSnapshot
     | Delta of session: string * turn: string * attempt: string * reasoning: bool * text: string
     | Problem of ProtocolProblem
+    | HistoryLimit of retainedBytes: int64 option
     | Query of kind: string * id: string * items: JsonElement
 
 module Response =
@@ -526,6 +527,12 @@ module Protocol =
             text "kind" "problem"
             optional "id" problem.id
             text "text" problem.text
+        | Notification.HistoryLimit retainedBytes ->
+            text "kind" "history_limit"
+
+            match retainedBytes with
+            | Some count -> number "retained_bytes" count
+            | None -> root.Add("retained_bytes", null)
 
         root.ToJsonString()
 

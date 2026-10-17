@@ -15,6 +15,13 @@ type ClientFeedback =
       transient: string option
       sequence: int64 }
 
+    member this.notice =
+        this.current
+        |> Option.bind this.conditions.TryFind
+        |> Option.filter (fun condition -> not condition.dismissed)
+        |> Option.map _.text
+        |> Option.orElse this.transient
+
 module ClientFeedback =
     let empty =
         { conditions = Map.empty
@@ -81,14 +88,13 @@ module ClientFeedback =
             |> List.tryHead
 
         { feedback with
-            current = selected |> Option.map fst },
-        (selected |> Option.map (snd >> _.text) |> Option.orElse feedback.transient)
+            current = selected |> Option.map fst }
 
-    let details fallback feedback =
+    let details (feedback: ClientFeedback) =
         let conditions = feedback.conditions |> Map.toList |> List.sortBy (snd >> _.order)
 
         match conditions with
-        | [] -> fallback |> Option.defaultValue "No unresolved notices."
+        | [] -> feedback.notice |> Option.defaultValue "No unresolved notices."
         | [ _, condition ] -> condition.text
         | _ ->
             conditions

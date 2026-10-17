@@ -579,7 +579,12 @@ let tests =
 
                         match nextUserRequest reader writer cancellation with
                         | WorkspaceRequest(id, _) ->
-                            respond writer "workspace" id "{\"entries\":[],\"cursor\":null}" cancellation
+                            respond
+                                writer
+                                "workspace"
+                                id
+                                ((WorkspaceResponseFixtures.emptyDirectory (Path.GetTempPath())).GetRawText())
+                                cancellation
                         | request -> failtestf "Expected file browser query, got %A" request
 
                         presentation.WaitFor("Status", cancellation) |> waitUnit
@@ -616,7 +621,12 @@ let tests =
 
                         match nextUserRequest reader writer cancellation with
                         | WorkspaceRequest(id, _) ->
-                            respond writer "workspace" id "{\"entries\":[],\"cursor\":null}" cancellation
+                            respond
+                                writer
+                                "workspace"
+                                id
+                                ((WorkspaceResponseFixtures.emptyDirectory (Path.GetTempPath())).GetRawText())
+                                cancellation
                         | request -> failtestf "Expected file browser query, got %A" request
 
                         presentation.WaitFor("Status", cancellation) |> waitUnit
@@ -778,7 +788,7 @@ let tests =
                                 writer
                                 "workspace"
                                 id
-                                """{"repository":"/tmp","entries":[{"path":"edited.fs","index":"","worktree":"M"}],"cursor":""}"""
+                                """{"repository":"/tmp","entries":[{"path":"edited.fs","index":" ","worktree":"M","untracked":false,"conflicted":false,"renamed_from":null}],"cursor":null,"complete":true,"source_version":"v1","total_entries":1}"""
                                 cancellation
                         | request -> failtestf "Expected a workspace Git status query, got %A" request
 

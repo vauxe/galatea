@@ -347,13 +347,13 @@ module ClientPresentation =
         if ending <> limit && limit = count && offset + int64 count = total then
             invalidOp "Retained text ends in incomplete UTF-8."
 
-        {| entry = item.id
-           field = field
-           range_start = offset
-           range_end = offset + int64 ending
-           total_bytes = total
-           complete = offset + int64 ending = total
-           text = text.Value |}
+        { RecordTextSlice.entry = item.id
+          field = field
+          range_start = offset
+          range_end = offset + int64 ending
+          total_bytes = total
+          complete = offset + int64 ending = total
+          text = text.Value }
 
     let session window (status: SessionStatus) =
         let session = status.session

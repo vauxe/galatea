@@ -6,7 +6,7 @@ open Galatea.Terminal
 
 /// Pure focus policy. UiApp resolves the requested key or region against the next frame.
 module ClientNavigation =
-    let origin (state: ClientState) =
+    let origin (state: ClientSnapshot) =
         let terminal = state.interaction.terminal
 
         { key =
@@ -33,7 +33,7 @@ module ClientNavigation =
             targets
             |> List.tryFind (fun target -> target.Region = region && (region <> "composer" || target.IsEditor)))
 
-    let private rememberBrowserFocus (before: ClientState) (next: ClientState) =
+    let private rememberBrowserFocus (before: ClientSnapshot) (next: ClientSnapshot) =
         match before.panel with
         | Some panel when
             TerminalLayout.isBrowser panel.name
@@ -50,7 +50,7 @@ module ClientNavigation =
                             browserFocus = next.interaction.browserFocus.Add((before.selected, panel.name), focus) } }
         | _ -> next
 
-    let private rememberBrowserScroll (before: ClientState) (next: ClientState) =
+    let private rememberBrowserScroll (before: ClientSnapshot) (next: ClientSnapshot) =
         match before.panel with
         | Some panel when TerminalLayout.isBrowser panel.name ->
             let source =
@@ -80,7 +80,7 @@ module ClientNavigation =
                         ) }
         | _ -> next
 
-    let private restoreBrowserScroll (state: ClientState) =
+    let private restoreBrowserScroll (state: ClientSnapshot) =
         match state.panel with
         | Some panel when TerminalLayout.isBrowser panel.name ->
             let offset =
@@ -96,7 +96,7 @@ module ClientNavigation =
                                 View = state.interaction.terminal.View.WithScroll(panel.name + ":list", offset) } } }
         | _ -> state
 
-    let private requestFocus (focus: ClientFocus) (state: ClientState) =
+    let private requestFocus (focus: ClientFocus) (state: ClientSnapshot) =
         { state with
             interaction =
                 { state.interaction with
@@ -123,11 +123,18 @@ module ClientNavigation =
                     lastReadingRegion = state.interaction.lastReadingRegion.Add(state.selected, name) } }
 
     /// Apply navigation consequences within the same state commit as the triggering event.
-    let afterUpdate (before: ClientState) event (next: ClientState) =
+    let internal afterPrepared (before: ClientSnapshot) event workspaceText (next: ClientSnapshot) =
         let savedResponse =
             match event with
             | ClientEvent.Received(Galatea.Protocol.Notification.Query(_, id, data)) when before.pending.ContainsKey id ->
-                Some(id, Ok data)
+                Some(
+                    id,
+                    Ok(
+                        workspaceText
+                        |> Option.map ClientPanelData.WorkspaceText
+                        |> Option.defaultValue (ClientPanelData.Json(data.Clone()))
+                    )
+                )
             | ClientEvent.Received(Galatea.Protocol.Notification.Problem problem) ->
                 problem.id
                 |> Option.filter before.pending.ContainsKey
@@ -139,7 +146,7 @@ module ClientNavigation =
             | Some(id, Ok data) when panel.request = Some id ->
                 { panel with
                     request = None
-                    data = Some(data.Clone())
+                    data = Some data
                     notice = None }
             | Some(id, Error text) when panel.request = Some id ->
                 { panel with
@@ -149,68 +156,9 @@ module ClientNavigation =
 
         let next =
             if savedResponse.IsSome then
-                { next with
-                    interaction =
-                        { next.interaction with
-                            panelHistory =
-                                next.interaction.panelHistory
-                                |> List.map (fun (owner, panel, focus) -> owner, refreshSaved panel, focus)
-                            settingsHistory =
-                                next.interaction.settingsHistory
-                                |> List.map (fun (owner, panel, focus) -> owner, refreshSaved panel, focus)
-                            panelReturn =
-                                next.interaction.panelReturn
-                                |> Option.map (fun (owner, panel, focus) -> owner, refreshSaved panel, focus)
-                            settingsReturn =
-                                next.interaction.settingsReturn
-                                |> Option.map (fun (owner, panel, focus, prior) ->
-                                    (owner,
-                                     panel |> Option.map refreshSaved,
-                                     focus,
-                                     prior
-                                     |> Option.map (fun (target, saved, savedFocus) ->
-                                         target, refreshSaved saved, savedFocus))) } }
+                ClientPanels.map (fun _ panel -> refreshSaved panel) next
             else
                 next
-
-        let next =
-            match event with
-            | ClientEvent.Received(Galatea.Protocol.Notification.Query(_, id, data)) when
-                ClientJson.field "hits" data |> Option.isSome
-                ->
-                let savedPanels =
-                    [ yield! before.interaction.panelHistory |> List.map (fun (_, panel, _) -> panel)
-                      yield! before.interaction.settingsHistory |> List.map (fun (_, panel, _) -> panel)
-                      yield!
-                          before.interaction.panelReturn
-                          |> Option.map (fun (_, panel, _) -> panel)
-                          |> Option.toList
-                      match before.interaction.settingsReturn with
-                      | Some(_, panel, _, prior) ->
-                          yield! panel |> Option.toList
-                          yield! prior |> Option.map (fun (_, saved, _) -> saved) |> Option.toList
-                      | None -> () ]
-
-                match before.pending.TryFind id with
-                | Some pending when
-                    pending.operation = "search"
-                    && savedPanels |> List.exists (fun panel -> panel.request = Some id)
-                    ->
-                    match pending.request with
-                    | Galatea.Protocol.Request.Execute(_, RequestOperation.Workspace _, payload) ->
-                        let model =
-                            next.panelModels.TryFind pending.target
-                            |> Option.defaultValue TerminalPanelModel.empty
-
-                        let updatedModel =
-                            { model with
-                                fileSearchResult = Some(ClientJson.text "query" payload, ClientJson.text "path" payload) }
-
-                        { next with
-                            panelModels = next.panelModels.Add(pending.target, updatedModel) }
-                    | _ -> next
-                | _ -> next
-            | _ -> next
 
         let openingAttention =
             match event with
@@ -241,13 +189,7 @@ module ClientNavigation =
 
         let next =
             match returning with
-            | Some(panel, _) ->
-                let owner = next.selected + "\u0000" + (ClientState.conversation next).workdir
-                let model = TerminalPanelModel.reconcile owner panel (ClientState.panelModel next)
-
-                { next with
-                    panel = panel
-                    panelModels = next.panelModels.Add(next.selected, model) }
+            | Some(panel, _) -> { next with panel = panel }
             | None -> next
 
         let next =
@@ -407,17 +349,20 @@ module ClientNavigation =
             else
                 next
 
-        if
-            before.selected <> result.selected
-            || oldPanel <> newPanel
-            || returningFromAttention
-        then
-            restoreBrowserScroll result
-        else
-            result
+        let result =
+            if
+                before.selected <> result.selected
+                || oldPanel <> newPanel
+                || returningFromAttention
+            then
+                restoreBrowserScroll result
+            else
+                result
+
+        ClientRequests.reconcileDirectoryRequests before result
 
     /// Resolve an unavailable key within its region, then return to the composer.
-    let fallback (state: ClientState) region (targets: FocusTarget list) =
+    let fallback (state: ClientSnapshot) region (targets: FocusTarget list) =
         let firstIn name =
             targets
             |> List.tryFind (fun target -> target.Region = name && (name <> "composer" || target.IsEditor))
@@ -434,3 +379,7 @@ module ClientNavigation =
              None)
         |> Option.orElseWith (fun () -> firstIn region)
         |> Option.orElseWith (fun () -> firstIn "composer")
+
+    let afterUpdate before event next =
+        let event, workspaceText = ClientWorkspaceReads.prepare event before
+        afterPrepared before event workspaceText next

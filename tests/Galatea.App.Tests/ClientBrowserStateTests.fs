@@ -263,6 +263,8 @@ let tests =
 
                     Expect.equal
                         ((ClientState.conversation state).reader.Value.data.Value
+                         |> ClientPanelData.json
+                         |> Option.get
                          |> ClientJson.text "which")
                         "second"
                         "activation still targets the selected reference"
@@ -276,11 +278,15 @@ let tests =
                             (sentId effects)
                             (json
                                 {| path = "."
+                                   complete = true
+                                   repository = (None: string option)
                                    cursor = ""
                                    items =
                                     [| {| path = "src"
                                           name = "src"
-                                          directory = true |} |] |})
+                                          directory = true
+                                          link = false
+                                          git = (None: obj option) |} |] |})
                             opened
 
                     let expanded, _ =
@@ -300,11 +306,15 @@ let tests =
                             (sentId childEffects)
                             (json
                                 {| path = "src"
+                                   complete = true
+                                   repository = (None: string option)
                                    cursor = ""
                                    items =
                                     [| {| path = "src/One.fs"
                                           name = "One.fs"
-                                          directory = false |} |] |})
+                                          directory = false
+                                          link = false
+                                          git = (None: obj option) |} |] |})
                             loading
 
                     let selected, _ =
@@ -361,6 +371,8 @@ let tests =
                             (sentId reopenEffects)
                             (json
                                 {| path = "."
+                                   complete = true
+                                   repository = (None: string option)
                                    cursor = ""
                                    items = [||] |})
                             second
@@ -413,12 +425,18 @@ let tests =
                         reply
                             (sentId effects)
                             (json
-                                {| hits =
+                                {| complete = true
+                                   skipped_excluded = 0
+                                   skipped_links = 0
+                                   skipped_binary = 0
+                                   skipped_oversized = 0
+                                   hits =
                                     [| {| path = "src/One.fs"
                                           kind = "Text"
                                           line = 3
                                           column = 7
-                                          preview = "needle" |} |]
+                                          preview = "needle"
+                                          preview_truncated = false |} |]
                                    continuation = "" |})
                             loading
 
@@ -443,7 +461,12 @@ let tests =
                     Expect.equal (ClientJson.text "operation" payload) "search" "reopen refreshes search mode"
                     Expect.equal (ClientJson.text "query" payload) "needle" "reopen uses saved query"
                     Expect.equal (ClientJson.text "path" payload) "src" "reopen uses saved search directory"
-                    Expect.isSome (ClientJson.field "hits" reopened.panel.Value.data.Value) "saved hits remain visible"
+
+                    Expect.isSome
+                        (reopened.panel.Value.data
+                         |> Option.bind ClientPanelData.json
+                         |> Option.bind (ClientJson.field "hits"))
+                        "saved hits remain visible"
 
                     Expect.equal
                         (ClientState.panelModel reopened).listSelections["files:list"]
@@ -459,14 +482,20 @@ let tests =
                             (sentId rootEffects)
                             (json
                                 {| path = "/project"
+                                   complete = true
+                                   repository = (None: string option)
                                    cursor = ""
                                    items =
                                     [| {| path = "/project/a"
                                           name = "a"
-                                          directory = true |}
+                                          directory = true
+                                          link = false
+                                          git = (None: obj option) |}
                                        {| path = "/project/b"
                                           name = "b"
-                                          directory = true |} |] |})
+                                          directory = true
+                                          link = false
+                                          git = (None: obj option) |} |] |})
                             opened
 
                     let requestDirectory path state =
@@ -478,10 +507,7 @@ let tests =
                                 ))
                                 state
 
-                        let prepared, _ =
-                            act
-                                (ClientAction.UpdatePanel("first", TerminalPanelAction.PrepareDirectory(path, false)))
-                                expanded
+                        let prepared = expanded
 
                         let request =
                             ClientState.query
@@ -501,11 +527,15 @@ let tests =
                             aId
                             (json
                                 {| path = "/project/a"
+                                   complete = false
+                                   repository = (None: string option)
                                    cursor = "next-a"
                                    items =
                                     [| {| path = "/project/a/One.fs"
                                           name = "One.fs"
-                                          directory = false |} |] |})
+                                          directory = false
+                                          link = false
+                                          git = (None: obj option) |} |] |})
                             waitingBoth
 
                     Expect.isTrue
@@ -517,21 +547,22 @@ let tests =
                             bId
                             (json
                                 {| path = "/project/b"
+                                   complete = true
+                                   repository = (None: string option)
                                    cursor = ""
                                    items =
                                     [| {| path = "/project/b/Two.fs"
                                           name = "Two.fs"
-                                          directory = false |} |] |})
+                                          directory = false
+                                          link = false
+                                          git = (None: obj option) |} |] |})
                             receivedA
 
                     let model = ClientState.panelModel receivedBoth
                     Expect.isTrue (model.directories.ContainsKey "/project/a") "first directory is populated"
                     Expect.isTrue (model.directories.ContainsKey "/project/b") "second directory is populated"
 
-                    let pageReady, _ =
-                        act
-                            (ClientAction.UpdatePanel("first", TerminalPanelAction.PrepareDirectory("/project/a", true)))
-                            receivedBoth
+                    let pageReady = receivedBoth
 
                     let pageRequest =
                         ClientState.query
@@ -542,13 +573,7 @@ let tests =
 
                     let pageWaiting, pageEffects = act pageRequest pageReady
 
-                    let otherReady, _ =
-                        act
-                            (ClientAction.UpdatePanel(
-                                "first",
-                                TerminalPanelAction.PrepareDirectory("/project/b", false)
-                            ))
-                            pageWaiting
+                    let otherReady = pageWaiting
 
                     let otherRequest =
                         ClientState.query
@@ -564,11 +589,15 @@ let tests =
                             (sentId pageEffects)
                             (json
                                 {| path = "/project/a"
+                                   complete = true
+                                   repository = (None: string option)
                                    cursor = ""
                                    items =
                                     [| {| path = "/project/a/Three.fs"
                                           name = "Three.fs"
-                                          directory = false |} |] |})
+                                          directory = false
+                                          link = false
+                                          git = (None: obj option) |} |] |})
                             waitingBothPages
 
                     let aItems, _ = (ClientState.panelModel appended).directories["/project/a"]
@@ -587,18 +616,19 @@ let tests =
                             (sentId rootEffects)
                             (json
                                 {| path = "/project"
+                                   complete = true
+                                   repository = (None: string option)
                                    cursor = ""
                                    items =
                                     [| {| path = "/project/a"
                                           name = "a"
-                                          directory = true |} |] |})
+                                          directory = true
+                                          link = false
+                                          git = (None: obj option) |} |] |})
                             opened
 
                     let queryDirectory state =
-                        let prepared, _ =
-                            act
-                                (ClientAction.UpdatePanel("first", TerminalPanelAction.PrepareDirectory("a", false)))
-                                state
+                        let prepared = state
 
                         let request =
                             ClientState.query
@@ -621,11 +651,15 @@ let tests =
                             oldId
                             (json
                                 {| path = "/project/a"
+                                   complete = true
+                                   repository = (None: string option)
                                    cursor = ""
                                    items =
                                     [| {| path = "/project/a/Old.fs"
                                           name = "Old.fs"
-                                          directory = false |} |] |})
+                                          directory = false
+                                          link = false
+                                          git = (None: obj option) |} |] |})
                             second
 
                     Expect.isFalse
@@ -640,11 +674,15 @@ let tests =
                             newId
                             (json
                                 {| path = "/project/a"
+                                   complete = true
+                                   repository = (None: string option)
                                    cursor = ""
                                    items =
                                     [| {| path = "/project/a/New.fs"
                                           name = "New.fs"
-                                          directory = false |} |] |})
+                                          directory = false
+                                          link = false
+                                          git = (None: obj option) |} |] |})
                             reopened
 
                     Expect.isFalse
@@ -662,11 +700,15 @@ let tests =
                             requestId
                             (json
                                 {| path = "/project"
+                                   complete = true
+                                   repository = (None: string option)
                                    cursor = ""
                                    items =
                                     [| {| path = "/project/old"
                                           name = "old"
-                                          directory = true |} |] |})
+                                          directory = true
+                                          link = false
+                                          git = (None: obj option) |} |] |})
                             moved
 
                     Expect.isFalse
@@ -698,12 +740,18 @@ let tests =
                         reply
                             (sentId alphaEffects)
                             (json
-                                {| hits =
+                                {| complete = true
+                                   skipped_excluded = 0
+                                   skipped_links = 0
+                                   skipped_binary = 0
+                                   skipped_oversized = 0
+                                   hits =
                                     [| {| path = "src/One.fs"
                                           kind = "Text"
                                           line = 1
                                           column = 1
-                                          preview = "alpha" |} |]
+                                          preview = "alpha"
+                                          preview_truncated = false |} |]
                                    continuation = "" |})
                             loading
 
@@ -824,11 +872,17 @@ let tests =
                             (sentId effects)
                             (json
                                 {| repository = "/project"
+                                   complete = true
+                                   source_version = "status-v1"
+                                   total_entries = 1
                                    cursor = ""
                                    entries =
                                     [| {| path = "src/One.fs"
                                           index = " "
-                                          worktree = "M" |} |] |})
+                                          worktree = "M"
+                                          untracked = false
+                                          conflicted = false
+                                          renamed_from = (None: string option) |} |] |})
                             opened
 
                     let selected, _ =
@@ -870,11 +924,17 @@ let tests =
                             (sentId refreshEffects)
                             (json
                                 {| repository = "/project"
+                                   complete = true
+                                   source_version = "status-v1"
+                                   total_entries = 1
                                    cursor = ""
                                    entries =
                                     [| {| path = "src/Two.fs"
                                           index = " "
-                                          worktree = "M" |} |] |})
+                                          worktree = "M"
+                                          untracked = false
+                                          conflicted = false
+                                          renamed_from = (None: string option) |} |] |})
                             reopened
 
                     let model = ClientState.panelModel refreshed

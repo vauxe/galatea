@@ -10,6 +10,9 @@ without exposing database records.
 | file | responsibility |
 |---|---|
 | [ClientContracts.fs](ClientContracts.fs) | Define typed controls, history reads, Session-query filters, retained conversation items, and their codecs. |
+| [HistorySlices.fs](HistorySlices.fs) | Validate retained text and content responses and expose typed byte slices to clients. |
+| [WorkspaceResponse.fs](WorkspaceResponse.fs) | Validate directory, search, Git status, capture, and directory creation responses. |
+| [WorkspaceText.fs](WorkspaceText.fs) | Decode file previews and Git diffs with explicit byte ranges and source metadata. |
 | [Protocol.fs](Protocol.fs) | Define shared request operations, response matching, notifications, snapshots, and the injected client communication interface. Decode requests and encode notifications. Read bounded UTF-8 lines. |
 | [ClientProtocol.fs](ClientProtocol.fs) | Encode client requests and decode notifications. |
 

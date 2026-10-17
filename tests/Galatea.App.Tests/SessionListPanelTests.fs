@@ -65,14 +65,20 @@ let private withSessionPanel entries check =
         let panel =
             { name = "sessions"
               request = None
-              data = Some(panelResponse entries)
+              data = Some(ClientPanelData.Json(panelResponse entries))
               notice = None }
 
         { initial with
             panel = Some panel
             panelModels =
                 Map.ofList
-                    [ "draft", TerminalPanelModel.reconcile "draft\u0000/project" (Some panel) TerminalPanelModel.empty ] }
+                    [ "draft",
+                      TerminalPanelModel.empty
+                      |> TerminalPanelModel.ensureWorkspace "draft\u0000/project"
+                      |> TerminalPanelModel.applyResponse
+                          (Some "sessions")
+                          (Request.Sessions("fixture", SessionsQuery.empty))
+                          (panelResponse entries) ] }
 
     let mutable invalidate = ignore
 
@@ -119,10 +125,16 @@ let private withSessionPanel entries check =
                     |> Option.map (fun panel ->
                         { panel with
                             request = None
-                            data = Some(panelResponse nextEntries) }) }
+                            data = Some(ClientPanelData.Json(panelResponse nextEntries)) }) }
 
         let model = ClientState.panelModel state
-        let next = TerminalPanelModel.reconcile "draft\u0000/project" state.panel model
+
+        let next =
+            TerminalPanelModel.applyResponse
+                (Some "sessions")
+                (Request.Sessions("fixture", SessionsQuery.empty))
+                (panelResponse nextEntries)
+                model
 
         state <-
             { state with
@@ -456,23 +468,12 @@ let tests =
 
                     Expect.equal (ClientState.panelModel loaded).sessionRows.Count 1 "first page is reconciled"
 
-                    let prepared, _ =
-                        ClientState.update
-                            (ClientEvent.Act(
-                                ClientAction.UpdatePanel("draft", TerminalPanelAction.PrepareSessions true)
-                            ))
-                            loaded
-
-                    Expect.isTrue
-                        (ClientState.panelModel prepared).sessionAppendPage
-                        "old panel data does not consume paging intent"
-
                     let request =
                         ClientAction.QuerySessions
                             { SessionsQuery.empty with
                                 cursor = Some "next" }
 
-                    let pending, _ = ClientState.update (ClientEvent.Act request) prepared
+                    let pending, _ = ClientState.update (ClientEvent.Act request) loaded
                     let secondId = pending.panel.Value.request.Value
                     let second = panelResponse [ item "two" None "Two" "Idle" 2 2L ]
 
@@ -495,6 +496,14 @@ let tests =
                         (ClientState.panelModel duplicate)
                         (ClientState.panelModel appended)
                         "duplicate reply is inert"
+
+                    let covered, _ =
+                        ClientTransition.update 100 40 (ClientEvent.Act(ClientAction.OpenPanel "status")) appended
+
+                    let returned, _ =
+                        ClientTransition.update 100 40 (ClientEvent.Act ClientAction.ClosePanel) covered
+
+                    Expect.equal (ClientState.panelModel returned).sessionRows.Count 2 "Back retains both Session pages"
 
                 testCase "late Session page stays with its original selector"
                 <| fun () ->
@@ -540,10 +549,14 @@ let tests =
 
                     let data =
                         JsonSerializer.SerializeToElement
-                            {| path = "note.txt"
+                            {| path = "/project/note.txt"
+                               source_version = "preview-v1"
+                               media_type = "text/plain"
                                text = "preview"
                                range_start = 0
-                               range_end = 7 |}
+                               range_end = 7
+                               file_byte_length = 7
+                               complete = true |}
 
                     let received, _ =
                         ClientState.update
@@ -553,8 +566,11 @@ let tests =
                     Expect.equal received.panel.Value.name "files" "picker remains open"
 
                     Expect.equal
-                        (ClientJson.text "path" (ClientState.panelModel received).previewSource)
-                        "note.txt"
+                        ((ClientState.conversation received).reader.Value.data
+                         |> Option.bind ClientPanelData.workspaceText
+                         |> Option.get)
+                            .path
+                        "/project/note.txt"
                         "reader cache follows its own response" ]
           testList
               "integration"
@@ -646,7 +662,7 @@ let tests =
                                 Some
                                     { name = "model"
                                       request = None
-                                      data = Some data
+                                      data = Some(ClientPanelData.Json data)
                                       notice = None } }
 
                     let mutable invalidate = ignore

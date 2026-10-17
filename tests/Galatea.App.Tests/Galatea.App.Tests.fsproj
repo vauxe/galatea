@@ -10,6 +10,7 @@
     <Compile Include="..\TerminalSupport\TestTerminalDevice.fs"><Link>TestTerminalDevice.fs</Link></Compile>
     <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
     <Compile Include="BackendFixture.fs" />
+    <Compile Include="WorkspaceResponseFixtures.fs" />
     <Compile Include="NativeTests.fs" />
     <Compile Include="AgentDirectoryTests.fs" />
     <Compile Include="ProjectConfigurationTests.fs" />
@@ -43,6 +44,7 @@
     <Compile Include="HostProcessTests.fs" />
     <Compile Include="AttachmentTests.fs" />
     <Compile Include="ClientWorkspaceTests.fs" />
+    <Compile Include="ClientWorkspaceReadTests.fs" />
     <Compile Include="ClientSettingsTests.fs" />
     <Compile Include="ClientCapabilitiesTests.fs" />
     <Compile Include="ClientPreferencesTests.fs" />

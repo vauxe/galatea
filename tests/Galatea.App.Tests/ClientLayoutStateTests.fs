@@ -23,6 +23,19 @@ let private reply kind id data state =
 
 let private json value = JsonSerializer.SerializeToElement value
 
+let private previewData path (text: string) =
+    let length = int64 (System.Text.Encoding.UTF8.GetByteCount text)
+
+    json
+        {| path = "/project/" + path
+           text = text
+           source_version = "v1"
+           media_type = "text/plain"
+           range_start = 0L
+           range_end = length
+           file_byte_length = length
+           complete = true |}
+
 let private withSession sessionState runningCalls blockedCalls =
     let initial = ClientState.create "/project" "first"
 
@@ -86,10 +99,7 @@ let tests =
                     let picker, _ = act (ClientAction.OpenPanel "sessions") requested
                     let dismissed, _ = act ClientAction.ClosePanel picker
 
-                    let data =
-                        json
-                            {| path = "src/One.fs"
-                               text = "module One" |}
+                    let data = previewData "src/One.fs" "module One"
 
                     let received = reply "workspace" firstId data dismissed
 
@@ -97,7 +107,8 @@ let tests =
 
                     Expect.equal
                         ((ClientState.conversation received).reader.Value.data
-                         |> Option.map (ClientJson.text "text"))
+                         |> Option.bind ClientPanelData.workspaceText
+                         |> Option.bind _.text)
                         (Some "module One")
                         "reply updates retained reader"
 
@@ -124,8 +135,7 @@ let tests =
 
                     let secondId = sentId secondEffects
 
-                    let stale =
-                        reply "workspace" firstId (json {| path = "src/One.fs"; text = "one" |}) second
+                    let stale = reply "workspace" firstId (previewData "src/One.fs" "one") second
 
                     Expect.equal stale.selected "second" "late response does not switch Session"
 
@@ -136,14 +146,14 @@ let tests =
 
                     Expect.isNone (ClientState.conversation stale).reader.Value.data "second reader unchanged"
 
-                    let secondReply =
-                        reply "workspace" secondId (json {| path = "src/Two.fs"; text = "two" |}) stale
+                    let secondReply = reply "workspace" secondId (previewData "src/Two.fs" "two") stale
 
                     let returned, _ = act (ClientAction.SelectSession "first") secondReply
 
                     Expect.equal
                         ((ClientState.conversation returned).reader.Value.data
-                         |> Option.map (ClientJson.text "text"))
+                         |> Option.bind ClientPanelData.workspaceText
+                         |> Option.bind _.text)
                         (Some "one")
                         "first reader retained per Session"
                 testCase "an old picker reply cannot overwrite a newly opened picker"
@@ -204,10 +214,12 @@ let tests =
                         (ClientState.conversation preview).reader
                         "attachment preview is not the Workspace reader"
 
-                    let received = reply "workspace" id (json {| text = "module One" |}) preview
+                    let received = reply "workspace" id (previewData "src/One.fs" "module One") preview
 
                     Expect.equal
-                        (received.panel.Value.data |> Option.map (ClientJson.text "text"))
+                        (received.panel.Value.data
+                         |> Option.bind ClientPanelData.workspaceText
+                         |> Option.bind _.text)
                         (Some "module One")
                         "picker owns reply"
                 testCase "settings survives a picker and does not steal the view on response"
@@ -227,7 +239,9 @@ let tests =
                     Expect.isNone received.panel "late response leaves picker closed"
 
                     Expect.equal
-                        (received.settings.data |> Option.map (ClientJson.text "version"))
+                        (received.settings.data
+                         |> Option.bind ClientPanelData.json
+                         |> Option.map (ClientJson.text "version"))
                         (Some "1")
                         "settings retained"
                 testCase "settings apply keeps its receipt and failure on the settings view"
@@ -252,7 +266,9 @@ let tests =
                     let saved = reply "settings" applyId (json {| version = "new" |}) applying
 
                     Expect.equal
-                        (saved.settings.data |> Option.map (ClientJson.text "version"))
+                        (saved.settings.data
+                         |> Option.bind ClientPanelData.json
+                         |> Option.map (ClientJson.text "version"))
                         (Some "new")
                         "version advances"
 
@@ -273,7 +289,9 @@ let tests =
                     Expect.equal failed.settings.notice (Some "conflict") "failure stays visible in settings"
 
                     Expect.equal
-                        (failed.settings.data |> Option.map (ClientJson.text "version"))
+                        (failed.settings.data
+                         |> Option.bind ClientPanelData.json
+                         |> Option.map (ClientJson.text "version"))
                         (Some "new")
                         "saved data survives failure"
                 testCase "capture completion updates its originating Session without changing selection"
@@ -294,10 +312,7 @@ let tests =
                         reply
                             "workspace"
                             (sentId effects)
-                            (json
-                                {| token = "ref-1"
-                                   path = "src/One.fs"
-                                   preview = "source excerpt" |})
+                            (WorkspaceResponseFixtures.captureFile "ref-1" "/project/src/One.fs" "source excerpt")
                             second
 
                     Expect.equal received.selected "second" "capture does not switch Session"
@@ -316,6 +331,7 @@ let tests =
 
                     Expect.equal
                         ((ClientState.conversation inspected).reader.Value.data
+                         |> Option.bind ClientPanelData.json
                          |> Option.map (ClientJson.text "preview"))
                         (Some "source excerpt")
                         "captured preview is retained"

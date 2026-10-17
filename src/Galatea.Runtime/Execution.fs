@@ -106,6 +106,7 @@ type RuntimeEvent =
     | GoalChanged of SessionId * int64 * Goal
     | Delta of TextDelta
     | Problem of SessionId * string
+    | HistoryLimit of RetentionReport option
 
 type ExecutionSettings =
     { context: ContextPolicy
@@ -211,7 +212,7 @@ type private RunningAttempt =
       work: Task<AttemptResult>
       mutable committed: CommittedResult option }
 
-type Execution(store: Store, settings: ExecutionSettings) =
+type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) =
     let require =
         function
         | Ok value -> value
@@ -225,6 +226,8 @@ type Execution(store: Store, settings: ExecutionSettings) =
     let physical = ConcurrentDictionary<CallId, Call * Task>()
     let dispatchProblems = Dictionary<SessionId, string>()
     let pulse = new SemaphoreSlim(0, 1)
+    let mutable retentionAt = settings.clock ()
+    let mutable historyLimit: RetentionReport option = None
 
     let ownScheduler () =
         if Interlocked.CompareExchange(&schedulerOwner, 1, 0) <> 0 then
@@ -269,6 +272,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
     do
         store.Configure settings.limits
+
+        if historyBytes |> Option.exists (fun maximum -> maximum < 0L) then
+            invalidArg "historyBytes" "The history payload budget must be nonnegative."
 
         if tools.Count <> adapters.Length then
             invalidArg "settings" "Duplicate tool names."
@@ -978,6 +984,29 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
                 physical.TryRemove pair.Key |> ignore
 
+        match historyBytes with
+        | Some maximum when settings.clock () >= retentionAt ->
+            // Client captures can be retained before admission. Online maintenance
+            // only prunes ledger payloads; startup/shutdown own content collection.
+            let report = store.CleanHistory(maximum, 128, cleanContent = false) |> require
+            let stalled = not report.budgetMet && report.removedRecords = 0
+
+            let previous = Volatile.Read(&historyLimit)
+
+            let current =
+                if report.budgetMet then None
+                elif stalled then Some report
+                else previous
+
+            Volatile.Write(&historyLimit, current)
+
+            if current <> previous then
+                notify (RuntimeEvent.HistoryLimit current)
+
+            let (Instant now) = settings.clock ()
+            retentionAt <- Instant(now + (if report.budgetMet || stalled then 60_000L else 0L))
+        | _ -> ()
+
     member private _.StepSession(sessionId, cancellation: CancellationToken) =
         cancellation.ThrowIfCancellationRequested()
 
@@ -1336,8 +1365,16 @@ type Execution(store: Store, settings: ExecutionSettings) =
                         let delay =
                             store.NextWake(scanStarted, settings.resultWindow)
                             |> require
+                            |> fun scheduled ->
+                                match historyBytes, scheduled with
+                                | None, _ -> scheduled
+                                | Some _, None -> Some retentionAt
+                                | Some _, Some due -> Some(min due retentionAt)
                             |> Option.map (fun (Instant due) -> int (min (int64 Int32.MaxValue) (max 0L (due - now))))
                             |> Option.defaultValue Timeout.Infinite
+
+                        if delay = 0 && historyBytes.IsSome then
+                            do! Task.Yield()
 
                         let! _ = pulse.WaitAsync(delay, cancellation)
                         ()
@@ -1380,6 +1417,8 @@ type Execution(store: Store, settings: ExecutionSettings) =
             | :? StoreFailure -> reraise ()
             | _ -> None
         | _ -> None
+
+    member _.HistoryLimit = Volatile.Read(&historyLimit)
 
     member _.IsBusy = hasWork false
 

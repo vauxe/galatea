@@ -188,8 +188,9 @@ module internal ShellCommandCheck =
                         | Error(ShellBackendFailure.Indeterminate reason) ->
                             return CallOutcome.Indeterminate(problem reason)
                         | _ -> return CallOutcome.Indeterminate(problem "Command completion is unavailable.")
-                with failure ->
-                    return CallOutcome.Indeterminate(problem failure.Message)
+                with
+                | :? StoreFailure as failure -> return raise failure
+                | failure -> return CallOutcome.Indeterminate(problem failure.Message)
             }
 
         { declaration = declaration

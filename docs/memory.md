@@ -332,7 +332,10 @@ After consumption, earlier goal revisions and steering messages follow ordinary 
 
 Identities, positions, principals, lifecycle, outcomes, and digests remain durable.
 `recall` marks removed detail as `unavailable`.
-After the database pass, Runtime removes unreferenced content objects and their digest files.
-It also removes orphan digest files and recognized staging files.
 The host runs retention after recording abandoned Attempts at startup.
 It runs retention again after execution shutdown.
+At these checkpoints, Runtime also removes unreferenced content objects, orphan digest files, and recognized staging files.
+
+During operation, the scheduler continues bounded payload passes and reports a budget blocked by protected records.
+Online passes preserve content files because clients can capture attachments before admitting a message.
+See [history limits](layout-and-config.md#limits) for batch sizes and retry timing.

@@ -109,7 +109,20 @@ client navigation, and pending-operation identities. Group these values by
 lifetime. Switching a Session changes navigation without rebuilding that
 Session's interaction state.
 
+`ClientSnapshot` holds that snapshot. Focused modules operate on the same immutable value.
+Conversation rules own source identity and history merging. Request rules own correlation, supersession, and feedback ownership.
+Retained-read rules own chunk progression, validation, and deferred copying.
+The coordinating transition composes these rules and returns effects.
+
 History parts retain the shared `HistoryPart` type through presentation.
+Protocol decodes retained text and content ranges into `RecordTextSlice` and `ContentSlice`.
+These decoders validate required fields, byte lengths, and completeness before client state accepts a response.
+Views use typed content slices without reading JSON fields again.
+Workspace previews and diffs use `WorkspaceText` after protocol and request validation.
+Each panel or reader owns its typed content; the shared browser model has no preview or diff copy.
+Validation precedes state changes and saved-panel navigation updates.
+Diff continuations append only to their matching owner's snapshot.
+Reader actions and context actions share capture-source construction.
 Each pending read has a typed purpose that owns its display item, source identity, and requested byte offset.
 Result handling uses those captured values. The saved wire request supports transport and retry.
 Pending requests also own supersession within each operation and source.
@@ -120,8 +133,27 @@ Goal editing stores its mode and base revision. The current Session snapshot det
 Submission sends the reviewed revision. A server conflict preserves the draft for review.
 Panel responses update their originating state when the matching pending request retires.
 Request identity prevents duplicate application.
+The saved request cursor determines whether a list response replaces or extends its accumulated rows.
+Lists do not store a separate pending pagination mode.
+Covered panels receive results through the same response path as visible panels.
+Return navigation restores the saved view without applying its last response again.
+
+Directory requests retain their owning panel until completion or dismissal.
+After navigation, the client retires directory requests whose panels have no current or saved view.
+This rule covers every exit path and preserves requests from covered panels.
+Refreshing the same panel and directory retires its superseded request.
+
+Changing a working directory retires that conversation's workspace requests and clears its workspace views, including saved panels.
+Changing back does not restore retired requests.
+
+Protocol validates workspace page and capture fields before the client consumes them.
+The client checks each page against its requested path, cursor, limits, and previously accepted version.
+Capture validation checks source identity and byte counts before adding a draft reference.
+Invalid responses finish with an error and preserve accepted data.
 
 Transitions record failures and progress explicitly. Displayed notices are derived from that feedback.
+The snapshot does not store a separate notice cache.
+Command output display and copying share one range-selection rule. Malformed coordinates produce unavailable output, without replacing the source text.
 
 Response validation failures retain the request identity and originating Session until a successful retry resolves them.
 Capture sources and content fields own separate feedback, so independent failures remain visible.

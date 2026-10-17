@@ -3,16 +3,18 @@ namespace Galatea.Tui
 /// The complete client transition, shared by hosts and interaction scenarios.
 /// Size is supplied by the host; this function owns no terminal or I/O resources.
 module ClientTransition =
-    let update columns lines event (state: ClientState) =
-        if not (ClientState.accepts event state) then
+    let update columns lines event (state: ClientSnapshot) =
+        if not (ClientRequests.accepts event state) then
             state, []
         else
+            let event, workspaceText = ClientWorkspaceReads.prepare event state
+
             let gitTarget snapshot =
                 let view = ClientState.conversation snapshot
                 snapshot.selected, view.session, view.workdir
 
-            let changed, effects = ClientState.update event state
-            let navigated = ClientNavigation.afterUpdate state event changed
+            let changed, effects = ClientState.updatePrepared event workspaceText state
+            let navigated = ClientNavigation.afterPrepared state event workspaceText changed
 
             let next, effects =
                 if gitTarget state = gitTarget navigated then
