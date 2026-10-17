@@ -12,7 +12,7 @@ open Galatea.Protocol
 /// Panel drafts are client editing state; accepted execution facts remain in ClientState.
 type TerminalPanelActions =
     { target: string
-      current: unit -> ClientState
+      current: unit -> ClientSnapshot
       dispatch: ClientAction -> unit
       append: string -> string -> unit
       palette: unit -> TerminalPalette
@@ -83,7 +83,7 @@ module TerminalHelp =
         + shortcuts
 
 module SessionListPresentation =
-    let rowsWithSymbols simpleSymbols (state: ClientState) (loaded: JsonElement list) (expanded: Set<string>) =
+    let rowsWithSymbols simpleSymbols (state: ClientSnapshot) (loaded: JsonElement list) (expanded: Set<string>) =
         let callsBySession =
             state.calls
             |> Map.toSeq
@@ -275,7 +275,7 @@ module SessionListPresentation =
 
 /// Reconcile accepted reader source changes before constructing the view.
 module TerminalPanelState =
-    let reconcileReaders (state: ClientState) =
+    let reconcileReaders (state: ClientSnapshot) =
         let readers =
             (state.interaction.readers, state.conversations |> Map.toList)
             ||> List.fold (fun readers (target, conversation) ->
@@ -285,16 +285,10 @@ module TerminalPanelState =
                 with
                 | None -> readers
                 | Some(reader, data) ->
-                    let model =
-                        state.panelModels.TryFind target |> Option.defaultValue TerminalPanelModel.empty
-
                     let title, text =
-                        if reader.kind = "reference" then
-                            reader.path, ClientJson.text "preview" data
-                        elif ClientJson.field "text" data |> Option.isSome then
-                            ClientJson.text "path" data, ClientJson.text "text" data
-                        else
-                            ClientJson.text "path" data, model.gitDiff.text
+                        match data with
+                        | ClientPanelData.WorkspaceText page -> page.path, defaultArg page.text ""
+                        | ClientPanelData.Json data -> reader.path, ClientJson.text "preview" data
 
                     let key = target + ":reader"
                     let saved = readers.TryFind key |> Option.defaultWith (fun () -> TranscriptState())
@@ -331,31 +325,62 @@ type private ToolDetailsRenderCache =
       renderedBody: string }
 
 module ItemCaptureSource =
-    let fromContext (contextId: string) (previewSource: JsonElement) selected toolItem =
+    let contextWorkspace (state: ClientSnapshot) =
+        let origin =
+            state.interaction.panelReturn
+            |> Option.filter (fun (owner, _, _) ->
+                owner = state.selected
+                && (state.panel |> Option.exists (fun panel -> panel.name = "item")))
+            |> Option.bind (fun (_, panel, _) -> panel.data)
+            |> Option.bind ClientPanelData.workspaceText
+
+        origin
+        |> Option.orElseWith (fun () ->
+            (ClientState.conversation state).reader
+            |> Option.bind _.data
+            |> Option.bind ClientPanelData.workspaceText)
+
+    let private workspaceSource includeRange (page: WorkspaceText) =
+        let str name value = name, ClientJson.value value
+        let comparison = defaultArg page.comparison ""
+
+        ClientJson.objectValue (
+            [ str "kind" (if page.comparison.IsSome then "diff" else "text")
+              str
+                  "id"
+                  (if comparison = "" then
+                       page.path
+                   else
+                       page.path + ":" + comparison)
+              str "path" page.path
+              str "version" page.version ]
+            @ (if includeRange then
+                   [ "range_start", ClientJson.integer page.rangeStart
+                     "range_end", ClientJson.integer page.rangeEnd ]
+               else
+                   [])
+            @ (match page.comparison with
+               | None -> []
+               | Some comparison ->
+                   let baseName, targetName =
+                       match comparison with
+                       | "HEAD to index" -> "HEAD", "index"
+                       | "empty to working tree" -> "empty", "working tree"
+                       | _ -> "index", "working tree"
+
+                   [ str "base" baseName; str "target" targetName ])
+        )
+
+    let fromWorkspace page = workspaceSource true page
+
+    let fromContext (contextId: string) (previewSource: WorkspaceText option) selected toolItem =
         let str name value = name, ClientJson.value value
 
-        if contextId <> "" && contextId = ClientJson.text "path" previewSource then
-            let comparison = ClientJson.text "comparison" previewSource
-
-            if comparison <> "" then
-                let baseName, targetName =
-                    match comparison with
-                    | "HEAD to index" -> "HEAD", "index"
-                    | "empty to working tree" -> "empty", "working tree"
-                    | _ -> "index", "working tree"
-
-                ClientJson.objectValue
-                    [ str "kind" "diff"
-                      str "id" (contextId + ":" + comparison)
-                      str "path" contextId
-                      str "base" baseName
-                      str "target" targetName ]
-            else
-                ClientJson.objectValue
-                    [ str "kind" "text"
-                      str "id" contextId
-                      str "path" contextId
-                      str "version" (ClientJson.text "source_version" previewSource) ]
+        if
+            contextId <> ""
+            && (previewSource |> Option.exists (fun page -> page.path = contextId))
+        then
+            workspaceSource (not selected) previewSource.Value
         else
             ClientJson.objectValue
                 [ str
@@ -486,7 +511,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
     member this.Render
         (
-            state: ClientState,
+            state: ClientSnapshot,
             ?width: int,
             ?height: int,
             ?unread: bool,
@@ -521,9 +546,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let expandedDirectories = panelState.expandedDirectories
         let directoryRoot = panelState.directoryRoot
         let gitStatusCursor = panelState.gitStatusCursor
-        let gitDiffText = panelState.gitDiff.text
-        let gitDiffEnd = panelState.gitDiff.endOffset
-        let gitDiffTotal = panelState.gitDiff.totalBytes
         let contextText = panelState.contextText
         let contextId = panelState.contextId
         let contextSelected = panelState.contextSelected
@@ -545,7 +567,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let selectedCall = panelState.selectedCall
         let settingsScope = panelState.settingsScope
         let settingsVersion = panelState.settingsVersion
-        let previewSource = panelState.previewSource
+
+        let previewSource = ItemCaptureSource.contextWorkspace state
+
         let contextCode = panelState.contextCode
 
         let metricName kind label =
@@ -742,9 +766,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let str name value = name, ClientJson.value value
 
         let loadDiff file offset =
-            if offset = 0L then
-                change (TerminalPanelAction.PrepareGitDiff file)
-
             workspace
                 (RequestOperation.Workspace WorkspaceOperation.GitDiff)
                 ([ str "path" file
@@ -753,7 +774,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
                  @ (if offset = 0L then
                         []
                     else
-                        [ str "expected_version" (model ()).gitDiff.version ]))
+                        [ str
+                              "expected_version"
+                              ((ClientState.conversation (current ())).reader
+                               |> Option.bind _.data
+                               |> Option.bind ClientPanelData.workspaceText
+                               |> Option.map _.version
+                               |> Option.defaultValue "") ]))
 
         let control name data =
             let state = current ()
@@ -766,11 +793,17 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let inspected = (ClientState.conversation state).reader
         let captured = inspected |> Option.exists (fun reader -> reader.kind = "reference")
 
+        let payload =
+            if readerActions then
+                ClientState.readerPanel state |> Option.bind _.data
+            else
+                panel.data
+
+        let workspaceText = payload |> Option.bind ClientPanelData.workspaceText
+
         let data =
-            (if readerActions then
-                 ClientState.readerPanel state |> Option.bind _.data
-             else
-                 panel.data)
+            payload
+            |> Option.bind ClientPanelData.json
             |> Option.defaultValue ClientJson.empty
 
         let close () =
@@ -787,14 +820,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
             | "reference"
             | "files" ->
                 let root = if directoryRoot = "" then path else directoryRoot
-                change (TerminalPanelAction.PrepareDirectory(root, false))
 
                 workspace
                     (RequestOperation.Workspace WorkspaceOperation.List)
                     [ str "path" root; "show_ignored", ClientJson.boolean showIgnored ]
-            | "changes" ->
-                change TerminalPanelAction.PrepareGitStatus
-                workspace (RequestOperation.Workspace WorkspaceOperation.GitStatus) []
+            | "changes" -> workspace (RequestOperation.Workspace WorkspaceOperation.GitStatus) []
             | _ -> dispatch (ClientAction.OpenPanel panel.name)
 
         let display title content =
@@ -1119,7 +1149,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
             if diagnostics then
                 rows.Add(text contextId)
 
-            let retained = ClientState.tryItem contextId view
+            let retained = ClientConversations.tryItem contextId view
             let wholeItem = retained.IsSome && not contextSelected
             let toolItem = retained |> Option.exists (fun item -> item.kind = "tool")
 
@@ -1145,35 +1175,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             let sourceText =
                 sourceItem
-                |> Option.map (fun item ->
-                    let value = item.fullText.TryFind "text" |> Option.defaultValue item.text
-
-                    match item.metadata with
-                    | Some metadata when
-                        item.kind = "context"
-                        && (ClientJson.field "output_offset" metadata |> Option.isSome)
-                        && (ClientJson.field "output_length" metadata |> Option.isSome)
-                        ->
-                        let offset = ClientJson.number "output_offset" metadata
-                        let length = ClientJson.number "output_length" metadata
-
-                        if
-                            offset >= 0L
-                            && length >= 0L
-                            && offset <= int64 value.Length
-                            && length <= int64 value.Length - offset
-                        then
-                            value.Substring(int offset, int length)
-                        else
-                            "Output preview unavailable. Load the retained text to inspect it."
-                    | _ -> value)
+                |> Option.map (
+                    ClientItem.displayText "Output preview unavailable. Load the retained text to inspect it."
+                )
                 |> Option.defaultValue contextText
-
-            let shellSource (item: ClientItem) =
-                item.kind = "shell"
-                || (item.kind = "context"
-                    && (item.metadata
-                        |> Option.exists (fun metadata -> ClientJson.field "output_offset" metadata |> Option.isSome)))
 
             let toolDetails =
                 retained
@@ -1258,8 +1263,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                               dispatch (ClientAction.CopyItem(record.id, field))) ]
                                 )
                         elif (part.digest |> Option.defaultValue "") <> "" then
-                            let complete =
-                                record.contentSlices.TryFind index |> Option.exists (ClientJson.flag "complete")
+                            let complete = record.contentSlices.TryFind index |> Option.exists _.complete
 
                             if not complete then
                                 rows.Add(
@@ -1332,14 +1336,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     match retained with
                     | Some item when item.kind = "user" || item.kind = "assistant" || item.kind = "reply" ->
                         "Retained Markdown"
-                    | Some item when shellSource item -> "Literal output"
+                    | Some item when ClientItem.isShell item -> "Literal output"
                     | Some item when item.kind = "tool" -> "Tool output"
                     | _ -> "Retained source"
 
                 rows.Add(
                     buttons
                         [ match sourceItem with
-                          | Some item when shellSource item ->
+                          | Some item when ClientItem.isShell item ->
                               button "Copy output" (fun () -> dispatch (ClientAction.CopyItem(item.id, "output")))
                           | Some item when item.kind = "user" || item.kind = "assistant" || item.kind = "reply" ->
                               button "Copy retained Markdown" (fun () ->
@@ -1376,7 +1380,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         elif kind <> "text" && (part.digest |> Option.defaultValue "") <> "" then
                             let slice = item.contentSlices.TryFind index
 
-                            if not (slice |> Option.exists (ClientJson.flag "complete")) then
+                            if not (slice |> Option.exists _.complete) then
                                 rows.Add(
                                     button
                                         ((if slice.IsSome then
@@ -1421,7 +1425,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         ClientAction.Copy contextText
                     else
                         match sourceItem with
-                        | Some item when shellSource item -> ClientAction.CopyItem(item.id, "output")
+                        | Some item when ClientItem.isShell item -> ClientAction.CopyItem(item.id, "output")
                         | Some item when not toolItem -> ClientAction.CopyItem(item.id, "text")
                         | _ -> ClientAction.Copy contextText
 
@@ -1532,7 +1536,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         rows.Add(text ("Retained digest · " + digest))
                         let slice = item.contentSlices.TryFind index
 
-                        if slice |> Option.exists (ClientJson.flag "complete") |> not then
+                        if slice |> Option.exists _.complete |> not then
                             rows.Add(
                                 button (if slice.IsSome then "More content" else "Load content") (fun () ->
                                     dispatch (ClientAction.LoadContentPart(contextId, index)))
@@ -1540,9 +1544,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                         match slice with
                         | Some value ->
-                            let start = ClientJson.number "range_start" value
-                            let finish = ClientJson.number "range_end" value
-                            let total = ClientJson.number "byte_length" value
+                            let start = value.range_start
+                            let finish = value.range_end
+                            let total = value.byte_length
 
                             rows.Add(
                                 text (
@@ -1551,27 +1555,19 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                         start
                                         finish
                                         total
-                                        (if ClientJson.flag "complete" value then
+                                        (if value.complete then
                                              " · complete"
                                          else
                                              " · more available")
                                 )
                             )
 
-                            let chunk = ClientJson.field "text" value
+                            let chunk = value.text
 
-                            if chunk |> Option.exists (fun element -> element.ValueKind = JsonValueKind.String) then
-                                rows.Add(
-                                    display
-                                        (sprintf "Retained bytes %d–%d" start finish)
-                                        (ClientJson.text "text" value)
-                                )
+                            if chunk.IsSome then
+                                rows.Add(display (sprintf "Retained bytes %d–%d" start finish) chunk.Value)
                             else
-                                rows.Add(
-                                    display
-                                        (sprintf "Base64 bytes %d–%d" start finish)
-                                        (ClientJson.text "base64" value)
-                                )
+                                rows.Add(display (sprintf "Base64 bytes %d–%d" start finish) value.base64)
                         | None ->
                             let preview = part.preview |> Option.defaultValue ""
 
@@ -1757,7 +1753,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                          "Attention only: off")
                     (fun () ->
                         change (TerminalPanelAction.SetAttentionOnly(not (model ()).attentionOnly))
-                        change (TerminalPanelAction.PrepareSessions false)
                         let latest = model ()
                         dispatch (ClientAction.QuerySessions(ClientState.sessionQuery latest)))
             )
@@ -1775,7 +1770,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
             )
 
             let fetch (cursor: string option) =
-                change (TerminalPanelAction.PrepareSessions(cursor.IsSome))
                 let latest = model ()
 
                 dispatch (
@@ -2170,7 +2164,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
             let candidateSlot = rows.Count
 
             let directory (name: string) (cursor: (string * JsonElement) list) =
-                change (TerminalPanelAction.PrepareDirectory(name, not cursor.IsEmpty))
 
                 workspace
                     (RequestOperation.Workspace WorkspaceOperation.List)
@@ -2253,35 +2246,29 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                       dispatch (ClientAction.SetBinding(Some path, None, None))) ]
                     )
 
-            let preview = ClientJson.field "text" data
-            let diff = ClientJson.field "diff" data
-
-            if preview.IsSome || diff.IsSome then
-                let file = ClientJson.text "path" data
-
-                let sourceText =
-                    if preview.IsSome then
-                        ClientJson.text "text" data
-                    else
-                        gitDiffText
-
-                let offset = ClientJson.number "range_start" data
-                let ending = ClientJson.number "range_end" data
-                let total = ClientJson.number "file_byte_length" data
-                let comparison = ClientJson.text "comparison" data
-                let line = ClientJson.number "line_start" data
+            match workspaceText with
+            | None -> ()
+            | Some page ->
+                let isDiff = page.comparison.IsSome
+                let file = page.path
+                let sourceText = defaultArg page.text ""
+                let offset = page.rangeStart
+                let ending = page.rangeEnd
+                let total = page.totalBytes
+                let comparison = defaultArg page.comparison ""
+                let line = defaultArg page.lineStart 0L
 
                 if not reading then
                     rows.Add(
                         text (
-                            if diff.IsSome then
+                            if isDiff then
                                 sprintf
                                     "%s · %s · bytes %d / %d%s"
                                     file
                                     comparison
-                                    gitDiffEnd
-                                    gitDiffTotal
-                                    (if gitDiffEnd < gitDiffTotal then
+                                    ending
+                                    total
+                                    (if ending < total then
                                          " · more available"
                                      else
                                          " · complete")
@@ -2289,7 +2276,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 sprintf
                                     "%s · %s · bytes %d–%d / %d%s"
                                     file
-                                    (ClientJson.text "media_type" data)
+                                    (defaultArg page.mediaType "")
                                     offset
                                     ending
                                     total
@@ -2297,22 +2284,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         )
                     )
 
-                let source =
-                    let baseName, targetName =
-                        match comparison with
-                        | "HEAD to index" -> "HEAD", "index"
-                        | "empty to working tree" -> "empty", "working tree"
-                        | _ -> "index", "working tree"
-
-                    ClientJson.objectValue
-                        [ str "kind" "diff"
-                          str "id" (file + ":" + comparison)
-                          str "path" file
-                          str "base" baseName
-                          str "target" targetName
-                          str "version" (ClientJson.text "source_version" data)
-                          "range_start", ClientJson.integer 0L
-                          "range_end", ClientJson.integer gitDiffEnd ]
+                let source = ItemCaptureSource.fromWorkspace page
 
                 if not reading then
                     rows.Add(
@@ -2334,48 +2306,41 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                               Encoding.UTF8.GetByteCount(sourceText.Substring(0, start)) |> int64
 
                                           let byteEnd = byteStart + int64 (Encoding.UTF8.GetByteCount captured)
-                                          let baseOffset = if diff.IsSome then 0L else offset
 
                                           let provenance =
-                                              ClientJson.objectValue
-                                                  [ str "kind" (if diff.IsSome then "diff" else "text")
-                                                    str "id" file
-                                                    str "path" file
-                                                    str "version" (ClientJson.text "source_version" data)
-                                                    str "comparison" comparison
-                                                    str "base" (ClientJson.text "base" source)
-                                                    str "target" (ClientJson.text "target" source)
-                                                    "range_start", ClientJson.integer (baseOffset + byteStart)
-                                                    "range_end", ClientJson.integer (baseOffset + byteEnd) ]
+                                              ItemCaptureSource.fromWorkspace
+                                                  { page with
+                                                      rangeStart = offset + byteStart
+                                                      rangeEnd = offset + byteEnd }
 
                                           [ str "text" captured; "source", provenance ]
-                                      | None when diff.IsSome -> [ str "text" sourceText; "source", source ]
+                                      | None when isDiff -> [ str "text" sourceText; "source", source ]
                                       | None ->
                                           [ str "path" file
                                             "offset", ClientJson.integer offset
                                             "maximum_bytes", ClientJson.integer (max 1L (ending - offset))
-                                            str "expected_version" (ClientJson.text "source_version" data) ]
+                                            str "expected_version" page.version ]
 
                                   if sourceText <> "" then
                                       workspace (RequestOperation.Workspace WorkspaceOperation.Capture) fields
                                   else
                                       dispatch (ClientAction.Notice "This preview has no text to attach."))
                               button "Previous" (fun () ->
-                                  if preview.IsSome then
+                                  if not isDiff then
                                       workspace
                                           (RequestOperation.Workspace WorkspaceOperation.Preview)
                                           [ str "path" file; "offset", ClientJson.integer (max 0L (offset - 8192L)) ])
                               button "Next" (fun () ->
-                                  if preview.IsSome then
+                                  if not isDiff then
                                       workspace
                                           (RequestOperation.Workspace WorkspaceOperation.Preview)
                                           [ str "path" file; "offset", ClientJson.integer ending ]) ]
                     )
 
-                    if diff.IsSome && gitDiffEnd < gitDiffTotal then
-                        rows.Add(button "More diff" (fun () -> loadDiff file gitDiffEnd))
+                    if isDiff && ending < total then
+                        rows.Add(button "More diff" (fun () -> loadDiff file ending))
 
-                    if preview.IsSome then
+                    if not isDiff then
                         rows.Add(entry "Go to byte" (liveDraft ()) (fun value -> setFieldValue value))
 
                         rows.Add(
@@ -2546,7 +2511,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     if gitStatusCursor <> "" then
                         rows.Add(
                             button "More changes" (fun () ->
-                                change TerminalPanelAction.PrepareGitStatusPage
 
                                 workspace
                                     (RequestOperation.Workspace WorkspaceOperation.GitStatus)

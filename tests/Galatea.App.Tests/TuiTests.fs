@@ -1286,7 +1286,7 @@ let tests =
                             loading
 
                     Expect.equal
-                        ((ClientState.tryItem "attempt:1" (ClientState.conversation loaded)).Value.fullText["text"])
+                        ((ClientConversations.tryItem "attempt:1" (ClientState.conversation loaded)).Value.fullText["text"])
                         "first retained"
                         "full diagnostic text is stored with its source record"
 
@@ -1897,7 +1897,7 @@ let tests =
                             requesting
 
                     Expect.equal
-                        (ClientJson.text "base64" partial.conversations["main"].items["input:1"].contentSlices[0])
+                        partial.conversations["main"].items["input:1"].contentSlices[0].base64
                         "YWJj"
                         "exact returned bytes are retained"
 
@@ -1934,19 +1934,22 @@ let tests =
                         Request.Execute(
                             id,
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "kind", ClientJson.value "workspace" ]
+                            ClientJson.objectValue [ "path", ClientJson.value "/tmp/a" ]
                         )
 
                     let panel =
                         { name = "files"
                           request = Some id
-                          data = Some ClientJson.empty
+                          data = Some(ClientPanelData.Json ClientJson.empty)
                           notice = None }
 
                     let pending, _ =
                         act (ClientAction.SendRequest("capture", request)) { initial with panel = Some panel }
 
-                    use captured = JsonDocument.Parse "{\"token\":\"token-1\",\"path\":\"/tmp/a\"}"
+                    use captured =
+                        JsonDocument.Parse(
+                            (WorkspaceResponseFixtures.captureFile "token-1" "/tmp/a" "content").GetRawText()
+                        )
 
                     let received, _ =
                         ClientState.update

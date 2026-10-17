@@ -23,6 +23,9 @@ module internal AgentHost =
         | Ok value -> value
         | Error error -> invalidOp error
 
+    let private historyLimit (report: RetentionReport option) =
+        Notification.HistoryLimit(report |> Option.map _.retainedBytes)
+
     // Sample and enqueue under one lock so concurrent metadata changes cannot
     // publish an older snapshot last. The projection is read-only and its
     // context estimate comes from the prepared cache.
@@ -196,6 +199,7 @@ module internal AgentHost =
 
                 let notify =
                     function
+                    | RuntimeEvent.HistoryLimit report -> publish (historyLimit report)
                     | RuntimeEvent.SessionChanged session -> publishSession session
                     | RuntimeEvent.Problem(_, detail) -> publish (Notification.Problem { id = None; text = detail })
                     | RuntimeEvent.GoalChanged(session, position, goal) ->
@@ -402,7 +406,8 @@ module internal AgentHost =
                           attemptTimeout = config.attemptTimeout
                           inlineResultBytes = config.inlineResultBytes
                           resultWindow = config.resultWindow
-                          limits = config.limits }
+                          limits = config.limits },
+                        ?historyBytes = config.historyBytes
                     )
 
                 let captureGate = obj ()
@@ -781,7 +786,11 @@ module internal AgentHost =
                                   failed = failed
                                   snapshots =
                                     fun () ->
-                                        store.Sessions() |> require |> List.map (snapshot >> Notification.Session) },
+                                        [ yield!
+                                              store.Sessions()
+                                              |> require
+                                              |> List.map (snapshot >> Notification.Session)
+                                          yield historyLimit execution.HistoryLimit ] },
                                 (if idleExit then
                                      Some(fun () -> not execution.HasPendingWork)
                                  else

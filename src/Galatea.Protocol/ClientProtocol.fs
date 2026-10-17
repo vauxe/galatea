@@ -121,6 +121,18 @@ module ClientProtocol =
                 Notification.Problem
                     { id = optional "id"
                       text = text "text" }
+            | "history_limit" ->
+                let value = root.GetProperty "retained_bytes"
+
+                if value.ValueKind = JsonValueKind.Null then
+                    Notification.HistoryLimit None
+                else
+                    let count = value.GetInt64()
+
+                    if count < 0L then
+                        invalidOp "retained_bytes must be nonnegative."
+
+                    Notification.HistoryLimit(Some count)
             | "sessions"
             | "recall"
             | "workspace"

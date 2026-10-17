@@ -36,7 +36,7 @@ module RetentionStore =
         |> List.sum
 
     type Store with
-        member this.CleanHistory(maximumBytes: int64, maximumRecords: int) =
+        member this.CleanHistory(maximumBytes: int64, maximumRecords: int, ?cleanContent: bool) =
             this.WithContentLock(fun () ->
                 try
                     let committed =
@@ -141,7 +141,7 @@ module RetentionStore =
 
                             let deletions = ResizeArray<string>()
 
-                            if active = 0L then
+                            if defaultArg cleanContent true && active = 0L then
                                 let directory = Path.Combine(this.Directory, "content")
 
                                 if

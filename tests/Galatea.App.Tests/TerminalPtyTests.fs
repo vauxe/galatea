@@ -816,7 +816,9 @@ let private run () =
         emit (
             "{\"kind\":\"workspace\",\"id\":"
             + JsonSerializer.Serialize(requireText browser "id")
-            + ",\"items\":{\"path\":\".\",\"items\":[],\"cursor\":null}}"
+            + ",\"items\":"
+            + (WorkspaceResponseFixtures.emptyDirectory repository).GetRawText()
+            + "}"
         )
 
         until (fun () -> screen.Contains "Path or name" && not ((screen.Rows |> hasComposerBorder))) "full-screen Files"
@@ -1207,7 +1209,11 @@ let private runKeyboardWorkflow () =
             expectRequest "draft workspace list" (fun request ->
                 text "kind" request = "workspace" && text "operation" request = "list")
 
-        respond "workspace" (text "id" files) """{"path":".","items":[],"cursor":null}"""
+        respond
+            "workspace"
+            (text "id" files)
+            ((WorkspaceResponseFixtures.emptyDirectory (text "workdir" files)).GetRawText())
+
         until (fun () -> screen.Contains "Options") "Files panel"
         Expect.isFalse (screen.Contains "Use directory") "Files hides directory binding until Options opens"
         Expect.isFalse (screen.Contains "Show ignored") "Files hides ignored-file control"
@@ -1243,9 +1249,18 @@ let private runKeyboardWorkflow () =
 
         let searchBody =
             JsonSerializer.Serialize
-                {| hits =
+                {| complete = true
+                   skipped_excluded = 0
+                   skipped_links = 0
+                   skipped_binary = 0
+                   skipped_oversized = 0
+                   hits =
                     [| {| path = referenceFile
-                          preview = "workspace reference" |} |]
+                          preview = "workspace reference"
+                          kind = "File"
+                          line = (None: int option)
+                          column = (None: int option)
+                          preview_truncated = false |} |]
                    continuation = "" |}
 
         respond "workspace" (text "id" search) searchBody
@@ -1265,12 +1280,7 @@ let private runKeyboardWorkflow () =
         Expect.equal (text "path" capture) referenceFile "keyboard chose the reference"
 
         let captureBody =
-            JsonSerializer.Serialize
-                {| token = "capture-pty"
-                   path = referenceFile
-                   media_type = "text/plain"
-                   byte_length = 19
-                   preview = "workspace reference" |}
+            (WorkspaceResponseFixtures.captureFile "capture-pty" referenceFile "workspace reference").GetRawText()
 
         respond "workspace" (text "id" capture) captureBody
         until (fun () -> screen.Contains "References (1)") "captured reference"
@@ -1378,10 +1388,16 @@ let private runKeyboardWorkflow () =
         let changesBody =
             JsonSerializer.Serialize
                 {| repository = workspace
+                   complete = true
+                   source_version = "status-v1"
+                   total_entries = 1
                    entries =
                     [| {| path = referenceFile
-                          index = ""
-                          worktree = "M" |} |]
+                          index = " "
+                          worktree = "M"
+                          untracked = false
+                          conflicted = false
+                          renamed_from = (None: string option) |} |]
                    cursor = "" |}
 
         respond "workspace" (text "id" changes) changesBody

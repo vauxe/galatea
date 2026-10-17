@@ -813,6 +813,7 @@ module TerminalClient =
                             && (model.fileSearchResult
                                 |> Option.exists (fun (query, _) -> query = model.referenceQuery)))
                         |> Option.bind _.data
+                        |> Option.bind ClientPanelData.json
                         |> Option.map (ClientJson.array "hits")
                         |> Option.defaultValue []
                         |> List.distinctBy (ClientJson.text "path")

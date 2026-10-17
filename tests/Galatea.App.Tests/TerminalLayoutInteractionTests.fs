@@ -246,16 +246,22 @@ let tests =
                                        yield
                                            {| path = Path.Combine(workdir, name)
                                               name = name
-                                              directory = false |}
+                                              directory = false
+                                              link = false
+                                              git = (None: obj option) |}
 
                                    yield
                                        {| path = file
                                           name = "layout-note.fs"
-                                          directory = false |} |]
+                                          directory = false
+                                          link = false
+                                          git = (None: obj option) |} |]
 
                             let listBody =
                                 JsonSerializer.Serialize
                                     {| path = workdir
+                                       complete = true
+                                       repository = (None: string option)
                                        items = listedFiles
                                        cursor = "" |}
 
@@ -374,9 +380,18 @@ let tests =
 
                             let searchBody =
                                 JsonSerializer.Serialize
-                                    {| hits =
+                                    {| complete = true
+                                       skipped_excluded = 0
+                                       skipped_links = 0
+                                       skipped_binary = 0
+                                       skipped_oversized = 0
+                                       hits =
                                         [| {| path = Path.Combine(workdir, "search-hit.fs")
-                                              preview = "search-only-marker" |} |]
+                                              preview = "search-only-marker"
+                                              kind = "File"
+                                              line = (None: int option)
+                                              column = (None: int option)
+                                              preview_truncated = false |} |]
                                        continuation = "" |}
 
                             respond writer "workspace" (Request.id searched) searchBody cancellation.Token
@@ -405,11 +420,12 @@ let tests =
                                     {| path = file
                                        text = "module LayoutMarker"
                                        media_type = "text/plain"
-                                       source_version = "version-1"
+                                       source_version = WorkspaceResponseFixtures.digest "module LayoutMarker"
                                        range_start = 0
                                        range_end = 19
                                        file_byte_length = 19
-                                       line_start = 1 |}
+                                       complete = true
+                                       line_start = (None: int option) |}
 
                             respond writer "workspace" (Request.id preview) previewBody cancellation.Token
                             waitFor presentation "LayoutMarker" cancellation.Token
@@ -513,12 +529,18 @@ let tests =
                             let capture = next reader writer presentation cancellation.Token "capture"
 
                             let captureBody =
-                                JsonSerializer.Serialize
-                                    {| token = "layout-ref"
-                                       path = file
-                                       preview = "CapturedMarker"
-                                       media_type = "text/plain"
-                                       byte_length = 14 |}
+                                match capture with
+                                | WorkspaceRequest(_, body) ->
+                                    Expect.equal (ClientJson.text "path" body) file "capture uses the displayed file"
+
+                                    Expect.equal
+                                        (ClientJson.text "expected_version" body)
+                                        (WorkspaceResponseFixtures.digest "module LayoutMarker")
+                                        "capture binds the preview version"
+
+                                    (WorkspaceResponseFixtures.captureFile "layout-ref" file "module LayoutMarker")
+                                        .GetRawText()
+                                | _ -> failtest "Expected file capture."
 
                             respond writer "workspace" (Request.id capture) captureBody cancellation.Token
                             waitFor presentation "References (1)" cancellation.Token
@@ -531,8 +553,8 @@ let tests =
 
                             clickText presentation "References (1)"
                             waitFor presentation "retained reference(s)" cancellation.Token
-                            clickText presentation "14 bytes"
-                            waitFor presentation "CapturedMarker" cancellation.Token
+                            clickText presentation "19 bytes"
+                            waitFor presentation "LayoutMarker" cancellation.Token
                             await (presentation.WaitForFocusedRegion("reader", cancellation.Token))
 
                             Expect.isTrue
@@ -540,7 +562,7 @@ let tests =
                                 "retained content is distinguished from a current file"
 
                             presentation.Push("\u001b")
-                            waitAbsent presentation "CapturedMarker" cancellation.Token
+                            waitAbsent presentation "LayoutMarker" cancellation.Token
 
                             openCompletion ()
                             presentation.Push("Settings")
