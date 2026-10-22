@@ -423,6 +423,15 @@ type BindingRequest =
       read_scope: string list option
       write_scope: string list option }
 
+module BindingRequest =
+    let empty =
+        { model = None
+          reasoning_effort = None
+          workdir = None
+          tools = None
+          read_scope = None
+          write_scope = None }
+
 type CheckResultRequest =
     { requirement: string
       version: string option

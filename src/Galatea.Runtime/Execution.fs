@@ -105,7 +105,6 @@ type RuntimeEvent =
     | CallChanged of Call * Attempt option * CallState
     | Reply of Call * Attempt * AgentContent list
     | Control of Input
-    | GoalChanged of SessionId * int64 * Goal
     | Delta of TextDelta
     | Problem of SessionId * string
     | HistoryLimit of RetentionReport option
@@ -119,7 +118,6 @@ type ExecutionSettings =
       toolPublication: ToolPublicationPolicy
       prefix: Session -> AgentContent
       presentation: Session -> AgentContent option
-      reply: Call -> Attempt -> AgentContent -> CancellationToken -> Task<CallOutcome<AgentContent option>>
       notify: RuntimeEvent -> unit
       clock: unit -> Instant
       attemptTimeout: TimeSpan
@@ -395,11 +393,6 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
 
         executeWithDeadline context cancellation (fun token ->
             match call.target with
-            | CallTarget.Reply(body, _) ->
-                task {
-                    let! outcome = settings.reply call attempt body token
-                    return CallOutcome.map ToolOutput.Content outcome
-                }
             | CallTarget.Tool(tool, _) ->
                 match Map.tryFind tool.name tools with
                 | Some adapter when ToolAdapter.matches call tool adapter ->
@@ -425,8 +418,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                         adapter.execute context tool token
                 | _ ->
                     Task.FromResult(CallOutcome.Refused(problem "Tool binding no longer matches the admitted Call."))
-            | CallTarget.Model ->
-                Task.FromResult(CallOutcome.Refused(problem "Model Calls are dispatched through the model adapter.")))
+            | _ -> invalidOp "Only tool Calls use external tool execution.")
 
     let executeModel (call: Call) (attempt: Attempt) request cancellation =
         task {
@@ -618,8 +610,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
 
                 let! outcome, physicalWork = executeModel call attempt request cancellation
                 return ModelResult(outcome, physicalWork)
-            | CallTarget.Reply(body, _) when (store.Session call.session |> require |> Option.bind _.assignment).IsSome ->
-                return ChildReplyResult body
+            | CallTarget.Reply(body, _) -> return ChildReplyResult body
             | _ ->
                 let! outcome, physicalWork = executeTool call attempt cancellation
                 return ToolResult(outcome, physicalWork)
@@ -638,9 +629,8 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             then
                 pending.cancellation.Cancel()
 
-        match store.ExpireGoal(session, settings.contentLimits, at) |> require with
-        | Some call -> notify (RuntimeEvent.CallChanged(call, None, CallState.Admitted))
-        | None -> ()
+        if store.ExpireGoal(session, settings.contentLimits, at) |> require then
+            notify (RuntimeEvent.SessionChanged session)
 
     let commitResult (pending: RunningAttempt) result =
         let call, attempt = pending.call, pending.attempt
@@ -747,18 +737,12 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
               match call.target with
               | CallTarget.Tool(tool, _) when tool.name = GoalTool.toolName ->
                   match store.Goal call.session |> require with
-                  | Some goal when
-                      Goals.isOpen goal
-                      || (store.Session call.session |> require |> Option.bind _.assignment).IsSome
-                      ->
-                      yield RuntimeEvent.GoalChanged(call.session, committed.attempt.position, goal)
-
-                      if goal.continuations >= settings.limits.maxGoalContinuations then
-                          yield
-                              RuntimeEvent.Problem(
-                                  call.session,
-                                  "Goal continuation allowance exhausted. Use resume to authorize another bounded run."
-                              )
+                  | Some goal when Goals.isOpen goal && goal.continuations >= settings.limits.maxGoalContinuations ->
+                      yield
+                          RuntimeEvent.Problem(
+                              call.session,
+                              "Goal continuation allowance exhausted. Use resume to authorize another bounded run."
+                          )
                   | _ -> ()
               | _ -> () ]
 
@@ -829,7 +813,9 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             // The Call records admission settings; a retry may select another model.
             |> Option.exists (fun request ->
                 call.adapterFingerprint = (modelFor { request with binding = call.binding }).adapter)
-        | CallTarget.Reply _ -> call.adapterFingerprint = "reply"
+        | CallTarget.Reply _ ->
+            call.adapterFingerprint = "reply"
+            && (store.Session call.session |> require |> Option.bind _.assignment).IsSome
         | CallTarget.Tool(tool, _) -> tools |> Map.tryFind tool.name |> Option.exists (ToolAdapter.matches call tool)
 
     let physicallyEligible (call: Call) =
@@ -1112,8 +1098,9 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                             | failure ->
                                 store.PauseContext(settings.contentLimits, sessionId, failure.Message)
                                 |> require
+                                |> RuntimeEvent.Control
+                                |> notify
 
-                                reportDispatch sessionId (DispatchError.Rejected failure.Message)
                                 None
 
                         match prepared with
@@ -1255,8 +1242,8 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                         | Error reason ->
                             store.PauseContext(settings.contentLimits, sessionId, DispatchError.message reason)
                             |> require
-
-                            reportDispatch sessionId reason
+                            |> RuntimeEvent.Control
+                            |> notify
                         | Ok None -> ()
                         | Ok(Some(request, cancelPosition)) ->
                             let claimed =

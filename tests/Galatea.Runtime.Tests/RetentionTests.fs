@@ -149,7 +149,6 @@ let private execution store clock notify =
           toolPublication = ToolPublicationPolicy.empty
           prefix = fun _ -> body "instructions"
           presentation = fun _ -> None
-          reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
           notify = notify
           clock = clock
           attemptTimeout = TimeSpan.FromSeconds 1.

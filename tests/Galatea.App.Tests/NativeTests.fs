@@ -621,24 +621,38 @@ let tests =
 
                         let first = run directory (message + goal)
 
-                        let ended =
-                            first
-                            |> Array.filter (fun item ->
-                                kind item = "goal" && item.GetProperty("state").GetString() = "failed")
+                        let outcomes notifications =
+                            notifications
+                            |> Array.choose (fun item ->
+                                if kind item = "session" then
+                                    match item.TryGetProperty "goal" with
+                                    | true, goal when
+                                        goal.ValueKind = JsonValueKind.Object
+                                        && goal.GetProperty("state").GetString() = "failed"
+                                        ->
+                                        Some goal
+                                    | _ -> None
+                                else
+                                    None)
 
-                        Expect.equal ended.Length 1 "expired goal has one durable outcome"
+                        let ended = outcomes first
+                        Expect.isNonEmpty ended "Session snapshots publish the committed failure"
+                        let outcome = Array.last ended
 
                         Expect.equal
-                            (ended[0].GetProperty("objective").GetString())
+                            (outcome.GetProperty("objective").GetString())
                             "Finish the task"
                             "structured authorized objective"
 
-                        Expect.equal (ended[0].GetProperty("revision").GetInt64()) 1L "revision is explicit"
+                        Expect.equal (outcome.GetProperty("revision").GetInt64()) 1L "revision is explicit"
                         let repeated = run directory goal
+                        let restored = outcomes repeated
+                        Expect.isNonEmpty restored "reconnection restores the terminal goal from its Session"
 
-                        Expect.isFalse
-                            (repeated |> Array.exists (fun item -> kind item = "goal"))
-                            "redelivery does not resend outcome"
+                        Expect.equal
+                            ((Array.last restored).GetRawText())
+                            (outcome.GetRawText())
+                            "redelivery does not change the recorded outcome"
 
                         let stale = goal.Replace("\"id\":\"goal\"", "\"id\":\"stale-goal\"")
                         let conflict = run directory stale

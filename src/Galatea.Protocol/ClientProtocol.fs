@@ -105,12 +105,6 @@ module ClientProtocol =
                     optional "turn",
                     optional "attempt"
                 )
-            | "goal" ->
-                Notification.Goal(
-                    session (),
-                    sequence (),
-                    root.Deserialize<GoalSnapshot>() |> Option.ofObj |> Option.get
-                )
             | "delta" ->
                 let kind = text "content_kind"
 
@@ -121,6 +115,7 @@ module ClientProtocol =
             | "problem" ->
                 Notification.Problem
                     { id = optional "id"
+                      session = optional "session"
                       text = text "text" }
             | "history_limit" ->
                 let value = root.GetProperty "retained_bytes"

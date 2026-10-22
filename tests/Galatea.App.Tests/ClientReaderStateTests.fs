@@ -999,6 +999,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some(request effects)
+                                      session = None
                                       text = "Read failed." }
                             ))
                             copying

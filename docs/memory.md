@@ -93,6 +93,7 @@ If one message cannot fit with required context, Runtime retires it and records 
 Clients receive that refusal with its retained Input identity and position.
 The refusal remains visible in history but does not enter later model requests.
 If required context cannot fit, Runtime pauses dispatch without dropping context or splitting a native tool round.
+Context preparation failures and pauses publish their committed control Input to the owning Session.
 
 Runtime identifies the records covered by each summary.
 The compaction instruction asks the model to identify known omissions.

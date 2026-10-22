@@ -521,6 +521,7 @@ let tests =
                                 (ClientEvent.Received(
                                     Notification.Problem
                                         { id = Some oldId
+                                          session = None
                                           text = "late failure" }
                                 ))
                                 loaded

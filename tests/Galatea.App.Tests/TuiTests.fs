@@ -232,6 +232,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some id
+                                      session = None
                                       text = "rename refused" }
                             ))
                             pending
@@ -336,7 +337,12 @@ let tests =
 
                     let refused, effects =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Problem { id = Some "one"; text = "refused" }))
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some "one"
+                                      session = None
+                                      text = "refused" }
+                            ))
                             waiting
 
                     Expect.isEmpty effects "draft recovery is a state transition"
@@ -799,6 +805,39 @@ let tests =
                         "exact retained answer"
                         "confirmation improves completeness without a new sequence or identity"
 
+                testCase "typed binding controls preserve omitted set and cleared effort"
+                <| fun () ->
+                    let bound, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create "/tmp" "main")
+
+                    for action, model, effort in
+                        [ ClientAction.SetBinding(None, Some "next", None), Some "next", None
+                          ClientAction.SetBinding(None, None, Some "high"), None, Some(Some "high")
+                          ClientAction.ClearEffort, None, Some None ] do
+                        let _, effects = act action bound
+
+                        let request =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send request -> Some request
+                                | _ -> None)
+
+                        match request with
+                        | Request.Control(_, ControlRequest.Bind(owner, change)) ->
+                            Expect.equal owner "s" "control uses the established Session identity"
+                            Expect.equal change.model model "unrelated model choice is omitted"
+                            Expect.equal change.reasoning_effort effort "clear remains distinct from omission"
+
+                            Expect.equal
+                                (request
+                                 |> ClientProtocol.encode
+                                 |> Protocol.decode ClientLimits.maxObjectUtf8Bytes)
+                                (Ok request)
+                                "wire encoding preserves the typed control"
+                        | _ -> failtest "Expected a typed binding control."
+
                 testCase "accepted panel control clears loading while keeping later state authoritative"
                 <| fun _ ->
                     let bound, _ =
@@ -811,8 +850,12 @@ let tests =
                     let requesting, effects =
                         act
                             (ClientState.control
-                                (RequestOperation.Control ControlOperation.Bind)
-                                [ "tools", JsonSerializer.SerializeToElement [ "open" ] ]
+                                (fun session ->
+                                    ControlRequest.Bind(
+                                        session,
+                                        { BindingRequest.empty with
+                                            tools = Some [ "open" ] }
+                                    ))
                                 opened)
                             opened
 
@@ -1121,6 +1164,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some id
+                                      session = None
                                       text = "Invalid project configuration." }
                             ))
                             loading
@@ -1772,6 +1816,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some secondId
+                                      session = None
                                       text = "Content is unavailable." }
                             ))
                             partial
@@ -1866,6 +1911,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some firstId
+                                      session = None
                                       text = "Read failed." }
                             ))
                             requesting

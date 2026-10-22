@@ -53,6 +53,7 @@ type ClientConnectionFixture(?reconnect: CancellationToken -> Task<IClientConnec
                     return
                         Error
                             { id = Some(Request.id request)
+                              session = None
                               text = "Connection closed." }
             }
 

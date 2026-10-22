@@ -395,6 +395,7 @@ module TerminalClient =
                             ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some(Request.id request)
+                                      session = None
                                       text = "Client send queue is full or closed; request was not sent." }
                             )
                         )

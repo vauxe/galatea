@@ -173,6 +173,7 @@ let tests =
                         peer.Notify(
                             Notification.Problem
                                 { id = None
+                                  session = None
                                   text = "notice while blocked" }
                         )
 

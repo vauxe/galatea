@@ -782,11 +782,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                |> Option.map _.version
                                |> Option.defaultValue "") ]))
 
-        let control name data =
+        let control create =
             let state = current ()
 
             if state.selected = actions.target then
-                dispatch (ClientState.control name data state)
+                dispatch (ClientState.control create state)
 
         let reading = panel.name = "reader"
         let readerActions = panel.name = "reader-actions"
@@ -2579,17 +2579,16 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     if effortChanged && effort = "" then
                         dispatch ClientAction.ClearEffort
                 else
-                    let fields =
-                        [ if modelChanged then
-                              "model", ClientJson.value modelName
-                          if effortChanged then
-                              "reasoning_effort",
-                              (if effort = "" then
-                                   JsonSerializer.SerializeToElement null
-                               else
-                                   ClientJson.value effort) ]
+                    let change =
+                        { BindingRequest.empty with
+                            model = if modelChanged then Some modelName else None
+                            reasoning_effort =
+                                if effortChanged then
+                                    Some(if effort = "" then None else Some effort)
+                                else
+                                    None }
 
-                    dispatch (ClientState.control (RequestOperation.Control ControlOperation.Bind) fields latest)
+                    dispatch (ClientState.control (fun session -> ControlRequest.Bind(session, change)) latest)
 
             rows.Add(
                 text (
@@ -2679,12 +2678,25 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             | "reasoning_effort" when (liveDraft ()) = "" -> dispatch ClientAction.ClearEffort
                             | "reasoning_effort" -> dispatch (ClientAction.SetBinding(None, None, Some(liveDraft ())))
                             | _ ->
-                                control
-                                    (RequestOperation.Control ControlOperation.Bind)
-                                    [ selectedField,
-                                      JsonSerializer.SerializeToElement(
-                                          (liveDraft ()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                                      ) ]
+                                let values =
+                                    (liveDraft ()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                                    |> Array.toList
+                                    |> Some
+
+                                let change =
+                                    match selectedField with
+                                    | "tools" ->
+                                        { BindingRequest.empty with
+                                            tools = values }
+                                    | "read_scope" ->
+                                        { BindingRequest.empty with
+                                            read_scope = values }
+                                    | "write_scope" ->
+                                        { BindingRequest.empty with
+                                            write_scope = values }
+                                    | _ -> invalidOp "Unknown binding field."
+
+                                control (fun session -> ControlRequest.Bind(session, change))
                         else
                             let value =
                                 if (liveDraft ()) = "" then
@@ -2886,14 +2898,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             let operation =
                 match panel.name with
-                | "pause" -> (RequestOperation.Control ControlOperation.Pause)
-                | "resume" -> (RequestOperation.Control ControlOperation.Resume)
-                | "cancel" -> (RequestOperation.Control ControlOperation.Cancel)
-                | "close" -> (RequestOperation.Control ControlOperation.Close)
-                | "compact" -> (RequestOperation.Control ControlOperation.Compact)
+                | "pause" -> ControlRequest.Pause
+                | "resume" -> ControlRequest.Resume
+                | "cancel" -> ControlRequest.Cancel
+                | "close" -> ControlRequest.Close
+                | "compact" -> ControlRequest.Compact
                 | _ -> invalidOp "Unexpected control panel."
 
-            rows.Add(button "Apply" (fun () -> control operation []))
+            rows.Add(button "Apply" (fun () -> control operation))
         | "call" ->
             let call = state.calls.TryFind selectedCall
 
@@ -3097,10 +3109,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                     rows.Add(
                         button "Clear goal" (fun () ->
-                            control
-                                (RequestOperation.Control ControlOperation.Goal)
-                                [ "clear", ClientJson.boolean true
-                                  "expected_revision", JsonSerializer.SerializeToElement goal.Value.revision ])
+                            control (fun session ->
+                                ControlRequest.Goal
+                                    { session = session
+                                      expected_revision = goal.Value.revision
+                                      definition = None }))
                     )
 
                     rows.Add(text "Stop work cancels this Session and its descendants; effects may be uncertain.")
@@ -3175,7 +3188,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                     let pending =
                         state.pending
-                        |> Map.exists (fun _ request -> request.target = state.selected && request.operation = "budget")
+                        |> Map.exists (fun _ request ->
+                            request.target = state.selected
+                            && (match request.request with
+                                | Request.Control(_, ControlRequest.Budget _) -> true
+                                | _ -> false))
 
                     if pending then
                         rows.Add(text "Budget change pending; the balance above is the last recorded value.")
@@ -3188,9 +3205,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                             match Int64.TryParse proposed with
                             | true, value when value >= 0L ->
-                                control
-                                    (RequestOperation.Control ControlOperation.Budget)
-                                    [ "tokens", ClientJson.integer value ]
+                                control (fun session -> ControlRequest.Budget(session, value))
                             | _ -> dispatch (ClientAction.Notice "Enter a nonnegative integer total token budget."))
                     )
         | "tools" ->

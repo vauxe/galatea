@@ -675,7 +675,6 @@ let tests =
                                   toolPublication = ToolPublicationPolicy.empty
                                   prefix = fun _ -> body "instruction"
                                   presentation = fun _ -> None
-                                  reply = fun _ _ _ _ -> failtest "ordinary root text must not execute a reply adapter"
                                   notify =
                                     function
                                     | RuntimeEvent.Reply(_, attempt, bodies) ->

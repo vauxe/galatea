@@ -131,7 +131,10 @@ let tests =
                                         if not (release.Wait(TimeSpan.FromSeconds 5.)) then
                                             failtest "scheduler was not cancelled before transport cleanup"
 
-                                        Notification.Problem { id = Some "hold"; text = "stopped" }
+                                        Notification.Problem
+                                            { id = Some "hold"
+                                              session = None
+                                              text = "stopped" }
                                     else
                                         raise fault)
                               failed = ignore

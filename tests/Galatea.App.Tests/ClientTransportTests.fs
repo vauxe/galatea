@@ -213,6 +213,7 @@ let tests =
                         result
                         (Notification.Problem
                             { id = Some "request"
+                              session = None
                               text = "invalid request" })
                         "ordinary refusals keep their request identity"
 
@@ -367,6 +368,7 @@ let tests =
                         |> receive (
                             Notification.Problem
                                 { id = None
+                                  session = None
                                   text = "An unrelated failure" }
                         )
 
@@ -721,6 +723,7 @@ let tests =
                     transport.Publish(
                         Notification.Problem
                             { id = None
+                              session = None
                               text = "final drainage notice" }
                     )
 
@@ -848,6 +851,7 @@ let tests =
                     let notification =
                         Notification.Problem
                             { id = None
+                              session = None
                               text = String.replicate 700 "x" }
 
                     writer.Send notification
