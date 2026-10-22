@@ -419,18 +419,6 @@ module HistoryStore =
                     []
                     (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1))
 
-        member this.OriginAttempt(parent) =
-            this.Transact(fun transaction ->
-                match parent with
-                | None -> None
-                | Some id ->
-                    query
-                        transaction
-                        "SELECT id FROM attempts WHERE call_id = @id AND completed = 1 ORDER BY position DESC LIMIT 1;"
-                        [ "@id", box (CallId.toText id) ]
-                        (fun reader -> AttemptId.tryParse (reader.GetString 0) |> Database.require)
-                    |> List.tryHead)
-
         member this.ActiveCalls(?session: SessionId) =
             this.Transact(fun transaction ->
                 query

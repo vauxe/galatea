@@ -109,6 +109,7 @@ type Connection
                     return
                         Error
                             { id = Some(Request.id request)
+                              session = None
                               text = "Request exceeds its byte limit." }
                 else
                     use stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, token)

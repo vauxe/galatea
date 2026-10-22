@@ -62,6 +62,7 @@ module internal HttpInput =
                         Protocol.encode (
                             Notification.Problem
                                 { id = id
+                                  session = None
                                   text = "Response exceeds output limit; use bounded recall queries." }
                         )
                         |> Utf8.encode
@@ -85,7 +86,14 @@ module internal HttpInput =
             }
 
         let problem context status detail cancellation =
-            write context status (Notification.Problem { id = None; text = detail }) cancellation
+            write
+                context
+                status
+                (Notification.Problem
+                    { id = None
+                      session = None
+                      text = detail })
+                cancellation
 
         let handle (handlers: ClientHandlers) (context: HttpListenerContext) cancellation id isEvent =
             task {

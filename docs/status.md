@@ -46,7 +46,9 @@ Operator recovery carries structured check evidence through the client protocol.
 Ordinary root text publishes directly from a committed model result, without a reply Call or Attempt.
 Oversized-input refusals publish committed control records with their Session, Input identity, and position, without reply Calls.
 Clients merge these notices with history and restore them after reconnection.
-Child delivery and root goal notices retain their existing durable execution paths.
+Child delivery retains its durable execution path, including waiting notices.
+Root goal state uses Session snapshots without delivery Calls, Attempts, or a reply callback.
+Context pauses publish committed control records. Other runtime diagnostics preserve their Session identity through client feedback.
 The scheduler retains returned results after commit failures, without repeating adapter I/O.
 Queries include newly admitted database work and do not require scheduler ownership.
 Scheduling and the context display reuse the estimate calculated during request preparation.
@@ -98,7 +100,7 @@ Parent, child, Call, and Runtime sources retain their original attribution.
 Clients supply explicit directories for new Sessions and preserve request content for redelivery.
 The TUI receives a Protocol interface; App owns discovery, startup, HTTP, and script input.
 Protocol supplies typed request operations and shared request construction.
-Rename, goal, and fixed history reads use typed payloads. Other operation payloads remain JSON values.
+Control requests, rename, and fixed history reads use typed payloads. Other operation payloads remain JSON values.
 Fixed operation types reach backend handlers directly. HTTP request handling and initial event snapshots use separate callbacks.
 One request boundary converts handler failures into correlated problem responses.
 Client history reads share Session validation, content authorization, and record decoding.
@@ -148,6 +150,7 @@ Return navigation does not replay a page. Covered panels retain their response o
 Workspace page and capture validation precedes state changes, including saved navigation state.
 Semantic focus selection uses the shared navigation policy.
 Panel and Settings return state uses one navigation stack, including covered-panel response ownership.
+Control actions construct typed requests directly; the redundant control-operation enum and internal JSON decoding path have been removed.
 [Galatea.Terminal](../src/Galatea.Terminal/README.md) supplies terminal primitives. The project does not depend on Hex1b.
 
 The client retains drafts for each Session and supports admission recovery, conversation search, and file and diff browsers.
@@ -211,10 +214,11 @@ They do not establish current end-to-end latency. Responsiveness across differen
 
 ## Verification
 
-Lint, build, unit, integration, and e2e checks passed on 2026-10-23 on the working tree based on `001a01e`.
-**986 cases passed: Core 18, Runtime 199, App 666, and Terminal 103.**
-Verification covers every `check` stage. Restore, analyzers, and dependency audits passed.
-The final graph build and the `format-check`, `unit`, and `full` targets passed.
+Build, formatting, analyzers, unit, integration, and e2e checks passed on 2026-10-23 on the working tree based on `aa657bd`.
+**989 cases passed: Core 18, Runtime 200, App 668, and Terminal 103.**
+One Windows-only test was skipped on Linux.
+Restore and dependency audits passed before these changes. Dependencies remain unchanged.
+The final graph build, Fantomas check, and the `unit` and `full` targets passed.
 New regressions cover fatal command-result retention failures and strict retained-slice decoding, including preservation of previews after malformed copy responses.
 Scheduler tests cover multiple retention batches, protected-budget notices, periodic retries, and preservation of unadmitted client captures.
 Budget regressions cover changed usage, recovery notifications, and current state after reconnect.
@@ -243,6 +247,10 @@ Client regressions cover deterministic submission, draft preservation for discon
 New regressions cover shared context recovery, search, range reads, retention, scheduler wakeups, adapter store failures, and result presentation limits.
 Root-reply regressions cover publication after commit, cancellation, bounded text parts, numeric ordering, duplicate events, and durable model identity.
 Context-refusal regressions cover publication after commit, Session ownership, duplicate events, history merging, and reconnection.
+Session-diagnostic regressions preserve independent failures across wire delivery and publish context pauses from retained records.
+Goal regressions restore terminal state through Session snapshots while paused, closed, or reconnected, without root delivery work.
+Reply dispatch rejects Calls without a child assignment before creating an Attempt.
+Typed binding regressions distinguish omitted fields, selected values, and explicit clearing through wire round trips.
 Context reconstruction rejects corrupt and missing shared entries.
 Navigation regressions restore deeply covered browsers after closing Settings with utility panels still open.
 Tool identity tests separate description edits from name and schema changes.

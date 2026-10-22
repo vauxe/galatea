@@ -15,7 +15,6 @@ module internal RequestFixtures =
     let (|ControlRequest|_|) =
         function
         | Request.Control(id, request) -> Some(id, ControlRequest.toJson id request)
-        | Request.Execute(id, RequestOperation.Control _, _) as request -> Some(id, wireBody request)
         | _ -> None
 
     let (|WorkspaceRequest|_|) =
@@ -70,7 +69,10 @@ module internal BackendFixture =
                             | Some result ->
                                 let decoded =
                                     result
-                                    |> Result.mapError (fun text -> { id = None; text = text })
+                                    |> Result.mapError (fun text ->
+                                        { id = None
+                                          session = None
+                                          text = text })
                                     |> Result.bind (Protocol.decode ClientLimits.maxObjectUtf8Bytes)
 
                                 match decoded with

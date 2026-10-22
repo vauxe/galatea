@@ -525,7 +525,6 @@ let tests =
                                   toolPublication = ToolPublicationPolicy.empty
                                   prefix = fun _ -> body "instructions"
                                   presentation = fun _ -> None
-                                  reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
                                   notify = ignore
                                   clock = fun () -> Instant 7L
                                   attemptTimeout = TimeSpan.FromSeconds 3.

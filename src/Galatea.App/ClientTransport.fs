@@ -25,6 +25,7 @@ module internal ClientHandlers =
         | failure ->
             Notification.Problem
                 { id = Some(Request.id request)
+                  session = None
                   text = failure.Message }
 
 type internal ClientTransport =
@@ -115,6 +116,7 @@ type internal ClientOutput
                 Protocol.encode (
                     Notification.Problem
                         { id = id
+                          session = None
                           text = "Notification exceeds the client line limit; narrow or page the query." }
                 )
             else

@@ -56,7 +56,58 @@ let tests =
         "client feedback"
         [ testList
               "unit"
-              [ testCase "history budget condition updates while hidden and clears on recovery"
+              [ testCase "session diagnostics retain independent owners across wire delivery"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "B"
+                    let view = ClientState.conversation initial
+
+                    let ready =
+                        { initial with
+                            conversations =
+                                initial.conversations
+                                    .Add("draft-a", { view with session = Some "a" })
+                                    .Add("B", { view with session = Some "b" }) }
+
+                    let receive session text state =
+                        let wire =
+                            Protocol.encode (
+                                Notification.Problem
+                                    { id = None
+                                      session = session
+                                      text = text }
+                            )
+
+                        match ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes wire with
+                        | Ok notification -> event notification state
+                        | Error detail -> failtest detail
+
+                    let warned =
+                        ready
+                        |> receive (Some "a") "A cannot prepare its context"
+                        |> receive (Some "b") "B exhausted its continuation allowance"
+                        |> receive None "A backend-wide failure"
+
+                    Expect.equal warned.selected "B" "diagnostics do not navigate"
+                    Expect.equal warned.feedback.conditions.Count 3 "independent failures do not overwrite each other"
+
+                    Expect.equal
+                        warned.feedback.conditions["server:a"].target
+                        (Some "draft-a")
+                        "Session identity resolves its local view"
+
+                    Expect.equal
+                        warned.feedback.conditions["server:b"].target
+                        (Some "B")
+                        "the second Session retains its own failure"
+
+                    Expect.isNone warned.feedback.conditions["server"].target "global failures remain global"
+
+                    Expect.equal
+                        warned.feedback.conditions["server:a"].text
+                        "A cannot prepare its context"
+                        "later failures preserve the first diagnostic"
+
+                testCase "history budget condition updates while hidden and clears on recovery"
                 <| fun () ->
                     let initial = ClientState.create "/project" "main"
                     let warned = event (Notification.HistoryLimit(Some 120L)) initial
@@ -86,6 +137,7 @@ let tests =
                         event
                             (Notification.Problem
                                 { id = None
+                                  session = None
                                   text = "Independent failure" })
                             reconnected
 
@@ -160,7 +212,12 @@ let tests =
 
                     let failed =
                         requested
-                        |> event (Notification.Problem { id = Some "a"; text = "A failed" })
+                        |> event (
+                            Notification.Problem
+                                { id = Some "a"
+                                  session = None
+                                  text = "A failed" }
+                        )
                         |> captured "b" ""
 
                     Expect.equal failed.feedback.conditions.Count 2 "each source keeps its own failure"
@@ -271,6 +328,7 @@ let tests =
                         event
                             (Notification.Problem
                                 { id = Some secondId
+                                  session = None
                                   text = "beta refused" })
                             second
 
@@ -278,6 +336,7 @@ let tests =
                         event
                             (Notification.Problem
                                 { id = Some firstId
+                                  session = None
                                   text = "alpha refused" })
                             failed
 
@@ -346,6 +405,7 @@ let tests =
                         event
                             (Notification.Problem
                                 { id = Some id
+                                  session = None
                                   text = "current query refused" })
                             requested
 

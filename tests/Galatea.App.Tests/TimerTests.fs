@@ -107,7 +107,6 @@ let private timerCompletes maximum () =
                   toolPublication = BuiltinTools.publication
                   prefix = fun _ -> body "instructions"
                   presentation = fun _ -> None
-                  reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
                   notify = ignore
                   clock = fun () -> Instant time
                   attemptTimeout = TimeSpan.FromSeconds 3.

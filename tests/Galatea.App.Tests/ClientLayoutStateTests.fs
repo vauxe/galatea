@@ -185,6 +185,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some(sentId firstEffects)
+                                      session = None
                                       text = "old file is gone" }
                             ))
                             second
@@ -281,6 +282,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some(sentId retryEffects)
+                                      session = None
                                       text = "conflict" }
                             ))
                             retrying

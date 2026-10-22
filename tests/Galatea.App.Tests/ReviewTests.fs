@@ -107,7 +107,6 @@ let private run (store: Store) tools turn action =
               toolPublication = BuiltinTools.publication
               prefix = fun _ -> body "instructions"
               presentation = (fun _ -> None)
-              reply = (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
               notify = ignore
               clock = now
               attemptTimeout = TimeSpan.FromSeconds 10.

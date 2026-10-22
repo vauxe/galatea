@@ -2,7 +2,7 @@
 
 Runtime converts received inputs into recorded work. It schedules execution and
 recovers interrupted work. It depends on [Core](../Galatea.Core/README.md).
-[App](../Galatea.App/README.md) supplies model, tool, and reply adapters through
+[App](../Galatea.App/README.md) supplies model and tool adapters through
 `ExecutionSettings`.
 
 ## Main flow
@@ -75,7 +75,7 @@ Context helpers use the same records.
 | [ContentStore.fs](ContentStore.fs) | Saves and verifies content files. Enforces access and byte limits. Replaces large inline content with references. |
 | [ContentPreview.fs](ContentPreview.fs) | Creates bounded text previews without splitting UTF-8 characters. |
 | [RecallStore.fs](RecallStore.fs) | Searches retained record text and content metadata. Returns bounded pages and record byte ranges. |
-| [GoalRecords.fs](GoalRecords.fs) | Reads, sets, cancels, and saves goals within transactions. Manages goal notices and continuations, with one shared continuation instruction. |
+| [GoalRecords.fs](GoalRecords.fs) | Reads, sets, cancels, and saves goals within transactions. Manages child waiting notices and continuations, with one shared continuation instruction. |
 | [GoalTool.fs](GoalTool.fs) | Declares the native goal-decision tool and strictly decodes its arguments. |
 | [GoalStore.fs](GoalStore.fs) | Validates and commits native goal decisions. Wakes waiting goals, schedules bounded continuations, and enforces deadlines. |
 | [CheckResults.fs](CheckResults.fs) | Renders check receipts. Parses reviewer verdicts. |

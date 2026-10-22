@@ -930,6 +930,7 @@ type ClientAction =
     | QuerySessions of SessionsQuery
     | CreateRequest of request: RequestOperation * operation: string * fields: (string * JsonElement) list
     | SendRequest of operation: string * request: Request
+    | SendControl of ControlRequest
     | RenameSession of string
     | LoadHistory of cursor: string option * around: string option
     | LoadRecordText of displayId: string * field: string

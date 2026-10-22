@@ -145,7 +145,6 @@ let private settings model =
       toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
       presentation = fun _ -> None
-      reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
       notify = ignore
       clock = now
       attemptTimeout = TimeSpan.FromSeconds 3.
@@ -813,6 +812,7 @@ let tests =
                         use store = Store.openDirectory root |> ok
                         let bad = admit store root "bad" "bad" "hello"
                         let good = admit store root "good" "good" "hello"
+                        let notices = ResizeArray<Input>()
 
                         let model =
                             { adapter = "model"
@@ -820,6 +820,23 @@ let tests =
 
                         let configuration =
                             { settings model with
+                                notify =
+                                    function
+                                    | RuntimeEvent.Control input ->
+                                        let retained =
+                                            store.ConversationRecord(input.session, InputId.toText input.id)
+                                            |> ok
+                                            |> Option.get
+
+                                        Expect.equal
+                                            retained.payload
+                                            (ConversationPayload.Input input)
+                                            "the notice commits before publication"
+
+                                        notices.Add input
+                                    | RuntimeEvent.Problem _ ->
+                                        failtest "a retained context notice must not also become a transient problem"
+                                    | _ -> ()
                                 prefix =
                                     fun session ->
                                         if session.id = bad.session then
@@ -831,4 +848,12 @@ let tests =
                         execution.RunUntilIdle(bad.session, CancellationToken.None).GetAwaiter().GetResult()
                         execution.RunUntilIdle(good.session, CancellationToken.None).GetAwaiter().GetResult()
                         Expect.isTrue (store.Controls bad.session |> ok).paused "bad Session pauses durably"
+                        let notice = notices |> Seq.exactlyOne
+                        Expect.equal notice.session bad.session "the notice belongs to the failing Session"
+
+                        Expect.stringContains
+                            (Content.preview notice.content)
+                            "instruction read failed"
+                            "the actual failure is retained"
+
                         Expect.isEmpty (store.PendingInputs good.session |> ok) "other Session remains usable") ] ]

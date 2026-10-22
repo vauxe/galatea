@@ -237,7 +237,8 @@ continuation count. Runtime applies these rules:
   A retry that composes a fresh request records that request's position.
   New guidance, newer model requests, or superseding check observations can
   invalidate decisions. Unrelated settled results do not invalidate them.
-- A decision, its native receipt, and any goal notice commit together.
+- A decision, its native receipt, and any child waiting notice commit together.
+  Clients observe committed goal state through Session snapshots.
   Runtime records each automatic continuation once for its source turn.
   Recovery does not reapply completed decisions or duplicate continuations.
 - Automatic continuations and invalid decisions from current requests consume
@@ -368,9 +369,9 @@ They are exempt from pending-Input capacity. Continuations follow the
 
 ## Calls
 
-Model turns, compaction, tools, and replies share one Call lifecycle.
-Runtime requests model work. The model requests tools and replies.
-Runtime can also request checks, review children, and goal notices.
+Model turns, compaction, tools, and child reply deliveries share one Call lifecycle.
+Runtime requests model work. The model requests tools and produces text.
+Runtime can also request checks, review children, and child waiting notices.
 The [adapter contract](docs/tool-interface.md) defines each result.
 
 Runtime derives Call state from Attempts and controls:

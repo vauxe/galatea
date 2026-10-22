@@ -310,6 +310,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "1"
+                                      session = None
                                       text = "creation refused" }
                             ))
                             full
@@ -401,6 +402,7 @@ let tests =
                                     (ClientEvent.Received(
                                         Notification.Problem
                                             { id = Some "request"
+                                              session = None
                                               text = "refused" }
                                     ))
                                     newer
@@ -493,6 +495,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
+                                      session = None
                                       text = "refused" }
                             ))
                             typed
@@ -615,6 +618,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
+                                      session = None
                                       text = "refused" }
                             ))
                             restored
@@ -699,6 +703,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
+                                      session = None
                                       text = "refused" }
                             ))
                             again

@@ -44,7 +44,7 @@ Protocol owns the shared `SessionsQuery`, `HistoryItem`, and `HistoryPart` wire
 contracts. App converts retained records into these types. Tui converts them
 into presentation state. Operation-specific workspace payloads and history
 metadata remain JSON values.
-Protocol decodes operation identities into shared types. Rename, goal, and fixed history-read requests also carry typed arguments.
+Protocol decodes operation identities into shared types. Control, rename, and fixed history-read requests also carry typed arguments.
 Other arguments remain JSON values validated by the owning handler.
 `HistoryRead` carries conversation queries, content byte ranges, or record text ranges.
 Its decoder validates range bounds and preserves 64-bit offsets before backend dispatch.
@@ -476,26 +476,32 @@ that a message has reached the model or that execution has finished.
 
 ## Outbound objects
 
-Every outbound object carries `kind` and, where it concerns a Session,
-`session`. An object that reports a record carries `sequence`, the record's
-`position`.
+Every outbound object carries `kind`. Session events carry `session`; correlated failures use their request's owner.
+An object that reports a record carries `sequence`, the record's `position`.
 
 | kind | when | fields |
 |---|---|---|
 | `accepted` | a message or control Input commits, or the same request is redelivered | `id`, `input`, `sequence` |
-| `control` | an oversized-input refusal commits | `input`, `sequence`, `text` |
-| `reply` | root model text commits, or a retained delivery completes | `call`, `sequence`, `text`; originating `turn` and `attempt` for model text |
-| `goal` | a goal changes state | `sequence`, `revision`, `state`, `objective`, `requirements`, `reason`, `versions`, `evidence`, `waiting_for`, optional `deadline` |
+| `control` | a context pause or oversized-input refusal commits | `input`, `sequence`, `text` |
+| `reply` | root model text commits | `call`, `sequence`, `text`; originating `turn` and `attempt` |
 | `call` | a Call changes state | `call`, `target`, `state`, `sequence`, `attempt` when reporting an Attempt, state-specific details below |
 | `session` | a Session's state or display name changes, and once on connect for every Session that has not ended | `instance`, `revision`, `state`, `selector`, `title`, `preview`, `parent`, `goal`, `binding`, `budget_owner`, `budget_limit`, `balance`, `tokens_charged`, `blocked_calls`, `running_calls`, `context` |
 | `delta` | the running turn streams text or a reasoning summary | `turn`, `attempt`, `content_kind` of `text` or `reasoning`, `text`; no `sequence` |
-| `problem` | an inbound object is rejected or a client-visible failure occurs | `text`, optional `id` |
+| `problem` | an inbound object is rejected or a client-visible failure occurs | `text`, optional `id`, and `session` for Session-scoped runtime failures |
 | `history_limit` | protected history blocks cleanup, its retained byte count changes, cleanup recovers, or a client connects | `retained_bytes`, an integer or null |
 | `sessions`, `recall`, `workspace`, `settings`, `renamed` | a request is answered | `id` and the requested result under `items` |
 
 `control` projects a retained context notice into its owning Session.
 Its `input` identifies the stored Input. Clients merge it with history under `input:<input>`.
 History restores runtime context notices after reconnection. Ordinary command Inputs remain outside the conversation display.
+
+An uncorrelated `problem` with `session` belongs to that Session, even when another conversation is selected.
+Clients retain independent conditions for different Sessions. A `problem` without `id` or `session` describes a backend-wide condition.
+Correlated failures retain their original request owner.
+
+The Session snapshot is the sole goal-state notification, including waiting, completion, failure, cancellation, and reconnection.
+Clients use its `goal` field; no separate `goal` event is emitted.
+Clients and backends use the same protocol. Compatibility with earlier protocol formats is not supported.
 
 `history_limit` reports the current store-wide cleanup condition without a request identity.
 A nonnegative `retained_bytes` value reports the protected payload size when cleanup cannot meet its budget.
@@ -534,7 +540,7 @@ Descendant snapshots report the same root owner, limit, aggregate charge and
 balance, not independent child allocations. Missing budget metadata is
 unavailable rather than inferred from charges and balance.
 
-`reply` carries model text. `goal` carries recorded goal state. A client can
+`reply` carries model text. A Session snapshot's `goal` carries recorded goal state. A client can
 present them together, but must not infer goal success from text alone.
 
 A `delta` is presentation, not a record. It carries the text of a running turn
@@ -554,7 +560,6 @@ retained grouping does not reconstruct the arrival timing of individual deltas.
 Live fragments have no retained position. Root replies publish bounded text parts in model order.
 Each `call` field identifies a presentation part; `turn` identifies the durable model Call.
 Parts share the completed Attempt position in `sequence`. Their fixed-width ordinal suffix preserves ordering when positions match.
-Other delivery events retain their own Call identities and positions for ordering and deduplication.
 Retained history replaces the matching provisional entry regardless of the delivery position.
 It preserves exact content already read from that same record.
 
