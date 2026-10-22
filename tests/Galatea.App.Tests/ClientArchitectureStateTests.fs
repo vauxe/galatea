@@ -1435,7 +1435,12 @@ let tests =
                         { visited with
                             interaction =
                                 { visited.interaction with
-                                    panelReturn = Some("main", origin.panel.Value, { key = None; region = "panel" }) } }
+                                    navigation =
+                                        [ NavigationFrame.Panel(
+                                              "main",
+                                              origin.panel.Value,
+                                              { key = None; region = "panel" }
+                                          ) ] } }
 
                     let closed, _ = apply ClientAction.ClosePanel returning
                     Expect.equal closed.selected "main" "Back restores the original Session before panel navigation"
@@ -1621,7 +1626,7 @@ let tests =
                     Expect.equal restored.interaction.terminal.FocusedKey "sessions:list" "Settings restores focus"
                     let conversation = step ClientAction.ShowConversation settings
                     Expect.isNone conversation.panel "explicit conversation destination does not restore a browser"
-                    Expect.isNone conversation.interaction.settingsReturn "explicit destination consumes origin"
+                    Expect.isEmpty conversation.interaction.navigation "explicit destination consumes origin"
                     let settingsFromStatus = step ClientAction.OpenSettings status
                     let preferences = step (ClientAction.OpenPanel "preferences") settingsFromStatus
                     let settingsAgain = step ClientAction.ClosePanel preferences
@@ -1640,6 +1645,33 @@ let tests =
                         (browserAgain.panel |> Option.map _.name)
                         (Some "sessions")
                         "the prior browser return path is preserved"
+
+                    let covered =
+                        settingsFromStatus
+                        |> step (ClientAction.OpenPanel "preferences")
+                        |> step (ClientAction.OpenPanel "status")
+
+                    let received, _ = ClientState.update response covered
+                    let received = ClientNavigation.afterUpdate covered response received
+                    let restored = step ClientAction.CloseSettings received
+
+                    Expect.equal
+                        (restored.panel |> Option.map _.name)
+                        (Some "status")
+                        "closing Settings discards its open utility panels"
+
+                    let restored = step ClientAction.ClosePanel restored
+
+                    Expect.equal
+                        (restored.panel |> Option.map _.name)
+                        (Some "sessions")
+                        "the earlier return stack survives"
+
+                    Expect.isTrue
+                        ((ClientState.panelModel restored).sessionRows.ContainsKey "retained-session")
+                        "deeply covered browser accepts its response once"
+
+                    Expect.isEmpty restored.interaction.navigation "all return frames were consumed"
 
 
                 testCase "opening settings requests its Back control before tab navigation"

@@ -182,7 +182,7 @@ module ClientNavigation =
                 |> Option.filter (fun (owner, _, _) -> owner = next.selected)
                 |> Option.map (fun (_, panel, focus) -> Some(restoreSaved panel), focus)
             | ClientEvent.Act ClientAction.CloseSettings ->
-                next.interaction.settingsReturn
+                NavigationFrame.settingsReturn next.interaction.navigation
                 |> Option.filter (fun (owner, _, _, _) -> owner = next.selected)
                 |> Option.map (fun (_, panel, focus, _) -> panel |> Option.map restoreSaved, focus)
             | _ -> None
@@ -199,41 +199,38 @@ module ClientNavigation =
                 match event with
                 | ClientEvent.Act ClientAction.OpenSettings when before.workView <> ClientWorkView.Settings ->
                     { interaction with
-                        settingsReturn =
-                            Some(before.selected, before.panel, origin before, before.interaction.panelReturn)
-                        settingsHistory = interaction.panelHistory
-                        panelReturn = None
-                        panelHistory = [] }
+                        navigation =
+                            NavigationFrame.Settings(before.selected, before.panel, origin before)
+                            :: interaction.navigation }
                 | ClientEvent.Act(ClientAction.OpenPanel name) when
                     before.panel.IsSome && (before.panel.Value.name <> name || openingAttention)
                     ->
                     { interaction with
-                        panelReturn = Some(before.selected, before.panel.Value, origin before)
-                        panelHistory = (interaction.panelReturn |> Option.toList) @ interaction.panelHistory }
+                        navigation =
+                            NavigationFrame.Panel(before.selected, before.panel.Value, origin before)
+                            :: interaction.navigation }
                 | ClientEvent.Act(ClientAction.VisitSession _) when before.panel.IsSome ->
                     { interaction with
-                        panelReturn = Some(before.selected, before.panel.Value, origin before)
-                        panelHistory =
-                            (before.interaction.panelReturn |> Option.toList)
-                            @ before.interaction.panelHistory }
+                        navigation =
+                            NavigationFrame.Panel(before.selected, before.panel.Value, origin before)
+                            :: before.interaction.navigation }
                 | ClientEvent.Act ClientAction.ClosePanel ->
                     { interaction with
-                        panelReturn = interaction.panelHistory |> List.tryHead
-                        panelHistory = interaction.panelHistory |> List.skip (min 1 interaction.panelHistory.Length) }
+                        navigation =
+                            match interaction.navigation with
+                            | NavigationFrame.Panel _ :: rest -> rest
+                            | frames -> frames }
                 | ClientEvent.Act ClientAction.CloseSettings ->
                     { interaction with
-                        settingsReturn = None
-                        panelReturn = interaction.settingsReturn |> Option.bind (fun (_, _, _, prior) -> prior)
-                        panelHistory = interaction.settingsHistory
-                        settingsHistory = [] }
+                        navigation =
+                            NavigationFrame.settingsReturn interaction.navigation
+                            |> Option.map (fun (_, _, _, rest) -> rest)
+                            |> Option.defaultValue [] }
                 | ClientEvent.Act ClientAction.ShowConversation
                 | ClientEvent.Act(ClientAction.NewSession _)
                 | ClientEvent.Act(ClientAction.SelectSession _) ->
                     { interaction with
-                        panelReturn = None
-                        settingsReturn = None
-                        panelHistory = []
-                        settingsHistory = []
+                        navigation = []
                         panelOrigin = None }
                 | ClientEvent.Act(ClientAction.OpenEvidence _) ->
                     { interaction with
