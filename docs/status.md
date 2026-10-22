@@ -28,7 +28,9 @@ Tool descriptions remain in request context but do not affect execution fingerpr
 Goal revisions, editor revisions, content digests, and external protocol versions still enforce their existing contracts.
 
 Model requests share immutable prefixes, tool declarations, conversation entries, and native envelopes.
-Reconstruction preserves exact requests for recovery, history queries, and recall byte ranges.
+Reconstruction batches each request's context ancestry into one query and verifies each stored digest.
+Explicit store codecs replace the transaction-aware JSON converter.
+Recovery, history queries, and recall byte ranges retain the same reconstructed request.
 Retention counts shared payloads and removes entries after their last retained owner.
 
 The host scheduler waits for committed changes, worker completion, or the nearest scheduled transition.
@@ -233,6 +235,7 @@ Search return and reference-entry tests use the shared transition without host c
 Client regressions cover deterministic submission, draft preservation for disconnected or ended Sessions, stale reference-search delays, and 64-bit history offsets.
 
 New regressions cover shared context recovery, search, range reads, retention, scheduler wakeups, adapter store failures, and result presentation limits.
+Context reconstruction rejects corrupt and missing shared entries.
 Tool identity tests separate description edits from name and schema changes.
 One Windows-specific discovery test was skipped on Linux.
 New regressions cover strict UTC parsing, timer format refusal, and tool publication count and UTF-8 byte boundaries.

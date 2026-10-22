@@ -30,8 +30,3 @@ module internal Serialization =
         with
         | :? FormatException
         | :? JsonException -> Dispatch.reject (name + " cursor is malformed.")
-
-    let withConverter (converter: JsonConverter) =
-        let configured = JsonSerializerOptions(options)
-        configured.Converters.Insert(0, converter)
-        configured
