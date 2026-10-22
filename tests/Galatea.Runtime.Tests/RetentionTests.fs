@@ -344,6 +344,25 @@ let tests =
                                 cleaned.retainedBytes
                                 measured.retainedBytes
                                 "the report includes shared storage exactly once")
+                testCase "shared request reconstruction refuses corrupt or missing context"
+                <| fun () ->
+                    for sql in
+                        [ "UPDATE request_context SET payload = CAST('null' AS BLOB);"
+                          "UPDATE attempts SET payload = CAST(json_set(CAST(payload AS TEXT), '$.request.prefix', 'missing') AS BLOB);" ] do
+                        temporary (fun _ store binding admit ->
+                            let receipt = admit "first" (body "message")
+
+                            store.ClaimTurn(request store binding receipt.session [], "model", Instant 1L)
+                            |> ok
+                            |> ignore
+
+                            store.Transact(fun transaction -> StoreRecords.execute transaction sql [])
+                            |> ok
+                            |> ignore
+
+                            Expect.throwsT<StoreFailure>
+                                (fun () -> store.Attempts() |> ignore)
+                                "invalid context cannot become a reconstructed model request")
                 testCase "shared request context survives reopen, search and retention"
                 <| fun () ->
                     temporary (fun root store binding admit ->

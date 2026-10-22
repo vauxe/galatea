@@ -24,7 +24,9 @@ Runtime does not edit recorded items.
 Stored requests reference shared immutable context.
 Prefixes and tool declarations are stored once per distinct value.
 Conversation and native-envelope lists share unchanged prefixes through linked entries.
-Reads reconstruct the exact request, including item order and native data.
+The store reads referenced entries and their ancestors in one query per request.
+It verifies content digests before reconstructing the exact item order and native data.
+Attempt encoding and decoding explicitly save and load context; JSON converters perform no database operations.
 History search and byte offsets apply to the reconstructed record.
 Retention removes shared entries after their final retained request is removed.
 
