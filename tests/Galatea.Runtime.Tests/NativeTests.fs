@@ -90,7 +90,7 @@ let private admittedTool (store: Store) directory name =
 
     let _, model = store.ClaimTurn(request, "model-v1", Instant 1L) |> ok
 
-    let _, calls =
+    let _, calls, _ =
         store.CommitTurn(
             limits,
             model.id,
@@ -307,7 +307,7 @@ let tests =
                             1
                             "input consumption rolls back"
 
-                        let completed, children =
+                        let completed, children, replies =
                             store.CommitTurn(
                                 limits,
                                 attempt.id,
@@ -327,7 +327,10 @@ let tests =
                             children.Head.position
                             "model outcome precedes its actions"
 
-                        Expect.isEmpty (store.PendingInputs receipt.session |> ok) "input is consumed only on success")
+                        Expect.isEmpty (store.PendingInputs receipt.session |> ok) "input is consumed only on success"
+                        Expect.equal replies [ body "progress" ] "committed text is returned for publication"
+                        Expect.equal children.Length 1 "only the external tool requires a new Call"
+                        Expect.equal (store.Attempts() |> ok).Length 1 "root text creates no delivery Attempt")
                 testCase "resolved checks retain one native pairing and identify their actual Call"
                 <| fun () ->
                     for acknowledged in [ false; true ] do
@@ -634,7 +637,10 @@ let tests =
                                         )
                                     else
                                         Task.FromResult(
-                                            CallOutcome.Returned(response [ ModelItem.Text(body "result verified") ])
+                                            CallOutcome.Returned(
+                                                response
+                                                    [ ModelItem.Text(body "result "); ModelItem.Text(body "verified") ]
+                                            )
                                         ) }
 
                         let tool =
@@ -669,12 +675,15 @@ let tests =
                                   toolPublication = ToolPublicationPolicy.empty
                                   prefix = fun _ -> body "instruction"
                                   presentation = fun _ -> None
-                                  reply =
-                                    fun _ _ content _ ->
-                                        replies.Add(Content.preview content)
-                                        Task.FromResult(CallOutcome.Returned None)
+                                  reply = fun _ _ _ _ -> failtest "ordinary root text must not execute a reply adapter"
                                   notify =
                                     function
+                                    | RuntimeEvent.Reply(_, attempt, bodies) ->
+                                        Expect.isTrue
+                                            ((store.Attempts() |> ok) |> List.contains attempt)
+                                            "publication follows durable commit"
+
+                                        replies.Add(bodies |> List.map Content.preview |> String.concat "")
                                     | RuntimeEvent.CallChanged({ target = CallTarget.Tool _ }, _, CallState.Settled) ->
                                         store.AdmitMessage(limits, admission directory "during" "additional guidance")
                                         |> ok

@@ -94,6 +94,8 @@ stay local and never become agent requests.
 
 Clients access backend facts only through Protocol. Notifications update their
 source Session. Query replies must also match their request `id`.
+Context refusal notifications and retained history share the same Input identity and position.
+Clients retain these notices in their source conversation, including when another conversation is selected.
 Keep the active history read separate from the latest requested jump.
 Repeated jumps replace the pending target. After the active read succeeds or
 fails, the client processes that target.

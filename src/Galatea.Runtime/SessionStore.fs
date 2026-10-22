@@ -762,8 +762,6 @@ module SessionStore =
                     if input.kind <> InputKind.Message then
                         Dispatch.reject "Only an ordinary message can be refused for context size."
 
-                    let session = sessionIn transaction input.session |> Option.get
-
                     let detail =
                         "Input "
                         + InputId.toText input.id
@@ -798,19 +796,7 @@ module SessionStore =
                         [ "@id", box (InputId.toText notice.id) ]
                     |> ignore
 
-                    let reply =
-                        { id = CallId.derive [ "context-refusal"; InputId.toText input.id ] |> Database.require
-                          session = input.session
-                          position = nextPosition transaction
-                          parent = None
-                          target = CallTarget.Reply(body, None)
-                          binding = session.binding
-                          adapterFingerprint = "reply"
-                          replayPolicy = ReplayPolicy.AtMostOnce
-                          exclusionKey = Some("reply:" + SessionId.toText input.session) }
-
-                    appendCall transaction reply
-                    Some detail)
+                    Some notice)
 
         member this.Controls(session) =
             this.Transact(fun transaction -> dispatchControlsIn transaction session)

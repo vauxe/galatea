@@ -94,7 +94,7 @@ let private commit (store: Store) session items =
         now ()
     )
     |> ok
-    |> snd
+    |> (fun (_, calls, _) -> calls)
 
 let private settings model tools =
     { context = ContextPolicy.defaults

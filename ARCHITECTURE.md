@@ -131,8 +131,9 @@ receive input -> call model -> commit response -> execute actions
    Connected clients show streamed text as it arrives. Runtime saves that text
    only in step 3.
 3. **Commit the turn:** One transaction stores the neutral items and native
-   envelope. It admits complete tool calls as Calls and records text as reply
-   Calls. It also marks the handled Inputs and charges usage to the budget.
+   envelope. It admits complete tool calls as Calls. Root text remains in the
+   model result and publishes after commit. Child text admits a delivery Call.
+   The transaction also marks handled Inputs and charges usage to the budget.
    Malformed or truncated items become problems for the next model request.
 4. **Execute Calls:** Runtime records a running Attempt before each Call performs
    I/O. It records the outcome afterward. Model-issued tool calls produce result

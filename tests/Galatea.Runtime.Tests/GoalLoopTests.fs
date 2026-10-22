@@ -146,7 +146,7 @@ let private stage (store: Store) session declarations output =
     let _, model =
         store.ClaimTurn(request store session declarations, "model", Instant 2L) |> ok
 
-    let _, calls = store.CommitTurn(limits, model.id, output, bind, Instant 3L) |> ok
+    let _, calls, _ = store.CommitTurn(limits, model.id, output, bind, Instant 3L) |> ok
     model, calls
 
 let private finish (store: Store) (call: Call) =
@@ -856,7 +856,7 @@ let tests =
                                 )
                             with
                             | Error _ -> ()
-                            | Ok(_, calls) ->
+                            | Ok(_, calls, _) ->
                                 for call in
                                     calls
                                     |> List.filter (fun call ->

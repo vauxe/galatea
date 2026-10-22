@@ -89,7 +89,9 @@ Required context includes the prefix, retained history, tool declarations, and n
 Results and presentations are non-message Inputs.
 If required context fits with reserved output, Runtime selects ordinary messages that also fit.
 It leaves the other fitting messages queued for later turns.
-If one message cannot fit with required context, Runtime refuses it with a problem for its source.
+If one message cannot fit with required context, Runtime retires it and records a control Input in its Session.
+Clients receive that refusal with its retained Input identity and position.
+The refusal remains visible in history but does not enter later model requests.
 If required context cannot fit, Runtime pauses dispatch without dropping context or splitting a native tool round.
 
 Runtime identifies the records covered by each summary.

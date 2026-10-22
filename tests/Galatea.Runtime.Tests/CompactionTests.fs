@@ -432,7 +432,7 @@ let tests =
                             { response "" with
                                 items = [ ModelItem.ToolCall tool ] }
 
-                        let _, children =
+                        let _, children, _ =
                             store.CommitTurn(
                                 limits,
                                 attempt.id,
@@ -708,7 +708,7 @@ let tests =
                         let large = admit store root "main" "large" (String.replicate 40000 "x")
                         let small = admit store root "main" "small" "continue with this instead"
                         let requests = ResizeArray<TurnRequest>()
-                        let replies = ResizeArray<string>()
+                        let notices = ResizeArray<Input>()
 
                         let model =
                             { adapter = "model"
@@ -721,10 +721,21 @@ let tests =
                             Execution(
                                 store,
                                 { settings model with
-                                    reply =
-                                        fun _ _ content _ ->
-                                            replies.Add(Content.preview content)
-                                            Task.FromResult(CallOutcome.Returned None) }
+                                    notify =
+                                        function
+                                        | RuntimeEvent.Control input ->
+                                            let record =
+                                                store.ConversationRecord(input.session, InputId.toText input.id)
+                                                |> ok
+                                                |> Option.get
+
+                                            Expect.equal
+                                                record.payload
+                                                (ConversationPayload.Input input)
+                                                "notice commits before publication"
+
+                                            notices.Add input
+                                        | _ -> () }
                             )
 
                         execution.RunUntilIdle(large.session, CancellationToken.None).GetAwaiter().GetResult()
@@ -736,11 +747,28 @@ let tests =
                         Expect.equal requests.Count 1 "only the fitting message reaches the model"
                         Expect.equal requests[0].inputs [ small.input ] "oversized input was not silently truncated"
 
-                        Expect.isTrue
-                            (replies
-                             |> Seq.exists (fun text ->
-                                 text.Contains(InputId.toText large.input) && text.Contains("refused")))
+                        let notice = notices |> Seq.exactlyOne
+                        Expect.equal notice.session large.session "refusal retains its owning Session"
+                        Expect.equal notice.kind InputKind.Control "refusal is administrative history"
+
+                        Expect.stringContains
+                            (Content.preview notice.content)
+                            (InputId.toText large.input)
+                            "refusal names the rejected input"
+
+                        Expect.stringContains
+                            (Content.preview notice.content)
+                            "refused"
                             "source receives a durable refusal"
+
+                        Expect.isEmpty
+                            (store.Calls()
+                             |> ok
+                             |> List.filter (fun (call, _) ->
+                                 match call.target with
+                                 | CallTarget.Reply _ -> true
+                                 | _ -> false))
+                            "refusal does not create delivery work"
 
                         Expect.isNone
                             (store.RefuseContextInput(limits, large.input) |> ok)

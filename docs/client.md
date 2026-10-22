@@ -483,7 +483,8 @@ Every outbound object carries `kind` and, where it concerns a Session,
 | kind | when | fields |
 |---|---|---|
 | `accepted` | a message or control Input commits, or the same request is redelivered | `id`, `input`, `sequence` |
-| `reply` | a model reply Call is delivered | `call`, `sequence`, `text`; originating `turn` and `attempt` for model text |
+| `control` | an oversized-input refusal commits | `input`, `sequence`, `text` |
+| `reply` | root model text commits, or a retained delivery completes | `call`, `sequence`, `text`; originating `turn` and `attempt` for model text |
 | `goal` | a goal changes state | `sequence`, `revision`, `state`, `objective`, `requirements`, `reason`, `versions`, `evidence`, `waiting_for`, optional `deadline` |
 | `call` | a Call changes state | `call`, `target`, `state`, `sequence`, `attempt` when reporting an Attempt, state-specific details below |
 | `session` | a Session's state or display name changes, and once on connect for every Session that has not ended | `instance`, `revision`, `state`, `selector`, `title`, `preview`, `parent`, `goal`, `binding`, `budget_owner`, `budget_limit`, `balance`, `tokens_charged`, `blocked_calls`, `running_calls`, `context` |
@@ -491,6 +492,10 @@ Every outbound object carries `kind` and, where it concerns a Session,
 | `problem` | an inbound object is rejected or a client-visible failure occurs | `text`, optional `id` |
 | `history_limit` | protected history blocks cleanup, its retained byte count changes, cleanup recovers, or a client connects | `retained_bytes`, an integer or null |
 | `sessions`, `recall`, `workspace`, `settings`, `renamed` | a request is answered | `id` and the requested result under `items` |
+
+`control` projects a retained context notice into its owning Session.
+Its `input` identifies the stored Input. Clients merge it with history under `input:<input>`.
+History restores runtime context notices after reconnection. Ordinary command Inputs remain outside the conversation display.
 
 `history_limit` reports the current store-wide cleanup condition without a request identity.
 A nonnegative `retained_bytes` value reports the protected payload size when cleanup cannot meet its budget.
@@ -546,9 +551,10 @@ changing their relative order. When first opening retained history, show an
 Attempt's reasoning summary before its answer at the same record position. This
 retained grouping does not reconstruct the arrival timing of individual deltas.
 
-Live fragments have no retained position. Reply receipts order and deduplicate
-delivery parts using their own Call positions.
-Those positions do not belong to the model Attempt.
+Live fragments have no retained position. Root replies publish bounded text parts in model order.
+Each `call` field identifies a presentation part; `turn` identifies the durable model Call.
+Parts share the completed Attempt position in `sequence`. Their fixed-width ordinal suffix preserves ordering when positions match.
+Other delivery events retain their own Call identities and positions for ordering and deduplication.
 Retained history replaces the matching provisional entry regardless of the delivery position.
 It preserves exact content already read from that same record.
 
