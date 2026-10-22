@@ -23,7 +23,8 @@ The store saves typed check results separately from ordinary content.
 Runtime compares the actual SQL schema before writing application data and decodes persisted records with the current types when reading them.
 It does not migrate or reset incompatible data.
 Store metadata, backup manifests, shell records, and local search cursors have no separately maintained format numbers.
-Adapter identities retain declaration and configuration checks without manually numbered prefixes.
+Adapter identities retain tool-name, input-schema, and configuration checks without manually numbered prefixes.
+Tool descriptions remain in request context but do not affect execution fingerprints.
 Goal revisions, editor revisions, content digests, and external protocol versions still enforce their existing contracts.
 
 Model requests share immutable prefixes, tool declarations, conversation entries, and native envelopes.
@@ -232,6 +233,7 @@ Search return and reference-entry tests use the shared transition without host c
 Client regressions cover deterministic submission, draft preservation for disconnected or ended Sessions, stale reference-search delays, and 64-bit history offsets.
 
 New regressions cover shared context recovery, search, range reads, retention, scheduler wakeups, adapter store failures, and result presentation limits.
+Tool identity tests separate description edits from name and schema changes.
 One Windows-specific discovery test was skipped on Linux.
 New regressions cover strict UTC parsing, timer format refusal, and tool publication count and UTF-8 byte boundaries.
 This run covers shared-workspace delegation and rejection of the removed `isolated` preset option.
