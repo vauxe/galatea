@@ -202,9 +202,13 @@ module internal AgentHost =
                     | RuntimeEvent.HistoryLimit report -> publish (historyLimit report)
                     | RuntimeEvent.SessionChanged session -> publishSession session
                     | RuntimeEvent.Control input -> publish (ClientPresentation.control input)
-                    | RuntimeEvent.Problem(_, detail) -> publish (Notification.Problem { id = None; text = detail })
-                    | RuntimeEvent.GoalChanged(session, position, goal) ->
-                        publish (Notification.Goal(SessionId.toText session, position, GoalPresentation.snapshot goal))
+                    | RuntimeEvent.Problem(session, detail) ->
+                        publish (
+                            Notification.Problem
+                                { id = None
+                                  session = Some(SessionId.toText session)
+                                  text = detail }
+                        )
                     | RuntimeEvent.Delta delta ->
                         publish (
                             Notification.Delta(
@@ -220,35 +224,6 @@ module internal AgentHost =
                         publishSession call.session
                     | RuntimeEvent.Reply(call, attempt, bodies) ->
                         ClientPresentation.replies call.session attempt bodies |> List.iter publish
-
-                let reply (call: Call) (attempt: Attempt) body _ =
-                    task {
-                        let origin =
-                            store.OriginAttempt(call.parent) |> require |> Option.map AttemptId.toText
-
-                        match call.target with
-                        | CallTarget.Reply(_, Some goal) ->
-                            publish (
-                                Notification.Goal(
-                                    SessionId.toText call.session,
-                                    attempt.position,
-                                    GoalPresentation.snapshot goal
-                                )
-                            )
-                        | _ ->
-                            publish (
-                                Notification.Reply(
-                                    SessionId.toText call.session,
-                                    CallId.toText call.id,
-                                    attempt.position,
-                                    Content.preview body,
-                                    call.parent |> Option.map CallId.toText,
-                                    origin
-                                )
-                            )
-
-                        return CallOutcome.Returned None
-                    }
 
                 let localAuthority =
                     if config.localEnabled && config.localRoot.IsSome then
@@ -281,6 +256,7 @@ module internal AgentHost =
                     publish (
                         Notification.Problem
                             { id = None
+                              session = None
                               text = notice.selection + "/" + notice.subject + ": " + notice.reason }
                     )
 
@@ -297,6 +273,7 @@ module internal AgentHost =
                     publish (
                         Notification.Problem
                             { id = None
+                              session = None
                               text = notice.source + ": " + notice.reason }
                     )
 
@@ -403,7 +380,6 @@ module internal AgentHost =
                           toolPublication = BuiltinTools.publication
                           prefix = prefix
                           presentation = AgentContext.presentation limits store notes
-                          reply = reply
                           notify = notify
                           clock = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
                           attemptTimeout = config.attemptTimeout
@@ -487,6 +463,7 @@ module internal AgentHost =
                             publish (
                                 Notification.Problem
                                     { id = None
+                                      session = None
                                       text = "History cleanup: " + detail }
                             ))
 
@@ -641,17 +618,6 @@ module internal AgentHost =
 
                         publishSession receipt.session
 
-                        match store.Goal receipt.session |> require with
-                        | Some goal when Goals.isOpen goal && not receipt.duplicate ->
-                            publish (
-                                Notification.Goal(
-                                    SessionId.toText receipt.session,
-                                    receipt.position,
-                                    GoalPresentation.snapshot goal
-                                )
-                            )
-                        | _ -> ()
-
                         execution.Wake()
 
                         Notification.Accepted(
@@ -660,7 +626,6 @@ module internal AgentHost =
                             InputId.toText receipt.input,
                             receipt.position
                         )
-                    | Request.Execute(_, RequestOperation.Control _, _) -> invalidOp "Controls require typed requests."
                     | Request.Sessions(id, request) ->
                         let page =
                             store.ListSessions(

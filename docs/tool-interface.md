@@ -47,13 +47,9 @@ An adapter **fingerprint** identifies its execution contract and configuration.
 Adapters derive fingerprints from their declaration, authority, and relevant configuration, without manually numbered prefixes.
 Runtime uses a fixed identity for its internal reply delivery.
 Recovery requires the recorded fingerprint.
-Calls recorded with the former description-based key can block after upgrade.
-Finish pending Calls with the previous build before upgrading.
-Otherwise, inspect each blocked Call and resolve its outcome explicitly.
-Retry preserves the recorded fingerprint; it does not rebind an old Call to the new adapter.
-Saved tool selections also use contract keys. Selections made with former keys no longer match optional tools.
-Rediscover and select tools to restore their publication in those Sessions.
-New Sessions have no old Calls or selections. Reconnecting to an existing Session preserves both.
+Reply Calls deliver child output to a parent Session. Dispatch requires a child assignment.
+Retry preserves the recorded fingerprint; it does not rebind a Call to another adapter.
+Saved tool selections also use contract keys.
 
 An **exclusion key** identifies a resource that requires serial execution.
 
@@ -272,11 +268,10 @@ Recovery uses this record to prevent duplicates.
 Goal outcomes record completion, failure, or cancellation.
 A reply alone does not establish goal success. Ordinary conversations need no goal.
 
-The [client protocol](client.md#outbound-objects) exposes replies and goal outcomes.
-One transaction records a root goal outcome and its reply Call to the origin.
-The reply callback receives the structured goal state.
-These notices retain at-most-once execution and unknown-delivery handling.
-Delivery failure does not undo the goal outcome.
+The [client protocol](client.md#outbound-objects) exposes replies and recorded goal state.
+Session snapshots carry goal state after commit and on reconnection.
+Root goal updates require no delivery Call, Attempt, or callback.
+Child waiting notices retain transactional delivery to their parent.
 
 ## Goal decisions
 
@@ -299,7 +294,6 @@ and `fail`. Each action has these additional fields:
 The `reason` explains the decision or needed input.
 The tool rejects duplicate fields and fields outside the selected action's
 contract. It cannot change objectives or requirements.
-The former `progress`, `relevant`, and `next` fields are invalid.
 There is no `continue` action. After an active goal stops without a decision,
 Runtime can admit a bounded continuation under [Goals](../ARCHITECTURE.md#goals).
 

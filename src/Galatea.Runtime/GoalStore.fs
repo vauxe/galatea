@@ -354,15 +354,9 @@ module internal GoalTransitions =
 
         GoalRecords.save transaction call.session ended
 
-        match ended.state with
-        | GoalState.Completed
-        | GoalState.Failed ->
+        if ended.state = GoalState.Waiting then
             GoalRecords.notice transaction limits call.session (Some call.id) ended
             |> ignore
-        | GoalState.Waiting when (sessionIn transaction call.session |> Option.bind _.assignment).IsSome ->
-            GoalRecords.notice transaction limits call.session (Some call.id) ended
-            |> ignore
-        | _ -> ()
 
         ended
 
@@ -408,8 +402,8 @@ module GoalStore =
                                 |> Database.require }
 
                     GoalRecords.save transaction session ended
-                    GoalRecords.notice transaction limits session None ended
-                | _ -> None)
+                    true
+                | _ -> false)
 
         member this.HasGoalWork(session) =
             this.Transact(fun transaction ->

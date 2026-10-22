@@ -1590,7 +1590,7 @@ let tests =
                                 "the inherited or assignment deadline rejects a new child turn"
 
                             if expire then
-                                store.ExpireGoal(parent, limits, Instant 50L) |> ok |> Option.get |> ignore
+                                store.ExpireGoal(parent, limits, Instant 50L) |> ok |> ignore
 
                                 Expect.isTrue
                                     (store.Controls child |> ok).ended

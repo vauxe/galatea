@@ -265,10 +265,10 @@ module ClientState =
             directory = nonempty model.directoryFilter
             state = nonempty model.stateFilter }
 
-    let control name fields state =
+    let control create state =
         let target = (conversation state).session |> Option.defaultValue state.selected
 
-        ClientAction.CreateRequest(name, "control", ("session", ClientJson.value target) :: fields)
+        ClientAction.SendControl(create target)
 
     let private send target operation request state =
         let purpose =
@@ -896,7 +896,13 @@ module ClientState =
 
                 if pending.current && applies then
                     report owner problem.id.Value (Some pending.target) problem.text
-            | None when problem.id.IsNone -> report "server" (string (feedback.sequence + 1L)) None problem.text
+            | None when problem.id.IsNone ->
+                let target = problem.session |> Option.map (fun session -> keyFor session next)
+
+                let owner =
+                    problem.session |> Option.map ((+) "server:") |> Option.defaultValue "server"
+
+                report owner (string (feedback.sequence + 1L)) target problem.text
             | None -> ()
         | ClientEvent.Act(ClientAction.ChangePreferences(_, false)) ->
             feedback <- ClientFeedback.resolve "preferences" feedback
@@ -2057,6 +2063,9 @@ module ClientState =
 
                 update (ClientEvent.Act(ClientAction.SendRequest(operation, request))) next
             | ClientAction.SendRequest(operation, request) -> sendRequest operation request state
+            | ClientAction.SendControl control ->
+                let id, next = requestId state
+                sendRequest "control" (Request.Control(id, control)) next
             | ClientAction.RenameSession title -> rename title state
             | ClientAction.LoadHistory(cursor, around) ->
                 let view = conversation state
@@ -2146,24 +2155,16 @@ module ClientState =
                         update (ClientEvent.Act(queryConfiguration ())) next
                     else
                         next, []
+                else if workdir.IsNone && model.IsNone && effort.IsNone then
+                    state, []
                 else
-                    let fields =
-                        (workdir
-                         |> Option.map (fun x -> [ "workdir", ClientJson.value x ])
-                         |> Option.defaultValue [])
-                        @ (model
-                           |> Option.map (fun x -> [ "model", ClientJson.value x ])
-                           |> Option.defaultValue [])
-                        @ (effort
-                           |> Option.map (fun value -> [ "reasoning_effort", ClientJson.value value ])
-                           |> Option.defaultValue [])
+                    let change =
+                        { BindingRequest.empty with
+                            workdir = workdir
+                            model = model
+                            reasoning_effort = effort |> Option.map Some }
 
-                    if fields.IsEmpty then
-                        state, []
-                    else
-                        update
-                            (ClientEvent.Act(control (RequestOperation.Control ControlOperation.Bind) fields state))
-                            state
+                    update (ClientEvent.Act(control (fun session -> ControlRequest.Bind(session, change)) state)) state
             | ClientAction.ClearEffort ->
                 if (conversation state).session.IsNone then
                     let next =
@@ -2179,8 +2180,12 @@ module ClientState =
                     update
                         (ClientEvent.Act(
                             control
-                                (RequestOperation.Control ControlOperation.Bind)
-                                [ "reasoning_effort", JsonSerializer.SerializeToElement null ]
+                                (fun session ->
+                                    ControlRequest.Bind(
+                                        session,
+                                        { BindingRequest.empty with
+                                            reasoning_effort = Some None }
+                                    ))
                                 state
                         ))
                         state
@@ -2257,7 +2262,7 @@ module ClientState =
                 elif hasPendingCancel state.selected state then
                     state, []
                 else
-                    update (ClientEvent.Act(control (RequestOperation.Control ControlOperation.Cancel) [] state)) state
+                    update (ClientEvent.Act(control ControlRequest.Cancel state)) state
             | ClientAction.RemoveReference token ->
                 change
                     state.selected
@@ -3595,27 +3600,3 @@ module ClientState =
                         loadRecordText target id (entry.record |> Option.defaultValue id) "text" 0L next
                     else
                         next, []
-            | Notification.Goal(session, _, goal) ->
-                let sessions =
-                    state.sessions
-                    |> Map.change session (Option.map (fun s -> { s with goal = Some goal }))
-
-                let attention =
-                    match sessions.TryFind session with
-                    | Some snapshot ->
-                        let ended =
-                            List.contains snapshot.state [ "completed"; "failed"; "closed"; "ended" ]
-
-                        if
-                            snapshot.blocked_calls.IsEmpty
-                            && (ended || (snapshot.state <> "paused" && goal.state <> "waiting"))
-                        then
-                            state.attention.Remove session
-                        else
-                            state.attention.Add session
-                    | None -> state.attention
-
-                { state with
-                    sessions = sessions
-                    attention = attention },
-                []

@@ -744,7 +744,8 @@ module SessionStore =
                       kind = InputKind.Control
                       content = body }
 
-                appendInput transaction input "runtime")
+                appendInput transaction input "runtime"
+                input)
 
         member this.RefuseContextInput(limits, inputId) =
             this.Transact(fun transaction ->

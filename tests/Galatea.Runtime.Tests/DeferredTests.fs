@@ -126,7 +126,6 @@ let private executionSettings =
       toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
       presentation = fun _ -> None
-      reply = fun _ _ _ _ -> failtest "No reply expected"
       notify = ignore
       clock = fun () -> Instant 10L
       attemptTimeout = TimeSpan.FromSeconds 3.

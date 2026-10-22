@@ -872,6 +872,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
+                                      session = None
                                       text = "refused" }
                             ))
                             typing
@@ -928,6 +929,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
+                                      session = None
                                       text = "refused" }
                             ))
                             submitted
@@ -961,6 +963,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
+                                      session = None
                                       text = "refused" }
                             ))
                             submitted
@@ -1108,7 +1111,14 @@ let tests =
                             objective = "other client" }
 
                     let changed, _ =
-                        ClientState.update (ClientEvent.Received(Notification.Goal("s", 1L, revised))) editing
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Session
+                                    { session with
+                                        revision = 1L
+                                        goal = Some revised }
+                            ))
+                            editing
 
                     let blocked, effects = apply ClientAction.ApplyGoalEdit changed
                     Expect.isEmpty effects "revision change pauses application"
@@ -1140,6 +1150,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some pendingId
+                                      session = None
                                       text = "Goal changed." }
                             ))
                             applied
@@ -2013,6 +2024,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "capture-failed"
+                                      session = None
                                       text = "source changed" }
                             ))
                             waiting

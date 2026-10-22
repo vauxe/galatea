@@ -798,6 +798,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some betaId
+                                      session = None
                                       text = "search refused" }
                             ))
                             waiting

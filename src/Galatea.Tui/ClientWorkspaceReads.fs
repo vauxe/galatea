@@ -244,7 +244,14 @@ module internal ClientWorkspaceReads =
 
                     match decoded with
                     | Ok page -> event, page
-                    | Error text -> ClientEvent.Received(Notification.Problem { id = Some id; text = text }), None
+                    | Error text ->
+                        ClientEvent.Received(
+                            Notification.Problem
+                                { id = Some id
+                                  session = None
+                                  text = text }
+                        ),
+                        None
                 | _ -> event, None
             | None -> event, None
         | _ -> event, None

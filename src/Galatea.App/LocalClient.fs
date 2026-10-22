@@ -116,7 +116,10 @@ module internal LocalClient =
 
                         let request =
                             line
-                            |> Result.mapError (fun text -> { id = None; text = text })
+                            |> Result.mapError (fun text ->
+                                { id = None
+                                  session = None
+                                  text = text })
                             |> Result.bind (fun line ->
                                 if line.TrimStart().StartsWith("{", StringComparison.Ordinal) then
                                     Protocol.decode ClientLimits.maxObjectUtf8Bytes line

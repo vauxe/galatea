@@ -659,7 +659,13 @@ let tests =
                             + String.replicate 110 "detail "
                             + "\nLast line is kept exactly: END-OF-NOTICE."
 
-                        send writer (Notification.Problem { id = None; text = original }) cancellation
+                        send
+                            writer
+                            (Notification.Problem
+                                { id = None
+                                  session = None
+                                  text = original })
+                            cancellation
 
                         presentation.WaitFor("First line explains the problem.", cancellation)
                         |> waitUnit

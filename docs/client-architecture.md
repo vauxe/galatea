@@ -19,6 +19,7 @@ They bound message I/O, reconnect event streams, and associate responses with pe
 Protocol owns wire types, request construction, codecs, and framing.
 Tui selects a typed `RequestOperation` and supplies its data.
 The decoded request retains its operation type through backend dispatch.
+Clients construct `ControlRequest` values directly. JSON control decoding occurs only at the inbound wire boundary.
 The encoder writes the request kind, identity, and operation field.
 Goal requests carry a typed definition and an expected revision through backend dispatch.
 Fixed history reads carry typed queries and byte ranges. Response ownership uses those values without reading saved wire fields.
@@ -96,6 +97,8 @@ Clients access backend facts only through Protocol. Notifications update their
 source Session. Query replies must also match their request `id`.
 Context refusal notifications and retained history share the same Input identity and position.
 Clients retain these notices in their source conversation, including when another conversation is selected.
+Other runtime diagnostics retain their Session identity through Protocol and feedback handling.
+Session snapshots also own goal state; clients do not reconcile a second goal-notification path.
 Keep the active history read separate from the latest requested jump.
 Repeated jumps replace the pending target. After the active read succeeds or
 fails, the client processes that target.

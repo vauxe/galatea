@@ -116,7 +116,6 @@ let private settings tools model =
       toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
       presentation = fun _ -> None
-      reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
       notify = ignore
       clock = now
       attemptTimeout = TimeSpan.FromSeconds 5.0
@@ -374,12 +373,14 @@ let tests =
                         |> ok
                         |> ignore
 
-                        let notice =
-                            store.ExpireGoal(session, contentLimits, Instant 100L) |> ok |> Option.get
+                        Expect.isTrue
+                            (store.ExpireGoal(session, contentLimits, Instant 100L) |> ok)
+                            "expiry commits without a delivery Call"
 
-                        Expect.isOk
-                            (store.ClaimCall(contentLimits, notice.id, Instant 100L))
-                            "expiry does not suppress the terminal notice")
+                        Expect.equal
+                            (store.Goal session |> ok |> Option.get).state
+                            GoalState.Failed
+                            "terminal state is available while dispatch is stopped")
                 testCase "current goal deadlines constrain Calls from earlier revisions"
                 <| fun () ->
                     for deadline, claimAt, permitted in
@@ -441,10 +442,7 @@ let tests =
                         |> ok
                         |> ignore
 
-                        store.ExpireGoal(session, contentLimits, Instant 100L)
-                        |> ok
-                        |> Option.get
-                        |> ignore
+                        store.ExpireGoal(session, contentLimits, Instant 100L) |> ok |> ignore
 
                         Expect.isTrue
                             (store.CallCancelled call.id |> ok)
@@ -2371,7 +2369,37 @@ let tests =
                             "completion does not duplicate a provider tool-result identity") ]
           testList
               "integration"
-              [ testCase "changed per-call execution conditions block dispatch and reconciliation"
+              [ testCase "reply dispatch requires a child assignment"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+                        let session, _ = prepare store directory [] ReplayPolicy.Repeatable None
+                        let model, _ = store.Calls() |> ok |> List.exactlyOne
+
+                        let invalid =
+                            store.Transact(fun transaction ->
+                                let call =
+                                    { model with
+                                        id = CallId.derive [ "invalid-root-reply" ] |> ok
+                                        position = StoreRecords.nextPosition transaction
+                                        parent = Some model.id
+                                        target = CallTarget.Reply(body "reply", None)
+                                        adapterFingerprint = "reply"
+                                        replayPolicy = ReplayPolicy.Repeatable
+                                        exclusionKey = Some("reply:" + SessionId.toText session) }
+
+                                StoreRecords.appendCall transaction call
+                                call)
+                            |> ok
+
+                        let execution = Execution(store, settings [] emptyModel)
+                        let attempts = store.Attempts() |> ok
+                        execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+
+                        Expect.equal (store.CallState invalid.id |> ok) "blocked" "a root has no parent destination"
+                        Expect.equal (store.Attempts() |> ok) attempts "invalid delivery cannot start or retry")
+
+                testCase "changed per-call execution conditions block dispatch and reconciliation"
                 <| fun () ->
                     for interrupted in [ false; true ] do
                         for change in [ "fingerprint"; "policy"; "key"; "exception" ] do
