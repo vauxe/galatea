@@ -42,7 +42,30 @@ let tests =
         "native"
         [ testList
               "unit"
-              [ testCase "one invalid call does not reject valid sibling actions"
+              [ testCase "tool identity excludes prose but binds name and input schema"
+                <| fun () ->
+                    let original = ToolDeclaration.create "sum" "sum numbers" (exact "{}")
+
+                    let rewritten =
+                        ToolDeclaration.create "sum" "Add the supplied numbers." (exact "{}")
+
+                    Expect.equal
+                        rewritten.contractKey
+                        original.contractKey
+                        "wording does not change the execution contract"
+
+                    Expect.notEqual rewritten original "request context still includes changed wording"
+
+                    Expect.notEqual
+                        (ToolDeclaration.create "add" "sum numbers" (exact "{}")).contractKey
+                        original.contractKey
+                        "name is binding"
+
+                    Expect.notEqual
+                        (ToolDeclaration.create "sum" "sum numbers" (exact "{\"type\":\"object\"}")).contractKey
+                        original.contractKey
+                        "schema is binding"
+                testCase "one invalid call does not reject valid sibling actions"
                 <| fun () ->
                     let valid = tool "a" "sum" "{}"
                     let unavailable = tool "b" "unoffered" "{}"

@@ -40,12 +40,20 @@ Ordinary tool Calls do not reserve model tokens. Model Attempts reserve tokens
 under the [budget rules](../ARCHITECTURE.md#budgets-and-limits).
 Session pauses and resource limits can prevent tool dispatch.
 
-A **contract key** is a stable identifier for a tool declaration.
-App tools and Runtime's `goal_decide` derive it from the name, description, and input schema digest.
+A **contract key** identifies a tool name and its input schema.
+App tools and Runtime's `goal_decide` derive it from those fields.
+Description edits change the model request, but do not invalidate recorded execution bindings.
 An adapter **fingerprint** identifies its execution contract and configuration.
 Adapters derive fingerprints from their declaration, authority, and relevant configuration, without manually numbered prefixes.
 Runtime uses a fixed identity for its internal reply delivery.
 Recovery requires the recorded fingerprint.
+Calls recorded with the former description-based key can block after upgrade.
+Finish pending Calls with the previous build before upgrading.
+Otherwise, inspect each blocked Call and resolve its outcome explicitly.
+Retry preserves the recorded fingerprint; it does not rebind an old Call to the new adapter.
+Saved tool selections also use contract keys. Selections made with former keys no longer match optional tools.
+Rediscover and select tools to restore their publication in those Sessions.
+New Sessions have no old Calls or selections. Reconnecting to an existing Session preserves both.
 
 An **exclusion key** identifies a resource that requires serial execution.
 
