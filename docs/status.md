@@ -143,6 +143,7 @@ List responses use their saved request cursors to update accumulated rows once.
 Return navigation does not replay a page. Covered panels retain their response ownership.
 Workspace page and capture validation precedes state changes, including saved navigation state.
 Semantic focus selection uses the shared navigation policy.
+Panel and Settings return state uses one navigation stack, including covered-panel response ownership.
 [Galatea.Terminal](../src/Galatea.Terminal/README.md) supplies terminal primitives. The project does not depend on Hex1b.
 
 The client retains drafts for each Session and supports admission recovery, conversation search, and file and diff browsers.
@@ -236,6 +237,7 @@ Client regressions cover deterministic submission, draft preservation for discon
 
 New regressions cover shared context recovery, search, range reads, retention, scheduler wakeups, adapter store failures, and result presentation limits.
 Context reconstruction rejects corrupt and missing shared entries.
+Navigation regressions restore deeply covered browsers after closing Settings with utility panels still open.
 Tool identity tests separate description edits from name and schema changes.
 One Windows-specific discovery test was skipped on Linux.
 New regressions cover strict UTC parsing, timer format refusal, and tool publication count and UTF-8 byte boundaries.
