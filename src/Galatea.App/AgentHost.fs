@@ -201,6 +201,7 @@ module internal AgentHost =
                     function
                     | RuntimeEvent.HistoryLimit report -> publish (historyLimit report)
                     | RuntimeEvent.SessionChanged session -> publishSession session
+                    | RuntimeEvent.Control input -> publish (ClientPresentation.control input)
                     | RuntimeEvent.Problem(_, detail) -> publish (Notification.Problem { id = None; text = detail })
                     | RuntimeEvent.GoalChanged(session, position, goal) ->
                         publish (Notification.Goal(SessionId.toText session, position, GoalPresentation.snapshot goal))
@@ -217,6 +218,8 @@ module internal AgentHost =
                     | RuntimeEvent.CallChanged(call, attempt, state) ->
                         publish (Notification.Call(ClientPresentation.call limits call attempt state))
                         publishSession call.session
+                    | RuntimeEvent.Reply(call, attempt, bodies) ->
+                        ClientPresentation.replies call.session attempt bodies |> List.iter publish
 
                 let reply (call: Call) (attempt: Attempt) body _ =
                     task {

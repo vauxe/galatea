@@ -8,7 +8,7 @@ Git history records earlier changes.
 
 | area | current implementation | contract |
 |---|---|---|
-| execution | Session, Input, Call, and Attempt records; concurrent tools; cancellation, recovery, and separate reply delivery | [Architecture](../ARCHITECTURE.md) |
+| execution | Session, Input, Call, and Attempt records; concurrent tools; cancellation, recovery, committed root replies, and durable child delivery | [Architecture](../ARCHITECTURE.md) |
 | persistence | SQLite admission and result transactions, retained requests and content, bounded history, and paused backup restore | [Storage and backup](layout-and-config.md#store-and-backup) |
 | scheduling | One owner coordinates recovery, dispatch, result commits, and shutdown; independent Sessions prepare instruction and notes files asynchronously | [Calls](../ARCHITECTURE.md#calls) |
 | resource control | Root budgets shared with children, unknown-usage reservations, model and tool capacity, deadlines, retry limits, and bounded goal continuation allowances | [Budgets and limits](../ARCHITECTURE.md#budgets-and-limits) |
@@ -43,6 +43,10 @@ App no longer has access to Runtime transaction internals.
 Check verdicts and versions remain typed through execution, persistence, recovery, and client presentation.
 Operator recovery carries structured check evidence through the client protocol. Displayed receipts are not parsed back into execution evidence.
 
+Ordinary root text publishes directly from a committed model result, without a reply Call or Attempt.
+Oversized-input refusals publish committed control records with their Session, Input identity, and position, without reply Calls.
+Clients merge these notices with history and restore them after reconnection.
+Child delivery and root goal notices retain their existing durable execution paths.
 The scheduler retains returned results after commit failures, without repeating adapter I/O.
 Queries include newly admitted database work and do not require scheduler ownership.
 Scheduling and the context display reuse the estimate calculated during request preparation.
@@ -207,9 +211,10 @@ They do not establish current end-to-end latency. Responsiveness across differen
 
 ## Verification
 
-Lint, build, unit, integration, and e2e checks passed on 2026-10-18 on the working tree based on `62014e6`.
-**982 cases passed: Core 17, Runtime 198, App 664, and Terminal 103.**
-Verification uses one complete `check` run on the final code.
+Lint, build, unit, integration, and e2e checks passed on 2026-10-23 on the working tree based on `001a01e`.
+**986 cases passed: Core 18, Runtime 199, App 666, and Terminal 103.**
+Verification covers every `check` stage. Restore, analyzers, and dependency audits passed.
+The final graph build and the `format-check`, `unit`, and `full` targets passed.
 New regressions cover fatal command-result retention failures and strict retained-slice decoding, including preservation of previews after malformed copy responses.
 Scheduler tests cover multiple retention batches, protected-budget notices, periodic retries, and preservation of unadmitted client captures.
 Budget regressions cover changed usage, recovery notifications, and current state after reconnect.
@@ -236,6 +241,8 @@ Search return and reference-entry tests use the shared transition without host c
 Client regressions cover deterministic submission, draft preservation for disconnected or ended Sessions, stale reference-search delays, and 64-bit history offsets.
 
 New regressions cover shared context recovery, search, range reads, retention, scheduler wakeups, adapter store failures, and result presentation limits.
+Root-reply regressions cover publication after commit, cancellation, bounded text parts, numeric ordering, duplicate events, and durable model identity.
+Context-refusal regressions cover publication after commit, Session ownership, duplicate events, history merging, and reconnection.
 Context reconstruction rejects corrupt and missing shared entries.
 Navigation regressions restore deeply covered browsers after closing Settings with utility panels still open.
 Tool identity tests separate description edits from name and schema changes.

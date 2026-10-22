@@ -233,7 +233,7 @@ let tests =
 
                             let _, model = store.ClaimTurn(request, "model", now ()) |> ok
 
-                            let _, calls =
+                            let _, calls, _ =
                                 store.CommitTurn(
                                     limits,
                                     model.id,
@@ -570,7 +570,7 @@ let tests =
                             let adapter = tools |> List.find (fun tool -> tool.declaration.name = name)
                             let _, attempt = store.ClaimTurn(request, "model", now ()) |> ok
 
-                            let _, calls =
+                            let _, calls, _ =
                                 store.CommitTurn(
                                     limits,
                                     attempt.id,
@@ -723,7 +723,7 @@ let tests =
 
                                 let _, attempt = store.ClaimTurn(request, "model", now ()) |> ok
 
-                                let _, calls =
+                                let _, calls, _ =
                                     store.CommitTurn(
                                         limits,
                                         attempt.id,

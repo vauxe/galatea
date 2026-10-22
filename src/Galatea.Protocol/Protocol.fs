@@ -242,6 +242,7 @@ type Notification =
     | Accepted of id: string * session: string * input: string * sequence: int64
     | Session of SessionSnapshot
     | Call of CallSnapshot
+    | Control of session: string * input: string * sequence: int64 * text: string
     | Reply of
         session: string *
         call: string *
@@ -491,6 +492,12 @@ module Protocol =
 
             for field in (JsonSerializer.SerializeToElement snapshot).EnumerateObject() do
                 root.Add(field.Name, JsonNode.Parse(field.Value.GetRawText()))
+        | Notification.Control(session, input, sequence, body) ->
+            text "kind" "control"
+            text "session" session
+            text "input" input
+            number "sequence" sequence
+            text "text" body
         | Notification.Reply(session, call, sequence, body, turn, attempt) ->
             text "kind" "reply"
             text "session" session

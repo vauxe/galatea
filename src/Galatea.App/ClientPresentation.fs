@@ -7,6 +7,28 @@ open Galatea.Runtime
 open Galatea.Protocol
 
 module ClientPresentation =
+    let control (input: Input) =
+        Notification.Control(
+            SessionId.toText input.session,
+            InputId.toText input.id,
+            input.position,
+            Content.preview input.content
+        )
+
+    let replies session (attempt: Attempt) bodies =
+        let turn = CallId.toText attempt.call
+
+        bodies
+        |> List.mapi (fun index body ->
+            Notification.Reply(
+                SessionId.toText session,
+                sprintf "%s:reply:%010d" turn index,
+                attempt.position,
+                Content.preview body,
+                Some turn,
+                Some(AttemptId.toText attempt.id)
+            ))
+
     let private parts body =
         AgentContent.parts body
         |> List.map (function

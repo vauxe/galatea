@@ -103,6 +103,8 @@ module ToolAdapter =
 type RuntimeEvent =
     | SessionChanged of SessionId
     | CallChanged of Call * Attempt option * CallState
+    | Reply of Call * Attempt * AgentContent list
+    | Control of Input
     | GoalChanged of SessionId * int64 * Goal
     | Delta of TextDelta
     | Problem of SessionId * string
@@ -203,7 +205,8 @@ type private AttemptResult =
 
 type private CommittedResult =
     { attempt: Attempt
-      admitted: Call list }
+      admitted: Call list
+      replies: AgentContent list }
 
 type private RunningAttempt =
     { call: Call
@@ -662,14 +665,16 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                         at
                     )
                     |> require
-                  admitted = [] }
+                  admitted = []
+                  replies = [] }
             | ModelPurpose.Respond, CallOutcome.Returned response ->
-                let completed, admitted =
+                let completed, admitted, replies =
                     store.CommitTurn(settings.contentLimits, attempt.id, response, toolBinding, at)
                     |> require
 
                 { attempt = completed
-                  admitted = admitted }
+                  admitted = admitted
+                  replies = replies }
             | _ ->
                 let recorded =
                     match outcome with
@@ -680,7 +685,8 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                     | CallOutcome.Returned _ -> invalidOp "Unexpected model outcome."
 
                 { attempt = store.FailTurn(attempt.id, recorded, at) |> require
-                  admitted = [] }
+                  admitted = []
+                  replies = [] }
         | ChildReplyResult body ->
             let completed =
                 match store.CompleteChildReply(settings.contentLimits, attempt.id, body, at) with
@@ -697,7 +703,9 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                     |> require
                     |> fst
 
-            { attempt = completed; admitted = [] }
+            { attempt = completed
+              admitted = []
+              replies = [] }
         | ToolResult(outcome, _) ->
             let completed, _ =
                 store.WithContentLock(fun () ->
@@ -710,7 +718,9 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                     )
                     |> require)
 
-            { attempt = completed; admitted = [] }
+            { attempt = completed
+              admitted = []
+              replies = [] }
 
     let finishResult (pending: RunningAttempt) (committed: CommittedResult) =
         let call = pending.call
@@ -722,6 +732,8 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             [ yield RuntimeEvent.CallChanged(call, Some committed.attempt, currentState)
               for admitted in committed.admitted do
                   yield RuntimeEvent.CallChanged(admitted, None, CallState.Admitted)
+              if not committed.replies.IsEmpty then
+                  yield RuntimeEvent.Reply(call, committed.attempt, committed.replies)
 
               match pending.attempt.request with
               | Some { purpose = ModelPurpose.Compact _ } when currentState = CallState.Blocked ->
@@ -1216,10 +1228,9 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                                                 for input in refused do
                                                     store.RefuseContextInput(settings.contentLimits, input.id)
                                                     |> require
-                                                    |> Option.iter (fun detail ->
-                                                        notify (RuntimeEvent.Problem(sessionId, detail)))
-                                                // Schedule the durable refusal replies even if every input
-                                                // was rejected and no model request remains.
+                                                    |> Option.iter (RuntimeEvent.Control >> notify)
+
+                                                // Retiring refused inputs also advances the pending queue.
                                                 if not refused.IsEmpty then
                                                     started <- true
 

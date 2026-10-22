@@ -95,6 +95,7 @@ module ClientProtocol =
             | "accepted" -> Notification.Accepted(text "id", session (), text "input", sequence ())
             | "session" -> Notification.Session(root.Deserialize<SessionSnapshot>() |> Option.ofObj |> Option.get)
             | "call" -> Notification.Call(root.Deserialize<CallSnapshot>() |> Option.ofObj |> Option.get)
+            | "control" -> Notification.Control(session (), text "input", sequence (), text "text")
             | "reply" ->
                 Notification.Reply(
                     session (),

@@ -254,7 +254,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
                 )
                 |> requireOk "turn"
 
-            let _, calls =
+            let _, calls, _ =
                 store.CommitTurn(
                     limits,
                     attempt.id,

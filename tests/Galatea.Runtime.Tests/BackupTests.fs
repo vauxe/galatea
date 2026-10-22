@@ -245,7 +245,7 @@ let tests =
                               stopReason = StopReason.ToolUse
                               usage = ModelUsage.unknown }
 
-                        let _, calls =
+                        let _, calls, _ =
                             store.CommitTurn(
                                 limits,
                                 model.id,
