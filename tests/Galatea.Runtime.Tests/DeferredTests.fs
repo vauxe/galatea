@@ -90,7 +90,7 @@ let private timer (store: Store) selector identity =
           stopReason = StopReason.ToolUse
           usage = ModelUsage.unknown }
 
-    let _, calls =
+    let _, calls, _ =
         store.CommitTurn(
             limits,
             attempt.id,

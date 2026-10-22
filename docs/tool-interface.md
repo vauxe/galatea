@@ -232,7 +232,8 @@ Ordinary Sessions receive `status` and `recall`. Sessions with content reference
 also receive `open` for those references. Local paths still require file
 permissions. Other tools follow the binding and configuration.
 Reviewers receive the subset that their brief grants.
-Assistant text becomes a reply Call without a tool request.
+Root assistant text publishes from the committed model result.
+Child assistant text admits a delivery Call without a tool request.
 
 ## Tool discovery
 
@@ -257,21 +258,24 @@ Publication never grants tool permission.
 
 ## Replies
 
-Assistant text becomes a reply Call for progress, questions, results, or
-failure reports. Root replies go to their origin channel.
-Child replies go to their parent. Goal outcomes record completion, failure,
-or cancellation. A reply alone does not establish goal success.
-Ordinary conversations need no goal.
+Root assistant text remains in the committed model Attempt.
+Runtime publishes its ordered text parts after the transaction succeeds.
+Ordinary text needs no separate Call, Attempt, replay policy, or delivery callback.
+Cancelled turns retain their observed output but publish no reply.
+After reconnecting, clients recover text from model history; live notifications are not a durable delivery queue.
 
-External replies use at-most-once delivery. Runtime records the Attempt before
-it writes the reply. It then retains the receipt or unknown outcome.
-Runtime does not automatically resend unknown deliveries.
+Oversized-input refusals publish their retained control Input without a reply Call.
+
+Child replies admit delivery Calls to their parent.
 Local parent-child delivery commits the Input and receipt together.
 Recovery uses this record to prevent duplicates.
+Goal outcomes record completion, failure, or cancellation.
+A reply alone does not establish goal success. Ordinary conversations need no goal.
 
 The [client protocol](client.md#outbound-objects) exposes replies and goal outcomes.
 One transaction records a root goal outcome and its reply Call to the origin.
 The reply callback receives the structured goal state.
+These notices retain at-most-once execution and unknown-delivery handling.
 Delivery failure does not undo the goal outcome.
 
 ## Goal decisions

@@ -181,7 +181,7 @@ let private startWorker fixture command =
     |> ShellSnapshot.session
 
 let private childOwner fixture =
-    let _, calls =
+    let _, calls, _ =
         fixture.store.CommitTurn(
             limits,
             fixture.turn.id,
@@ -943,7 +943,7 @@ let tests =
 
                             let _, attempt = store.ClaimTurn(turn, "fixture", now ()) |> ok
 
-                            let _, calls =
+                            let _, calls, _ =
                                 store.CommitTurn(
                                     limits,
                                     attempt.id,

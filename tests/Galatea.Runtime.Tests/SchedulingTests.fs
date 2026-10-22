@@ -147,7 +147,7 @@ let private prepareSession (store: Store) directory selector items policy key =
     let _, attempt =
         store.ClaimTurn(request store directory receipt, "model-v1", now ()) |> ok
 
-    let _, calls =
+    let _, calls, _ =
         store.CommitTurn(contentLimits, attempt.id, response items, (fun _ _ -> Ok("work-v1", policy, key)), now ())
         |> ok
 
@@ -190,7 +190,7 @@ let private prepareGoalCall (store: Store) directory =
         )
         |> ok
 
-    let _, calls =
+    let _, calls, _ =
         store.CommitTurn(
             contentLimits,
             attempt.id,
@@ -724,7 +724,7 @@ let tests =
 
                         let _, turn = store.ClaimTurn(turnRequest, "model-v1", now ()) |> ok
 
-                        let _, calls =
+                        let _, calls, _ =
                             store.CommitTurn(
                                 contentLimits,
                                 turn.id,
@@ -939,43 +939,43 @@ let tests =
                             (store.SchedulingSessions() |> ok)
                             [ session ]
                             "dispatch retains authority over paused candidates")
-                testCase "claimed tools and replies stay busy before worker registration"
+                testCase "claimed tools stay busy before worker registration"
                 <| fun () ->
-                    for item in [ toolCall "queued"; ModelItem.Text(body "reply") ] do
-                        temporary (fun directory ->
-                            use store = Store.openDirectory directory |> ok
-                            let session, calls = prepare store directory [ item ] ReplayPolicy.Repeatable None
-                            let mutable current: Execution option = None
-                            let observed = ResizeArray<string * bool * bool>()
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
 
-                            let configuration =
-                                { settings
-                                      [ tool ReplayPolicy.Repeatable (fun _ _ -> Ok None) (fun _ _ _ ->
-                                            Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))) ]
-                                      emptyModel with
-                                    notify =
-                                        function
-                                        | RuntimeEvent.CallChanged(call, _, CallState.Running) when
-                                            call.id = calls.Head.id
-                                            ->
-                                            observed.Add(
-                                                store.CallState call.id |> ok,
-                                                current.Value.IsBusy,
-                                                current.Value.HasPendingWork
-                                            )
-                                        | _ -> () }
+                        let session, calls =
+                            prepare store directory [ toolCall "queued" ] ReplayPolicy.Repeatable None
 
-                            let execution = Execution(store, configuration)
-                            current <- Some execution
-                            execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+                        let mutable current: Execution option = None
+                        let observed = ResizeArray<string * bool * bool>()
 
-                            Expect.equal
-                                (Seq.toList observed)
-                                [ "running", true, true ]
-                                "a committed claim keeps both host work queries active"
+                        let configuration =
+                            { settings
+                                  [ tool ReplayPolicy.Repeatable (fun _ _ -> Ok None) (fun _ _ _ ->
+                                        Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))) ]
+                                  emptyModel with
+                                notify =
+                                    function
+                                    | RuntimeEvent.CallChanged(call, _, CallState.Running) when call.id = calls.Head.id ->
+                                        observed.Add(
+                                            store.CallState call.id |> ok,
+                                            current.Value.IsBusy,
+                                            current.Value.HasPendingWork
+                                        )
+                                    | _ -> () }
 
-                            Expect.isFalse execution.IsBusy "completed work releases the host"
-                            Expect.isFalse execution.HasPendingWork "no future work remains")
+                        let execution = Execution(store, configuration)
+                        current <- Some execution
+                        execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+
+                        Expect.equal
+                            (Seq.toList observed)
+                            [ "running", true, true ]
+                            "a committed claim keeps both host work queries active"
+
+                        Expect.isFalse execution.IsBusy "completed work releases the host"
+                        Expect.isFalse execution.HasPendingWork "no future work remains")
                 testCase "a running scheduler rejects another driver and permits live state queries"
                 <| fun () ->
                     temporary (fun directory ->
@@ -1649,7 +1649,7 @@ let tests =
                                         name = "delegate"
                                         arguments = exact "{}" } ]
 
-                        let _, calls =
+                        let _, calls, _ =
                             store.CommitTurn(
                                 contentLimits,
                                 turn.id,
@@ -2858,7 +2858,7 @@ let tests =
                             )
                             |> ok
 
-                        let completed, children =
+                        let completed, children, replies =
                             store.CommitTurn(
                                 contentLimits,
                                 attempt.id,
@@ -2876,6 +2876,7 @@ let tests =
                             "known response is recorded after the boundary"
 
                         Expect.isEmpty children "no late action is admitted"
+                        Expect.isEmpty replies "cancelled text is not published"
                         let controls = store.Controls receipt.session |> ok
                         Expect.isFalse controls.compactRequested "cancelled context stop cannot request compaction"
 

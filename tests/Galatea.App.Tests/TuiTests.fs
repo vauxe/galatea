@@ -2152,11 +2152,15 @@ let tests =
                                 "host captures bytes before acknowledging"
 
                             let replies =
-                                store.Calls()
+                                store.Attempts()
                                 |> ok
-                                |> List.filter (fun (call, _) ->
-                                    match call.target with
-                                    | Galatea.Core.CallTarget.Reply _ -> true
+                                |> List.filter (fun attempt ->
+                                    match attempt.outcome with
+                                    | Some(Galatea.Core.CallOutcome.Returned(Galatea.Core.AttemptOutput.Model response)) ->
+                                        response.items
+                                        |> List.exists (function
+                                            | Galatea.Core.ModelItem.Text _ -> true
+                                            | _ -> false)
                                     | _ -> false)
 
                             Expect.isGreaterThan

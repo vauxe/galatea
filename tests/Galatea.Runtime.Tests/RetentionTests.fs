@@ -87,7 +87,7 @@ let private turn (store: Store) binding session tools items =
     let call, attempt =
         store.ClaimTurn(request store binding session tools, "model", Instant 1L) |> ok
 
-    let _, children =
+    let _, children, _ =
         store.CommitTurn(
             limits,
             attempt.id,
@@ -295,7 +295,7 @@ let tests =
 
                                       let _, attempt = store.ClaimTurn(requested, "model", Instant 1L) |> ok
 
-                                      let completed, _ =
+                                      let completed, _, _ =
                                           store.CommitTurn(
                                               limits,
                                               attempt.id,
@@ -378,7 +378,7 @@ let tests =
 
                             let _, attempt = store.ClaimTurn(requested, "model", Instant 1L) |> ok
 
-                            let completed, _ =
+                            let completed, _, _ =
                                 store.CommitTurn(
                                     limits,
                                     attempt.id,

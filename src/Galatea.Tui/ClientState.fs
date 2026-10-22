@@ -3150,11 +3150,13 @@ module ClientState =
                     elif pending.operation = "history" then
                         let entries =
                             ClientJson.array "entries" data
-                            |> List.map decodeItem
                             |> List.filter (fun entry ->
-                                not (
+                                let kind = ClientJson.text "kind" entry
+
+                                (kind = "control" && ClientJson.text "source" entry = "runtime:context")
+                                || not (
                                     List.contains
-                                        entry.kind
+                                        kind
                                         [ "model"
                                           "reply"
                                           "attempt"
@@ -3163,6 +3165,7 @@ module ClientState =
                                           "pending_result"
                                           "input" ]
                                 ))
+                            |> List.map decodeItem
 
                         let next =
                             change
@@ -3514,6 +3517,22 @@ module ClientState =
                         state, []
                     else
                         add target entry state, []
+            | Notification.Control(session, input, sequence, text) ->
+                let target = keyFor session state
+                let id = "input:" + input
+
+                if
+                    state.conversations.TryFind target
+                    |> Option.exists (fun view -> view.items.ContainsKey id)
+                then
+                    state, []
+                else
+                    let entry =
+                        { item id "control" "control" text (ClientItemSource.Record sequence) "complete" with
+                            record = Some input
+                            availability = Some "chunked" }
+
+                    add target entry state, []
             | Notification.Reply(session, call, sequence, text, turn, attempt) ->
                 let target = keyFor session state
 
@@ -3558,7 +3577,7 @@ module ClientState =
                     let entry =
                         { item id "assistant" "Agent" combined (ClientItemSource.Reply parts) "complete" with
                             textContent = displayed
-                            call = Some call
+                            call = turn |> Option.orElse (Some call)
                             turn = turn
                             attempt = attempt
                             record = attempt |> Option.orElse (Some("call:" + call))

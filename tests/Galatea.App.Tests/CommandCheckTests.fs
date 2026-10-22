@@ -112,7 +112,9 @@ let private admit (store: Store) work (tool: ToolAdapter) =
           stopReason = StopReason.ToolUse
           usage = ModelUsage.unknown }
 
-    let _, calls = store.CommitTurn(limits, turn.id, response, tool.bind, now ()) |> ok
+    let _, calls, _ =
+        store.CommitTurn(limits, turn.id, response, tool.bind, now ()) |> ok
+
     calls |> List.exactlyOne
 
 let private context (call: Call) (attempt: Attempt) =

@@ -151,6 +151,18 @@ module CallStore =
                     if Context.closed history then
                         addCut history.Length completed.position
 
+                let childSession =
+                    (sessionIn transaction call.session |> Option.get).assignment.IsSome
+
+                let replies =
+                    if childSession then
+                        []
+                    else
+                        actions
+                        |> List.choose (function
+                            | ItemAdmission.Reply(_, body) -> Some body
+                            | _ -> None)
+
                 let admitted =
                     actions
                     |> List.mapi (fun ordinal action ->
@@ -170,18 +182,14 @@ module CallStore =
                             Some child
 
                         match action with
-                        | ItemAdmission.Reply(index, body) ->
-                            let child = (sessionIn transaction call.session |> Option.get).assignment.IsSome
-
+                        | ItemAdmission.Reply(index, body) when childSession ->
                             create
                                 ("reply:" + string (index: int))
                                 (CallTarget.Reply(body, None))
                                 "reply"
-                                (if child then
-                                     ReplayPolicy.Repeatable
-                                 else
-                                     ReplayPolicy.AtMostOnce)
+                                ReplayPolicy.Repeatable
                                 (Some("reply:" + SessionId.toText call.session))
+                        | ItemAdmission.Reply _ -> None
                         | ItemAdmission.Tool(_, tool) ->
                             let toolId =
                                 CallId.derive [ CallId.toText call.id; "tool:" + tool.providerCallId ]
@@ -257,7 +265,7 @@ module CallStore =
                         (content limits "Continue the interrupted response.")
                     |> ignore
 
-                completed, admitted)
+                completed, admitted, replies)
 
         member this.CallDeadline(callId) =
             this.Transact(fun transaction -> callIn transaction callId |> fst |> callDeadlineIn transaction)
