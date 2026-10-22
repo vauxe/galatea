@@ -137,6 +137,9 @@ The saved request cursor determines whether a list response replaces or extends 
 Lists do not store a separate pending pagination mode.
 Covered panels receive results through the same response path as visible panels.
 Return navigation restores the saved view without applying its last response again.
+Panels and Settings use one navigation stack, with each frame retaining its Session, panel, and focus.
+A Settings frame bounds panel returns. Closing Settings discards frames above it and restores its saved view.
+Saved panels use the same response ownership and directory-request reconciliation as visible panels.
 
 Directory requests retain their owning panel until completion or dismissal.
 After navigation, the client retires directory requests whose panels have no current or saved view.

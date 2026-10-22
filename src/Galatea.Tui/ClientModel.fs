@@ -763,6 +763,38 @@ type CapabilityView =
 /// Focus and reading state are client values, independent of rendered controls.
 type ClientFocus = { key: string option; region: string }
 
+[<RequireQualifiedAccess>]
+type NavigationFrame =
+    | Panel of owner: string * panel: ClientPanel * focus: ClientFocus
+    | Settings of owner: string * panel: ClientPanel option * focus: ClientFocus
+
+module NavigationFrame =
+    let panelReturn =
+        function
+        | NavigationFrame.Panel(owner, panel, focus) :: _ -> Some(owner, panel, focus)
+        | _ -> None
+
+    let settingsReturn frames =
+        match
+            frames
+            |> List.skipWhile (function
+                | NavigationFrame.Panel _ -> true
+                | _ -> false)
+        with
+        | NavigationFrame.Settings(owner, panel, focus) :: rest -> Some(owner, panel, focus, rest)
+        | _ -> None
+
+    let map transform =
+        function
+        | NavigationFrame.Panel(owner, panel, focus) -> NavigationFrame.Panel(owner, transform owner panel, focus)
+        | NavigationFrame.Settings(owner, panel, focus) ->
+            NavigationFrame.Settings(owner, panel |> Option.map (transform owner), focus)
+
+    let panels =
+        function
+        | NavigationFrame.Panel(owner, panel, _) -> [ owner, panel ]
+        | NavigationFrame.Settings(owner, panel, _) -> panel |> Option.toList |> List.map (fun panel -> owner, panel)
+
 type TerminalInteractionState =
     { preferences: ClientPreferences
       preferencesPending: string option
@@ -777,15 +809,14 @@ type TerminalInteractionState =
       shellHistory: Map<string, string list>
       lastReadingRegion: Map<string, string>
       unreadConversations: Set<string>
-      panelReturn: (string * ClientPanel * ClientFocus) option
-      panelHistory: (string * ClientPanel * ClientFocus) list
-      settingsReturn: (string * ClientPanel option * ClientFocus * (string * ClientPanel * ClientFocus) option) option
-      settingsHistory: (string * ClientPanel * ClientFocus) list
+      navigation: NavigationFrame list
       preferencesDraft: ClientPreferences option
       panelOrigin: ClientFocus option
       browserFocus: Map<string * string, ClientFocus>
       searchReturn: (string * ClientPanel * TranscriptBookmark * Set<string>) option
       referenceOrigin: (string * int) option }
+
+    member this.panelReturn = NavigationFrame.panelReturn this.navigation
 
 module TerminalInteractionState =
     let empty =
@@ -802,10 +833,7 @@ module TerminalInteractionState =
           shellHistory = Map.empty
           lastReadingRegion = Map.empty
           unreadConversations = Set.empty
-          panelReturn = None
-          panelHistory = []
-          settingsReturn = None
-          settingsHistory = []
+          navigation = []
           preferencesDraft = None
           panelOrigin = None
           browserFocus = Map.empty
@@ -953,48 +981,27 @@ type ClientEffect =
 /// Finds the owner of a query, including panels temporarily covered by navigation.
 module internal ClientPanels =
     let map transform (state: ClientSnapshot) =
-        let saved (owner, panel, focus) = owner, transform owner panel, focus
-
         { state with
             panel = state.panel |> Option.map (transform state.selected)
             settings = transform state.selected state.settings
             interaction =
                 { state.interaction with
-                    panelReturn = state.interaction.panelReturn |> Option.map saved
-                    panelHistory = state.interaction.panelHistory |> List.map saved
-                    settingsHistory = state.interaction.settingsHistory |> List.map saved
+                    navigation = state.interaction.navigation |> List.map (NavigationFrame.map transform)
                     searchReturn =
                         state.interaction.searchReturn
                         |> Option.map (fun (owner, panel, bookmark, expanded) ->
-                            owner, transform owner panel, bookmark, expanded)
-                    settingsReturn =
-                        state.interaction.settingsReturn
-                        |> Option.map (fun (owner, panel, focus, prior) ->
-                            owner, panel |> Option.map (transform owner), focus, prior |> Option.map saved) } }
+                            owner, transform owner panel, bookmark, expanded) } }
 
     let forTarget target (state: ClientSnapshot) =
         [ if target = state.selected then
               yield! state.panel |> Option.toList
               yield state.settings
-          yield!
-              state.interaction.panelReturn
-              |> Option.toList
-              |> List.choose (fun (owner, panel, _) -> if owner = target then Some panel else None)
-          for owner, panel, _ in state.interaction.panelHistory @ state.interaction.settingsHistory do
+          for owner, panel in state.interaction.navigation |> List.collect NavigationFrame.panels do
               if owner = target then
                   yield panel
           match state.interaction.searchReturn with
           | Some(owner, panel, _, _) when owner = target -> yield panel
-          | _ -> ()
-          match state.interaction.settingsReturn with
-          | Some(owner, panel, _, prior) ->
-              if owner = target then
-                  yield! panel |> Option.toList
-
-              match prior with
-              | Some(owner, panel, _) when owner = target -> yield panel
-              | _ -> ()
-          | None -> () ]
+          | _ -> () ]
 
     let pending target id state =
         forTarget target state |> List.tryFind (fun panel -> panel.request = Some id)
