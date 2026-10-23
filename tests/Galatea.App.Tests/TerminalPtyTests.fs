@@ -1100,8 +1100,8 @@ let private runKeyboardWorkflow () =
             while DateTime.UtcNow < deadline do
                 pump false
 
-        let nextRequest () =
-            until (fun () -> not requests.IsEmpty || not readerErrors.IsEmpty) "protocol request"
+        let nextRequest description =
+            until (fun () -> not requests.IsEmpty || not readerErrors.IsEmpty) (description + " protocol request")
 
             match readerErrors.TryDequeue() with
             | true, error -> failtestf "HTTP backend failed: %s" error
@@ -1131,7 +1131,7 @@ let private runKeyboardWorkflow () =
             | _ -> ""
 
         let rec expectRequest description matches =
-            let request = nextRequest ()
+            let request = nextRequest description
 
             if matches request then
                 request
@@ -1436,11 +1436,10 @@ let private runKeyboardWorkflow () =
 
         respond "workspace" (text "id" diff) diffBody
         until (fun () -> screen.Contains "workflow diff marker") "visible Git diff"
+        // The first Escape closes the reader. The second returns focus to the composer.
         write "\u001b"
         settle ()
         write "\u001b"
-        settle ()
-        write "\t"
         settle ()
 
         write "@note\r"
@@ -1488,8 +1487,6 @@ let private runKeyboardWorkflow () =
         write "\r"
         until (fun () -> not (screen.Contains "References (1)")) "reference removed"
         write "\u001b"
-        settle ()
-        write "\t"
         settle ()
 
         let child =

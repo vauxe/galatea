@@ -73,6 +73,7 @@
     <Compile Include="ClientUxCompletionTests.fs" />
     <Compile Include="ClientFeedbackTests.fs" />
     <Compile Include="ClientChromeTests.fs" />
+    <Compile Include="ClientBottomPaneTests.fs" />
     <Compile Include="ClientControlPanelTests.fs" />
     <Compile Include="ClientBrowserStateTests.fs" />
     <Compile Include="Program.fs" />

@@ -141,8 +141,17 @@ take priority over discovery hints.
 
 For an empty composer, show `← Sessions`, eligible `↑ History`, and `/ commands`
 where space permits. Simple symbols uses `Left` and `Up`. During execution
-prefer Interrupt and the draft's later-request send hint or Sessions. Completion
-shows complete or run actions. Pickers show choose or back actions.
+prefer Interrupt and the draft's later-request send hint or Sessions.
+
+A nonempty message draft shows its effective Send key.
+A local send restriction shows its reason and a Status action.
+Recovery actions remain available while their buttons have keyboard focus.
+Completion shows complete or run actions. Other surfaces show their return action.
+
+Hints follow the focused surface, even when a work-area panel remains open.
+A configured Left binding replaces the empty-composer Sessions shortcut.
+Buttons beside the editor show their own activation hints.
+Command suggestions appear only while the editor owns focus.
 
 Do not repeat clearing, exit, or newline hints in this row. Explain these
 actions at startup and in Help. Do not show an elapsed-time counter. Long paths
@@ -185,9 +194,12 @@ emphasis. Preserve the draft and geometry.
 
 At twelve or more rows, keep symmetric one-row padding or rules above and below
 the text. Keep a blank row below the supporting row. One-line composer plus
-context, supporting row and outer margin occupy six rows. In shorter windows,
-omit both padding rows and the outer margin. Retain the supporting row only for
-actions or notices.
+context, supporting row and outer margin occupy six rows.
+
+If required controls leave fewer than four work rows, remove the outer margin first.
+Then remove both input padding rows together.
+In shorter windows, omit both padding rows and the outer margin.
+Retain the supporting row for nonempty drafts, references, contextual actions, notices, and send restrictions.
 
 Input remains editable during setup/recoverable configuration failure. Explain
 why Send is unavailable. Link to Settings and label demo mode. Saving does not
@@ -565,8 +577,9 @@ values reachable through Status.
 
 Directory overflow does not displace the supporting row's current action hints.
 On short terminals, omit routine hints and decorative spacing before reducing
-reading space. Preserve an actionable blocker and the minimum usable editor. If
-these cannot fit, use the resize notice.
+reading space. Preserve an actionable blocker and the minimum usable editor.
+If these cannot fit alongside one work row, use the resize notice.
+Keep interruption available while the resize notice is visible.
 
 The composer grows from one to six text rows and then scrolls. In short
 terminals, it stops growing earlier to leave at least four work-area rows.
@@ -1565,8 +1578,10 @@ Bracketed paste enters the draft without sending.
 Every operation is reachable by keyboard through command suggestions or visible
 controls. It need not have its own shortcut. Tab moves through controls, text
 views, and the composer. Shift+Tab reverses direction. With a picker open,
-traversal stays inside it. While command suggestions are visible, Tab completes
-the selected name instead.
+traversal stays inside it.
+
+While command suggestions are visible, Tab completes the selected name unless another action owns that key.
+A reassigned Tab follows its configured action. The hints omit unavailable Tab completion.
 
 The read-only status row takes no keyboard focus. Lists use arrows and Enter,
 and file trees use Left/Right to collapse or expand. The Session overview uses

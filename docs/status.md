@@ -153,6 +153,17 @@ Panel and Settings return state uses one navigation stack, including covered-pan
 Control actions construct typed requests directly; the redundant control-operation enum and internal JSON decoding path have been removed.
 [Galatea.Terminal](../src/Galatea.Terminal/README.md) supplies terminal primitives. The project does not depend on Hex1b.
 
+`ClientComposer` shares composer layout and eligibility between transitions and rendering.
+`ClientBottomPane` owns contextual hints and bottom-pane composition without host resources.
+Draft hints use effective send bindings. Work-area panels no longer replace composer hints when the editor owns focus.
+Compact layout removes decoration before required controls and uses a control-dependent minimum height.
+
+Automated cases cover prompt-width wrapping, focused hints, disconnected drafts, binding overrides, and row allocation.
+Host journeys cover Left, Tab, and Up reassignment, Shell sharing buttons, reference-button focus, and Escape return.
+Keyboard journeys also activate Reconnect and Status without losing their focused controls or drafts.
+Hidden-history reconciliation retains its deferred projection regression.
+Real-window ergonomics and input-method acceptance remain outstanding.
+
 The client retains drafts for each Session and supports admission recovery, conversation search, and file and diff browsers.
 It also includes capability inspection, goal and budget controls, Settings, native clipboard helpers, and selectable transcript text.
 Streaming, retained history, and confirmed content share stable entry identities.
@@ -214,11 +225,11 @@ They do not establish current end-to-end latency. Responsiveness across differen
 
 ## Verification
 
-Build, formatting, analyzers, unit, integration, and e2e checks passed on 2026-10-23 on the working tree based on `aa657bd`.
-**989 cases passed: Core 18, Runtime 200, App 668, and Terminal 103.**
+Build, formatting, analyzers, unit, integration, and e2e checks passed on 2026-10-23 on the working tree based on `cc41d5a`.
+**1002 cases passed: Core 18, Runtime 200, App 681, and Terminal 103.**
 One Windows-only test was skipped on Linux.
-Restore and dependency audits passed before these changes. Dependencies remain unchanged.
-The final graph build, Fantomas check, and the `unit` and `full` targets passed.
+Locked restore and dependency audits passed. Dependencies remain unchanged.
+The `check` target passed, including the graph build, Fantomas check, and the `unit` and `full` targets.
 New regressions cover fatal command-result retention failures and strict retained-slice decoding, including preservation of previews after malformed copy responses.
 Scheduler tests cover multiple retention batches, protected-budget notices, periodic retries, and preservation of unadmitted client captures.
 Budget regressions cover changed usage, recovery notifications, and current state after reconnect.

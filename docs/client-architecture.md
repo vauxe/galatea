@@ -183,6 +183,16 @@ draft recovery are transitions. Search reveal, return, reference entry, and dism
 The host supplies terminal interaction and layout measurements without replacing the complete client interaction state. Tui selects semantic focus from the available controls.
 The terminal host applies that selection through Terminal primitives.
 
+`ClientComposer` derives composer eligibility, completion visibility, and geometry from the committed snapshot.
+Input routing, reader reconciliation, and frame composition use these same rules.
+Editor measurement reserves the two prompt cells and the insertion cursor.
+Layout reads the follow flag without materializing hidden transcript content.
+Composer focus identifies the editor, separately from adjacent buttons in the same region.
+
+`ClientBottomPane` selects contextual hints and composes the composer, controls, and footer.
+It receives explicit action callbacks and owns no connections, processes, or mutable state.
+The terminal host connects those actions to transitions and resources.
+
 Tui owns semantic styles and shared compositions for pickers, activity,
 notices, and hints. Terminal owns generic editing, selection, layout, and
 drawing primitives. Add a primitive only for a concrete interaction.
