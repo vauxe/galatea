@@ -700,6 +700,30 @@ let tests =
                           (diff.GetProperty("diff") |> asText)
                           "+after"
                           "index and HEAD are from the selected worktree")
+          testCase "oversized Git output reports its limit instead of a timeout"
+          <| fun () ->
+              temporary (fun root ->
+                  git root [ "init"; "-q" ]
+                  git root [ "config"; "user.email"; "test@example.invalid" ]
+                  git root [ "config"; "user.name"; "Test" ]
+                  File.WriteAllText(Path.Combine(root, "large.txt"), "before\n")
+                  git root [ "add"; "large.txt" ]
+                  git root [ "commit"; "-qm"; "base" ]
+                  File.WriteAllText(Path.Combine(root, "large.txt"), String.replicate 70_000 "changed line text\n")
+                  let data = Path.Combine(root, "data")
+                  Directory.CreateDirectory data |> ignore
+                  use store = Store.openDirectory data |> ok
+                  let authority = LocalAuthority.tryCreate root [ data ] |> ok
+                  let started = Diagnostics.Stopwatch.StartNew()
+
+                  match invoke store authority root [ root ] [] """{"operation":"git_diff","path":"large.txt"}""" with
+                  | Ok _ -> failtest "a diff over the output limit was returned"
+                  | Error error -> Expect.stringContains (string error) "exceeds 1 MiB" "the actual limit is reported"
+
+                  Expect.isLessThan
+                      started.Elapsed
+                      (TimeSpan.FromSeconds 4.)
+                      "Git stops without waiting for the timeout")
           testCase "Git reports unstaged and staged changes with explicit comparison"
           <| fun () ->
               temporary (fun root ->
