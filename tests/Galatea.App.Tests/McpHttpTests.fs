@@ -247,6 +247,74 @@ let tests =
                         server.GetAwaiter().GetResult()
                     finally
                         client.dispose ()
+                testCase "a slow HTTP tool call does not block another call on the same session"
+                <| fun () ->
+                    use port = new TcpListener(IPAddress.Loopback, 0)
+                    port.Start()
+                    let number = (port.LocalEndpoint :?> IPEndPoint).Port
+                    port.Stop()
+                    use listener = new HttpListener()
+                    let endpoint = $"http://127.0.0.1:{number}/"
+                    listener.Prefixes.Add endpoint
+                    listener.Start()
+                    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+
+                    let receive () =
+                        task {
+                            let! context = listener.GetContextAsync().WaitAsync deadline.Token
+                            use reader = new StreamReader(context.Request.InputStream, Encoding.UTF8)
+                            let! raw = reader.ReadToEndAsync deadline.Token
+                            use json = JsonDocument.Parse raw
+                            return context, json.RootElement.GetProperty("id").GetInt32()
+                        }
+
+                    let reply (context: HttpListenerContext) (id: int) (answer: string) =
+                        task {
+                            let bytes =
+                                Encoding.UTF8.GetBytes(
+                                    JsonSerializer.Serialize
+                                        {| jsonrpc = "2.0"
+                                           id = id
+                                           result = {| answer = answer |} |}
+                                )
+
+                            context.Response.ContentType <- "application/json"
+                            context.Response.Headers["Mcp-Session-Id"] <- "fixture-session"
+                            context.Response.ContentLength64 <- int64 bytes.Length
+                            do! context.Response.OutputStream.WriteAsync(bytes.AsMemory(), deadline.Token)
+                            context.Response.Close()
+                        }
+
+                    let server =
+                        task {
+                            let! initialized, id = receive ()
+                            do! reply initialized id "initialized"
+                            // The first call stays open until the second one arrives.
+                            let! slow, slowId = receive ()
+                            let! fast, fastId = receive ()
+                            do! reply fast fastId "fast"
+                            do! reply slow slowId "slow"
+                        }
+
+                    let client =
+                        McpHttpClient.connectHttp (TimeSpan.FromSeconds 4.0) 4096 endpoint (fun () -> None)
+
+                    try
+                        client.call "initialize" (dict []) CancellationToken.None
+                        |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+                        // The server answers only after both requests are open at once.
+                        let answers =
+                            [ client.call "tools/call" (dict []) CancellationToken.None
+                              client.call "tools/call" (dict []) CancellationToken.None ]
+                            |> List.map (fun call -> call.GetAwaiter().GetResult().GetProperty("answer").GetString())
+                            |> Set.ofList
+
+                        Expect.equal answers (set [ "fast"; "slow" ]) "both concurrent calls receive their own result"
+
+                        server.GetAwaiter().GetResult()
+                    finally
+                        client.dispose ()
                 testCase "reverse reply failures preserve confirmed tool results and session recovery"
                 <| fun () ->
                     for status in [ 202; 404; 500; 0 ] do
