@@ -5,6 +5,7 @@ open System.IO
 open System.Collections.Generic
 open System.Text.Json
 open System.Text.Json.Nodes
+open System.Threading
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.Protocol
@@ -219,7 +220,7 @@ module internal BackendRequests =
 
         Notification.Query("sessions", id, result)
 
-    let private workspace (backend: Backend) id operation (request: JsonElement) =
+    let private workspace (backend: Backend) id operation (request: JsonElement) cancellation =
         let textCapture =
             operation = WorkspaceOperation.Capture && fst (request.TryGetProperty "text")
 
@@ -263,7 +264,16 @@ module internal BackendRequests =
             selected |> Option.map _.binding.writeScope |> Option.defaultValue [ workdir ]
 
         let output =
-            ClientWorkspace.handle backend.limits backend.store authority workdir reads writes operation request
+            ClientWorkspace.handle
+                backend.limits
+                backend.store
+                authority
+                workdir
+                reads
+                writes
+                operation
+                request
+                cancellation
             |> Result.map (fun output ->
                 if operation = WorkspaceOperation.Capture then
                     let token =
@@ -288,7 +298,10 @@ module internal BackendRequests =
 
         Notification.Query("workspace", id, output)
 
-    let handle (backend: Backend) request =
+    /// The token ends work that outlives the client request deadline.
+    let handle (backend: Backend) request (cancellation: CancellationToken) =
+        cancellation.ThrowIfCancellationRequested()
+
         match request with
         | Request.Message request -> message backend request
         | Request.Rename(id, request) ->
@@ -309,7 +322,8 @@ module internal BackendRequests =
         | Request.ReadHistory(id, request) -> Notification.Query("recall", id, ClientRecall.read backend.store request)
         | Request.Execute(id, RequestOperation.Recall, request) ->
             Notification.Query("recall", id, ClientRecall.handle backend.store request)
-        | Request.Execute(id, RequestOperation.Workspace operation, request) -> workspace backend id operation request
+        | Request.Execute(id, RequestOperation.Workspace operation, request) ->
+            workspace backend id operation request cancellation
         | Request.Execute(id, RequestOperation.Settings operation, request) ->
             let result =
                 if operation = SettingsOperation.Capabilities then

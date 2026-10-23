@@ -138,8 +138,17 @@ let ``search is ordered paginated and refuses a changed snapshot`` () =
           continuation = continuation
           pageSize = 1 }
 
+    use stopped = new CancellationTokenSource()
+    stopped.Cancel()
+
+    Expect.throwsT<OperationCanceledException>
+        (fun () ->
+            LocalFileSearch.search limits authority work (request None) stopped.Token
+            |> ignore)
+        "a cancelled caller stops the search before it reads the tree"
+
     let first =
-        LocalFileSearch.search limits authority work (request None)
+        LocalFileSearch.search limits authority work (request None) CancellationToken.None
         |> requireOk "first search page"
 
     let firstHit = first |> LocalSearchPage.hits |> List.exactlyOne
@@ -155,7 +164,7 @@ let ``search is ordered paginated and refuses a changed snapshot`` () =
         |> Option.defaultWith (fun () -> failtest "the first search page has no continuation")
 
     let second =
-        LocalFileSearch.search limits authority work (request (Some cursor))
+        LocalFileSearch.search limits authority work (request (Some cursor)) CancellationToken.None
         |> requireOk "second search page"
 
     let secondHit = second |> LocalSearchPage.hits |> List.exactlyOne
@@ -163,7 +172,7 @@ let ``search is ordered paginated and refuses a changed snapshot`` () =
     Expect.isNone (LocalSearchPage.continuation second) "the final page closes pagination"
 
     let stableFirst =
-        LocalFileSearch.search limits authority work (request None)
+        LocalFileSearch.search limits authority work (request None) CancellationToken.None
         |> requireOk "stable first page"
 
     File.WriteAllText(Path.Combine(work, "c.txt"), "needle later")
@@ -172,7 +181,7 @@ let ``search is ordered paginated and refuses a changed snapshot`` () =
         { (request None) with
             continuation = LocalSearchPage.continuation stableFirst }
 
-    match LocalFileSearch.search limits authority work changedRequest with
+    match LocalFileSearch.search limits authority work changedRequest CancellationToken.None with
     | Error { reason = LocalFileFailure.SnapshotChanged } -> ()
     | outcome -> failtestf "a changed search snapshot was not refused: %A" outcome
 
@@ -336,13 +345,16 @@ let ``text search stops at the hit limit without allocating every matching line`
 
         File.WriteAllText(path, String.replicate 2048 "x\n")
 
-        LocalFileSearch.search limits authority root request
+        LocalFileSearch.search limits authority root request CancellationToken.None
         |> requireOk "exact hit limit"
         |> ignore
 
         File.WriteAllText(path, String.replicate 131072 "x\n")
         let before = GC.GetAllocatedBytesForCurrentThread()
-        let result = LocalFileSearch.search limits authority root request
+
+        let result =
+            LocalFileSearch.search limits authority root request CancellationToken.None
+
         let allocated = GC.GetAllocatedBytesForCurrentThread() - before
 
         match result with
@@ -354,7 +366,7 @@ let ``text search stops at the hit limit without allocating every matching line`
         File.WriteAllText(path, "猫x\r\nempty\nleft\rx\n")
 
         let hits =
-            LocalFileSearch.search limits authority root request
+            LocalFileSearch.search limits authority root request CancellationToken.None
             |> requireOk "line endings"
             |> LocalSearchPage.hits
 

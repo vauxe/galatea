@@ -124,7 +124,7 @@ let tests =
 
                         let handlers =
                             { request =
-                                ClientHandlers.respond (fun request ->
+                                ClientHandlers.respond (fun request _ ->
                                     if Request.id request = "hold" then
                                         entered.Set()
 
@@ -458,7 +458,7 @@ let tests =
                             { failed = ignore
                               snapshots = fun () -> []
                               request =
-                                fun _ ->
+                                fun _ _ ->
                                     entered.Set()
 
                                     if not (release.Wait(TimeSpan.FromSeconds 5.)) then
