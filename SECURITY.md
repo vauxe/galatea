@@ -101,6 +101,9 @@ matches its recorded hash.
   for the intended task authority.
 - Set Docker Sandbox filesystem and network policy for commands that the model
   selects.
+- The shell can write the whole workspace, including `.git`. Git hooks and
+  configuration written there run on the host. Review them, or mount `.git`
+  read-only in the sandbox if the model does not need to commit.
 - Apply host limits for CPU, memory, disk, processes, and network access.
 - Restrict host network output to the intended provider and MCP destinations.
 

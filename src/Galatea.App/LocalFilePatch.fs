@@ -11,6 +11,10 @@ module internal LocalFilePatch =
 
     open LocalFilePath
 
+    // Project configuration and Git metadata are never model-writable. Git hooks and configuration
+    // would execute on the host the next time the user runs Git in this workspace.
+    let private protectedNames = [ ".galatea"; ".git" ]
+
     let resolveWritable limits authority workingDirectory requested =
         resolve limits authority workingDirectory requested
         |> Result.bind (fun path ->
@@ -20,10 +24,10 @@ module internal LocalFilePatch =
             let segments =
                 Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
 
-            if
-                samePath rootName ".galatea"
-                || segments |> Array.exists (fun part -> samePath part ".galatea")
-            then
+            let isProtected name =
+                protectedNames |> List.exists (samePath name)
+
+            if isProtected rootName || segments |> Array.exists isProtected then
                 error (Some path) LocalFileFailure.Excluded
             else
                 Ok path)

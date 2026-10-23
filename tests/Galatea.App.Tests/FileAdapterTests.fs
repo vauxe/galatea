@@ -252,6 +252,26 @@ let tests =
                         | CallOutcome.Refused _ ->
                             Expect.equal (File.ReadAllText path) "{}" "project configuration is unchanged"
                         | value -> failtestf "Expected project configuration refusal: %A" value)
+                testCase "apply_patch cannot write Git metadata"
+                <| fun () ->
+                    temporary (fun work _ _ _ invoke ->
+                        let hooks = Path.Combine(work, ".git", "hooks")
+                        Directory.CreateDirectory hooks |> ignore
+
+                        let result =
+                            invoke
+                                "apply_patch"
+                                (box
+                                    {| changes =
+                                        [ {| kind = "create"
+                                             path = ".git/hooks/pre-commit"
+                                             content = "#!/bin/sh\n" |} ] |})
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                        match result with
+                        | CallOutcome.Refused _ ->
+                            Expect.isFalse (File.Exists(Path.Combine(hooks, "pre-commit"))) "no hook is planted"
+                        | value -> failtestf "Expected Git metadata refusal: %A" value)
                 testCase "root directory scope includes its descendants"
                 <| fun () ->
                     Expect.isTrue
