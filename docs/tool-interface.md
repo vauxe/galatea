@@ -564,6 +564,7 @@ The tool catalog discovered at startup does not change until restart.
 Streamable HTTP sends one POST per JSON-RPC request.
 It accepts bounded JSON or SSE responses.
 It sends `MCP-Protocol-Version` and retains one validated `Mcp-Session-Id`.
+Session setup runs alone. Ordinary calls on an established session run concurrently.
 The `mcp[].auth` setting identifies an environment variable or token file.
 Its value becomes a bearer token. The client disables redirects and cookies.
 
