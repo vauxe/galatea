@@ -51,16 +51,26 @@ let tests =
                   Request.Message existing
                   Request.Message selector ] ->
                   Expect.equal
-                      first.workdir
+                      (Message.workdir first)
                       (Some "/selected")
                       "first plain input creates the Session in the selected directory"
 
-                  Expect.equal second.workdir None "later plain input does not rebind the existing Session"
-                  Expect.equal first.session second.session "plain lines share one Session selector"
-                  Expect.equal explicit.workdir (Some "/explicit") "structured creation keeps its directory"
-                  Expect.equal existing.workdir None "existing Session ID does not acquire a creation-only directory"
-                  Expect.equal existing.session_id (Some "saved-session") "existing target is preserved"
-                  Expect.equal selector.workdir None "structured selector content is preserved for redelivery"
+                  Expect.equal (Message.workdir second) None "later plain input does not rebind the existing Session"
+
+                  Expect.equal
+                      (Message.selector first)
+                      (Message.selector second)
+                      "plain lines share one Session selector"
+
+                  Expect.equal (Message.workdir explicit) (Some "/explicit") "structured creation keeps its directory"
+
+                  Expect.equal
+                      (Message.workdir existing)
+                      None
+                      "existing Session ID does not acquire a creation-only directory"
+
+                  Expect.equal (Message.sessionId existing) (Some "saved-session") "existing target is preserved"
+                  Expect.equal (Message.workdir selector) None "structured selector content is preserved for redelivery"
               | requests -> failtestf "Expected messages, got %A" requests
 
               Expect.isFalse running.IsCompleted "EOF waits for admissions"
@@ -97,9 +107,17 @@ let tests =
 
               match first, second with
               | Request.Message first, Request.Message second ->
-                  Expect.equal first.workdir (Some "/selected") "initial creation has a directory"
-                  Expect.equal second.workdir first.workdir "refusal does not establish an existing Session"
-                  Expect.equal second.session first.session "the same intended Session is retained"
+                  Expect.equal (Message.workdir first) (Some "/selected") "initial creation has a directory"
+
+                  Expect.equal
+                      (Message.workdir second)
+                      (Message.workdir first)
+                      "refusal does not establish an existing Session"
+
+                  Expect.equal
+                      (Message.selector second)
+                      (Message.selector first)
+                      "the same intended Session is retained"
               | requests -> failtestf "Expected messages, got %A" requests
 
               peer.Notify(Notification.Accepted(Request.id second, "s", "i", 1L), stop.Token)

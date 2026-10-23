@@ -147,7 +147,10 @@ let tests =
                                 "alpha-private-draft"
                                 "first client submits only its own draft"
 
-                            Expect.equal firstMessage.session (Some "shared") "the clients use the same selector"
+                            Expect.equal
+                                (Message.selector firstMessage)
+                                (Some "shared")
+                                "the clients use the same selector"
 
                             Expect.isTrue
                                 (second.ScreenContains "beta-private-draft")
@@ -244,7 +247,7 @@ let tests =
                             Expect.equal secondMessage.text "beta-private-draft" "remaining client can send its draft"
 
                             Expect.equal
-                                secondMessage.session_id
+                                (Message.sessionId secondMessage)
                                 (Some "shared-session")
                                 "remaining client targets existing Session"
 
