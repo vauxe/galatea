@@ -3,6 +3,8 @@ module Galatea.App.McpTests
 open System
 open System.IO
 open System.Text.Json
+open System.Threading
+open System.Threading.Channels
 open System.Threading.Tasks
 open Expecto
 open Galatea.App
@@ -148,6 +150,150 @@ let ``a failed transport cleanup does not replace the reason calls failed`` () =
 
     Expect.isTrue (failure :? IOException) "the caller receives the transport failure itself"
     Expect.isTrue (client.isClosed ()) "the client is closed despite the cleanup failure"
+
+// Public so System.Text.Json invokes the property while serializing the request.
+type SerializedParameters(read: unit -> string) =
+    member _.value = read ()
+
+let ``cancellation during serialization sends neither a request nor a cancellation`` () =
+    use entered = new ManualResetEventSlim()
+    use release = new ManualResetEventSlim()
+    use cancellation = new CancellationTokenSource()
+    let received = Channel.CreateUnbounded<string option>()
+    let sent = Collections.Concurrent.ConcurrentQueue<JsonElement>()
+
+    let transport: McpTransport =
+        { send =
+            fun line ->
+                let request = json line
+                sent.Enqueue request
+
+                received.Writer.TryWrite(
+                    Some(
+                        JsonSerializer.Serialize
+                            {| jsonrpc = "2.0"
+                               id = request.GetProperty("id")
+                               result = {| tools = ([||]: obj array) |} |}
+                    )
+                )
+                |> ignore
+
+                Task.FromResult()
+          receive = fun () -> received.Reader.ReadAsync().AsTask()
+          dispose = fun () -> received.Writer.TryWrite None |> ignore }
+
+    let client = McpJsonRpcClient.connect (TimeSpan.FromSeconds 5.) transport
+
+    try
+        let parameters =
+            SerializedParameters(fun () ->
+                entered.Set()
+
+                if not (release.Wait(TimeSpan.FromSeconds 5.)) then
+                    failwith "Serialization was not released."
+
+                "payload")
+
+        let call =
+            Task.Run<JsonElement>(
+                Func<Task<JsonElement>>(fun () -> client.call "tools/call" parameters cancellation.Token)
+            )
+
+        Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 5.)) "serialization reached its synchronization point"
+        cancellation.Cancel()
+        release.Set()
+
+        Expect.throwsT<OperationCanceledException>
+            (fun () -> call.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore)
+            "cancellation is checked before dispatch"
+
+        Expect.isEmpty (sent.ToArray()) "no request identity reached the server"
+
+        client.call "tools/list" (dict []) CancellationToken.None
+        |> _.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+        |> ignore
+
+        Expect.equal sent.Count 1 "a later call still receives its response"
+        Expect.isFalse (client.isClosed ()) "pre-dispatch cancellation preserves the connection"
+    finally
+        release.Set()
+        client.dispose ()
+
+let ``cancellation waits for the request write without delaying the caller`` () =
+    for cancelInSend, failWrite in [ false, false; false, true; true, false; true, true ] do
+        use cancellation = new CancellationTokenSource()
+        let received = Channel.CreateUnbounded<string option>()
+        let sent = Collections.Concurrent.ConcurrentQueue<JsonElement>()
+
+        let release =
+            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let settled =
+            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let transport: McpTransport =
+            { send =
+                fun line ->
+                    task {
+                        let request = json line
+
+                        if request.GetProperty("method").GetString() = "tools/call" then
+                            if cancelInSend then
+                                cancellation.Cancel()
+
+                            do! release.Task
+
+                        sent.Enqueue request
+
+                        if request.GetProperty("method").GetString() = "notifications/cancelled" then
+                            settled.TrySetResult() |> ignore
+                    }
+              receive = fun () -> received.Reader.ReadAsync().AsTask()
+              dispose =
+                fun () ->
+                    received.Writer.TryWrite None |> ignore
+                    settled.TrySetResult() |> ignore }
+
+        let client = McpJsonRpcClient.connect (TimeSpan.FromSeconds 5.) transport
+
+        try
+            let call = client.call "tools/call" (dict []) cancellation.Token
+            cancellation.Cancel()
+
+            Expect.throwsT<OperationCanceledException>
+                (fun () -> call.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore)
+                "the caller stops waiting while the physical write remains pending"
+
+            Expect.isEmpty (sent.ToArray()) "no cancellation can overtake the pending write"
+            Expect.isFalse (client.isClosed ()) "cancellation alone keeps the connection"
+
+            if failWrite then
+                release.TrySetException(IOException "write failed") |> ignore
+            else
+                release.TrySetResult() |> ignore
+
+            settled.Task.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+
+            if failWrite then
+                Expect.isTrue (client.isClosed ()) "a late physical write failure still closes the transport"
+                Expect.isEmpty (sent.ToArray()) "failed writes send no cancellation"
+            else
+                let messages = sent.ToArray()
+
+                Expect.equal
+                    (messages |> Array.map (fun message -> message.GetProperty("method").GetString()))
+                    [| "tools/call"; "notifications/cancelled" |]
+                    "the cancellation follows the request on the wire"
+
+                Expect.equal
+                    (messages[1].GetProperty("params").GetProperty("requestId").GetInt32())
+                    (messages[0].GetProperty("id").GetInt32())
+                    "cancellation identifies the original request"
+
+                Expect.isFalse (client.isClosed ()) "the connection remains available"
+        finally
+            release.TrySetResult() |> ignore
+            client.dispose ()
 
 let ``a closed MCP mount reconnects with a fresh handshake`` () =
     let path = directory ()
@@ -524,6 +670,12 @@ let tests =
                 testCase
                     "a failed transport cleanup does not replace the reason calls failed"
                     ``a failed transport cleanup does not replace the reason calls failed``
+                testCase
+                    "cancellation during serialization sends neither a request nor a cancellation"
+                    ``cancellation during serialization sends neither a request nor a cancellation``
+                testCase
+                    "cancellation waits for the request write without delaying the caller"
+                    ``cancellation waits for the request write without delaying the caller``
                 testCase
                     "a closed MCP mount reconnects with a fresh handshake"
                     ``a closed MCP mount reconnects with a fresh handshake``

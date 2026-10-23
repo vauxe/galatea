@@ -379,12 +379,77 @@ let ``text search stops at the hit limit without allocating every matching line`
     finally
         Directory.Delete(root, true)
 
+let ``protected authority roots remain read only`` () =
+    let root = tempRoot ()
+
+    try
+        for name in [ ".git"; ".GIT"; ".galatea"; ".GALATEA" ] do
+            let directory = Path.Combine(root, name)
+            Directory.CreateDirectory directory |> ignore
+            let path = Path.Combine(directory, "existing.txt")
+            File.WriteAllText(path, "original")
+
+            let authority =
+                LocalAuthority.tryCreate directory [] |> requireOk "narrow authority"
+
+            let observed =
+                LocalFileOpen.openPath
+                    limits
+                    authority
+                    directory
+                    { path = path
+                      offset = 0L
+                      maximumBytes = None }
+                |> requireOk "protected files remain readable"
+
+            let digest = LocalOpen.bytes observed |> ContentDigest.compute
+
+            for change in
+                [ LocalPatchChange.Create(Path.Combine(directory, "new.txt"), "new")
+                  LocalPatchChange.Delete(path, digest)
+                  LocalPatchChange.Update(
+                      path,
+                      digest,
+                      [ { offset = 0L
+                          oldText = "original"
+                          newText = "changed" } ]
+                  ) ] do
+                match LocalFilePatch.applyPatch limits authority directory { changes = [ change ] } with
+                | LocalPatchOutcome.Refused { reason = LocalFileFailure.Excluded } -> ()
+                | result -> failtestf "Protected authority %s was not refused: %A" name result
+
+            Expect.equal (File.ReadAllText path) "original" "protected contents are unchanged"
+            Expect.isFalse (File.Exists(Path.Combine(directory, "new.txt"))) "no file was created"
+
+        let notes = Path.Combine(root, ".galatea", "notes")
+        Directory.CreateDirectory notes |> ignore
+
+        let authority =
+            LocalAuthority.tryCreate notes [] |> requireOk "separate notes authority"
+
+        match
+            LocalFilePatch.applyPatch
+                limits
+                authority
+                notes
+                { changes = [ LocalPatchChange.Create("plan.md", "next step") ] }
+        with
+        | LocalPatchOutcome.Applied _ ->
+            Expect.equal
+                (File.ReadAllText(Path.Combine(notes, "plan.md")))
+                "next step"
+                "application notes remain writable"
+        | outcome -> failtestf "Separately authorized notes were refused: %A" outcome
+    finally
+        Directory.Delete(root, true)
+
 let tests =
     testList
         "Galatea.App.LocalFileToolTests"
         [ testList
               "integration"
-              [ testCase
+              [ testCase "protected authority roots remain read only" ``protected authority roots remain read only``
+                testCase
                     "text search stops at the hit limit without allocating every matching line"
                     ``text search stops at the hit limit without allocating every matching line``
                 testCase
