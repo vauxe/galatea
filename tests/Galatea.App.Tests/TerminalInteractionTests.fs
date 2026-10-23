@@ -709,10 +709,7 @@ let tests =
 
                             presentation.Push("\u001b")
 
-                            presentation
-                                .WaitForAbsent("Tab complete · Enter run", cancellation.Token)
-                                .GetAwaiter()
-                                .GetResult()
+                            presentation.WaitForAbsent("Tab complete", cancellation.Token).GetAwaiter().GetResult()
 
                             Expect.equal
                                 presentation.FocusedEditor
@@ -778,7 +775,7 @@ let tests =
                             Expect.equal peer.PendingRequests 0 "pasting a command does not send a workspace request"
 
                             Expect.isFalse
-                                (presentation.ScreenContains "Tab complete · Enter run")
+                                (presentation.ScreenContains "Tab complete")
                                 "paste leaves suggestions dismissed"
 
                             presentation.Push("\r")
@@ -1246,7 +1243,7 @@ let tests =
                                 "landing uses the composer editor"
 
                             Expect.equal
-                                (checkEmptyConversation 80 24 (Some "/ commands"))
+                                (checkEmptyConversation 80 24 (Some "Enter Send"))
                                 landingFrameY
                                 "typing keeps landing placement"
 
@@ -2003,10 +2000,7 @@ let tests =
 
                                 completed.Value
 
-                            presentation
-                                .WaitFor("Tab complete · Enter run", cancellation.Token)
-                                .GetAwaiter()
-                                .GetResult()
+                            presentation.WaitFor("Tab complete", cancellation.Token).GetAwaiter().GetResult()
 
                             waitComposerEditor ("/", 1) "slash is editor text"
                             presentation.Push("\t")
@@ -2017,10 +2011,7 @@ let tests =
                             waitDraft ""
                             presentation.Push("/")
 
-                            presentation
-                                .WaitFor("Tab complete · Enter run", cancellation.Token)
-                                .GetAwaiter()
-                                .GetResult()
+                            presentation.WaitFor("Tab complete", cancellation.Token).GetAwaiter().GetResult()
 
                             presentation.Push("\u001b[B")
                             presentation.Push("\t")
@@ -2029,10 +2020,7 @@ let tests =
                             Expect.notEqual secondCompletion firstCompletion "Down selects a different completion"
                             presentation.Push("\u001b")
 
-                            presentation
-                                .WaitForAbsent("Tab complete · Enter run", cancellation.Token)
-                                .GetAwaiter()
-                                .GetResult()
+                            presentation.WaitForAbsent("Tab complete", cancellation.Token).GetAwaiter().GetResult()
 
                             waitComposerEditor
                                 (secondCompletion, secondCompletion.Length)
@@ -2041,7 +2029,7 @@ let tests =
                             Task.Delay(80, cancellation.Token).GetAwaiter().GetResult()
 
                             Expect.isFalse
-                                (presentation.ScreenContains "Tab complete · Enter run")
+                                (presentation.ScreenContains "Tab complete")
                                 "unchanged command does not reopen completion"
 
                             presentation.Push("z")

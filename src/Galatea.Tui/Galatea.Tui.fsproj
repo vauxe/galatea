@@ -22,9 +22,11 @@
     <Compile Include="ClientState.fs" />
     <Compile Include="ClientNavigation.fs" />
     <Compile Include="CommandAvailability.fs" />
+    <Compile Include="ClientComposer.fs" />
     <Compile Include="ConversationView.fs" />
     <Compile Include="ClientEffects.fs" />
     <Compile Include="ClientChrome.fs" />
+    <Compile Include="ClientBottomPane.fs" />
     <Compile Include="ToolPresentation.fs" />
     <Compile Include="TerminalPanels.fs" />
     <Compile Include="ClientPresentation.fs" />

@@ -317,35 +317,7 @@ module ClientPresentation =
     /// Reconcile source changes when events are applied; rendering only projects this value.
     let private reconcile previous (preferences: ClientPreferences) columns lines (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
-        let key = state.selected + (if conversation.shellMode then ":shell" else ":message")
-
-        let editor =
-            state.interaction.editors.TryFind key
-            |> Option.defaultWith (fun () -> TextEditor())
-
-        let draftRows =
-            (EditorLayout.rows editor.Text (max 1 (columns - 4)) true).Length |> min 6
-
-        let selectedReader =
-            state.interaction.readers.TryFind state.selected
-            |> Option.defaultWith (fun () -> TranscriptState())
-
-        let welcoming =
-            conversation.session.IsNone
-            && conversation.items.IsEmpty
-            && not conversation.shellMode
-
-        let jump = not welcoming && not selectedReader.Follow
-
-        let layout =
-            TerminalLayout.calculate
-                columns
-                lines
-                draftRows
-                state.notice.IsSome
-                (not conversation.references.IsEmpty)
-                conversation.shellMode
-                jump
+        let layout = ClientComposer.layout columns lines state
 
         let hidden =
             state.workView = ClientWorkView.Settings

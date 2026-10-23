@@ -70,6 +70,18 @@ windows reclaim decoration before required controls. Optional telemetry cannot
 displace identity/problems/attention. Full values remain in Status, and
 fullscreen views retain inspectable conditions.
 
+Composer and bottom-pane regressions also check these observable contracts:
+
+- Measure the same editor width during transitions and rendering, including the insertion cursor at a wrap boundary.
+- Keep the draft and cursor through Help, composer focus, and compact resize.
+- Show effective Send bindings for drafts and recovery actions for disconnected input.
+- Keep Reconnect and Status available through keyboard focus and activation.
+- Preserve required controls when references, Shell mode, and Jump to latest compete for rows.
+- Keep focus changes from moving the composer in short windows.
+- Route reassigned Left, Tab, and Up keys to their configured actions from empty and nonempty editors.
+- Keep command suggestions and Send hints away from adjacent reference and Shell buttons.
+- Preserve deferred transcript projection when hidden conversations receive updates.
+
 Shell preview fixtures include 10/60/1,000 logical lines and long unbroken lines at 40/80 columns.
 They include stdout/stderr and output beyond the capture cap.
 The compact preview stays within six wrapped rows. Verify that disclosure and selection do not rerun
@@ -140,6 +152,12 @@ itself demonstrate an improvement. Keep network and model latency separate.
 For transport measurements, record receipt latency, event delivery, input response during streaming, CPU use, and memory allocations.
 
 ## Design references
+
+The local sibling Codex checkout also informs the bottom-pane boundary.
+Its `codex-rs/tui/src/bottom_pane/mod.rs` separates local input ownership from higher-level interrupt and exit decisions.
+Its `bottom_pane/footer.rs` renders explicit properties without owning resources.
+Galatea applies those responsibilities within its existing snapshot and transition architecture.
+These source comparisons do not establish terminal usability or performance measurements.
 
 The layout draws on these primary sources, reviewed on 2026-09-25. They explain
 the referenced tools, not validation of Galatea's layout or numeric thresholds.
