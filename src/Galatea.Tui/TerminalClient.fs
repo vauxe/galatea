@@ -1624,24 +1624,30 @@ module TerminalClient =
                                 SimpleSymbols = state.interaction.preferences.simpleSymbols }),
                     gate = gate,
                     interaction = (fun () -> state.interaction.terminal),
-                    onInteractionChange = (fun value -> act (ClientAction.TerminalInteractionChanged value))
+                    // Frame preparation and input resolve focus and scroll positions.
+                    // That view state is committed directly: it runs no transition,
+                    // executes no effect, and requests no further frame.
+                    onInteractionChange =
+                        (fun value ->
+                            state <-
+                                { state with
+                                    interaction =
+                                        { state.interaction with
+                                            terminal = value } })
                 )
 
             // A control that disappears hands focus to its region, then to the composer.
             ui.Fallback <- fun region targets -> ClientNavigation.fallback state region targets
 
-            ui.LayoutPrepared <-
-                fun bounds ->
-                    let prepared = ClientPresentation.prepareReaderLayouts bounds state
+            // Reader geometry derives from the arranged canvas bounds of this frame.
+            ui.LayoutPrepared <- fun bounds -> state <- ClientPresentation.prepareReaderLayouts bounds state
 
-                    if not (obj.ReferenceEquals(prepared, state)) then
-                        act (ClientAction.SetReaderLayouts prepared.interaction.readers)
-
+            // A focus move is a client event; it runs after the frame, not during preparation.
             ui.FocusChanged <-
                 fun target ->
-                    lock gate (fun () ->
-                        target
-                        |> Option.iter (fun target -> act (ClientAction.ReadingRegionChanged target.Region)))
+                    target
+                    |> Option.iter (fun target ->
+                        ui.Post(fun () -> act (ClientAction.ReadingRegionChanged target.Region)))
 
             use _resizeSubscription = device.Resized.Subscribe(fun _ -> lock gate reconcile)
             reconcile ()

@@ -1372,12 +1372,6 @@ module ClientState =
                         { state.interaction with
                             readers = state.interaction.readers.Add(key, reader) } },
                 []
-            | ClientAction.SetReaderLayouts readers ->
-                { state with
-                    interaction =
-                        { state.interaction with
-                            readers = readers } },
-                []
             | ClientAction.SetPanelEditor(key, editor) ->
                 { state with
                     interaction =
@@ -1413,12 +1407,6 @@ module ClientState =
                     interaction =
                         { state.interaction with
                             preferenceAction = action } },
-                []
-            | ClientAction.TerminalInteractionChanged terminal ->
-                { state with
-                    interaction =
-                        { state.interaction with
-                            terminal = terminal } },
                 []
             | ClientAction.ReadingRegionChanged region ->
                 if region = "reader" || region = "conversation" then
