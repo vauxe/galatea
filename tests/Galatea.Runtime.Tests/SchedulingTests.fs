@@ -2166,6 +2166,61 @@ let tests =
                             |> ignore
 
                             execution.Drain().GetAwaiter().GetResult())
+                testCase "a late physical failure is reported and a late ledger failure stops scheduling"
+                <| fun () ->
+                    for ledger in [ false; true ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+
+                            let session, calls =
+                                prepare store directory [ toolCall "a" ] ReplayPolicy.AtMostOnce None
+
+                            let physical =
+                                TaskCompletionSource<CallOutcome<ToolOutput>>(
+                                    TaskCreationOptions.RunContinuationsAsynchronously
+                                )
+
+                            let problems = Collections.Concurrent.ConcurrentQueue<string>()
+
+                            let configuration =
+                                { settings
+                                      [ tool ReplayPolicy.AtMostOnce (fun _ _ -> Ok None) (fun _ _ _ -> physical.Task) ]
+                                      emptyModel with
+                                    attemptTimeout = TimeSpan.FromMilliseconds 50.0
+                                    notify =
+                                        function
+                                        | RuntimeEvent.Problem(_, text) -> problems.Enqueue text
+                                        | _ -> ()
+                                    limits =
+                                        { ExecutionLimits.defaults with
+                                            maxAttempts = 1 } }
+
+                            let execution = Execution(store, configuration)
+
+                            pump execution session (fun () -> store.CallState calls.Head.id |> ok = "blocked")
+                            |> fun task -> task.GetAwaiter().GetResult()
+
+                            physical.SetException(
+                                if ledger then
+                                    StoreFailure(IOException "ledger lost") :> exn
+                                else
+                                    IOException "disk vanished"
+                            )
+
+                            let step () =
+                                execution.Step(session, CancellationToken.None).GetAwaiter().GetResult()
+                                |> ignore
+
+                            if ledger then
+                                Expect.throws step "a late ledger failure remains fatal"
+                            else
+                                step ()
+
+                                Expect.isTrue
+                                    (problems |> Seq.exists (fun text -> text.Contains "disk vanished"))
+                                    "the late failure reaches the Session as evidence"
+
+                            execution.Drain().GetAwaiter().GetResult())
                 testCase "provider capacity includes timed-out physical turns across Sessions"
                 <| fun () ->
                     temporary (fun directory ->
