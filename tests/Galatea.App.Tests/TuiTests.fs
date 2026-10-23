@@ -1973,14 +1973,14 @@ let tests =
                     Expect.isEmpty redundant "complete content does not fetch another range"
                 testCase "capture receipt clears only its own panel loading marker"
                 <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
+                    let initial = ClientState.create (TestPaths.absolutePath "/tmp") "main"
                     let id = "capture-request"
 
                     let request =
                         Request.Execute(
                             id,
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value "/tmp/a" ]
+                            ClientJson.objectValue [ "path", ClientJson.value (TestPaths.absolutePath "/tmp/a") ]
                         )
 
                     let panel =
@@ -1994,7 +1994,8 @@ let tests =
 
                     use captured =
                         JsonDocument.Parse(
-                            (WorkspaceResponseFixtures.captureFile "token-1" "/tmp/a" "content").GetRawText()
+                            (WorkspaceResponseFixtures.captureFile "token-1" (TestPaths.absolutePath "/tmp/a") "content")
+                                .GetRawText()
                         )
 
                     let received, _ =

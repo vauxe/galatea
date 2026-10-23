@@ -1,6 +1,7 @@
 module Galatea.App.ClientFeedbackTests
 
 open Expecto
+open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.Tui
 
@@ -45,7 +46,9 @@ let private captured id token state =
                     (ClientJson.text "text" request)
                     (request.GetProperty "source")
             | None ->
-                let path = System.IO.Path.GetFullPath(ClientJson.text "path" request, "/project")
+                let path =
+                    System.IO.Path.GetFullPath(ClientJson.text "path" request, (absolutePath "/project"))
+
                 WorkspaceResponseFixtures.captureFile token path "content"
         | _ -> failtest "Expected capture request."
 
@@ -58,7 +61,7 @@ let tests =
               "unit"
               [ testCase "session diagnostics retain independent owners across wire delivery"
                 <| fun () ->
-                    let initial = ClientState.create "/project" "B"
+                    let initial = ClientState.create (absolutePath "/project") "B"
                     let view = ClientState.conversation initial
 
                     let ready =
@@ -109,7 +112,7 @@ let tests =
 
                 testCase "history budget condition updates while hidden and clears on recovery"
                 <| fun () ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
                     let warned = event (Notification.HistoryLimit(Some 120L)) initial
                     Expect.stringContains warned.notice.Value "120 bytes" "budget condition is visible"
                     let hidden = act ClientAction.DismissNotice warned
@@ -125,7 +128,7 @@ let tests =
                 testCase "reconnect snapshot clears resolved history budget without hiding other failures"
                 <| fun () ->
                     let warned =
-                        ClientState.create "/project" "main"
+                        ClientState.create (absolutePath "/project") "main"
                         |> event (Notification.HistoryLimit(Some 120L))
 
                     let disconnected =
@@ -154,7 +157,9 @@ let tests =
 
                 testCase "capture validation failure retains its target through progress and resolves on retry"
                 <| fun _ ->
-                    let requested = ClientState.create "/project" "main" |> capture "capture-first"
+                    let requested =
+                        ClientState.create (absolutePath "/project") "main" |> capture "capture-first"
+
                     let elsewhere = requested |> act (ClientAction.NewSession "other")
                     let failed = elsewhere |> captured "capture-first" ""
                     let condition = failed.feedback.conditions |> Map.toList |> List.exactlyOne |> snd
@@ -178,7 +183,9 @@ let tests =
                 testCase "obsolete invalid capture response cannot replace a newer validation failure"
                 <| fun _ ->
                     let requested =
-                        ClientState.create "/project" "main" |> capture "old" |> capture "current"
+                        ClientState.create (absolutePath "/project") "main"
+                        |> capture "old"
+                        |> capture "current"
 
                     let failed = requested |> captured "current" ""
                     let late = failed |> captured "old" ""
@@ -206,7 +213,7 @@ let tests =
                         act (ClientAction.SendRequest("capture", request)) state
 
                     let requested =
-                        ClientState.create "/project" "main"
+                        ClientState.create (absolutePath "/project") "main"
                         |> captureFile "a" "a.txt"
                         |> captureFile "b" "b.txt"
 
@@ -263,7 +270,7 @@ let tests =
                 testCase "successful rename clears its validation without clearing unrelated feedback"
                 <| fun _ ->
                     let initial =
-                        ClientState.create "/project" "main"
+                        ClientState.create (absolutePath "/project") "main"
                         |> act (ClientAction.Notice "unrelated issue")
 
                     let invalid = initial |> act (ClientAction.RenameSession "title")
@@ -301,7 +308,7 @@ let tests =
 
                 testCase "copy completion cannot erase disconnect and dismissed details stay inspectable"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
 
                     let offline =
                         ClientState.update (ClientEvent.Disconnected "wire lost") initial |> fst
@@ -320,7 +327,7 @@ let tests =
 
                 testCase "obsolete query failures and successes cannot replace a newer failure"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
                     let first, firstId = query "alpha" initial
                     let second, secondId = query "beta" first
 
@@ -373,7 +380,7 @@ let tests =
                 testCase "feedback prioritizes selected Session while retaining other conditions"
                 <| fun _ ->
                     let first =
-                        ClientState.create "/project" "first"
+                        ClientState.create (absolutePath "/project") "first"
                         |> act (ClientAction.Notice "first blocked")
 
                     let second =
@@ -396,7 +403,7 @@ let tests =
                 testCase "current action failure precedes old selected-Session feedback"
                 <| fun _ ->
                     let initial =
-                        ClientState.create "/project" "main"
+                        ClientState.create (absolutePath "/project") "main"
                         |> act (ClientAction.Notice "old local issue")
 
                     let requested, id = query "alpha" initial
@@ -418,7 +425,8 @@ let tests =
 
                 testCase "disconnect retires tracking for queries removed from pending state"
                 <| fun _ ->
-                    let requested, _ = query "alpha" (ClientState.create "/project" "main")
+                    let requested, _ =
+                        query "alpha" (ClientState.create (absolutePath "/project") "main")
 
                     Expect.isTrue
                         (requested.pending |> Map.exists (fun _ request -> request.current))
@@ -449,7 +457,7 @@ let tests =
 
                 testCase "preference results correlate to latest save without rolling back local appearance"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
 
                     let dark =
                         { ClientPreferences.defaults with

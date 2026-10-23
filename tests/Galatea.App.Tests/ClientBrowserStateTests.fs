@@ -2,6 +2,7 @@ module Galatea.App.ClientBrowserStateTests
 
 open System.Text.Json
 open Expecto
+open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
@@ -69,7 +70,7 @@ let tests =
               [ testCase "attention opened inside Sessions returns to its prior results and filters"
                 <| fun _ ->
                     let original =
-                        ClientState.create "/project" "draft"
+                        ClientState.create (absolutePath "/project") "draft"
                         |> act (ClientAction.OpenPanel "sessions")
                         |> fst
 
@@ -80,7 +81,7 @@ let tests =
 
                     let previousModel =
                         { ClientState.panelModel original with
-                            directoryFilter = "/project"
+                            directoryFilter = (absolutePath "/project")
                             stateFilter = "idle"
                             focusedSessionId = Some "session-a"
                             listSelections = Map.ofList [ "sessions:list", "session-a" ] }
@@ -100,7 +101,12 @@ let tests =
                     Expect.equal (restored.panel |> Option.map _.name) (Some "sessions") "original browser remains open"
                     Expect.equal (ClientState.panelModel restored).sessionQuery "original" "original query returns"
                     Expect.isFalse (ClientState.panelModel restored).attentionOnly "original filter returns"
-                    Expect.equal (ClientState.panelModel restored).directoryFilter "/project" "directory returns"
+
+                    Expect.equal
+                        (ClientState.panelModel restored).directoryFilter
+                        (absolutePath "/project")
+                        "directory returns"
+
                     Expect.equal (ClientState.panelModel restored).stateFilter "idle" "state filter returns"
 
                     Expect.equal
@@ -116,7 +122,7 @@ let tests =
                     Expect.equal restored.interaction.terminal.View.Scrolls["sessions:list"] 7 "browser scroll returns"
                 testCase "nested source pages return one level at a time across Settings"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "draft"
+                    let initial = ClientState.create (absolutePath "/project") "draft"
                     let status = initial |> act (ClientAction.OpenPanel "status") |> fst
                     let goal = status |> act (ClientAction.OpenPanel "goal") |> fst
                     let call = goal |> act (ClientAction.OpenCall "call-id") |> fst
@@ -131,7 +137,7 @@ let tests =
                     Expect.isNone composer.panel "final Back reaches conversation"
                 testCase "goal evidence retains a source bookmark and the preceding page"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "draft"
+                    let initial = ClientState.create (absolutePath "/project") "draft"
 
                     let goal =
                         initial
@@ -153,7 +159,7 @@ let tests =
                         "original navigation stack remains intact"
                 testCase "opening Sessions omits inactive filters and preserves explicit filters on reopen"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "draft"
+                    let initial = ClientState.create (absolutePath "/project") "draft"
 
                     let payload effects =
                         effects
@@ -170,7 +176,12 @@ let tests =
                         opened
                         |> act (ClientAction.UpdatePanel("draft", TerminalPanelAction.SetSessionQuery "hello"))
                         |> fst
-                        |> act (ClientAction.UpdatePanel("draft", TerminalPanelAction.SetDirectoryFilter "/project"))
+                        |> act (
+                            ClientAction.UpdatePanel(
+                                "draft",
+                                TerminalPanelAction.SetDirectoryFilter(absolutePath "/project")
+                            )
+                        )
                         |> fst
                         |> act (ClientAction.UpdatePanel("draft", TerminalPanelAction.SetStateFilter "idle"))
                         |> fst
@@ -180,7 +191,7 @@ let tests =
                     let _, effects = act (ClientAction.OpenPanel "sessions") filtered
                     let reopened = payload effects
                     Expect.equal reopened.query (Some "hello") "retains the Session query"
-                    Expect.equal reopened.directory (Some "/project") "retains exact directory"
+                    Expect.equal reopened.directory (Some(absolutePath "/project")) "retains exact directory"
                     Expect.equal reopened.state (Some "idle") "retains active state filter"
                 testCase "duplicate display labels keep the selected reference identity through refresh"
                 <| fun _ ->
@@ -202,7 +213,7 @@ let tests =
                                    byte_length = 5
                                    which = "second" |} }
 
-                    let mutable state = ClientState.create "/project" "draft"
+                    let mutable state = ClientState.create (absolutePath "/project") "draft"
                     let conversation = ClientState.conversation state
 
                     state <-
@@ -270,7 +281,7 @@ let tests =
                         "activation still targets the selected reference"
                 testCase "Files reopen after reading with its query, selection, tree and scroll"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, effects = act (ClientAction.OpenPanel "files") initial
 
                     let listed =
@@ -404,7 +415,7 @@ let tests =
                     Expect.isNone (ClientState.conversation restored).reader.Value.request "reader stays loaded"
                 testCase "Files search query and result identity survive a reader"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, _ = act (ClientAction.OpenPanel "files") initial
 
                     let searching, _ =
@@ -474,24 +485,24 @@ let tests =
                         "hit identity remains selected"
                 testCase "overlapping directory expansions keep both child listings"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, rootEffects = act (ClientAction.OpenPanel "files") initial
 
                     let listed =
                         reply
                             (sentId rootEffects)
                             (json
-                                {| path = "/project"
+                                {| path = (absolutePath "/project")
                                    complete = true
                                    repository = (None: string option)
                                    cursor = ""
                                    items =
-                                    [| {| path = "/project/a"
+                                    [| {| path = (absolutePath "/project/a")
                                           name = "a"
                                           directory = true
                                           link = false
                                           git = (None: obj option) |}
-                                       {| path = "/project/b"
+                                       {| path = (absolutePath "/project/b")
                                           name = "b"
                                           directory = true
                                           link = false
@@ -503,7 +514,7 @@ let tests =
                             act
                                 (ClientAction.UpdatePanel(
                                     "first",
-                                    TerminalPanelAction.ExpandDirectory("/project/" + path)
+                                    TerminalPanelAction.ExpandDirectory(absolutePath ("/project/" + path))
                                 ))
                                 state
 
@@ -526,12 +537,12 @@ let tests =
                         reply
                             aId
                             (json
-                                {| path = "/project/a"
+                                {| path = (absolutePath "/project/a")
                                    complete = false
                                    repository = (None: string option)
                                    cursor = "next-a"
                                    items =
-                                    [| {| path = "/project/a/One.fs"
+                                    [| {| path = (absolutePath "/project/a/One.fs")
                                           name = "One.fs"
                                           directory = false
                                           link = false
@@ -539,19 +550,19 @@ let tests =
                             waitingBoth
 
                     Expect.isTrue
-                        ((ClientState.panelModel receivedA).directories.ContainsKey "/project/a")
+                        ((ClientState.panelModel receivedA).directories.ContainsKey(absolutePath "/project/a"))
                         "the first expanded directory keeps its result while the second request is pending"
 
                     let receivedBoth =
                         reply
                             bId
                             (json
-                                {| path = "/project/b"
+                                {| path = (absolutePath "/project/b")
                                    complete = true
                                    repository = (None: string option)
                                    cursor = ""
                                    items =
-                                    [| {| path = "/project/b/Two.fs"
+                                    [| {| path = (absolutePath "/project/b/Two.fs")
                                           name = "Two.fs"
                                           directory = false
                                           link = false
@@ -559,8 +570,14 @@ let tests =
                             receivedA
 
                     let model = ClientState.panelModel receivedBoth
-                    Expect.isTrue (model.directories.ContainsKey "/project/a") "first directory is populated"
-                    Expect.isTrue (model.directories.ContainsKey "/project/b") "second directory is populated"
+
+                    Expect.isTrue
+                        (model.directories.ContainsKey(absolutePath "/project/a"))
+                        "first directory is populated"
+
+                    Expect.isTrue
+                        (model.directories.ContainsKey(absolutePath "/project/b"))
+                        "second directory is populated"
 
                     let pageReady = receivedBoth
 
@@ -568,7 +585,8 @@ let tests =
                         ClientState.query
                             (RequestOperation.Workspace WorkspaceOperation.List)
                             "list"
-                            [ "path", ClientJson.value "/project/a"; "cursor", ClientJson.value "next-a" ]
+                            [ "path", ClientJson.value (absolutePath "/project/a")
+                              "cursor", ClientJson.value "next-a" ]
                             pageReady
 
                     let pageWaiting, pageEffects = act pageRequest pageReady
@@ -579,7 +597,7 @@ let tests =
                         ClientState.query
                             (RequestOperation.Workspace WorkspaceOperation.List)
                             "list"
-                            [ "path", ClientJson.value "/project/b" ]
+                            [ "path", ClientJson.value (absolutePath "/project/b") ]
                             otherReady
 
                     let waitingBothPages, _ = act otherRequest otherReady
@@ -588,19 +606,20 @@ let tests =
                         reply
                             (sentId pageEffects)
                             (json
-                                {| path = "/project/a"
+                                {| path = (absolutePath "/project/a")
                                    complete = true
                                    repository = (None: string option)
                                    cursor = ""
                                    items =
-                                    [| {| path = "/project/a/Three.fs"
+                                    [| {| path = (absolutePath "/project/a/Three.fs")
                                           name = "Three.fs"
                                           directory = false
                                           link = false
                                           git = (None: obj option) |} |] |})
                             waitingBothPages
 
-                    let aItems, _ = (ClientState.panelModel appended).directories["/project/a"]
+                    let aItems, _ =
+                        (ClientState.panelModel appended).directories[(absolutePath "/project/a")]
 
                     Expect.equal
                         aItems.Length
@@ -608,19 +627,19 @@ let tests =
                         "paging uses the original cursor even after another directory starts loading"
                 testCase "superseded and closed directory requests cannot refill the browser"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, rootEffects = act (ClientAction.OpenPanel "files") initial
 
                     let listed =
                         reply
                             (sentId rootEffects)
                             (json
-                                {| path = "/project"
+                                {| path = (absolutePath "/project")
                                    complete = true
                                    repository = (None: string option)
                                    cursor = ""
                                    items =
-                                    [| {| path = "/project/a"
+                                    [| {| path = (absolutePath "/project/a")
                                           name = "a"
                                           directory = true
                                           link = false
@@ -641,7 +660,12 @@ let tests =
                         loading, sentId effects
 
                     let expanded, _ =
-                        act (ClientAction.UpdatePanel("first", TerminalPanelAction.ExpandDirectory "/project/a")) listed
+                        act
+                            (ClientAction.UpdatePanel(
+                                "first",
+                                TerminalPanelAction.ExpandDirectory(absolutePath "/project/a")
+                            ))
+                            listed
 
                     let first, oldId = queryDirectory expanded
                     let second, newId = queryDirectory first
@@ -650,12 +674,12 @@ let tests =
                         reply
                             oldId
                             (json
-                                {| path = "/project/a"
+                                {| path = (absolutePath "/project/a")
                                    complete = true
                                    repository = (None: string option)
                                    cursor = ""
                                    items =
-                                    [| {| path = "/project/a/Old.fs"
+                                    [| {| path = (absolutePath "/project/a/Old.fs")
                                           name = "Old.fs"
                                           directory = false
                                           link = false
@@ -663,7 +687,7 @@ let tests =
                             second
 
                     Expect.isFalse
-                        ((ClientState.panelModel oldResult).directories.ContainsKey "/project/a")
+                        ((ClientState.panelModel oldResult).directories.ContainsKey(absolutePath "/project/a"))
                         "an older request for the same path is superseded"
 
                     let closed, _ = act ClientAction.ClosePanel oldResult
@@ -673,12 +697,12 @@ let tests =
                         reply
                             newId
                             (json
-                                {| path = "/project/a"
+                                {| path = (absolutePath "/project/a")
                                    complete = true
                                    repository = (None: string option)
                                    cursor = ""
                                    items =
-                                    [| {| path = "/project/a/New.fs"
+                                    [| {| path = (absolutePath "/project/a/New.fs")
                                           name = "New.fs"
                                           directory = false
                                           link = false
@@ -686,25 +710,27 @@ let tests =
                             reopened
 
                     Expect.isFalse
-                        ((ClientState.panelModel lateResult).directories.ContainsKey "/project/a")
+                        ((ClientState.panelModel lateResult).directories.ContainsKey(absolutePath "/project/a"))
                         "closing and reopening the browser invalidates its prior directory request"
                 testCase "directory responses from an old workdir cannot populate the new browser"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, rootEffects = act (ClientAction.OpenPanel "files") initial
                     let requestId = sentId rootEffects
-                    let moved, _ = act (ClientAction.SetBinding(Some "/other", None, None)) opened
+
+                    let moved, _ =
+                        act (ClientAction.SetBinding(Some(absolutePath "/other"), None, None)) opened
 
                     let stale =
                         reply
                             requestId
                             (json
-                                {| path = "/project"
+                                {| path = (absolutePath "/project")
                                    complete = true
                                    repository = (None: string option)
                                    cursor = ""
                                    items =
-                                    [| {| path = "/project/old"
+                                    [| {| path = (absolutePath "/project/old")
                                           name = "old"
                                           directory = true
                                           link = false
@@ -712,14 +738,14 @@ let tests =
                             moved
 
                     Expect.isFalse
-                        ((ClientState.panelModel stale).directories.ContainsKey "/project")
+                        ((ClientState.panelModel stale).directories.ContainsKey(absolutePath "/project"))
                         "changing the workspace owner invalidates the old listing"
 
                     Expect.isNone stale.panel.Value.data "the old workspace cannot replace panel data"
                     Expect.isNone stale.panel.Value.request "the invalid request is retired"
                 testCase "Files identifies retained search hits while a newer search waits or fails"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, _ = act (ClientAction.OpenPanel "files") initial
 
                     let searching, _ =
@@ -809,7 +835,7 @@ let tests =
                     Expect.stringContains failedText "search refused" "failure details remain available"
                 testCase "Files restores the previous focused control after a reader"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, _ = act (ClientAction.OpenPanel "files") initial
 
                     let focused =
@@ -844,7 +870,7 @@ let tests =
                     Expect.equal fallback.Value.Key editor.Key "missing prior control falls back inside panel"
                 testCase "deliberately opening Files supersedes an older search return"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
 
                     let saved =
                         { name = "search"
@@ -865,14 +891,14 @@ let tests =
                     Expect.isNone files.interaction.searchReturn "new Files navigation supersedes the old return"
                 testCase "Changes reopen with selection and replace removed status rows on refresh"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, effects = act (ClientAction.OpenPanel "changes") initial
 
                     let listed =
                         reply
                             (sentId effects)
                             (json
-                                {| repository = "/project"
+                                {| repository = (absolutePath "/project")
                                    complete = true
                                    source_version = "status-v1"
                                    total_entries = 1
@@ -924,7 +950,7 @@ let tests =
                         reply
                             (sentId refreshEffects)
                             (json
-                                {| repository = "/project"
+                                {| repository = (absolutePath "/project")
                                    complete = true
                                    source_version = "status-v1"
                                    total_entries = 1

@@ -3,6 +3,7 @@ module Galatea.App.ClientWorkspaceReadTests
 open System.Text.Json
 open System.Text.Json.Nodes
 open Expecto
+open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.Tui
 
@@ -10,8 +11,8 @@ let private json value = JsonSerializer.SerializeToElement value
 
 let private diff start ending total text =
     json
-        {| path = "/project/a.fs"
-           repository = "/project"
+        {| path = (absolutePath "/project/a.fs")
+           repository = (absolutePath "/project")
            comparison = "index to working tree"
            source_version = "v1"
            diff = text
@@ -22,7 +23,7 @@ let private diff start ending total text =
 
 let private preview start ending total text =
     json
-        {| path = "/project/a.fs"
+        {| path = (absolutePath "/project/a.fs")
            source_version = "preview-v1"
            media_type = "text/plain"
            text = text
@@ -69,7 +70,10 @@ let private loadedText state =
 
 let private first () =
     let id, loading =
-        request WorkspaceOperation.GitDiff [ "path", json "a.fs" ] (ClientState.create "/project" "draft")
+        request
+            WorkspaceOperation.GitDiff
+            [ "path", json "a.fs" ]
+            (ClientState.create (absolutePath "/project") "draft")
 
     receive id (diff 0L 3L 6L "你") loading
 
@@ -81,14 +85,14 @@ let private act action state =
 
 let private directoryPage cursor names =
     json
-        {| path = "/project"
+        {| path = (absolutePath "/project")
            repository = (None: string option)
            cursor = cursor
            complete = cursor = ""
            items =
             names
             |> List.map (fun name ->
-                {| path = "/project/" + name
+                {| path = absolutePath ("/project/" + name)
                    name = name
                    directory = false
                    link = false
@@ -96,7 +100,7 @@ let private directoryPage cursor names =
 
 let private statusPage version cursor total names =
     json
-        {| repository = "/project"
+        {| repository = (absolutePath "/project")
            source_version = version
            cursor = cursor
            complete = cursor = ""
@@ -104,7 +108,7 @@ let private statusPage version cursor total names =
            entries =
             names
             |> List.map (fun name ->
-                {| path = "/project/" + name
+                {| path = absolutePath ("/project/" + name)
                    index = " "
                    worktree = "M"
                    untracked = false
@@ -203,7 +207,7 @@ let tests =
                         receive
                             id
                             (json
-                                {| path = "/project/a.fs"
+                                {| path = (absolutePath "/project/a.fs")
                                    source_version = "v1"
                                    diff = "changed text" |})
                             loading
@@ -243,7 +247,7 @@ let tests =
                     let loaded = first ()
 
                     for name, value in
-                        [ "path", json "/project/b.fs"
+                        [ "path", json (absolutePath "/project/b.fs")
                           "source_version", json "v2"
                           "comparison", json "HEAD to index" ] do
                         let id, loading = continuation loaded
@@ -259,14 +263,16 @@ let tests =
 
                 testCase "diff continuation needs a matching initial snapshot"
                 <| fun () ->
-                    let id, loading = continuation (ClientState.create "/project" "draft")
+                    let id, loading =
+                        continuation (ClientState.create (absolutePath "/project") "draft")
+
                     let failed = receive id (diff 3L 6L 6L "好") loading
                     Expect.isNone (loadedText failed) "no orphan continuation"
                     Expect.isSome failed.notice "refresh required"
 
                 testCase "preview accepts aligned UTF-8 offsets and requested lines"
                 <| fun () ->
-                    let initial = ClientState.create "/project" "draft"
+                    let initial = ClientState.create (absolutePath "/project") "draft"
 
                     let id, loading =
                         request
@@ -293,7 +299,10 @@ let tests =
                           WorkspaceOperation.Preview, [ "offset", json 1L ], preview 5L 8L 8L (Some "你")
                           WorkspaceOperation.Preview, [ "line", json 2L ], preview 0L 3L 3L (Some "你") ] do
                         let id, loading =
-                            request operation (("path", json "a.fs") :: fields) (ClientState.create "/project" "draft")
+                            request
+                                operation
+                                (("path", json "a.fs") :: fields)
+                                (ClientState.create (absolutePath "/project") "draft")
 
                         let failed = receive id data loading
                         Expect.isNone (loadedText failed) "invalid response is not installed"
@@ -339,7 +348,7 @@ let tests =
 
                 testCase "malformed preview cannot enter a saved return panel through navigation"
                 <| fun () ->
-                    let initial = ClientState.create "/project" "draft"
+                    let initial = ClientState.create (absolutePath "/project") "draft"
 
                     let opened, _ =
                         ClientTransition.update 100 40 (ClientEvent.Act(ClientAction.OpenPanel "reference")) initial
@@ -353,7 +362,7 @@ let tests =
                         receive
                             id
                             (json
-                                {| path = "/project/a.fs"
+                                {| path = (absolutePath "/project/a.fs")
                                    text = "invalid" |})
                             covered
 
@@ -400,7 +409,7 @@ let tests =
                 testCase "Changes pages survive Back and duplicate receipts"
                 <| fun () ->
                     let opened =
-                        act (ClientAction.OpenPanel "changes") (ClientState.create "/project" "draft")
+                        act (ClientAction.OpenPanel "changes") (ClientState.create (absolutePath "/project") "draft")
 
                     let firstId = opened.panel.Value.request.Value
                     let firstPage = statusPage "v1" "next" 2 [ "a.fs" ]
@@ -424,7 +433,7 @@ let tests =
                 <| fun () ->
                     for path in [ "sub"; "." ] do
                         let files =
-                            act (ClientAction.OpenPanel "files") (ClientState.create "/project" "draft")
+                            act (ClientAction.OpenPanel "files") (ClientState.create (absolutePath "/project") "draft")
 
                         let filesId = files.panel.Value.request.Value
                         let picker = act (ClientAction.OpenPanel "reference") files
@@ -438,7 +447,10 @@ let tests =
                         Expect.isTrue (closed.pending.ContainsKey filesId) "Files request remains owned"
                         Expect.isFalse (closed.pending.ContainsKey firstId) "earlier picker read retired"
                         Expect.isFalse (closed.pending.ContainsKey secondId) "latest picker read retired"
-                        let stale = change "path" (Some(json "/project/sub")) (directoryPage "" [])
+
+                        let stale =
+                            change "path" (Some(json (absolutePath "/project/sub"))) (directoryPage "" [])
+
                         let afterStale = receive firstId stale closed
 
                         Expect.equal
@@ -447,18 +459,25 @@ let tests =
                             "closed picker cannot mutate directory state"
 
                         let loaded = receive filesId (directoryPage "" [ "a.fs" ]) afterStale
-                        Expect.equal (ClientState.panelModel loaded).directoryRoot "/project" "Files retains its root"
+
+                        Expect.equal
+                            (ClientState.panelModel loaded).directoryRoot
+                            (absolutePath "/project")
+                            "Files retains its root"
+
                         Expect.equal (ClientState.panelModel loaded).directories.Count 1 "only Files response applied"
 
                 testCase "closed picker cannot set the root of a newly opened Files browser"
                 <| fun () ->
                     let picker =
-                        act (ClientAction.OpenPanel "reference") (ClientState.create "/project" "draft")
+                        act (ClientAction.OpenPanel "reference") (ClientState.create (absolutePath "/project") "draft")
 
                     let id, loading = request WorkspaceOperation.List [ "path", json "sub" ] picker
                     let closed = act ClientAction.ClosePanel loading
                     let files = act (ClientAction.OpenPanel "files") closed
-                    let stale = change "path" (Some(json "/project/sub")) (directoryPage "" [])
+
+                    let stale =
+                        change "path" (Some(json (absolutePath "/project/sub"))) (directoryPage "" [])
 
                     let loaded =
                         receive id stale files
@@ -466,11 +485,11 @@ let tests =
 
                     Expect.equal
                         (ClientState.panelModel loaded).directoryRoot
-                        "/project"
+                        (absolutePath "/project")
                         "late picker response cannot choose Files root"
 
                     Expect.isFalse
-                        ((ClientState.panelModel loaded).directories.ContainsKey "/project/sub")
+                        ((ClientState.panelModel loaded).directories.ContainsKey(absolutePath "/project/sub"))
                         "retired response is discarded"
 
                 testCase "leaving directory panels retires reads for every navigation exit"
@@ -481,7 +500,7 @@ let tests =
                           ClientAction.NewSession "other"
                           ClientAction.SelectSession "other" ] do
                         let initial =
-                            ClientState.create "/project" "draft"
+                            ClientState.create (absolutePath "/project") "draft"
                             |> act (ClientAction.NewSession "other")
                             |> act (ClientAction.SelectSession "draft")
 
@@ -499,7 +518,9 @@ let tests =
                                 act (ClientAction.SelectSession "draft") abandoned
 
                         let files = act (ClientAction.OpenPanel "files") returned
-                        let stale = change "path" (Some(json "/project/sub")) (directoryPage "" [])
+
+                        let stale =
+                            change "path" (Some(json (absolutePath "/project/sub"))) (directoryPage "" [])
 
                         let loaded =
                             receive oldId stale files
@@ -507,11 +528,11 @@ let tests =
 
                         Expect.equal
                             (ClientState.panelModel loaded).directoryRoot
-                            "/project"
+                            (absolutePath "/project")
                             "old picker cannot choose Files root"
 
                         Expect.isFalse
-                            ((ClientState.panelModel loaded).directories.ContainsKey "/project/sub")
+                            ((ClientState.panelModel loaded).directories.ContainsKey(absolutePath "/project/sub"))
                             "late success is ignored"
 
                         let failed, _ =
@@ -534,7 +555,7 @@ let tests =
                         [ ClientAction.OpenPanel "status", ClientAction.ClosePanel
                           ClientAction.OpenSettings, ClientAction.CloseSettings ] do
                         let picker =
-                            ClientState.create "/project" "draft"
+                            ClientState.create (absolutePath "/project") "draft"
                             |> act (ClientAction.InsertComposerText "@")
 
                         let id, loading = request WorkspaceOperation.List [ "path", json "." ] picker
@@ -573,7 +594,7 @@ let tests =
                 testCase "a refreshed directory retires the superseded read without losing its owner"
                 <| fun () ->
                     let opened =
-                        act (ClientAction.OpenPanel "files") (ClientState.create "/project" "draft")
+                        act (ClientAction.OpenPanel "files") (ClientState.create (absolutePath "/project") "draft")
 
                     let firstId = opened.panel.Value.request.Value
 
@@ -584,7 +605,9 @@ let tests =
                     Expect.isTrue (refreshed.pending.ContainsKey secondId) "replacement remains owned"
                     let ignored = receive firstId (directoryPage "" [ "old.fs" ]) refreshed
                     let loaded = receive secondId (directoryPage "" [ "new.fs" ]) ignored
-                    let entries = (ClientState.panelModel loaded).directories["/project"] |> fst
+
+                    let entries =
+                        (ClientState.panelModel loaded).directories[(absolutePath "/project")] |> fst
 
                     Expect.equal
                         (entries |> List.map (ClientJson.text "name"))
@@ -595,7 +618,9 @@ let tests =
                 <| fun () ->
                     for covered in [ false; true ] do
                         let opened =
-                            act (ClientAction.OpenPanel "changes") (ClientState.create "/project" "draft")
+                            act
+                                (ClientAction.OpenPanel "changes")
+                                (ClientState.create (absolutePath "/project") "draft")
 
                         let id = opened.panel.Value.request.Value
 
@@ -605,9 +630,14 @@ let tests =
                             else
                                 opened
 
-                        let moved = act (ClientAction.SetBinding(Some "/other", None, None)) loading
+                        let moved =
+                            act (ClientAction.SetBinding(Some(absolutePath "/other"), None, None)) loading
+
                         Expect.isFalse (moved.pending.ContainsKey id) "old binding request retired immediately"
-                        let returned = act (ClientAction.SetBinding(Some "/project", None, None)) moved
+
+                        let returned =
+                            act (ClientAction.SetBinding(Some(absolutePath "/project"), None, None)) moved
+
                         let received = receive id (statusPage "v1" "" 1 [ "old.fs" ]) returned
 
                         let visible =
@@ -628,17 +658,23 @@ let tests =
                             receive refreshed.panel.Value.request.Value (statusPage "v2" "" 1 [ "new.fs" ]) refreshed
 
                         Expect.isTrue
-                            ((ClientState.panelModel loaded).gitStatusEntries.ContainsKey "/project/new.fs")
+                            ((ClientState.panelModel loaded)
+                                .gitStatusEntries.ContainsKey(absolutePath "/project/new.fs"))
                             "new binding can refresh"
 
                 testCase "workdir changes clear workspace readers and retire captures"
                 <| fun () ->
                     let loaded = first ()
                     let id, loading = request WorkspaceOperation.Capture [ "path", json "a.fs" ] loaded
-                    let moved = act (ClientAction.SetBinding(Some "/other", None, None)) loading
+
+                    let moved =
+                        act (ClientAction.SetBinding(Some(absolutePath "/other"), None, None)) loading
 
                     let received =
-                        receive id (WorkspaceResponseFixtures.captureFile "token" "/project/a.fs" "hello") moved
+                        receive
+                            id
+                            (WorkspaceResponseFixtures.captureFile "token" (absolutePath "/project/a.fs") "hello")
+                            moved
 
                     Expect.isNone
                         (ClientState.conversation received).reader
@@ -655,14 +691,16 @@ let tests =
                 testCase "covered directory response is applied before Back"
                 <| fun () ->
                     let opened =
-                        act (ClientAction.OpenPanel "files") (ClientState.create "/project" "draft")
+                        act (ClientAction.OpenPanel "files") (ClientState.create (absolutePath "/project") "draft")
 
                     let id = opened.panel.Value.request.Value
                     let covered = act (ClientAction.OpenPanel "status") opened
                     let loaded = receive id (directoryPage "next" [ "a.fs" ]) covered
 
                     Expect.equal
-                        ((ClientState.panelModel loaded).directories["/project"] |> fst |> List.length)
+                        ((ClientState.panelModel loaded).directories[(absolutePath "/project")]
+                         |> fst
+                         |> List.length)
                         1
                         "covered owner receives page"
 
@@ -673,14 +711,16 @@ let tests =
                     let returned = act ClientAction.ClosePanel completed
 
                     Expect.equal
-                        ((ClientState.panelModel returned).directories["/project"] |> fst |> List.length)
+                        ((ClientState.panelModel returned).directories[(absolutePath "/project")]
+                         |> fst
+                         |> List.length)
                         2
                         "Back retains both pages"
 
                 testCase "Git continuation rejects changed version repository total cursor and repeated entries"
                 <| fun () ->
                     let opened =
-                        act (ClientAction.OpenPanel "changes") (ClientState.create "/project" "draft")
+                        act (ClientAction.OpenPanel "changes") (ClientState.create (absolutePath "/project") "draft")
 
                     let loaded =
                         receive opened.panel.Value.request.Value (statusPage "v1" "next" 2 [ "a.fs" ]) opened
@@ -689,7 +729,7 @@ let tests =
 
                     for data in
                         [ change "source_version" (Some(json "v2")) valid
-                          change "repository" (Some(json "/other")) valid
+                          change "repository" (Some(json (absolutePath "/other"))) valid
                           change "total_entries" (Some(json 3)) valid
                           statusPage "v1" "next" 2 [ "b.fs" ]
                           statusPage "v1" "" 2 [ "a.fs" ] ] do
@@ -709,7 +749,7 @@ let tests =
                 testCase "malformed directory and wrong path preserve accepted listing"
                 <| fun () ->
                     let opened =
-                        act (ClientAction.OpenPanel "files") (ClientState.create "/project" "draft")
+                        act (ClientAction.OpenPanel "files") (ClientState.create (absolutePath "/project") "draft")
 
                     let loaded =
                         receive opened.panel.Value.request.Value (directoryPage "" [ "a.fs" ]) opened
@@ -718,7 +758,7 @@ let tests =
                         [ "items", json "not-an-array"
                           "cursor", json 42
                           "complete", json false
-                          "path", json "/other" ] do
+                          "path", json (absolutePath "/other") ] do
                         let id, loading = request WorkspaceOperation.List [] loaded
                         let failed = receive id (change name (Some value) (directoryPage "" [])) loading
 
@@ -733,9 +773,11 @@ let tests =
                 testCase "directory identity ignores an optional trailing separator"
                 <| fun () ->
                     let opened =
-                        act (ClientAction.OpenPanel "files") (ClientState.create "/project/" "draft")
+                        act (ClientAction.OpenPanel "files") (ClientState.create (absolutePath "/project/") "draft")
 
-                    let response = change "path" (Some(json "/project/")) (directoryPage "" [ "a.fs" ])
+                    let response =
+                        change "path" (Some(json (absolutePath "/project/"))) (directoryPage "" [ "a.fs" ])
+
                     let loaded = receive opened.panel.Value.request.Value response opened
                     Expect.isNone loaded.panel.Value.notice "equivalent directory is accepted"
                     Expect.equal (ClientState.panelModel loaded).directories.Count 1 "listing is installed"
@@ -743,7 +785,7 @@ let tests =
                 testCase "directory continuation requires its originating cursor"
                 <| fun () ->
                     let opened =
-                        act (ClientAction.OpenPanel "files") (ClientState.create "/project" "draft")
+                        act (ClientAction.OpenPanel "files") (ClientState.create (absolutePath "/project") "draft")
 
                     let loaded =
                         receive opened.panel.Value.request.Value (directoryPage "next" [ "a.fs" ]) opened
@@ -760,11 +802,12 @@ let tests =
 
                 testCase "capture rejects missing metadata wrong path range and version without adding references"
                 <| fun () ->
-                    let valid = WorkspaceResponseFixtures.captureFile "token" "/project/a.fs" "hello"
+                    let valid =
+                        WorkspaceResponseFixtures.captureFile "token" (absolutePath "/project/a.fs") "hello"
 
                     for data in
                         [ json {| token = "token-only" |}
-                          change "path" (Some(json "/project/b.fs")) valid
+                          change "path" (Some(json (absolutePath "/project/b.fs"))) valid
                           change "byte_length" (Some(json 6)) valid
                           change "source_version" (Some(json (String.replicate 64 "0"))) valid
                           change "digest" (Some(json "invalid")) valid
@@ -773,7 +816,7 @@ let tests =
                             request
                                 WorkspaceOperation.Capture
                                 [ "path", json "a.fs" ]
-                                (ClientState.create "/project" "draft")
+                                (ClientState.create (absolutePath "/project") "draft")
 
                         let failed = receive id data loading
                         Expect.isEmpty (ClientState.conversation failed).references "no incomplete reference"
@@ -790,7 +833,7 @@ let tests =
 
                     let valid = WorkspaceResponseFixtures.captureText "token" "你好" source
                     let fields = [ "text", json "你好"; "source", source ]
-                    let initial = ClientState.create "/project" "draft"
+                    let initial = ClientState.create (absolutePath "/project") "draft"
                     let id, loading = request WorkspaceOperation.Capture fields initial
                     let accepted = receive id valid loading
                     Expect.hasLength (ClientState.conversation accepted).references 1 "valid text capture"
@@ -806,7 +849,8 @@ let tests =
 
                 testCase "non-text contracts require fields and distinguish skipped search content from pagination"
                 <| fun () ->
-                    let capture = WorkspaceResponseFixtures.captureFile "token" "/project/a.fs" "hello"
+                    let capture =
+                        WorkspaceResponseFixtures.captureFile "token" (absolutePath "/project/a.fs") "hello"
 
                     let search =
                         json
@@ -830,7 +874,7 @@ let tests =
                           WorkspaceOperation.Search, search
                           WorkspaceOperation.Mkdir,
                           json
-                              {| path = "/project/new"
+                              {| path = (absolutePath "/project/new")
                                  created = true |} ] do
                         Expect.isOk (WorkspaceResponse.tryValidate operation valid) "valid response"
 

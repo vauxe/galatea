@@ -9,6 +9,7 @@
     <Compile Include="..\TerminalSupport\VirtualTerminal.fs"><Link>VirtualTerminal.fs</Link></Compile>
     <Compile Include="..\TerminalSupport\TestTerminalDevice.fs"><Link>TestTerminalDevice.fs</Link></Compile>
     <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
+    <Compile Include="TestPaths.fs" />
     <Compile Include="BackendFixture.fs" />
     <Compile Include="WorkspaceResponseFixtures.fs" />
     <Compile Include="NativeTests.fs" />
