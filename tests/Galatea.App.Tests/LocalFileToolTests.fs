@@ -38,7 +38,7 @@ let ``open reads successive exact ranges of a large file`` () =
     File.WriteAllText(textPath, "before")
 
     let observed =
-        LocalFiles.openPath
+        LocalFileOpen.openPath
             limits
             authority
             work
@@ -59,7 +59,7 @@ let ``open reads successive exact ranges of a large file`` () =
     File.WriteAllBytes(binaryPath, binary)
 
     let binaryObservation =
-        LocalFiles.openPath
+        LocalFileOpen.openPath
             limits
             authority
             work
@@ -75,7 +75,7 @@ let ``open reads successive exact ranges of a large file`` () =
     File.CreateSymbolicLink(link, textPath) |> ignore
 
     match
-        LocalFiles.openPath
+        LocalFileOpen.openPath
             limits
             authority
             work
@@ -90,7 +90,7 @@ let ``open reads successive exact ranges of a large file`` () =
     File.WriteAllBytes(Path.Combine(work, "large.bin"), large)
 
     let first =
-        LocalFiles.openPath
+        LocalFileOpen.openPath
             limits
             authority
             work
@@ -100,7 +100,7 @@ let ``open reads successive exact ranges of a large file`` () =
         |> requireOk "first range"
 
     let second =
-        LocalFiles.openPath
+        LocalFileOpen.openPath
             limits
             authority
             work
@@ -139,7 +139,7 @@ let ``search is ordered paginated and refuses a changed snapshot`` () =
           pageSize = 1 }
 
     let first =
-        LocalFiles.search limits authority work (request None)
+        LocalFileSearch.search limits authority work (request None)
         |> requireOk "first search page"
 
     let firstHit = first |> LocalSearchPage.hits |> List.exactlyOne
@@ -155,7 +155,7 @@ let ``search is ordered paginated and refuses a changed snapshot`` () =
         |> Option.defaultWith (fun () -> failtest "the first search page has no continuation")
 
     let second =
-        LocalFiles.search limits authority work (request (Some cursor))
+        LocalFileSearch.search limits authority work (request (Some cursor))
         |> requireOk "second search page"
 
     let secondHit = second |> LocalSearchPage.hits |> List.exactlyOne
@@ -163,7 +163,7 @@ let ``search is ordered paginated and refuses a changed snapshot`` () =
     Expect.isNone (LocalSearchPage.continuation second) "the final page closes pagination"
 
     let stableFirst =
-        LocalFiles.search limits authority work (request None)
+        LocalFileSearch.search limits authority work (request None)
         |> requireOk "stable first page"
 
     File.WriteAllText(Path.Combine(work, "c.txt"), "needle later")
@@ -172,7 +172,7 @@ let ``search is ordered paginated and refuses a changed snapshot`` () =
         { (request None) with
             continuation = LocalSearchPage.continuation stableFirst }
 
-    match LocalFiles.search limits authority work changedRequest with
+    match LocalFileSearch.search limits authority work changedRequest with
     | Error { reason = LocalFileFailure.SnapshotChanged } -> ()
     | outcome -> failtestf "a changed search snapshot was not refused: %A" outcome
 
@@ -203,7 +203,7 @@ let ``apply_patch validates all work and exposes an indeterminate partial write`
               LocalPatchChange.Create("created.txt", "created\n")
               LocalPatchChange.Delete("delete.txt", ContentDigest.compute deleteBytes) ] }
 
-    match LocalFiles.applyPatch limits authority work request with
+    match LocalFilePatch.applyPatch limits authority work request with
     | LocalPatchOutcome.Applied report ->
         Expect.equal (LocalPatchReport.confirmedPaths report |> List.length) 3 "every change is confirmed"
     | outcome -> failtestf "exact patch did not apply: %A" outcome
@@ -227,7 +227,7 @@ let ``apply_patch validates all work and exposes an indeterminate partial write`
 
     let raceHooks = { beforeCommit = fun _ -> File.WriteAllText(racePath, "external") }
 
-    match LocalFiles.applyPatchWith raceHooks limits authority work raceRequest with
+    match LocalFilePatch.applyPatchWith raceHooks limits authority work raceRequest with
     | LocalPatchOutcome.Refused { reason = LocalFileFailure.SnapshotChanged } -> ()
     | outcome -> failtestf "a pre-write race did not refuse atomically: %A" outcome
 
@@ -261,7 +261,7 @@ let ``apply_patch validates all work and exposes an indeterminate partial write`
                 if index = 1 then
                     raise (IOException "injected second commit failure") }
 
-    match LocalFiles.applyPatchWith partialHooks limits authority work partialRequest with
+    match LocalFilePatch.applyPatchWith partialHooks limits authority work partialRequest with
     | LocalPatchOutcome.Indeterminate report ->
         Expect.equal (LocalPatchReport.confirmedPaths report) [ partialOne ] "the first write is confirmed"
         Expect.equal (LocalPatchReport.unresolvedPaths report) [ partialTwo ] "the second stays unresolved"
@@ -271,7 +271,7 @@ let ``apply_patch validates all work and exposes an indeterminate partial write`
     Expect.equal (File.ReadAllText partialTwo) "two" "the unresolved target was not claimed as written"
 
     let inspection =
-        LocalFiles.inspectPatch limits authority work partialRequest
+        LocalFilePatch.inspectPatch limits authority work partialRequest
         |> requireOk "partial patch inspection"
 
     Expect.equal (LocalPatchInspection.state inspection) "mixed" "reconciliation preserves mixed evidence"
@@ -302,7 +302,7 @@ let ``authority paths are rechecked after a directory becomes a link`` () =
                 "new grants reject linked roots and ancestors"
 
             match
-                LocalFiles.openPath
+                LocalFileOpen.openPath
                     limits
                     authority
                     work
@@ -336,13 +336,13 @@ let ``text search stops at the hit limit without allocating every matching line`
 
         File.WriteAllText(path, String.replicate 2048 "x\n")
 
-        LocalFiles.search limits authority root request
+        LocalFileSearch.search limits authority root request
         |> requireOk "exact hit limit"
         |> ignore
 
         File.WriteAllText(path, String.replicate 131072 "x\n")
         let before = GC.GetAllocatedBytesForCurrentThread()
-        let result = LocalFiles.search limits authority root request
+        let result = LocalFileSearch.search limits authority root request
         let allocated = GC.GetAllocatedBytesForCurrentThread() - before
 
         match result with
@@ -354,7 +354,7 @@ let ``text search stops at the hit limit without allocating every matching line`
         File.WriteAllText(path, "猫x\r\nempty\nleft\rx\n")
 
         let hits =
-            LocalFiles.search limits authority root request
+            LocalFileSearch.search limits authority root request
             |> requireOk "line endings"
             |> LocalSearchPage.hits
 

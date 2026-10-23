@@ -15,7 +15,6 @@
     <Compile Include="LocalFileOpen.fs" />
     <Compile Include="LocalFileSearch.fs" />
     <Compile Include="LocalFilePatch.fs" />
-    <Compile Include="LocalFiles.fs" />
     <Compile Include="AgentDirectory.fs" />
     <Compile Include="HttpBody.fs" />
     <Compile Include="Model/ProviderTypes.fs" />

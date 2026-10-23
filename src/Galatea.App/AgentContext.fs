@@ -121,7 +121,7 @@ module internal AgentContext =
                     let path = Path.Combine(folder, "AGENTS.md")
 
                     if File.Exists path && readable session path then
-                        let path = LocalFiles.resolve FileTools.limits authority root path |> require
+                        let path = LocalFilePath.resolve FileTools.limits authority root path |> require
                         includeFile "Workspace instructions" path)
 
         Content.text limits (String.concat "\n\n" fragments) |> require
@@ -130,7 +130,7 @@ module internal AgentContext =
         let root = LocalAuthority.root notes
         let plan = planPath root session.id
         let parent = Path.GetDirectoryName plan |> Option.ofObj |> Option.get
-        LocalFiles.resolve FileTools.limits notes root parent |> require |> ignore
+        LocalFilePath.resolve FileTools.limits notes root parent |> require |> ignore
 
         if
             session.binding.writeScope
@@ -142,7 +142,7 @@ module internal AgentContext =
 
         for requested in [ plan; Path.Combine(root, "index.md") ] do
             if File.Exists requested && readable session requested then
-                let path = LocalFiles.resolve FileTools.limits notes root requested |> require
+                let path = LocalFilePath.resolve FileTools.limits notes root requested |> require
                 let length = FileInfo(path).Length
 
                 if length > 262_144L then
