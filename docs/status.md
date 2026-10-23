@@ -230,7 +230,13 @@ Authority-scoped temporary workspaces resolve existing directory links before cr
 Windows discovery fixtures explicitly assign directory ownership to the current user.
 Production path, link, and ownership checks remain enforced.
 The two macOS failures pass locally with a linked temporary directory on Linux.
-The corrected Windows and macOS jobs still require a CI rerun.
+CI passed lint and all three platform unit jobs on 2026-10-23 at `7fb88b7`.
+The Linux integration suite failed because the keyboard journey expected an unabbreviated title in the compact footer.
+The same assertion could pass before the Sessions picker finished redrawing.
+The journey now checks the compact Session ID and verifies the full title and ID in Status.
+The corrected journey passed in a Linux container with .NET SDK `10.0.402` on 2026-10-23.
+The App unit suite passed on macOS with 465 passing cases and two skipped cases.
+The App test project built without warnings, and Fantomas accepted the modified test file.
 
 Build, formatting, analyzers, unit, integration, and e2e checks passed on Linux on 2026-10-23 on the working tree based on `5151e02`.
 Verification used .NET SDK `10.0.402` and runtime `10.0.13`.
