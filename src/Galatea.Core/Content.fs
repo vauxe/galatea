@@ -3,7 +3,7 @@ namespace Galatea.Core
 open System
 open System.Text
 
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type ContentLimit =
     | TextUtf8Bytes
     | Parts
@@ -11,7 +11,15 @@ type ContentLimit =
     | ReferencedBytes
     | PreviewUtf8Bytes
 
-[<RequireQualifiedAccess>]
+    member this.Message =
+        match this with
+        | ContentLimit.TextUtf8Bytes -> "text size"
+        | ContentLimit.Parts -> "part count"
+        | ContentLimit.InlineUtf8Bytes -> "inline text size"
+        | ContentLimit.ReferencedBytes -> "referenced content size"
+        | ContentLimit.PreviewUtf8Bytes -> "preview size"
+
+[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type ContentError =
     | InvalidDigest
     | MissingText
@@ -21,6 +29,17 @@ type ContentError =
     | EmptyContent
     | InvalidLimit of ContentLimit
     | LimitExceeded of ContentLimit
+
+    member this.Message =
+        match this with
+        | ContentError.InvalidDigest -> "A content digest must be 64 lowercase hexadecimal characters."
+        | ContentError.MissingText -> "Text is missing."
+        | ContentError.InvalidText -> "Text must be valid Unicode."
+        | ContentError.InvalidMediaType -> "A media type must be nonblank and at most 256 UTF-8 bytes."
+        | ContentError.NegativeByteLength -> "A content byte length must be nonnegative."
+        | ContentError.EmptyContent -> "Content needs at least one part."
+        | ContentError.InvalidLimit limit -> "The configured " + limit.Message + " limit is invalid."
+        | ContentError.LimitExceeded limit -> "Content exceeds the " + limit.Message + " limit."
 
 [<Struct>]
 type ContentDigest = private ContentDigest of string

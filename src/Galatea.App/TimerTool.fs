@@ -14,10 +14,6 @@ module internal TimerTool =
                 "Schedule a UTC reminder or cancel one by its handle. Scheduling returns immediately; the reminder arrives later, including after restart."
                 """{"type":"object","properties":{"operation":{"type":"string","enum":["schedule","cancel"]},"due":{"type":"string","description":"UTC ISO 8601 instant, ending in Z"},"text":{"type":"string"},"handle":{"type":"string"}},"required":["operation"],"additionalProperties":false}"""
 
-        let require =
-            function
-            | Ok value -> value
-            | Error reason -> invalidOp (sprintf "%A" reason)
 
         { declaration = declaration
           isAvailable = fun _ -> true
@@ -29,9 +25,9 @@ module internal TimerTool =
                     try
                         let arguments =
                             MachineJson.parseObject "timer arguments" (ExactText.value call.arguments)
-                            |> require
+                            |> Failures.require
 
-                        let text name = ProviderJson.stringField arguments name
+                        let text name = JsonValue.stringField arguments name
                         let operation = text "operation"
 
                         let accepted =
@@ -47,18 +43,20 @@ module internal TimerTool =
                         let result =
                             match operation with
                             | "schedule" ->
-                                let (Instant due) = text "due" |> Instant.tryParseUtc |> require
+                                let (Instant due) = text "due" |> Instant.tryParseUtc |> Failures.require
 
-                                let body = Content.text limits (text "text") |> require
-                                store.ScheduleTimer(limits, context.callId, Instant due, body) |> require
+                                let body = Content.text limits (text "text") |> Failures.require
+
+                                store.ScheduleTimer(limits, context.callId, Instant due, body)
+                                |> Failures.require
 
                                 JsonSerializer.Serialize
                                     {| status = "pending"
                                        handle = CallId.toText context.callId
                                        due = due |}
                             | "cancel" ->
-                                let handle = CallId.tryParse (text "handle") |> require
-                                let state = store.CancelTimer(context.callId, handle) |> require
+                                let handle = CallId.tryParse (text "handle") |> Failures.require
+                                let state = store.CancelTimer(context.callId, handle) |> Failures.require
 
                                 JsonSerializer.Serialize
                                     {| status = state
@@ -69,5 +67,8 @@ module internal TimerTool =
                     with
                     | :? StoreFailure as failure -> return raise failure
                     | failure ->
-                        return CallOutcome.Refused(Problem.create (Content.text limits failure.Message |> require))
+                        return
+                            CallOutcome.Refused(
+                                Problem.create (Content.text limits failure.Message |> Failures.require)
+                            )
                 } }

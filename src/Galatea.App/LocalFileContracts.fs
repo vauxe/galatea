@@ -20,8 +20,13 @@ type LocalFileLimit =
     | PatchHunks
     | PatchBytes
 
-[<RequireQualifiedAccess>]
-type LocalFileLimitsError = Invalid of LocalFileLimit
+[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
+type LocalFileLimitsError =
+    | Invalid of LocalFileLimit
+
+    member this.Message =
+        match this with
+        | LocalFileLimitsError.Invalid limit -> sprintf "The local file limit %A is invalid." limit
 
 type LocalFileLimits =
     private
@@ -94,11 +99,17 @@ module LocalFileLimits =
     let maximumPatchHunks limits = limits.maximumPatchHunksValue
     let maximumPatchUtf8Bytes limits = limits.maximumPatchUtf8BytesValue
 
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type LocalAuthorityFailure =
     | InvalidRoot
     | RootIsLink
     | InvalidExclusion
+
+    member this.Message =
+        match this with
+        | LocalAuthorityFailure.InvalidRoot -> "The file authority root must be an existing absolute directory."
+        | LocalAuthorityFailure.RootIsLink -> "The file authority root must not contain a link."
+        | LocalAuthorityFailure.InvalidExclusion -> "File authority exclusions must be absolute paths."
 
 type LocalAuthority =
     private
@@ -150,7 +161,7 @@ module LocalAuthority =
     let root authority = authority.rootValue
     let excluded authority = authority.excludedValues
 
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type LocalFileFailure =
     | InvalidPath
     | OutsideAuthority
@@ -164,9 +175,29 @@ type LocalFileFailure =
     | SnapshotChanged
     | IoFailure of message: string
 
+    member this.Message =
+        match this with
+        | LocalFileFailure.InvalidPath -> "The path is invalid."
+        | LocalFileFailure.OutsideAuthority -> "The path is outside file authority."
+        | LocalFileFailure.Excluded -> "The path is excluded from file authority."
+        | LocalFileFailure.LinkNotAllowed -> "The path contains a link."
+        | LocalFileFailure.Missing -> "The path does not exist."
+        | LocalFileFailure.NotRegularFile -> "The path is not a regular file."
+        | LocalFileFailure.InvalidUtf8 -> "The file is not valid UTF-8."
+        | LocalFileFailure.LimitExceeded -> "The request exceeds a file limit."
+        | LocalFileFailure.InvalidRequest -> "The file request is invalid."
+        | LocalFileFailure.SnapshotChanged -> "The files changed during the operation."
+        | LocalFileFailure.IoFailure message -> "File I/O failed: " + message
+
+[<StructuredFormatDisplay("{Message}")>]
 type LocalFileError =
     { path: string option
       reason: LocalFileFailure }
+
+    member this.Message =
+        match this.path with
+        | Some path -> path + ": " + this.reason.Message
+        | None -> this.reason.Message
 
 type LocalOpenRequest =
     { path: string

@@ -12,13 +12,9 @@ open Galatea.Protocol
 
 /// Handles one client request against the running backend.
 module internal BackendRequests =
-    let private require =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp error
 
     let private session value =
-        SessionId.tryParse value |> Result.mapError (sprintf "%A") |> require
+        SessionId.tryParse value |> Failures.require
 
     /// Captured workspace content waits for the message that attaches it.
     /// A token is valid only for the same target and directory, and old tokens expire
@@ -85,10 +81,9 @@ module internal BackendRequests =
             | MessageTarget.Session id ->
                 let id = session id
                 id, Some id
-            | MessageTarget.Selector(selector, _, _, _) ->
-                SessionId.ofSelector selector |> Result.mapError (sprintf "%A") |> require, None
+            | MessageTarget.Selector(selector, _, _, _) -> SessionId.ofSelector selector |> Failures.require, None
 
-        let existing = store.Session target |> require
+        let existing = store.Session target |> Failures.require
 
         if explicitTarget.IsSome && existing.IsNone then
             invalidOp "Session is unavailable."
@@ -98,7 +93,7 @@ module internal BackendRequests =
             | Some session -> session.binding.workingDirectory
             | None ->
                 requestedWorkdir
-                |> Option.defaultWith (fun () -> invalidOp "New Sessions require an explicit workdir.")
+                |> Option.defaultWith (fun () -> invalidOp "New Sessions Failures.require an explicit workdir.")
 
         let workspaceScope =
             if backend.config.localEnabled then
@@ -107,12 +102,12 @@ module internal BackendRequests =
                 []
 
         let scope = workspaceScope @ [ LocalAuthority.root backend.fileAccess.notes ]
-        let body = Content.text limits message.text |> require
+        let body = Content.text limits message.text |> Failures.require
 
         let defaults =
             if existing.IsNone then
                 Config.projectModel backend.directory workingDirectory backend.config.model
-                |> require
+                |> Failures.require
             else
                 backend.config.model
 
@@ -136,7 +131,7 @@ module internal BackendRequests =
 
         // Runs outside Store locks; Runtime repeats the duplicate check before admission.
         let capture () =
-            let current = store.Session target |> require
+            let current = store.Session target |> Failures.require
 
             if current.IsSome && (requestedModel.IsSome || requestedEffort.IsSome) then
                 invalidOp "Model selection is accepted only with a new root selector."
@@ -148,7 +143,7 @@ module internal BackendRequests =
                 then
                     invalidOp "workdir must be an existing absolute directory."
 
-                backend.validateBinding selectedBinding |> require |> ignore
+                backend.validateBinding selectedBinding |> Failures.require |> ignore
 
             let attachmentDirectory =
                 current
@@ -181,7 +176,7 @@ module internal BackendRequests =
                          None),
                 capture = capture
             )
-            |> require
+            |> Failures.require
 
         backend.publishSession receipt.session
         backend.execution.Wake()
@@ -205,7 +200,7 @@ module internal BackendRequests =
                 attentionOnly = request.attention_only,
                 ?sessionId = (request.session_id |> Option.map session)
             )
-            |> require
+            |> Failures.require
 
         let result =
             JsonSerializer.SerializeToElement
@@ -234,16 +229,16 @@ module internal BackendRequests =
             invalidOp "Workspace access is disabled."
 
         let selected =
-            ProviderJson.optionalString request "session_id"
+            JsonValue.optionalString request "session_id"
             |> Option.map (fun value ->
                 backend.store.Session(session value)
-                |> require
+                |> Failures.require
                 |> Option.defaultWith (fun () -> invalidOp "Session is unavailable."))
 
         let workdir =
             selected
             |> Option.map _.binding.workingDirectory
-            |> Option.orElse (ProviderJson.optionalString request "workdir")
+            |> Option.orElse (JsonValue.optionalString request "workdir")
             |> Option.defaultWith (fun () -> invalidOp "Workspace requires a Session or draft workdir.")
             |> fun value ->
                 if not (Path.IsPathFullyQualified value) then
@@ -258,10 +253,7 @@ module internal BackendRequests =
         let authority =
             match backend.fileAccess.workspace with
             | WorkspaceAccess.Root root -> root
-            | _ ->
-                LocalAuthority.tryCreate workdir backend.fileAccess.excluded
-                |> Result.mapError (sprintf "%A")
-                |> require
+            | _ -> LocalAuthority.tryCreate workdir backend.fileAccess.excluded |> Failures.require
 
         let reads =
             selected |> Option.map _.binding.readScope |> Option.defaultValue [ workdir ]
@@ -286,7 +278,7 @@ module internal BackendRequests =
                         backend.captures.Issue(
                             selected |> Option.map _.id,
                             workdir,
-                            ProviderJson.stringField output "digest",
+                            JsonValue.stringField output "digest",
                             output.GetProperty("byte_length").GetInt64()
                         )
 
@@ -300,7 +292,7 @@ module internal BackendRequests =
                     JsonSerializer.SerializeToElement data
                 else
                     output)
-            |> require
+            |> Failures.require
 
         Notification.Query("workspace", id, output)
 
@@ -312,13 +304,17 @@ module internal BackendRequests =
         | Request.Message request -> message backend request
         | Request.Rename(id, request) ->
             let target = session request.session_id
-            backend.store.SetSessionTitle(target, request.title) |> require |> ignore
+
+            backend.store.SetSessionTitle(target, request.title)
+            |> Failures.require
+            |> ignore
+
             backend.publishSession target
             Notification.Query("renamed", id, JsonSerializer.SerializeToElement {| session = SessionId.toText target |})
         | Request.Control(id, control) ->
             let receipt =
                 ClientControl.admit backend.limits backend.store backend.validateBinding id control
-                |> require
+                |> Failures.require
 
             backend.publishSession receipt.session
             backend.execution.Wake()
@@ -337,4 +333,4 @@ module internal BackendRequests =
                 else
                     ClientSettings.handle backend.directory backend.config operation request
 
-            Notification.Query("settings", id, require result)
+            Notification.Query("settings", id, Failures.require result)

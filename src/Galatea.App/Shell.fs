@@ -9,11 +9,17 @@ open System.Threading
 open Galatea.Core
 open Galatea.Runtime
 
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type ShellFailure =
     | UnsupportedPlatform
     | InvalidContentLimits
     | InvalidObservationLimit
+
+    member this.Message =
+        match this with
+        | ShellFailure.UnsupportedPlatform -> "The durable shell is unavailable on this platform."
+        | ShellFailure.InvalidContentLimits -> "The shell content limits are invalid."
+        | ShellFailure.InvalidObservationLimit -> "The shell observation limit is invalid."
 
 module Shell =
 
@@ -190,7 +196,7 @@ module Shell =
                     with
                     | Ok header, Ok body ->
                         AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Text body ]
-                        |> Result.mapError (sprintf "%A")
+                        |> Result.mapError Failures.describe
                         |> Some
                     | _ -> None
                 with :? DecoderFallbackException ->
@@ -202,10 +208,10 @@ module Shell =
                 let reference = store.CaptureContent(limits, "application/octet-stream", output)
 
                 ExactText.tryCreate limits.maxInlineUtf8Bytes (metadata snapshot "content_ref")
-                |> Result.mapError (sprintf "%A")
+                |> Result.mapError Failures.describe
                 |> Result.bind (fun header ->
                     AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Reference reference ]
-                    |> Result.mapError (sprintf "%A"))
+                    |> Result.mapError Failures.describe)
 
     let private workingDirectory localLimits authority (context: AttemptContext) requested =
         LocalFilePath.resolve
@@ -213,7 +219,7 @@ module Shell =
             (ShellAuthority.local authority)
             context.binding.workingDirectory
             (Option.defaultValue "." requested)
-        |> Result.mapError (fun failure -> sprintf "%A" failure.reason)
+        |> Result.mapError (fun failure -> Failures.describe failure.reason)
         |> Result.bind (fun path ->
             if Directory.Exists path then
                 Ok path

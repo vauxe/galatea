@@ -14,41 +14,38 @@ module internal DelegateTool =
                  + (presets |> Map.toList |> List.map fst |> String.concat ", "))
                 """{"type":"object","properties":{"operation":{"type":"string","enum":["start","steer","cancel"]},"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"preset":{"type":"string"},"requirements":{"type":"array","items":{"type":"string"}},"goal":{"type":"boolean"},"deadline":{"type":"string"},"handle":{"type":"string"},"message":{"type":"string"},"brief":{"type":"object","properties":{"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"requirements":{"type":"array","items":{"type":"string"}},"goal":{"type":"boolean"},"deadline":{"type":"string"}},"additionalProperties":false}},"required":["operation"],"additionalProperties":false}"""
 
-        let require =
-            function
-            | Ok value -> value
-            | Error detail -> invalidOp (sprintf "%A" detail)
 
         let inputs session (value: JsonElement) =
             match value.ValueKind with
-            | JsonValueKind.String -> Content.text limits (ProviderJson.asString value) |> require
+            | JsonValueKind.String -> Content.text limits (JsonValue.asString value) |> Failures.require
             | JsonValueKind.Object ->
                 for field in value.EnumerateObject() do
                     if field.Name <> "text" && field.Name <> "references" then
                         invalidOp "Unknown brief input field."
 
                 let text =
-                    ProviderJson.optionalString value "text"
+                    JsonValue.optionalString value "text"
                     |> Option.defaultValue ""
                     |> Content.text limits
-                    |> require
+                    |> Failures.require
 
                 let references =
-                    ProviderJson.field value "references"
-                    |> Option.map ProviderJson.items
+                    JsonValue.field value "references"
+                    |> Option.map JsonValue.items
                     |> Option.defaultValue []
                     |> List.map (fun item ->
-                        let digest = ProviderJson.asString item |> ContentDigest.tryParse |> require
+                        let digest = JsonValue.asString item |> ContentDigest.tryParse |> Failures.require
 
-                        if not (store.CanReadContent(session, digest) |> require) then
+                        if not (store.CanReadContent(session, digest) |> Failures.require) then
                             invalidOp "The parent cannot read this content reference."
 
                         store.ContentReference digest
-                        |> require
+                        |> Failures.require
                         |> Option.defaultWith (fun () -> invalidOp "Content reference is unavailable.")
                         |> ContentPart.Reference)
 
-                AgentContent.tryCreate limits (AgentContent.parts text @ references) |> require
+                AgentContent.tryCreate limits (AgentContent.parts text @ references)
+                |> Failures.require
             | _ -> invalidOp "inputs must be text or an object containing text and references."
 
 
@@ -81,16 +78,15 @@ module internal DelegateTool =
                     try
                         let arguments =
                             MachineJson.parseObject "delegate arguments" (ExactText.value call.arguments)
-                            |> require
+                            |> Failures.require
 
-                        let text name = ProviderJson.stringField arguments name
+                        let text name = JsonValue.stringField arguments name
 
-                        let optional name =
-                            ProviderJson.optionalString arguments name
+                        let optional name = JsonValue.optionalString arguments name
 
                         let strings name fallback =
-                            ProviderJson.field arguments name
-                            |> Option.map (fun value -> ProviderJson.items value |> List.map ProviderJson.asString)
+                            JsonValue.field arguments name
+                            |> Option.map (fun value -> JsonValue.items value |> List.map JsonValue.asString)
                             |> Option.defaultValue fallback
 
                         let operation = text "operation"
@@ -121,10 +117,10 @@ module internal DelegateTool =
                             match operation with
                             | "start" ->
                                 let child =
-                                    match store.StartedChild context.callId |> require with
+                                    match store.StartedChild context.callId |> Failures.require with
                                     | Some child -> child
                                     | None ->
-                                        let parent = store.Session context.session |> require |> Option.get
+                                        let parent = store.Session context.session |> Failures.require |> Option.get
 
                                         let preset =
                                             optional "preset"
@@ -161,29 +157,29 @@ module internal DelegateTool =
                                                 writeScope = write }
 
                                         let inputs =
-                                            ProviderJson.field arguments "inputs"
+                                            JsonValue.field arguments "inputs"
                                             |> Option.map (inputs parent.id)
-                                            |> Option.defaultWith (fun () -> Content.text limits "" |> require)
+                                            |> Option.defaultWith (fun () -> Content.text limits "" |> Failures.require)
 
                                         let deadline =
                                             optional "deadline"
-                                            |> Option.map (Instant.tryParseUtc >> require)
-                                            |> Option.orElse (store.CallDeadline context.callId |> require)
+                                            |> Option.map (Instant.tryParseUtc >> Failures.require)
+                                            |> Option.orElse (store.CallDeadline context.callId |> Failures.require)
 
                                         let brief =
                                             { objective =
                                                 ExactText.tryCreate limits.maxInlineUtf8Bytes (text "objective")
-                                                |> require
+                                                |> Failures.require
                                               inputs = inputs
                                               binding = binding
                                               requiredChecks = strings "requirements" [] |> Set.ofList
                                               goal =
-                                                ProviderJson.field arguments "goal"
+                                                JsonValue.field arguments "goal"
                                                 |> Option.map (fun value -> value.GetBoolean())
                                                 |> Option.defaultValue false
                                               deadline = deadline }
 
-                                        store.StartChild(limits, context.callId, brief) |> require
+                                        store.StartChild(limits, context.callId, brief) |> Failures.require
 
 
                                 JsonSerializer.Serialize
@@ -191,11 +187,11 @@ module internal DelegateTool =
                                        handle = CallId.toText context.callId
                                        child = SessionId.toText child |}
                             | "steer" ->
-                                let handle = text "handle" |> CallId.tryParse |> require
+                                let handle = text "handle" |> CallId.tryParse |> Failures.require
 
-                                if not (store.HasSteeredChild(context.callId, handle) |> require) then
+                                if not (store.HasSteeredChild(context.callId, handle) |> Failures.require) then
                                     let revision =
-                                        ProviderJson.field arguments "brief"
+                                        JsonValue.field arguments "brief"
                                         |> Option.map (fun value ->
                                             if value.ValueKind <> JsonValueKind.Object then
                                                 invalidOp "brief must be an object."
@@ -219,50 +215,50 @@ module internal DelegateTool =
                                                     invalidOp ("Unsupported brief revision field: " + field.Name)
 
                                             let strings name =
-                                                ProviderJson.field value name
+                                                JsonValue.field value name
                                                 |> Option.map (fun array ->
-                                                    ProviderJson.items array |> List.map ProviderJson.asString)
+                                                    JsonValue.items array |> List.map JsonValue.asString)
 
                                             let write = strings "write_scope"
                                             let offered = strings "tools" |> Option.map Set.ofList
 
                                             { objective =
-                                                ProviderJson.optionalString value "objective"
+                                                JsonValue.optionalString value "objective"
                                                 |> Option.map (fun text ->
-                                                    ExactText.tryCreate limits.maxInlineUtf8Bytes text |> require)
+                                                    ExactText.tryCreate limits.maxInlineUtf8Bytes text
+                                                    |> Failures.require)
                                               inputs =
-                                                ProviderJson.field value "inputs"
-                                                |> Option.map (inputs context.session)
+                                                JsonValue.field value "inputs" |> Option.map (inputs context.session)
                                               tools = offered
-                                              workingDirectory = ProviderJson.optionalString value "workdir"
+                                              workingDirectory = JsonValue.optionalString value "workdir"
                                               readScope = strings "read_scope"
                                               writeScope = write
                                               requiredChecks = strings "requirements" |> Option.map Set.ofList
                                               goal =
-                                                ProviderJson.field value "goal"
+                                                JsonValue.field value "goal"
                                                 |> Option.map (fun item -> item.GetBoolean())
                                               deadline =
-                                                ProviderJson.optionalString value "deadline"
-                                                |> Option.map (Instant.tryParseUtc >> require) })
+                                                JsonValue.optionalString value "deadline"
+                                                |> Option.map (Instant.tryParseUtc >> Failures.require) })
 
                                     store.SteerChild(
                                         limits,
                                         context.callId,
                                         handle,
-                                        Content.text limits (text "message") |> require,
+                                        Content.text limits (text "message") |> Failures.require,
                                         revision
                                     )
-                                    |> require
+                                    |> Failures.require
 
 
                                 JsonSerializer.Serialize
                                     {| status = "accepted"
                                        handle = CallId.toText handle |}
                             | _ ->
-                                let handle = text "handle" |> CallId.tryParse |> require
-                                let child = store.ChildForCall(context.callId, handle) |> require
+                                let handle = text "handle" |> CallId.tryParse |> Failures.require
+                                let child = store.ChildForCall(context.callId, handle) |> Failures.require
 
-                                if not (store.Controls child.id |> require).ended then
+                                if not (store.Controls child.id |> Failures.require).ended then
                                     store.ApplyControl(
                                         limits,
                                         child.id,
@@ -271,7 +267,7 @@ module internal DelegateTool =
                                         SessionControl.Cancel,
                                         Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
                                     )
-                                    |> require
+                                    |> Failures.require
                                     |> ignore
 
                                 JsonSerializer.Serialize
@@ -282,5 +278,8 @@ module internal DelegateTool =
                     with
                     | :? StoreFailure as failure -> return raise failure
                     | failure ->
-                        return CallOutcome.Refused(Problem.create (Content.text limits failure.Message |> require))
+                        return
+                            CallOutcome.Refused(
+                                Problem.create (Content.text limits failure.Message |> Failures.require)
+                            )
                 } }

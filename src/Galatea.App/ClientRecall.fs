@@ -7,10 +7,6 @@ open Galatea.Runtime
 open Galatea.Protocol
 
 module internal ClientRecall =
-    let private require =
-        function
-        | Ok value -> value
-        | Error detail -> invalidOp detail
 
     let private recordId (identity: string) =
         match identity.Split(':') with
@@ -24,14 +20,13 @@ module internal ClientRecall =
         | _ -> identity
 
     let private contentReference (store: Store) session digest =
-        let digest =
-            ContentDigest.tryParse digest |> Result.mapError (sprintf "%A") |> require
+        let digest = ContentDigest.tryParse digest |> Failures.require
 
-        if not (store.CanReadContent(session, digest) |> require) then
+        if not (store.CanReadContent(session, digest) |> Failures.require) then
             invalidOp "Content is unavailable to this Session."
 
         store.ContentReference digest
-        |> require
+        |> Failures.require
         |> Option.defaultWith (fun () -> invalidOp "Content is unavailable to this Session.")
 
     let private contentBytes (store: Store) session digest offset maximum =
@@ -40,7 +35,8 @@ module internal ClientRecall =
         if offset < 0L || maximum < 1 || maximum > 16_384 then
             invalidOp "Content read bounds are invalid."
 
-        let bytes = store.ReadContent(reference, offset, maximum, 16_384) |> require
+        let bytes =
+            store.ReadContent(reference, offset, maximum, 16_384) |> Failures.require
 
         let decode bytes =
             try
@@ -78,7 +74,7 @@ module internal ClientRecall =
     let private recordText (store: Store) session identity entry field offset maximum =
         let selected =
             store.ConversationRecord(session, recordId identity)
-            |> require
+            |> Failures.require
             |> Option.defaultWith (fun () -> invalidOp "Conversation record is unavailable.")
             |> ClientPresentation.conversationEntry session entry
             |> Option.defaultWith (fun () -> invalidOp "Conversation entry is unavailable.")
@@ -92,7 +88,7 @@ module internal ClientRecall =
             if part.byte_length <> Some(ExactContentRef.byteLength reference) then
                 invalidOp "Retained content length does not match the record."
 
-            store.ReadContent(reference, offset, count, 16_384) |> require
+            store.ReadContent(reference, offset, count, 16_384) |> Failures.require
 
         ClientPresentation.recordText readReference selected field offset maximum
         |> JsonSerializer.SerializeToElement
@@ -127,14 +123,13 @@ module internal ClientRecall =
                 compact
 
         store.ConversationPage(session, query, Option.map recordId anchor, identity, cursor, size)
-        |> require
+        |> Failures.require
         |> fit
 
     let read (store: Store) (request: HistoryRead) =
-        let session =
-            SessionId.tryParse request.session |> Result.mapError (sprintf "%A") |> require
+        let session = SessionId.tryParse request.session |> Failures.require
 
-        if (store.Session session |> require).IsNone then
+        if (store.Session session |> Failures.require).IsNone then
             invalidOp "Session is unavailable."
 
         match request.view with
@@ -146,6 +141,6 @@ module internal ClientRecall =
             conversation store session query.query query.around query.record query.cursor query.pageSize
 
     let handle (store: Store) (request: JsonElement) =
-        let selector = ProviderJson.stringField request "session"
+        let selector = JsonValue.stringField request "session"
         let session = ClientControl.resolveSession store selector
-        RecallTool.query store session.id request |> require
+        RecallTool.query store session.id request |> Failures.require

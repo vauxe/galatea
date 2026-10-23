@@ -3,12 +3,19 @@ namespace Galatea.Core
 open System
 open System.Text
 
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type IdentityError =
     | MissingMaterial
     | InvalidMaterial
     | MaterialLimitExceeded
     | InvalidFormat
+
+    member this.Message =
+        match this with
+        | IdentityError.MissingMaterial -> "An identity requires material."
+        | IdentityError.InvalidMaterial -> "Identity material must be valid Unicode."
+        | IdentityError.MaterialLimitExceeded -> "Identity material exceeds 8 parts or 1,024 UTF-8 bytes."
+        | IdentityError.InvalidFormat -> "The identity has an invalid format."
 
 module private StableIdentity =
     let maximumMaterialParts = 8

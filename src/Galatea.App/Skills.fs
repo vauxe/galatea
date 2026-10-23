@@ -11,11 +11,17 @@ open Galatea.Runtime
 open YamlDotNet.Core
 open YamlDotNet.RepresentationModel
 
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type SkillsFailure =
     | InvalidLimit
     | InvalidDirectory of string
     | InvalidSkill of string
+
+    member this.Message =
+        match this with
+        | SkillsFailure.InvalidLimit -> "The Skill catalog limit is invalid."
+        | SkillsFailure.InvalidDirectory reason -> "Invalid Skills directory: " + reason
+        | SkillsFailure.InvalidSkill reason -> "Invalid Skill: " + reason
 
 type SkillCatalogEntry =
     { name: string
@@ -188,7 +194,7 @@ module Skills =
         | SkillsFailure.InvalidSkill reason -> { source = source; reason = reason }
         | failure ->
             { source = source
-              reason = sprintf "%A" failure }
+              reason = Failures.describe failure }
 
     let private discover maximumBytes directory =
         if maximumBytes <= 0 then
@@ -254,10 +260,10 @@ module Skills =
 
     let private content limits value =
         ExactText.tryCreate limits.maxInlineUtf8Bytes value
-        |> Result.mapError (sprintf "%A")
+        |> Result.mapError Failures.describe
         |> Result.bind (fun text ->
             AgentContent.tryCreate limits [ ContentPart.Text text ]
-            |> Result.mapError (sprintf "%A"))
+            |> Result.mapError Failures.describe)
 
     let private diagnostic limits reason =
         JsonSerializer.Serialize
@@ -350,7 +356,7 @@ module Skills =
             |> Result.bind (findSkill skills)
             |> Result.bind (fun skill ->
                 readInstructions maximumBytes skill.instructions
-                |> Result.mapError (sprintf "%A")
+                |> Result.mapError Failures.describe
                 |> Result.bind (fun (body, digest) ->
                     if digest <> skill.digest then
                         Error "skill instructions changed after activation; start a new run"
@@ -432,7 +438,7 @@ module Skills =
                                 let captured = store.CaptureContent(limits, mediaType, bytes)
 
                                 AgentContent.tryCreate limits [ ContentPart.Reference captured ]
-                                |> Result.mapError (sprintf "%A")
+                                |> Result.mapError Failures.describe
 
                             match inlineText with
                             | Some body ->
