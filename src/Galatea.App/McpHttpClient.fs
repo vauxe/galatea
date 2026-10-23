@@ -395,6 +395,18 @@ module internal McpHttpClient =
                         return raise error
             }
 
+        let notify method params' =
+            task {
+                let message =
+                    JsonSerializer.Serialize
+                        {| jsonrpc = "2.0"
+                           method = method
+                           ``params`` = params' |}
+
+                let! _ = execute method None message CancellationToken.None
+                return ()
+            }
+
         let call method params' cancellation =
             task {
                 let id = nextRequestId ()
@@ -406,25 +418,31 @@ module internal McpHttpClient =
                            method = method
                            ``params`` = params' |}
 
-                match! execute method (Some id) message cancellation with
-                | Some result ->
-                    if method = "initialize" then
-                        initializeParams <- Some params'
+                try
+                    match! execute method (Some id) message cancellation with
+                    | Some result ->
+                        if method = "initialize" then
+                            initializeParams <- Some params'
 
-                    return result
-                | None -> return raise (InvalidDataException "mcp call produced no response")
-            }
+                        return result
+                    | None -> return raise (InvalidDataException "mcp call produced no response")
+                with
+                | :? TimeoutException
+                | :? OperationCanceledException as stopped when method <> "initialize" ->
+                    // Closing the HTTP request does not cancel the server's work. As in the MCP base
+                    // protocol, tell the server that the client stopped waiting.
+                    (notify
+                        "notifications/cancelled"
+                        {| requestId = id
+                           reason = stopped.Message |})
+                        .ContinueWith(
+                            (fun (failed: Task) -> failed.Exception |> ignore),
+                            TaskContinuationOptions.OnlyOnFaulted
+                        )
+                    |> ignore
 
-        let notify method params' =
-            task {
-                let message =
-                    JsonSerializer.Serialize
-                        {| jsonrpc = "2.0"
-                           method = method
-                           ``params`` = params' |}
-
-                let! _ = execute method None message CancellationToken.None
-                return ()
+                    ExceptionDispatchInfo.Capture(stopped).Throw()
+                    return raise stopped
             }
 
         let dispose () =
