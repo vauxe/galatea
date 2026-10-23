@@ -51,7 +51,7 @@ Expected contract refusals remain result values.
 `SessionStatus` reads the Session, goal, budget, and active Call summary in one transaction.
 App converts this detached value into client snapshots.
 
-`StoreRecords` and `GoalRecords` receive an existing transaction.
+`StoreRecords` and `WorkRecords` receive an existing transaction.
 Higher-level Store operations can combine related changes in one commit.
 Context helpers use the same records.
 
@@ -75,9 +75,9 @@ Context helpers use the same records.
 | [ContentStore.fs](ContentStore.fs) | Saves and verifies content files. Enforces access and byte limits. Replaces large inline content with references. |
 | [ContentPreview.fs](ContentPreview.fs) | Creates bounded text previews without splitting UTF-8 characters. |
 | [RecallStore.fs](RecallStore.fs) | Searches retained record text and content metadata. Returns bounded pages and record byte ranges. |
-| [GoalRecords.fs](GoalRecords.fs) | Reads, sets, cancels, and saves goals within transactions. Manages child waiting notices and continuations, with one shared continuation instruction. |
+| [WorkRecords.fs](WorkRecords.fs) | Creates and saves authorized work. Invalidates completion candidates when guidance or model dispatch resumes work. Manages child waiting notices and continuations, with one shared continuation instruction. |
 | [GoalTool.fs](GoalTool.fs) | Declares the native goal-decision tool and strictly decodes its arguments. |
-| [GoalStore.fs](GoalStore.fs) | Validates and commits native goal decisions. Wakes waiting goals, schedules bounded continuations, and enforces deadlines. |
+| [WorkStore.fs](WorkStore.fs) | Validates native goal decisions and settles completion candidates for both work policies. Schedules authorized continuations and enforces work lifetimes. |
 | [CheckResults.fs](CheckResults.fs) | Renders check receipts. Parses reviewer verdicts. |
 | [CheckWork.fs](CheckWork.fs) | Binds required checks and admits their Calls for goal verification and ordinary child reports. |
 | [DelegationStore.fs](DelegationStore.fs) | Starts and steers child Sessions. Revises briefs and delivers progress and final reports. |

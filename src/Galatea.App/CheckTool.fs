@@ -158,7 +158,7 @@ module internal CheckTool =
 
                         CheckVerdict.Unknown, details
 
-            { requirement = name
+            { checkName = name
               verdict = verdict
               details = details }
 

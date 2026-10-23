@@ -6,6 +6,7 @@
     <Compile Include="ClientContracts.fs" />
     <Compile Include="HistorySlices.fs" />
     <Compile Include="Protocol.fs" />
+    <Compile Include="CapabilityPage.fs" />
     <Compile Include="WorkspaceText.fs" />
     <Compile Include="WorkspaceResponse.fs" />
     <Compile Include="ClientProtocol.fs" />

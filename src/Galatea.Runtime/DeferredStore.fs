@@ -117,7 +117,7 @@ module DeferredStore =
 
                 for call, body in due do
                     let input =
-                        derivedInput transaction sessionId call "deferred" InputKind.Completion body
+                        derivedInput transaction sessionId call "deferred" InputKind.DeferredResult body
 
                     execute
                         transaction

@@ -138,12 +138,13 @@ let private start (store: Store) (call: Call) =
     let _, attempt = store.ClaimCall(limits, call.id, Instant 3L) |> ok
 
     let brief =
-        { objective = exact "Produce a useful result."
+        { definition =
+            { objective = exact "Produce a useful result."
+              requiredChecks = Set.empty
+              deadline = None }
           inputs = body "Selected context."
           binding = call.binding
-          requiredChecks = Set.empty
-          goal = false
-          deadline = None }
+          goal = false }
 
     let child = store.StartChild(limits, call.id, brief) |> ok
 
@@ -174,7 +175,37 @@ let tests =
         "delegation"
         [ testList
               "integration"
-              [ testCase "child preview falls back to its saved brief objective"
+              [ testCase "clearing an absent goal preserves ordinary assigned work"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let _, calls = prepare store root 1
+                        let child, _ = start store calls.Head
+                        let before = store.Work child |> ok |> Option.get
+                        Expect.isNone (store.Goal child |> ok) "ordinary work has no continued goal"
+
+                        let clear () =
+                            store.ApplyControl(
+                                limits,
+                                child,
+                                "clear-absent-goal",
+                                owner,
+                                SessionControl.Goal(0L, None),
+                                Instant 5L
+                            )
+                            |> ok
+
+                        let accepted = clear ()
+                        Expect.isFalse accepted.duplicate "first control is admitted"
+                        Expect.isTrue (clear ()).duplicate "retry returns the same receipt"
+
+                        Expect.equal
+                            (store.Work child |> ok |> Option.get)
+                            before
+                            "clearing no goal cannot cancel or revise its assignment"
+
+                        Expect.isFalse (store.Controls child |> ok).ended "the child remains available")
+                testCase "child preview falls back to its saved brief objective"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
@@ -185,7 +216,7 @@ let tests =
 
                         Expect.equal
                             (store.SessionPreview child |> ok)
-                            (ExactText.value brief.objective)
+                            (ExactText.value brief.definition.objective)
                             "brief objective provides a readable child preview"
 
                         let matching =
@@ -217,7 +248,7 @@ let tests =
                             let report =
                                 store.PendingInputs parent
                                 |> ok
-                                |> List.find (fun input -> input.kind = InputKind.Completion)
+                                |> List.find (fun input -> input.kind = InputKind.DeferredResult)
 
                             let reference = AgentContent.references report.content |> List.exactlyOne
 
@@ -261,7 +292,7 @@ let tests =
                         Expect.equal
                             (reopened.PendingInputs parent
                              |> ok
-                             |> List.filter (fun input -> input.kind = InputKind.Completion)
+                             |> List.filter (fun input -> input.kind = InputKind.DeferredResult)
                              |> List.map _.id)
                             [ reportId ]
                             "one durable report"
@@ -279,12 +310,13 @@ let tests =
                         let _, started = store.ClaimCall(limits, call.id, Instant 3L) |> ok
 
                         let brief: DelegationBrief =
-                            { objective = exact "Finish the artifact"
+                            { definition =
+                                { objective = exact "Finish the artifact"
+                                  requiredChecks = Set.empty
+                                  deadline = None }
                               inputs = body "Evidence"
                               binding = call.binding
-                              requiredChecks = Set.empty
-                              goal = true
-                              deadline = None }
+                              goal = true }
 
                         let child = store.StartChild(limits, call.id, brief) |> ok
 
@@ -307,7 +339,7 @@ let tests =
                             |> ignore
 
                         let nativeDecision decision =
-                            store.PrepareGoalWork(child, limits) |> ok |> ignore
+                            store.PrepareContinuation(child, limits) |> ok |> ignore
 
                             let request =
                                 { request store child with
@@ -404,7 +436,7 @@ let tests =
                         let report =
                             store.PendingInputs parent
                             |> ok
-                            |> List.find (fun input -> input.kind = InputKind.Completion)
+                            |> List.find (fun input -> input.kind = InputKind.DeferredResult)
 
                         use json = System.Text.Json.JsonDocument.Parse(Content.preview report.content)
 
@@ -431,12 +463,13 @@ let tests =
                                 let _, started = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
 
                                 let brief: DelegationBrief =
-                                    { objective = exact "Inspect the artifact"
+                                    { definition =
+                                        { objective = exact "Inspect the artifact"
+                                          requiredChecks = set [ "tests" ]
+                                          deadline = None }
                                       inputs = body "Evidence"
                                       binding = calls.Head.binding
-                                      requiredChecks = set [ "tests" ]
-                                      goal = false
-                                      deadline = None }
+                                      goal = false }
 
                                 let child = store.StartChild(limits, calls.Head.id, brief) |> ok
 
@@ -494,7 +527,7 @@ let tests =
                             let report =
                                 reopened.PendingInputs parent
                                 |> ok
-                                |> List.find (fun input -> input.kind = InputKind.Completion)
+                                |> List.find (fun input -> input.kind = InputKind.DeferredResult)
 
                             let text =
                                 AgentContent.parts report.content
@@ -576,24 +609,132 @@ let tests =
                             Expect.isEmpty
                                 (store.PendingInputs parent
                                  |> ok
-                                 |> List.filter (fun input -> input.kind = InputKind.Completion))
+                                 |> List.filter (fun input -> input.kind = InputKind.DeferredResult))
                                 "no false failure reaches the parent")
+                testCase "ordinary verification cannot finish after parent guidance or cancellation"
+                <| fun () ->
+                    for cancelled in [ false; true ] do
+                        temporary (fun root ->
+                            let child, expected =
+                                use store = Store.openDirectory root |> ok
+                                store.ConfigureChecks(set [ "tests" ])
+                                let parent, calls = prepare store root 2
+                                let _, started = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
+
+                                let brief: DelegationBrief =
+                                    { definition =
+                                        { objective = exact "Inspect"
+                                          requiredChecks = set [ "tests" ]
+                                          deadline = None }
+                                      inputs = body "Context"
+                                      binding = calls.Head.binding
+                                      goal = false }
+
+                                let child = store.StartChild(limits, calls.Head.id, brief) |> ok
+
+                                store.CompleteCall(
+                                    limits,
+                                    started.id,
+                                    CallOutcome.Returned(ToolOutput.Content None),
+                                    Instant 4L
+                                )
+                                |> ok
+                                |> ignore
+
+                                let bind _ _ =
+                                    Ok("checker", ReplayPolicy.Repeatable, None)
+
+                                let _, model = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
+
+                                store.CommitTurn(limits, model.id, response [], bind, Instant 6L)
+                                |> ok
+                                |> ignore
+
+                                store.AdvanceChildren(limits, Instant 7L, bind) |> ok |> ignore
+                                let work = store.Work child |> ok |> Option.get
+
+                                Expect.equal
+                                    work.policy
+                                    WorkPolicy.ReturnWhenStopped
+                                    "ordinary work has an explicit policy"
+
+                                Expect.equal
+                                    work.state
+                                    WorkState.Verifying
+                                    "ordinary work shares the verification phase"
+
+                                let _, check =
+                                    store.ClaimCall(limits, List.exactlyOne work.verificationCalls, Instant 8L)
+                                    |> ok
+
+                                if cancelled then
+                                    store.ApplyControl(
+                                        limits,
+                                        parent,
+                                        "cancel",
+                                        owner,
+                                        SessionControl.Cancel,
+                                        Instant 9L
+                                    )
+                                    |> ok
+                                    |> ignore
+                                else
+                                    store.ClaimCall(limits, calls[1].id, Instant 9L) |> ok |> ignore
+
+                                    store.SteerChild(
+                                        limits,
+                                        calls[1].id,
+                                        calls.Head.id,
+                                        body "Inspect the revised artifact",
+                                        None
+                                    )
+                                    |> ok
+
+                                    Expect.equal
+                                        (store.Work child |> ok |> Option.get).phase
+                                        WorkPhase.Active
+                                        "parent guidance invalidates the proposal in its transaction"
+
+                                store.CompleteCall(
+                                    limits,
+                                    check.id,
+                                    CallOutcome.Returned(
+                                        ToolOutput.Check
+                                            { checkName = "tests"
+                                              verdict = CheckVerdict.Pass
+                                              details = body "Old checks passed" }
+                                    ),
+                                    Instant 10L
+                                )
+                                |> ok
+                                |> ignore
+                                // Settlement must enforce inherited revocation even without a child-report scan.
+                                store.SettleWorkVerifications(limits, Instant 11L) |> ok |> ignore
+                                child, if cancelled then WorkState.Cancelled else WorkState.Active
+
+                            use restored = Store.openDirectory root |> ok
+
+                            Expect.equal
+                                (restored.Work child |> ok |> Option.get).state
+                                expected
+                                "late results cannot restore a superseded or cancelled candidate after restart")
                 testCase "ordinary child reports a failed required check without an assessment"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
                         store.ConfigureChecks(set [ "tests" ])
-                        let parent, calls = prepare store root 1
+                        let parent, calls = prepare store root 3
                         let call = calls.Head
                         let _, started = store.ClaimCall(limits, call.id, Instant 3L) |> ok
 
                         let brief: DelegationBrief =
-                            { objective = exact "Inspect the artifact"
+                            { definition =
+                                { objective = exact "Inspect the artifact"
+                                  requiredChecks = set [ "tests" ]
+                                  deadline = None }
                               inputs = body "Evidence"
                               binding = call.binding
-                              requiredChecks = set [ "tests" ]
-                              goal = false
-                              deadline = None }
+                              goal = false }
 
                         let child = store.StartChild(limits, call.id, brief) |> ok
 
@@ -608,6 +749,11 @@ let tests =
 
                         let bind _ _ =
                             Ok("checker", ReplayPolicy.Repeatable, None)
+
+                        store.ClaimCall(limits, calls[1].id, Instant 4L) |> ok |> ignore
+
+                        store.SteerChild(limits, calls[1].id, call.id, body "Accepted guidance", None)
+                        |> ok
 
                         let _, attempt = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
 
@@ -640,7 +786,7 @@ let tests =
 
 
                         let result =
-                            { requirement = "tests"
+                            { checkName = "tests"
                               verdict = CheckVerdict.Fail
                               details = details }
 
@@ -652,6 +798,38 @@ let tests =
                         )
                         |> ok
                         |> ignore
+
+                        store.SettleWorkVerifications(limits, Instant 10L) |> ok |> ignore
+
+                        Expect.equal
+                            (store.Work child |> ok |> Option.get).state
+                            WorkState.Completed
+                            "work can finish before report delivery"
+
+                        Expect.isFalse (store.Controls child |> ok).ended "the Session still owes its final report"
+
+                        store.SteerChild(limits, calls[1].id, call.id, body "Accepted guidance", None)
+                        |> ok
+
+                        store.ClaimCall(limits, calls[2].id, Instant 10L) |> ok |> ignore
+
+                        Expect.isError
+                            (store.SteerChild(limits, calls[2].id, call.id, body "Too late", None))
+                            "new parent guidance is rejected before it can be silently retired"
+
+                        let childSession = store.Session child |> ok |> Option.get
+
+                        Expect.isError
+                            (store.AdmitMessage(
+                                limits,
+                                { requestId = "late-user"
+                                  selector = childSession.selector
+                                  requestedWorkdir = None
+                                  binding = childSession.binding
+                                  content = body "Too late" },
+                                target = child
+                            ))
+                            "new user guidance cannot enter terminal child work"
 
                         Expect.equal
                             (store.AdvanceChildren(limits, Instant 10L, bind) |> ok)
@@ -667,7 +845,7 @@ let tests =
                         let report =
                             store.PendingInputs parent
                             |> ok
-                            |> List.find (fun input -> input.kind = InputKind.Completion)
+                            |> List.find (fun input -> input.kind = InputKind.DeferredResult)
 
                         use json = System.Text.Json.JsonDocument.Parse(Content.preview report.content)
 
@@ -689,12 +867,13 @@ let tests =
                         let _, started = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
 
                         let brief: DelegationBrief =
-                            { objective = exact "Original task"
+                            { definition =
+                                { objective = exact "Original task"
+                                  requiredChecks = set [ "tests" ]
+                                  deadline = Some(Instant 100L) }
                               inputs = body "Evidence"
                               binding = calls[0].binding
-                              requiredChecks = set [ "tests" ]
-                              goal = true
-                              deadline = Some(Instant 100L) }
+                              goal = true }
 
                         let child = store.StartChild(limits, calls[0].id, brief) |> ok
 
@@ -728,7 +907,23 @@ let tests =
                             "Revised task"
                             "goal reads new objective"
 
-                        Expect.equal goal.definition.requiredChecks brief.requiredChecks "checks persist"
+                        Expect.equal goal.definition.requiredChecks brief.definition.requiredChecks "checks persist"
+                        let epoch = store.PresentationEpoch child |> ok |> Option.get
+                        store.RecordPresentation(limits, child, epoch, None) |> ok
+
+                        let presented =
+                            store.PendingInputs child
+                            |> ok
+                            |> List.filter (fun input -> input.kind = InputKind.Presentation)
+                            |> List.map (fun input -> Content.preview input.content)
+                            |> String.concat "\n"
+
+                        Expect.equal
+                            (presented.Split("Revised task", StringSplitOptions.None).Length - 1)
+                            1
+                            "the shared brief and goal definition appears once"
+
+                        Expect.stringContains presented "Evidence" "selected child context is retained"
                         store.ClaimCall(limits, calls[2].id, Instant 6L) |> ok |> ignore
 
                         Expect.isError
@@ -753,12 +948,13 @@ let tests =
                             let _, startAttempt = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
 
                             let original: DelegationBrief =
-                                { objective = exact "Original"
+                                { definition =
+                                    { objective = exact "Original"
+                                      requiredChecks = Set.empty
+                                      deadline = None }
                                   inputs = body "Original context"
                                   binding = calls[0].binding
-                                  requiredChecks = Set.empty
-                                  goal = false
-                                  deadline = None }
+                                  goal = false }
 
                             let child = store.StartChild(limits, calls[0].id, original) |> ok
                             let originalEpoch = store.PresentationEpoch child |> ok |> Option.get
@@ -814,7 +1010,7 @@ let tests =
                                 "retry does not increment the revision or restore obsolete work"
 
                             Expect.equal
-                                current.assignment.Value.brief.objective
+                                current.assignment.Value.grant.definition.objective
                                 (exact "Final objective")
                                 "latest objective survives an old retry"
 
@@ -842,12 +1038,14 @@ let tests =
                         let request = request restored child
 
                         Expect.isTrue
-                            (request.conversation
-                             |> List.exists (function
-                                 | TranscriptItem.Input(_, value) ->
-                                     (Content.preview value).Contains("Final objective")
-                                     && (Content.preview value).Contains("New evidence")
-                                 | _ -> false))
+                            (let text =
+                                request.conversation
+                                |> List.choose (function
+                                    | TranscriptItem.Input(_, value) -> Some(Content.preview value)
+                                    | _ -> None)
+                                |> String.concat "\n"
+
+                             text.Contains("Final objective") && text.Contains("New evidence"))
                             "next request includes the latest assignment and retained context"
 
                         Expect.isNone (restored.PresentationEpoch child |> ok) "presentation records once")
@@ -871,9 +1069,11 @@ let tests =
                                 "invalid update refused"
 
                             Expect.equal
-                                (store.Session child |> ok |> Option.get).assignment.Value.brief
-                                original
-                                "brief unchanged"
+                                (store.Session child |> ok |> Option.get).assignment.Value.grant
+                                { definition = original.definition
+                                  inputs = original.inputs
+                                  binding = original.binding }
+                                "grant unchanged"
 
                         store.Configure
                             { ExecutionLimits.defaults with
@@ -978,7 +1178,7 @@ let tests =
                         Expect.equal
                             (store.PendingInputs parent
                              |> ok
-                             |> List.filter (fun input -> input.kind = InputKind.Completion)
+                             |> List.filter (fun input -> input.kind = InputKind.DeferredResult)
                              |> List.length)
                             2
                             "each ready child reports once"
@@ -995,12 +1195,13 @@ let tests =
                             let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
 
                             let brief =
-                                { objective = exact "Analyze the evidence."
+                                { definition =
+                                    { objective = exact "Analyze the evidence."
+                                      requiredChecks = Set.empty
+                                      deadline = None }
                                   inputs = body "Evidence A."
                                   binding = calls.Head.binding
-                                  requiredChecks = Set.empty
-                                  goal = false
-                                  deadline = None }
+                                  goal = false }
 
                             let child = store.StartChild(limits, calls.Head.id, brief) |> ok
 
@@ -1014,7 +1215,9 @@ let tests =
                                     limits,
                                     calls.Head.id,
                                     { brief with
-                                        objective = exact "changed" }
+                                        definition =
+                                            { brief.definition with
+                                                objective = exact "changed" } }
                                 ))
                                 "same Call cannot change its brief"
 
@@ -1072,7 +1275,7 @@ let tests =
                         let report =
                             reopened.PendingInputs parent
                             |> ok
-                            |> List.find (fun input -> input.kind = InputKind.Completion)
+                            |> List.find (fun input -> input.kind = InputKind.DeferredResult)
 
                         Expect.equal
                             report.source
@@ -1345,10 +1548,11 @@ let tests =
                         let _, startAttempt = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
 
                         let original: DelegationBrief =
-                            { objective = exact "Review notes"
+                            { definition =
+                                { objective = exact "Review notes"
+                                  deadline = None
+                                  requiredChecks = Set.empty }
                               inputs = body "context"
-                              deadline = None
-                              requiredChecks = Set.empty
                               goal = false
                               binding =
                                 { calls[0].binding with
@@ -1375,7 +1579,7 @@ let tests =
                         let current = restored.Session child |> ok |> Option.get
 
                         Expect.equal
-                            current.assignment.Value.brief.binding.workingDirectory
+                            current.assignment.Value.grant.binding.workingDirectory
                             (Path.Combine(destination, "notes"))
                             "live brief follows restored notes"
 
@@ -1409,12 +1613,13 @@ let tests =
                         let original = calls.Head.binding
 
                         let brief binding =
-                            { objective = exact "Inspect."
+                            { definition =
+                                { objective = exact "Inspect."
+                                  requiredChecks = Set.empty
+                                  deadline = None }
                               inputs = body "context"
                               binding = binding
-                              requiredChecks = Set.empty
-                              goal = false
-                              deadline = None }
+                              goal = false }
 
                         for widened in
                             [ { original with
@@ -1526,12 +1731,13 @@ let tests =
                             let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
 
                             let brief =
-                                { objective = exact "Child work"
+                                { definition =
+                                    { objective = exact "Child work"
+                                      requiredChecks = Set.empty
+                                      deadline = Some(Instant 90L) }
                                   inputs = body "context"
                                   binding = calls.Head.binding
-                                  requiredChecks = Set.empty
-                                  goal = false
-                                  deadline = Some(Instant 90L) }
+                                  goal = false }
 
                             let child = store.StartChild(limits, calls.Head.id, brief) |> ok
 
@@ -1571,7 +1777,7 @@ let tests =
                                 "the inherited or assignment deadline rejects a new child turn"
 
                             if expire then
-                                store.ExpireGoal(parent, limits, Instant 50L) |> ok |> ignore
+                                store.ExpireWork(parent, limits, Instant 50L) |> ok |> ignore
 
                                 Expect.isTrue
                                     (store.Controls child |> ok).ended
@@ -1589,12 +1795,13 @@ let tests =
                         let _, attempt = store.ClaimCall(limits, calls[1].id, Instant 3L) |> ok
 
                         let brief =
-                            { objective = exact "Work before the deadline."
+                            { definition =
+                                { objective = exact "Work before the deadline."
+                                  requiredChecks = Set.empty
+                                  deadline = Some(Instant 5L) }
                               inputs = body "context"
                               binding = calls[1].binding
-                              requiredChecks = Set.empty
-                              goal = false
-                              deadline = Some(Instant 5L) }
+                              goal = false }
 
                         let expired = store.StartChild(limits, calls[1].id, brief) |> ok
 
@@ -1634,5 +1841,5 @@ let tests =
                         Expect.isFalse
                             (store.PendingInputs parent
                              |> ok
-                             |> List.exists (fun input -> input.kind = InputKind.Completion))
+                             |> List.exists (fun input -> input.kind = InputKind.DeferredResult))
                             "cancelled reports cannot wake the parent") ] ]

@@ -9,21 +9,8 @@ open Galatea.Protocol
 
 /// Observes the activated host catalog. Inspection never performs discovery or execution.
 module ClientCapabilities =
-    type Entry =
-        { id: string
-          kind: string
-          name: string
-          description: string
-          source: string option
-          contract_key: string option
-          selected: bool option
-          available: bool option
-          activation: string option
-          reason: string option
-          shortened: bool }
-
     type Catalog =
-        { sources: Entry list
+        { sources: CapabilityEntry list
           toolSources: Map<string, string>
           version: string }
 
@@ -49,7 +36,7 @@ module ClientCapabilities =
                 | _ -> "[source unavailable]")
         )
 
-    let private bounded (entry: Entry) =
+    let private bounded (entry: CapabilityEntry) =
         let shorten maximum value =
             sanitize value |> ContentPreview.text maximum
 
@@ -245,12 +232,12 @@ module ClientCapabilities =
                 matching |> List.skip offset |> List.truncate pageSize |> List.map bounded
 
             let output () =
-                JsonSerializer.SerializeToElement
-                    {| session_id = SessionId.toText target
-                       version = version
-                       binding = binding
-                       entries = page
-                       cursor =
+                let response: CapabilityPage =
+                    { session_id = SessionId.toText target
+                      version = version
+                      binding = binding
+                      entries = page
+                      cursor =
                         if offset + page.Length < matching.Length then
                             Some(
                                 JsonSerializer.SerializeToUtf8Bytes
@@ -259,7 +246,9 @@ module ClientCapabilities =
                                 |> Convert.ToBase64String
                             )
                         else
-                            None |}
+                            None }
+
+                JsonSerializer.SerializeToElement response
 
             let mutable result = output ()
 

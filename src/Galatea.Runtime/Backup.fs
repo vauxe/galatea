@@ -423,9 +423,9 @@ module Backup =
                                     session.assignment
                                     |> Option.map (fun assignment ->
                                         { assignment with
-                                            brief =
-                                                { assignment.brief with
-                                                    binding = remapBinding assignment.brief.binding } }) }
+                                            grant =
+                                                { assignment.grant with
+                                                    binding = remapBinding assignment.grant.binding } }) }
 
                         execute
                             transaction

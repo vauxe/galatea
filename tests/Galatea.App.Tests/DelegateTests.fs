@@ -100,13 +100,16 @@ let tests =
                                                     let artifact =
                                                         ModelItem.Text(
                                                             body (
-                                                                ExactText.value assignment.brief.objective + " result"
+                                                                ExactText.value assignment.grant.definition.objective
+                                                                + " result"
                                                             )
                                                         )
 
                                                     return
                                                         [ yield artifact
-                                                          if assignment.brief.goal then
+                                                          if
+                                                              (store.Work request.session |> ok |> Option.get).policy = WorkPolicy.ContinueUntilAccepted
+                                                          then
                                                               yield
                                                                   ModelItem.ToolCall
                                                                       { name = "goal_decide"
@@ -248,7 +251,7 @@ let tests =
 
                             Expect.equal
                                 goals.Head.state
-                                GoalState.Completed
+                                WorkState.Completed
                                 "delegated goal completed through its native decision"
 
                             Expect.isFalse

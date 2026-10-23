@@ -579,12 +579,13 @@ let ``mounted MCP tools use the common capability adapter`` () =
             store.StartChild(
                 limits,
                 call.id,
-                { objective = exact "child"
+                { definition =
+                    { objective = exact "child"
+                      requiredChecks = Set.empty
+                      deadline = None }
                   inputs = body "context"
                   binding = childBinding
-                  requiredChecks = Set.empty
-                  goal = false
-                  deadline = None }
+                  goal = false }
             )
             |> requireOk "child"
 

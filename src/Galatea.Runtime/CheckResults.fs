@@ -41,7 +41,7 @@ module CheckResults =
 
     let header call (report: CheckReport) =
         { kind = "check-result"
-          requirement = report.requirement
+          requirement = report.checkName
           verdict = verdict report.verdict
           call = call |> Option.map CallId.toText }
         |> Serialization.encode

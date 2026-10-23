@@ -15,7 +15,7 @@ Git history records changes. This page does not.
 | context | Native history, recorded goal and notes presentations, compaction, recall, retention, and conservative token estimates | [Context and memory](memory.md) |
 | providers | Responses, Messages, Chat Completions, and Codex HTTP/WebSocket adapters; native replay, visible reasoning, streaming, usage, images, and context-limit recovery | [Provider boundary](providers.md) |
 | tools | Scoped files, version-checked patches, Docker Sandbox shell, installed Skills and supported plugin components, reconnecting MCP mounts, discovery, recall, timers, and configured checks | [Tool interface](tool-interface.md) |
-| delegation and goals | Child Sessions, shared workspaces, steering, deferred reports, native goal decisions, Runtime-run completion verification, bounded continuation, and snapshot reviews | [Delegation](subagents.md) |
+| delegation and goals | One Work lifecycle for ordinary assignments and continued goals; transactional candidate invalidation, deferred reports, bounded continuation, and snapshot reviews | [Delegation](subagents.md) |
 | clients | One shared backend per store, automatic startup and idle exit, local HTTP requests and NDJSON events, script relay, and the Protocol/Terminal-based TUI | [Protocol](client.md), [terminal interactions](terminal-client.md) |
 | configuration | User configuration and data in the selected application directory; workspace model and reasoning defaults for new local Sessions | [Layout and configuration](layout-and-config.md) |
 
@@ -24,7 +24,10 @@ Git history records changes. This page does not.
 ### Runtime and storage
 
 - Stores have no migration. A store from a build with a different schema does not open.
-- Goal verification does not lock workspace writes. Other Sessions or processes can change shared files while required checks run.
+  Stored payloads still use domain record codecs, so internal record changes can require a new store.
+- Continuation and control records still share the Input storage and request-composition path with conversation material.
+- Goal verification does not lock workspace writes or bind all checks to one artifact version.
+  Other Sessions or processes can change shared files while required checks run.
 - An operation can outlive its Attempt deadline. Runtime tracks its capacity and reports a late failure, but cannot stop it.
   Request preparation reads instruction and notes files without cancellation, so shutdown waits for those bounded reads.
 - Real Docker termination of durable shell commands is unqualified.
@@ -38,8 +41,9 @@ Git history records changes. This page does not.
 
 ## Client architecture
 
-- Workspace, settings, capability, and recall replies travel as untyped JSON objects.
+- Workspace, general settings, and recall replies travel as untyped JSON objects.
   The client reads them with lenient defaults, so a missing field becomes an empty value instead of an error.
+  Capability pages use shared typed records and strict decoding before client state accepts them.
 - Panel state stores these replies as JSON and selects panels by name strings.
 - The terminal client commits frame view state, such as focus, scroll position, and reader geometry, directly under its lock.
   Reader geometry still derives from the drawn frame instead of entering the update as an input.

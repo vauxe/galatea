@@ -81,7 +81,7 @@ module Transcript =
         match input.kind with
         | InputKind.ToolResult identity
         | InputKind.PendingResult identity -> TranscriptItem.ToolResult(identity, input.content)
-        | InputKind.Completion
+        | InputKind.DeferredResult
         | InputKind.Control
         | InputKind.Message
         | InputKind.ContextOnly _

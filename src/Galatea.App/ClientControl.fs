@@ -34,7 +34,7 @@ module internal ClientControl =
                     | Resolution.Check check ->
                         BlockedCallResolution.Returned(
                             ToolOutput.Check
-                                { requirement = check.requirement
+                                { checkName = check.requirement
                                   verdict = CheckResults.parseVerdict check.verdict
                                   details = body check.details }
                         )

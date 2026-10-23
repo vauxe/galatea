@@ -290,7 +290,7 @@ let tests =
                         let inputs = reopened.PendingInputs session |> ok
                         Expect.equal inputs.Length 2 "one native acknowledgement and one later completion"
                         Expect.equal inputs[0].kind (InputKind.PendingResult "start") "native pair remains unique"
-                        Expect.equal inputs[1].kind InputKind.Completion "later result is a sourced user item"
+                        Expect.equal inputs[1].kind InputKind.DeferredResult "later result is a sourced user item"
 
                         Expect.equal inputs[1].source (InputSource.Call call) "Call attribution survives restart"
 
@@ -325,7 +325,7 @@ let tests =
                         Expect.isFalse
                             (store.PendingInputs session
                              |> ok
-                             |> List.exists (fun input -> input.kind = InputKind.Completion))
+                             |> List.exists (fun input -> input.kind = InputKind.DeferredResult))
                             "no old result wakes new work")
                 testCase "timer cancellation is idempotent and scoped to its Session"
                 <| fun () ->

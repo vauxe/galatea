@@ -7,11 +7,11 @@ open StoreRecords
 
 type CheckObservation =
     { call: CallId
-      requirement: string
+      checkName: string
       verdict: CheckVerdict
       position: int64 }
 
-module internal GoalSnapshots =
+module internal WorkQueries =
     let resultContent transaction position =
         query
             transaction
@@ -73,33 +73,39 @@ module internal GoalSnapshots =
             (fun reader -> CheckResults.parseVerdict (reader.GetString 0))
         |> List.tryHead
 
-    let verificationSettled transaction (goal: Goal) =
-        goal.evidence
-        |> List.forall (fun id ->
-            scalar
-                transaction
-                "SELECT (SELECT COUNT(*) FROM calls WHERE id = @call AND state IN ('admitted', 'running')) + (SELECT COUNT(*) FROM deferred_results WHERE call_id = @call AND state = 'pending');"
-                [ "@call", box (CallId.toText id) ]
-            |> unbox<int64> = 0L)
+    let verificationSettled transaction session (goal: Work) =
+        let checksSettled =
+            goal.verificationCalls
+            |> List.forall (fun id ->
+                scalar
+                    transaction
+                    "SELECT (SELECT COUNT(*) FROM calls WHERE id = @call AND state IN ('admitted', 'running')) + (SELECT COUNT(*) FROM deferred_results WHERE call_id = @call AND state = 'pending');"
+                    [ "@call", box (CallId.toText id) ]
+                |> unbox<int64> = 0L)
+
+        checksSettled
+        && (goal.policy = WorkPolicy.ContinueUntilAccepted
+            || (pending transaction session
+                |> List.forall (fun call -> List.contains call goal.verificationCalls)))
 
     /// The latest observation for each requirement in a Session.
     let latestChecks transaction session =
         query transaction """
-            SELECT r.call_id, r.requirement, r.verdict, r.position FROM check_observations r JOIN calls c ON c.id = r.call_id
+            SELECT r.call_id, r.check_name, r.verdict, r.position FROM check_observations r JOIN calls c ON c.id = r.call_id
             WHERE c.session_id = @session AND r.position = (
                 SELECT MAX(o.position) FROM check_observations o JOIN calls oc ON oc.id = o.call_id
-                WHERE oc.session_id = @session AND o.requirement = r.requirement)
-            ORDER BY r.requirement;
+                WHERE oc.session_id = @session AND o.check_name = r.check_name)
+            ORDER BY r.check_name;
             """ [ "@session", box (SessionId.toText session) ] (fun reader ->
             { call = CallId.tryParse (reader.GetString 0) |> Database.require
-              requirement = reader.GetString 1
+              checkName = reader.GetString 1
               verdict = CheckResults.parseVerdict (reader.GetString 2)
               position = reader.GetInt64 3 })
 
-    let stoppingAttempt transaction session (goal: Goal) =
+    let stoppingAttempt transaction session (goal: Work) =
         query
             transaction
-            "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.goal_revision = @revision AND c.cancelled = 0 AND a.purpose = 'respond' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
+            "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.work_revision = @revision AND c.cancelled = 0 AND a.purpose = 'respond' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
             [ "@session", box (SessionId.toText session); "@revision", box goal.revision ]
             (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
@@ -127,12 +133,12 @@ module internal GoalSnapshots =
         |> unbox<int64>
         <> 0L
 
-    let waitingReady transaction session (goal: Goal) =
+    let waitingReady transaction session (goal: Work) =
         let pending = pending transaction session |> Set.ofList
         goal.waitingFor |> List.exists (fun id -> not (Set.contains id pending))
 
-module internal GoalTransitions =
-    let pauseIfNeeded transaction session (goal: Goal) =
+module internal WorkTransitions =
+    let pauseIfNeeded transaction session (goal: Work) =
         if goal.continuations >= transaction.limits.maxGoalContinuations then
             let controls = controlsIn transaction session
             saveControls transaction session { controls with paused = true }
@@ -205,12 +211,12 @@ module internal GoalTransitions =
     let currentGoal transaction (call: Call) parent requestPosition now =
 
         let goal =
-            GoalRecords.read transaction call.session
-            |> Option.filter Goals.isOpen
+            WorkRecords.goal transaction call.session
+            |> Option.filter Work.isOpen
             |> Option.defaultWith (fun () -> Dispatch.reject "There is no open goal.")
 
         let revision =
-            scalar transaction "SELECT goal_revision FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
+            scalar transaction "SELECT work_revision FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
 
         if
             revision <> box goal.revision
@@ -222,7 +228,7 @@ module internal GoalTransitions =
         if goal.definition.deadline |> Option.exists (fun due -> now >= due) then
             Dispatch.reject "The goal deadline has expired."
 
-        if GoalSnapshots.hasUnseenGuidance transaction call.session requestPosition then
+        if WorkQueries.hasUnseenGuidance transaction call.session requestPosition then
             Dispatch.reject "New guidance must be read before deciding the goal."
 
         let newerModel =
@@ -258,7 +264,7 @@ module internal GoalTransitions =
         let decision = GoalTool.decodeArguments limits tool.arguments |> Dispatch.require
 
         let pending =
-            GoalSnapshots.pending transaction call.session
+            WorkQueries.pending transaction call.session
             |> List.filter ((<>) call.id)
             |> Set.ofList
 
@@ -287,104 +293,84 @@ module internal GoalTransitions =
                 Dispatch.reject "Required checks need the check tool, which this Session does not grant."
         | GoalAction.Fail -> ()
 
-        Goals.validateDecision goal pending decision |> Dispatch.require
+        Work.validateDecision goal pending decision |> Dispatch.require
 
         let checks =
             match decision.action with
             | GoalAction.Complete ->
                 goal.definition.requiredChecks
                 |> Set.toList
-                |> List.map (fun name -> CheckWork.bind (GoalSnapshots.verificationCall attempt.id name) name bind)
+                |> List.map (fun name -> CheckWork.bind (WorkQueries.verificationCall attempt.id name) name bind)
             | _ -> []
 
         goal, decision, checks
 
-    let apply transaction limits (call: Call) (completed: Attempt) (goal: Goal, decision: GoalDecision, checks) now =
-        GoalRecords.retireContinuation transaction call.session
+    let apply transaction limits (call: Call) (completed: Attempt) (goal: Work, decision: GoalDecision, checks) now =
+        WorkRecords.retireContinuation transaction call.session
 
         let goal =
             { goal with
                 reason = decision.reason
-                lastDecision = Some completed.id
-                waitingFor = [] }
+                lastDecision = Some completed.id }
 
         let ended =
             match decision.action with
             | GoalAction.Wait calls ->
                 { goal with
-                    state = GoalState.Waiting
-                    waitingFor = calls }
-            | GoalAction.Complete when goal.definition.requiredChecks.IsEmpty ->
-                { goal with
-                    state = GoalState.Completed
-                    evidence = [] }
+                    phase = WorkPhase.Waiting(completed.id, calls) }
             | GoalAction.Complete ->
                 // Runtime runs every required check on the current state; the model cites nothing.
                 let checks = checks |> List.map (CheckWork.admitBound transaction call.session call)
 
-                { goal with
-                    state = GoalState.Verifying
-                    evidence = checks |> List.map (fst >> _.id) }
+                let candidate =
+                    { source = completed.id
+                      checkCalls =
+                        List.zip (Set.toList goal.definition.requiredChecks) (checks |> List.map (fst >> _.id))
+                        |> Map.ofList }
+
+                Work.propose candidate goal |> Dispatch.require
             | GoalAction.Fail ->
                 cancelCalls transaction limits call.session now (Some goal.revision)
-                { goal with state = GoalState.Failed }
+                Work.finish WorkOutcome.Failed goal.reason goal
 
-        GoalRecords.save transaction call.session ended
+        WorkRecords.save transaction call.session ended
 
-        if ended.state = GoalState.Waiting then
-            GoalRecords.notice transaction limits call.session (Some call.id) ended
+        if ended.state = WorkState.Waiting then
+            WorkRecords.notice transaction limits call.session (Some call.id) ended
             |> ignore
 
         ended
 
-    let settleVerification transaction limits session (goal: Goal) =
-        let decision =
-            goal.lastDecision
-            |> Option.defaultWith (fun () -> invalidOp "Verification requires a recorded decision.")
-
+    let settleVerification transaction limits session (goal: Work) (candidate: CompletionCandidate) =
         let verdicts =
-            goal.definition.requiredChecks
-            |> Set.toList
-            |> List.map (fun name ->
-                let call = GoalSnapshots.verificationCall decision name
+            candidate.checkCalls
+            |> Map.map (fun _ call -> WorkQueries.verdict transaction call |> Option.defaultValue CheckVerdict.Unknown)
 
-                name,
-                call,
-                GoalSnapshots.verdict transaction call
-                |> Option.defaultValue CheckVerdict.Unknown)
+        let settled = Work.settle verdicts goal
 
-        if
-            Goals.verified
-                goal.definition.requiredChecks
-                (verdicts |> List.map (fun (name, _, verdict) -> name, verdict) |> Map.ofList)
-        then
-            GoalRecords.save
-                transaction
-                session
-                { goal with
-                    state = GoalState.Completed }
+        if settled.phase <> WorkPhase.Active then
+            WorkRecords.save transaction session settled
         else
             let summary =
-                verdicts
-                |> List.map (fun (name, call, verdict) ->
-                    $"%s{name}: %s{CheckResults.verdict verdict} (%s{CallId.toText call})")
+                candidate.checkCalls
+                |> Map.toList
+                |> List.map (fun (name, call) ->
+                    $"%s{name}: %s{CheckResults.verdict verdicts[name]} (%s{CallId.toText call})")
                 |> String.concat "; "
 
             let goal =
-                { goal with
-                    state = GoalState.Active
+                { settled with
                     reason =
                         ExactText.tryCreate limits.maxInlineUtf8Bytes ("Completion was not verified: " + summary)
-                        |> Database.require
-                    continuations = goal.continuations + 1 }
+                        |> Database.require }
 
-            GoalRecords.retireContinuation transaction session
+            WorkRecords.retireContinuation transaction session
 
             let input =
                 derivedInput
                     transaction
                     session
-                    (attemptIn transaction decision).call
+                    (attemptIn transaction candidate.source).call
                     "goal-verify"
                     InputKind.Continuation
                     (content
@@ -393,16 +379,40 @@ module internal GoalTransitions =
                          + summary
                          + ". Inspect them with status or recall, then continue the goal."))
 
-            GoalRecords.save transaction session goal
+            WorkRecords.save transaction session goal
 
             execute
                 transaction
-                "UPDATE goals SET continuation_id = @input WHERE session_id = @session;"
+                "UPDATE work SET continuation_id = @input WHERE session_id = @session;"
                 [ "@input", box (InputId.toText input.id)
                   "@session", box (SessionId.toText session) ]
             |> ignore
 
             pauseIfNeeded transaction session goal
+
+    let expire transaction limits session now =
+        match WorkRecords.read transaction session with
+        | Some work when Work.isOpen work ->
+            let outcome =
+                if (dispatchControlsIn transaction session).ended then
+                    Some(WorkOutcome.Cancelled, "Work authority ended.")
+                elif work.definition.deadline |> Option.exists (fun due -> now >= due) then
+                    Some(WorkOutcome.Failed, "Work deadline expired.")
+                else
+                    None
+
+            match outcome with
+            | Some(outcome, reason) ->
+                WorkRecords.retireContinuation transaction session
+                cancelSessionWork transaction limits session now
+
+                let reason =
+                    ExactText.tryCreate limits.maxInlineUtf8Bytes reason |> Database.require
+
+                Work.finish outcome reason work |> WorkRecords.save transaction session
+                true
+            | None -> false
+        | _ -> false
 
     let rejected transaction (call: Call) now =
         let current =
@@ -418,49 +428,36 @@ module internal GoalTransitions =
                 { goal with
                     continuations = goal.continuations + 1 }
 
-            GoalRecords.save transaction call.session goal
+            WorkRecords.save transaction call.session goal
             pauseIfNeeded transaction call.session goal
         | None -> ()
 
 [<AutoOpen>]
-module GoalStore =
+module WorkStore =
     type Store with
         member this.LatestChecks(session) =
-            this.Transact(fun transaction -> GoalSnapshots.latestChecks transaction session)
+            this.Transact(fun transaction -> WorkQueries.latestChecks transaction session)
 
         /// Completes or reopens every goal whose verification checks have all settled.
-        member this.SettleGoalVerifications(limits) =
+        member this.SettleWorkVerifications(limits, now) =
             this.Transact(fun transaction ->
-                query transaction "SELECT session_id, payload FROM goals WHERE state = 'verifying';" [] (fun reader ->
+                query transaction "SELECT session_id, payload FROM work WHERE state = 'verifying';" [] (fun reader ->
                     SessionId.tryParse (reader.GetString 0) |> Database.require,
-                    Serialization.decode<Goal> (reader.GetFieldValue<byte[]> 1))
-                |> List.filter (fun (_, goal) -> GoalSnapshots.verificationSettled transaction goal)
-                |> List.map (fun (session, goal) ->
-                    GoalTransitions.settleVerification transaction limits session goal
-                    session))
+                    Serialization.decode<Work> (reader.GetFieldValue<byte[]> 1))
+                |> List.choose (fun (session, goal) ->
+                    if WorkTransitions.expire transaction limits session now then
+                        Some session
+                    else
+                        match goal.phase with
+                        | WorkPhase.Verifying candidate when WorkQueries.verificationSettled transaction session goal ->
+                            WorkTransitions.settleVerification transaction limits session goal candidate
+                            Some session
+                        | _ -> None))
 
-        member this.ExpireGoal(session, limits, (Instant now as instant)) =
-            this.Transact(fun transaction ->
-                match GoalRecords.read transaction session with
-                | Some goal when
-                    Goals.isOpen goal
-                    && (goal.definition.deadline |> Option.exists (fun (Instant due) -> now >= due))
-                    ->
-                    GoalRecords.retireContinuation transaction session
-                    cancelSessionWork transaction limits session instant
+        member this.ExpireWork(session, limits, now) =
+            this.Transact(fun transaction -> WorkTransitions.expire transaction limits session now)
 
-                    let ended =
-                        { goal with
-                            state = GoalState.Failed
-                            reason =
-                                ExactText.tryCreate limits.maxInlineUtf8Bytes "Goal deadline expired."
-                                |> Database.require }
-
-                    GoalRecords.save transaction session ended
-                    true
-                | _ -> false)
-
-        member this.HasGoalWork(session) =
+        member this.HasContinuation(session) =
             this.Transact(fun transaction ->
                 let blocked =
                     scalar
@@ -472,15 +469,15 @@ module GoalStore =
                 if blocked <> 0L then
                     false
                 else
-                    match GoalRecords.read transaction session with
-                    | Some goal when goal.state = GoalState.Waiting ->
-                        GoalSnapshots.waitingReady transaction session goal
-                    | Some goal when goal.state = GoalState.Active ->
-                        GoalSnapshots.stoppingAttempt transaction session goal
-                        |> Option.exists (fun attempt -> not (GoalSnapshots.hasContinuation transaction attempt))
+                    match WorkRecords.goal transaction session with
+                    | Some goal when goal.state = WorkState.Waiting ->
+                        WorkQueries.waitingReady transaction session goal
+                    | Some goal when goal.state = WorkState.Active ->
+                        WorkQueries.stoppingAttempt transaction session goal
+                        |> Option.exists (fun attempt -> not (WorkQueries.hasContinuation transaction attempt))
                     | _ -> false)
 
-        member this.PrepareGoalWork(session, limits) =
+        member this.PrepareContinuation(session, limits) =
             this.Transact(fun transaction ->
                 let controls = dispatchControlsIn transaction session
 
@@ -492,7 +489,7 @@ module GoalStore =
                     |> unbox<int64>
 
                 let continueGoal goal source key =
-                    GoalRecords.retireContinuation transaction session
+                    WorkRecords.retireContinuation transaction session
 
                     let input =
                         derivedInput
@@ -501,13 +498,13 @@ module GoalStore =
                             source
                             key
                             InputKind.Continuation
-                            (content limits GoalRecords.continuation)
+                            (content limits WorkRecords.continuation)
 
-                    GoalRecords.save transaction session goal
+                    WorkRecords.save transaction session goal
 
                     execute
                         transaction
-                        "UPDATE goals SET continuation_id = @input WHERE session_id = @session;"
+                        "UPDATE work SET continuation_id = @input WHERE session_id = @session;"
                         [ "@input", box (InputId.toText input.id)
                           "@session", box (SessionId.toText session) ]
                     |> ignore
@@ -517,33 +514,24 @@ module GoalStore =
                 if controls.ended || controls.paused || controls.budgetPaused || busy <> 0L then
                     None
                 else
-                    match GoalRecords.read transaction session with
-                    | Some goal when
-                        goal.state = GoalState.Waiting
-                        && GoalSnapshots.waitingReady transaction session goal
+                    match WorkRecords.goal transaction session with
+                    | Some({ phase = WorkPhase.Waiting(decision, _) } as goal) when
+                        WorkQueries.waitingReady transaction session goal
                         ->
-                        let decision =
-                            goal.lastDecision
-                            |> Option.map (attemptIn transaction)
-                            |> Option.defaultWith (fun () -> invalidOp "Waiting requires a recorded decision.")
+                        let decision = attemptIn transaction decision
 
-                        continueGoal
-                            { goal with
-                                state = GoalState.Active
-                                waitingFor = [] }
-                            decision.call
-                            "goal-wake"
-                    | Some goal when goal.state = GoalState.Active ->
-                        GoalSnapshots.stoppingAttempt transaction session goal
+                        continueGoal { goal with phase = WorkPhase.Active } decision.call "goal-wake"
+                    | Some goal when goal.state = WorkState.Active ->
+                        WorkQueries.stoppingAttempt transaction session goal
                         |> Option.bind (fun stop ->
-                            if GoalSnapshots.hasContinuation transaction stop then
+                            if WorkQueries.hasContinuation transaction stop then
                                 None
                             else
                                 let goal =
                                     { goal with
                                         continuations = goal.continuations + 1 }
 
-                                let input = continueGoal goal stop.call (GoalSnapshots.continuationKey stop)
-                                GoalTransitions.pauseIfNeeded transaction session goal
+                                let input = continueGoal goal stop.call (WorkQueries.continuationKey stop)
+                                WorkTransitions.pauseIfNeeded transaction session goal
                                 input)
                     | _ -> None)

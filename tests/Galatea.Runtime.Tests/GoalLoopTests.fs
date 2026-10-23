@@ -243,7 +243,7 @@ let tests =
                         run execution session
                         Expect.equal turns 1 "completion does not request another model"
                         let goal = store.Goal session |> ok |> Option.get
-                        Expect.equal goal.state GoalState.Completed "native decision commits"
+                        Expect.equal goal.state WorkState.Completed "native decision commits"
                         Expect.isSome goal.lastDecision "decision Attempt is retained"
 
                         Expect.isFalse
@@ -271,9 +271,9 @@ let tests =
                         stage store session [ GoalTool.declaration ] (response [] StopReason.Natural)
                         |> ignore
 
-                        let continuation = store.PrepareGoalWork(session, limits) |> ok |> Option.get
+                        let continuation = store.PrepareContinuation(session, limits) |> ok |> Option.get
                         Expect.equal continuation.kind InputKind.Continuation "natural stop schedules more work"
-                        Expect.isNone (store.PrepareGoalWork(session, limits) |> ok) "one continuation per stop"
+                        Expect.isNone (store.PrepareContinuation(session, limits) |> ok) "one continuation per stop"
 
                         let pending = store.PendingInputs session |> ok
                         let next = request store session [ GoalTool.declaration ]
@@ -284,7 +284,7 @@ let tests =
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
-                            GoalState.Completed
+                            WorkState.Completed
                             "the next ordinary model request can complete")
                 testCase "waiting for an internal call wakes an ordinary turn when it settles"
                 <| fun () ->
@@ -318,7 +318,7 @@ let tests =
                         recordDecision store session waiting
 
                         Expect.isNone
-                            (store.PrepareGoalWork(session, limits) |> ok)
+                            (store.PrepareContinuation(session, limits) |> ok)
                             "unfinished work does not cause polling requests"
 
                         let _, work = store.ClaimCall(limits, job.id, Instant 6L) |> ok
@@ -333,19 +333,19 @@ let tests =
                         |> ignore
 
                         Expect.isFalse (store.HasUsefulInput session |> ok) "internal result has no ordinary message"
-                        let continuation = store.PrepareGoalWork(session, limits) |> ok |> Option.get
+                        let continuation = store.PrepareContinuation(session, limits) |> ok |> Option.get
 
                         Expect.equal
                             continuation.kind
                             InputKind.Continuation
                             "settled waiting work wakes the main model"
 
-                        Expect.isNone (store.PrepareGoalWork(session, limits) |> ok) "wake is unique"
+                        Expect.isNone (store.PrepareContinuation(session, limits) |> ok) "wake is unique"
                         recordDecision store session (decision "complete")
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
-                            GoalState.Completed
+                            WorkState.Completed
                             "new result permits completion")
                 testCase "settled waiting work does not keep a blocked model busy"
                 <| fun () ->
@@ -371,7 +371,7 @@ let tests =
                         completeInternal store job
 
                         Expect.isTrue
-                            (store.HasGoalWork session |> ok)
+                            (store.HasContinuation session |> ok)
                             "the settled job is normally ready to wake the goal"
 
                         let blocked = internalCall store session "blocked-model" CallTarget.Model
@@ -385,11 +385,11 @@ let tests =
                         |> ok
 
                         Expect.isFalse
-                            (store.HasGoalWork session |> ok)
+                            (store.HasContinuation session |> ok)
                             "a blocked model requires resolution before goal work"
 
                         Expect.isNone
-                            (store.PrepareGoalWork(session, limits) |> ok)
+                            (store.PrepareContinuation(session, limits) |> ok)
                             "no unusable continuation is queued"
 
                         let execution =
@@ -439,20 +439,20 @@ let tests =
                         stage store session [ GoalTool.declaration ] (response [] StopReason.Natural)
                         |> ignore
 
-                        let continuation = store.PrepareGoalWork(session, limits) |> ok |> Option.get
+                        let continuation = store.PrepareContinuation(session, limits) |> ok |> Option.get
                         Expect.isTrue (store.HasUsefulInput session |> ok) "automatic continuation can run"
 
                         control store session "clear" (SessionControl.Goal(1L, None))
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
-                            GoalState.Cancelled
+                            WorkState.Cancelled
                             "clearing ends the goal"
 
                         Expect.isFalse (store.HasUsefulInput session |> ok) "cleared work cannot wake the model"
 
                         Expect.isNone
-                            (store.PrepareGoalWork(session, limits) |> ok)
+                            (store.PrepareContinuation(session, limits) |> ok)
                             "cleared goal cannot schedule work"
 
                         Expect.isFalse
@@ -489,7 +489,7 @@ let tests =
                         stage store session [ GoalTool.declaration ] (response [] StopReason.Natural)
                         |> ignore
 
-                        store.PrepareGoalWork(session, limits) |> ok |> Option.get |> ignore
+                        store.PrepareContinuation(session, limits) |> ok |> Option.get |> ignore
                         let mutable turns = 0
 
                         let job =
@@ -535,7 +535,7 @@ let tests =
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
-                            GoalState.Active
+                            WorkState.Active
                             "pause is not completion")
                 testCase "waiting preserves the consumed continuation allowance"
                 <| fun () ->
@@ -551,7 +551,7 @@ let tests =
                         stage store session [ GoalTool.declaration ] (response [] StopReason.Natural)
                         |> ignore
 
-                        store.PrepareGoalWork(session, limits) |> ok |> Option.get |> ignore
+                        store.PrepareContinuation(session, limits) |> ok |> Option.get |> ignore
 
                         let job =
                             internalCall
@@ -574,7 +574,7 @@ let tests =
                             "waiting neither consumes nor renews the allowance"
 
                         completeInternal store job
-                        store.PrepareGoalWork(session, limits) |> ok |> Option.get |> ignore
+                        store.PrepareContinuation(session, limits) |> ok |> Option.get |> ignore
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).continuations
@@ -584,7 +584,7 @@ let tests =
                         stage store session [ GoalTool.declaration ] (response [] StopReason.Natural)
                         |> ignore
 
-                        store.PrepareGoalWork(session, limits) |> ok |> Option.get |> ignore
+                        store.PrepareContinuation(session, limits) |> ok |> Option.get |> ignore
 
                         Expect.isTrue
                             (store.Controls session |> ok).paused
@@ -613,7 +613,7 @@ let tests =
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
-                            GoalState.Active
+                            WorkState.Active
                             "pause is not completion"
 
                         control store session "resume" SessionControl.Resume
@@ -647,7 +647,7 @@ let tests =
 
                             Expect.equal
                                 (store.Goal session |> ok |> Option.get).state
-                                GoalState.Waiting
+                                WorkState.Waiting
                                 "waiting is explicit"
 
                             session
@@ -659,7 +659,7 @@ let tests =
                         Expect.equal turns 1 "waiting receipt and restart do not wake the model"
 
                         Expect.isNone
-                            (restored.PrepareGoalWork(session, limits) |> ok)
+                            (restored.PrepareContinuation(session, limits) |> ok)
                             "waiting for new input remains idle"
 
                         Expect.isFalse execution.IsBusy "waiting does not spin"
@@ -689,7 +689,7 @@ let tests =
                             )
 
                         run execution session
-                        Expect.equal (store.Goal session |> ok |> Option.get).state GoalState.Waiting "goal waits"
+                        Expect.equal (store.Goal session |> ok |> Option.get).state WorkState.Waiting "goal waits"
                         Expect.isTrue execution.HasPendingWork "future deadline can fail the goal"
                         control store session "clear" (SessionControl.Goal(1L, None))
                         run execution session
@@ -717,7 +717,7 @@ let tests =
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
-                            GoalState.Failed
+                            WorkState.Failed
                             "failure is explicit"
 
                         Expect.isFalse (store.HasUsefulInput session |> ok) "failed receipt does not wake the model")
@@ -731,14 +731,14 @@ let tests =
                             stage store session [ GoalTool.declaration ] (response [] StopReason.Natural)
                             |> ignore
 
-                            let continuation = store.PrepareGoalWork(session, limits) |> ok |> Option.get
+                            let continuation = store.PrepareContinuation(session, limits) |> ok |> Option.get
                             Expect.equal (store.Goal session |> ok |> Option.get).continuations 1 "stop charge commits"
                             session, continuation.id
 
                         use restored = Store.openDirectory root |> ok
 
                         Expect.isNone
-                            (restored.PrepareGoalWork(session, limits) |> ok)
+                            (restored.PrepareContinuation(session, limits) |> ok)
                             "restart cannot charge the stop twice"
 
                         let queued =
@@ -764,7 +764,7 @@ let tests =
                         run execution session
                         Expect.equal turns 1 "the persisted continuation dispatches once"
                         let goal = restored.Goal session |> ok |> Option.get
-                        Expect.equal goal.state GoalState.Completed "recovered work can complete"
+                        Expect.equal goal.state WorkState.Completed "recovered work can complete"
                         Expect.equal goal.continuations 1 "completion adds no continuation charge")
                 testCase "a malformed native decision records refusal without changing the goal"
                 <| fun () ->
@@ -787,7 +787,7 @@ let tests =
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
-                            GoalState.Active
+                            WorkState.Active
                             "invalid decision cannot finish"
 
                         Expect.isNone
@@ -852,7 +852,7 @@ let tests =
 
                             Expect.equal
                                 (store.Goal session |> ok |> Option.get).state
-                                GoalState.Active
+                                WorkState.Active
                                 "unauthorized decision has no goal effect")
                 testCase "superseded and cancelled native decisions do not consume the continuation allowance"
                 <| fun () ->
@@ -947,7 +947,7 @@ let tests =
                                 "stale decision is refused"
 
                             let goal = store.Goal session |> ok |> Option.get
-                            Expect.equal goal.state GoalState.Active "old decision cannot complete current goal"
+                            Expect.equal goal.state WorkState.Active "old decision cannot complete current goal"
 
                             Expect.equal
                                 goal.revision
@@ -997,7 +997,7 @@ let tests =
 
                         Expect.equal
                             (restored.Goal session |> ok |> Option.get).state
-                            GoalState.Cancelled
+                            WorkState.Cancelled
                             "clear persists"
 
                         Expect.equal turns 1 "clear control reaches one ordinary request without replaying the goal")
@@ -1015,7 +1015,7 @@ let tests =
                                     "stop"
                                     (if close then SessionControl.Close else SessionControl.Pause)
 
-                                let observed = ResizeArray<Goal>()
+                                let observed = ResizeArray<Work>()
 
                                 let config =
                                     { settings (fun _ _ _ -> failtest "No model dispatch after stop") (fun () ->
@@ -1029,7 +1029,7 @@ let tests =
                                 let execution = Execution(store, config)
                                 run execution session
                                 run execution session
-                                let expected = if close then GoalState.Cancelled else GoalState.Failed
+                                let expected = if close then WorkState.Cancelled else WorkState.Failed
                                 Expect.isNonEmpty observed "Session changes publish the committed goal"
                                 Expect.all observed (fun goal -> goal.state = expected) "no false success"
                                 Expect.isEmpty (store.Calls() |> ok) "goal notices create no Calls"

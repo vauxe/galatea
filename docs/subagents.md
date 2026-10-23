@@ -70,7 +70,7 @@ Parent and child share the scheduler. Model usage from both counts toward the
 root Session's budget.
 
 For ordinary children, `steer` admits a message with the parent's recorded source.
-An optional revised brief updates the assignment and any active goal.
+An optional revised brief updates the parent grant and current work atomically.
 The revision preserves inherited requirements and authority.
 Runtime presents the revised brief on the next request.
 A retry of an earlier steer cannot overwrite a later revision.
@@ -89,11 +89,18 @@ parent to handle.
 
 A parent pause applies to descendants. Resume removes inherited pauses but
 preserves independent child pauses and exhausted limits.
-Parent cancellation cancels descendant goals under the
+Parent cancellation revokes descendant work under the
 [cancellation boundary](../ARCHITECTURE.md#session-state).
 Runtime retains late replies and results without restarting cancelled work.
 
 ## Report
+
+Every child has a `Work` record, including children without continued execution authority.
+The [work policy](../ARCHITECTURE.md#work) determines whether failed verification returns observations or continues execution.
+The shared work state determines completion. Report delivery does not independently infer another terminal outcome.
+After work ends, new guidance is rejected even if its final report remains pending.
+Redelivery of already accepted guidance retains its original receipt.
+
 
 An ordinary child needs a final model response before it can report.
 It must have no unread useful Input or owed deferred completion.
@@ -101,7 +108,7 @@ A response with tool requests or an output-limit stop does not end the
 assignment. The child does not need a goal decision.
 
 If the child's binding grants `check`, Runtime automatically admits the brief's required
-checks as ordinary Calls. Session or budget pauses delay admission of new checks.
+checks as ordinary Calls after other operations settle. Session or budget pauses delay admission of new checks.
 The report waits for check Calls and their deferred results.
 A blocked required check can contribute an unknown verdict.
 Before normal reporting, all other Calls must settle.
@@ -112,10 +119,9 @@ and marks missing evidence as unknown. Cancellation, deadline exhaustion, or
 execution failure can produce a report before checks finish.
 
 A child with a goal returns when that goal ends.
-Its working model requests required checks through `check` before it decides
-to complete the goal. [Goals](../ARCHITECTURE.md#goals) defines automatic
-continuation after a model stop. This continuation does not replace the
-model's check requests.
+Its working model can request checks for feedback while working.
+On a completion decision, Runtime runs the required checks under [Goals](../ARCHITECTURE.md#goals).
+Failed verification reopens the goal. An ordinary child instead returns its result with the available check verdicts.
 
 The report completes the parent's deferred `delegate` Call.
 It identifies the start Call and child Session.

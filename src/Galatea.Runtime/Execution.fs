@@ -476,7 +476,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
         let history, envelopes =
             store.Conversation(session.id, settings.contentLimits) |> require
 
-        let goal = store.Goal session.id |> require |> Option.filter Goals.isOpen
+        let goal = store.Goal session.id |> require |> Option.filter Work.isOpen
 
         let declarations =
             ToolAdapter.offered
@@ -641,7 +641,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             then
                 pending.cancellation.Cancel()
 
-        if store.ExpireGoal(session, settings.contentLimits, at) |> require then
+        if store.ExpireWork(session, settings.contentLimits, at) |> require then
             notify (RuntimeEvent.SessionChanged session)
 
     let commitResult (pending: RunningAttempt) result =
@@ -749,7 +749,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
               match call.target with
               | CallTarget.Tool(tool, _) when tool.name = GoalTool.toolName ->
                   match store.Goal call.session |> require with
-                  | Some goal when Goals.isOpen goal && goal.continuations >= settings.limits.maxGoalContinuations ->
+                  | Some goal when Work.isOpen goal && goal.continuations >= settings.limits.maxGoalContinuations ->
                       yield
                           RuntimeEvent.Problem(
                               call.session,
@@ -931,12 +931,11 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                     || (not controls.ended
                         && ((not controls.paused
                              && not controls.budgetPaused
-                             && (store.HasGoalWork session |> require))
+                             && (store.HasContinuation session |> require))
                             || (includeDeferred
                                 && (store.Goal session
                                     |> require
-                                    |> Option.exists (fun goal ->
-                                        Goals.isOpen goal && goal.definition.deadline.IsSome)))))))
+                                    |> Option.exists (fun goal -> Work.isOpen goal && goal.definition.deadline.IsSome)))))))
             || (includeDeferred
                 && ((store.HasPendingTimer() |> require)
                     || not (reconciliationCalls None).IsEmpty
@@ -1180,7 +1179,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             launch session.id claimed cancellation || retired
 
     let prepareGoalWork sessionId =
-        match store.PrepareGoalWork(sessionId, settings.contentLimits) with
+        match store.PrepareContinuation(sessionId, settings.contentLimits) with
         | Error reason ->
             reportDispatch sessionId (DispatchError.Rejected reason)
             false
@@ -1263,7 +1262,9 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
         |> require
         |> ignore
 
-        for session in store.SettleGoalVerifications settings.contentLimits |> require do
+        for session in
+            store.SettleWorkVerifications(settings.contentLimits, settings.clock ())
+            |> require do
             notify (RuntimeEvent.SessionChanged session)
 
         Volatile.Write(&completionNeedsScan, false)

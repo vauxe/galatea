@@ -200,14 +200,15 @@ let tests =
                                         store.StartChild(
                                             limits,
                                             call.id,
-                                            { objective = exact (string ((index + 1) * 10))
+                                            { definition =
+                                                { objective = exact (string ((index + 1) * 10))
+                                                  requiredChecks = Set.empty
+                                                  deadline = None }
                                               inputs = body "Write your integer to a private artifact."
                                               binding =
                                                 { call.binding with
                                                     tools = set [ "write" ] }
-                                              requiredChecks = Set.empty
-                                              goal = false
-                                              deadline = None }
+                                              goal = false }
                                         )
                                         |> ok
 
@@ -244,7 +245,9 @@ let tests =
 
                                             do! barrier.Task.WaitAsync(cancellation)
                                             let child = store.Session context.session |> ok |> Option.get
-                                            let value = child.assignment.Value.brief.objective |> ExactText.value
+
+                                            let value =
+                                                child.assignment.Value.grant.definition.objective |> ExactText.value
 
                                             File.WriteAllText(
                                                 Path.Combine(root, SessionId.toText child.id + ".txt"),
@@ -368,7 +371,7 @@ let tests =
                               execute =
                                 fun _ _ _ ->
                                     let report =
-                                        { requirement = "total"
+                                        { checkName = "total"
                                           verdict =
                                             if File.ReadAllText totalPath = "42" then
                                                 CheckVerdict.Pass
@@ -424,7 +427,7 @@ let tests =
 
                         Expect.equal
                             (store.Goal parent |> ok |> Option.get).state
-                            GoalState.Completed
+                            WorkState.Completed
                             "only checked work succeeds"
 
                         Expect.equal summaries 1 "one successful summary after interruption"
