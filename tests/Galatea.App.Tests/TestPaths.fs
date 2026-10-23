@@ -9,14 +9,15 @@ let absolutePath (path: string) =
 
 // Resolve existing ancestors before creating authority-scoped temporary workspaces.
 let rec private physicalDirectory (directory: DirectoryInfo) =
-    let path =
-        match directory.Parent with
-        | null -> directory.FullName
-        | parent -> Path.Combine(physicalDirectory parent, directory.Name)
+    match directory.Parent with
+    // Windows link resolution cannot query a filesystem root.
+    | null -> directory.FullName
+    | parent ->
+        let path = Path.Combine(physicalDirectory parent, directory.Name)
 
-    match DirectoryInfo(path).ResolveLinkTarget true with
-    | null -> path
-    | target -> target.FullName
+        match DirectoryInfo(path).ResolveLinkTarget true with
+        | null -> path
+        | target -> target.FullName
 
 let temporaryPath prefix =
     Path.Combine(physicalDirectory (DirectoryInfo(Path.GetTempPath())), prefix + Guid.NewGuid().ToString("N"))
