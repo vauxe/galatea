@@ -266,7 +266,10 @@ proves that an external action had no effect.
 
 Prepare each frame from one committed snapshot and terminal size.
 Return the updated editor viewport, resolved focus, and reader layout.
-Commit these values together before drawing. Hit regions and cursor belong to
+Commit these values together before drawing. This commit stores view state only.
+It runs no transition, executes no effect, and requests no other frame.
+A focus change that affects client policy becomes an event after the frame.
+Hit regions and cursor belong to
 the presented snapshot. Pointer events use that snapshot's geometry.
 Editor gestures must not overwrite newer accepted text with an old frame.
 
