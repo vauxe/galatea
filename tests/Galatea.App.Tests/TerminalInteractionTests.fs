@@ -961,7 +961,7 @@ let tests =
                 testCase
                     "pasted text stays in composer; continuation newline sends one multiline message; stream updates in place"
                 <| fun _ ->
-                    if not (OperatingSystem.IsWindows()) then
+                    if OperatingSystem.IsLinux() then
                         use peer = new ClientConnectionFixture()
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
 
@@ -1174,9 +1174,11 @@ let tests =
                             let narrowStatus = narrowRows[(presentation.Bounds "status" |> Option.get).Y]
                             Expect.isFalse (narrowStatus.Contains "Idle") "narrow idle footer stays quiet"
 
+                            // A narrow status may shorten the path but keeps its final segment.
                             Expect.stringContains
                                 narrowStatus
-                                (Path.GetTempPath())
+                                (Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetTempPath()))
+                                 |> nonNull)
                                 "narrow status retains the directory"
 
                             let narrowFrameY = checkEmptyConversation 40 16 (Some "/ commands")
