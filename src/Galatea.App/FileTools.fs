@@ -8,6 +8,21 @@ open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 
+/// How model file tools reach the workspace. A configured root is a fixed ceiling.
+/// Without one, each Session's persisted scopes grant paths; the host's working
+/// directory never does.
+[<RequireQualifiedAccess>]
+type internal WorkspaceAccess =
+    | Disabled
+    | Root of LocalAuthority
+    | SessionScopes
+
+/// File authority for model tools: workspace access, the paths it always excludes, and notes.
+type internal FileAuthority =
+    { workspace: WorkspaceAccess
+      excluded: string list
+      notes: LocalAuthority }
+
 module internal FileTools =
     let private require =
         function
@@ -18,40 +33,51 @@ module internal FileTools =
         LocalFileLimits.tryCreate 4096L 262_144L 10_000 16_777_216L 2048 128 512L 32 128 4_194_304L
         |> require
 
-    // A configured workspace is a fixed ceiling. With no configured root, the
-    // local client grants paths through its persisted Session binding instead.
-    // The latter is never inferred from the host process's working directory.
-    let authorityFor
-        (authorities: LocalAuthority list)
-        (dynamicExcluded: string list option)
-        (binding: SessionBinding)
-        (path: string)
-        =
-        let staticAuthority =
-            authorities
+    /// The authority that owns a path for a Session: the configured root, notes when
+    /// included, or the longest of the Session's own existing scopes.
+    let authorityFor (access: FileAuthority) includeNotes (binding: SessionBinding) (path: string) =
+        let fixedAuthority =
+            [ match access.workspace with
+              | WorkspaceAccess.Root root -> yield root
+              | _ -> ()
+              if includeNotes then
+                  yield access.notes ]
             |> List.sortByDescending (LocalAuthority.root >> String.length)
             |> List.tryFind (fun authority -> LocalFilePath.within (LocalAuthority.root authority) path)
 
-        match staticAuthority with
-        | Some authority -> Some authority
-        | None ->
-            dynamicExcluded
-            |> Option.bind (fun excluded ->
-                let rec existingDirectory path =
-                    if Directory.Exists path then
-                        Some path
-                    else
-                        Path.GetDirectoryName path |> Option.ofObj |> Option.bind existingDirectory
+        match fixedAuthority, access.workspace with
+        | Some authority, _ -> Some authority
+        | None, WorkspaceAccess.SessionScopes ->
+            let rec existingDirectory path =
+                if Directory.Exists path then
+                    Some path
+                else
+                    Path.GetDirectoryName path |> Option.ofObj |> Option.bind existingDirectory
 
-                binding.readScope @ binding.writeScope
-                |> List.filter Path.IsPathFullyQualified
-                |> List.sortByDescending String.length
-                |> List.tryPick (fun scope ->
-                    if LocalFilePath.within scope path then
-                        existingDirectory scope
-                        |> Option.bind (fun root -> LocalAuthority.tryCreate root excluded |> Result.toOption)
-                    else
-                        None))
+            binding.readScope @ binding.writeScope
+            |> List.filter Path.IsPathFullyQualified
+            |> List.sortByDescending String.length
+            |> List.tryPick (fun scope ->
+                if LocalFilePath.within scope path then
+                    existingDirectory scope
+                    |> Option.bind (fun root -> LocalAuthority.tryCreate root access.excluded |> Result.toOption)
+                else
+                    None)
+        | None, _ -> None
+
+    /// A stable description of the authority for adapter fingerprints.
+    let identity (access: FileAuthority) =
+        let authority value =
+            Canonical.encodeFields (LocalAuthority.root value :: LocalAuthority.excluded value)
+
+        Canonical.encodeFields
+            [ match access.workspace with
+              | WorkspaceAccess.Disabled -> "disabled"
+              | WorkspaceAccess.Root root -> "root:" + authority root
+              | WorkspaceAccess.SessionScopes -> "session-scopes"
+              Canonical.encodeFields access.excluded
+              authority access.notes ]
+
     // Bounded shared locks cover the entire read/precondition/write operation.
     let private locks = Array.init 257 (fun _ -> obj ())
 
@@ -104,7 +130,7 @@ module internal FileTools =
         MachineJson.parseObject "tool arguments" (ExactText.value call.arguments)
         |> require
 
-    let create contentLimits (store: Store) (authorities: LocalAuthority list) dynamicExcluded =
+    let create contentLimits (store: Store) (access: FileAuthority) =
         let body text =
             Content.text contentLimits text |> require
 
@@ -125,7 +151,7 @@ module internal FileTools =
                 |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
             let authority =
-                authorityFor authorities dynamicExcluded context.binding requested
+                authorityFor access true context.binding requested
                 |> Option.defaultWith (fun () -> invalidOp "Path is outside local file authority.")
 
             let path =
@@ -206,17 +232,7 @@ module internal FileTools =
             let declaration = BuiltinTools.declaration name description schema
 
             let identity =
-                [ "files"
-                  declaration.contractKey
-                  authorities
-                  |> List.map (fun authority ->
-                      Canonical.encodeFields
-                          [ LocalAuthority.root authority
-                            LocalAuthority.excluded authority |> String.concat "\n" ])
-                  |> Canonical.encodeFields
-                  dynamicExcluded
-                  |> Option.map Canonical.encodeFields
-                  |> Canonical.encodeOptionalString ]
+                [ "files"; declaration.contractKey; identity access ]
                 |> Canonical.encodeFields
                 |> Utf8.encode
                 |> ContentDigest.compute
@@ -447,7 +463,4 @@ module internal FileTools =
                         | LocalPatchOutcome.Indeterminate value ->
                             CallOutcome.Indeterminate(Problem.create (report value))))
 
-        if not authorities.IsEmpty || dynamicExcluded.IsSome then
-            [ openTool; searchTool; patchTool ]
-        else
-            [ openTool ]
+        [ openTool; searchTool; patchTool ]

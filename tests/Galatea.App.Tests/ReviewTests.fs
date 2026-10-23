@@ -38,10 +38,16 @@ let private temporary action =
     finally
         Directory.Delete(root, true)
 
+// The workspace doubles as the notes root in these fixtures.
+let private access authority =
+    { workspace = WorkspaceAccess.Root authority
+      excluded = []
+      notes = authority }
+
 let private activate store root names =
     let authority = LocalAuthority.tryCreate root [] |> ok
-    let files = FileTools.create limits store [ authority ] None
-    let reviewer = ReviewCheck.create limits store [ authority ] None Map.empty
+    let files = FileTools.create limits store (access authority)
+    let reviewer = ReviewCheck.create limits store (access authority) Map.empty
 
     let configuration =
         names
@@ -200,7 +206,7 @@ let tests =
                                 | _ -> selected
 
                             let reviewer =
-                                ReviewCheck.create limits store [ authority ] None (Map.ofList [ "review", preset ])
+                                ReviewCheck.create limits store (access authority) (Map.ofList [ "review", preset ])
 
                             let checks =
                                 Map.ofList

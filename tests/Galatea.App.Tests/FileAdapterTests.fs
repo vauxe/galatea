@@ -31,7 +31,14 @@ let private temporary action =
         let work = Path.Combine(root, "work")
         Directory.CreateDirectory work |> ignore
         let authority = LocalAuthority.tryCreate work [] |> ok
-        let tools = FileTools.create limits store [ authority ] None
+        // The workspace doubles as the notes root in these fixtures.
+        let tools =
+            FileTools.create
+                limits
+                store
+                { workspace = WorkspaceAccess.Root authority
+                  excluded = []
+                  notes = authority }
 
         let binding =
             { model = "test"

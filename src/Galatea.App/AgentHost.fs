@@ -225,27 +225,23 @@ module internal AgentHost =
                     | RuntimeEvent.Reply(call, attempt, bodies) ->
                         ClientPresentation.replies call.session attempt bodies |> List.iter publish
 
-                let localAuthority =
-                    if config.localEnabled && config.localRoot.IsSome then
-                        Some(
-                            LocalAuthority.tryCreate config.localRoot.Value (directory :: config.localExcluded)
+                let excluded = directory :: config.localExcluded
+                let notes = AgentContext.activateNotes directory config.notesRoot
+
+                let fileAccess =
+                    { workspace =
+                        match config.localEnabled, config.localRoot with
+                        | false, _ -> WorkspaceAccess.Disabled
+                        | true, Some root ->
+                            LocalAuthority.tryCreate root excluded
                             |> Result.mapError (sprintf "%A")
                             |> require
-                        )
-                    else
-                        None
+                            |> WorkspaceAccess.Root
+                        | true, None -> WorkspaceAccess.SessionScopes
+                      excluded = excluded
+                      notes = notes }
 
-                let notes = AgentContext.activateNotes directory config.notesRoot
-                let fileAuthorities = Option.toList localAuthority @ [ notes ]
-
-                let dynamicExcluded =
-                    if config.localEnabled && config.localRoot.IsNone then
-                        Some(directory :: config.localExcluded)
-                    else
-                        None
-
-                let prefix =
-                    AgentContext.prefix limits directory localAuthority dynamicExcluded (LocalAuthority.root notes)
+                let prefix = AgentContext.prefix limits directory fileAccess
 
                 let plugins =
                     AgentPlugins.activate (Path.Combine(directory, "plugins")) config.plugins
@@ -286,12 +282,7 @@ module internal AgentHost =
                                 mount.close () }
 
                 for options in config.mcp do
-                    let! result =
-                        McpTools.mount
-                            limits
-                            store
-                            (ClientBinding.workspaceWritable localAuthority dynamicExcluded notes)
-                            options
+                    let! result = McpTools.mount limits store (ClientBinding.workspaceWritable fileAccess) options
 
                     mounted.Add(require result)
 
@@ -299,14 +290,13 @@ module internal AgentHost =
                     config.sandbox
                     |> Option.map (fun configuration ->
                         let local =
-                            localAuthority
-                            |> Option.defaultWith (fun () ->
-                                if not config.localEnabled then
-                                    invalidOp "The sandbox requires local file authority."
-
-                                LocalAuthority.tryCreate configuration.workspace (directory :: config.localExcluded)
+                            match fileAccess.workspace with
+                            | WorkspaceAccess.Root root -> root
+                            | WorkspaceAccess.Disabled -> invalidOp "The sandbox requires local file authority."
+                            | WorkspaceAccess.SessionScopes ->
+                                LocalAuthority.tryCreate configuration.workspace excluded
                                 |> Result.mapError (sprintf "%A")
-                                |> require)
+                                |> require
 
                         let binding =
                             DockerSandbox.activate directory configuration
@@ -332,7 +322,7 @@ module internal AgentHost =
                 let tools =
                     BuiltinTools.create limits store (fun () -> catalog)
                     @ [ RecallTool.create limits store; TimerTool.create limits store ]
-                    @ FileTools.create limits store fileAuthorities dynamicExcluded
+                    @ FileTools.create limits store fileAccess
                     @ (shell |> Option.map fst |> Option.toList)
                     @ Option.toList skills.registration
                     @ (mounted |> Seq.collect _.registrations |> Seq.toList)
@@ -343,7 +333,7 @@ module internal AgentHost =
                     else
                         [ CheckTool.create
                               (shell |> Option.map snd)
-                              (Some(ReviewCheck.create limits store fileAuthorities dynamicExcluded config.presets))
+                              (Some(ReviewCheck.create limits store fileAccess config.presets))
                               limits
                               store
                               (mounted |> Seq.collect _.registrations |> Seq.toList)
@@ -360,8 +350,7 @@ module internal AgentHost =
                 let capabilities =
                     ClientCapabilities.catalog skills plugins (List.zip config.mcp (Seq.toList mounted))
 
-                let validateBinding =
-                    ClientBinding.validate config.model localAuthority fileAuthorities dynamicExcluded tools
+                let validateBinding = ClientBinding.validate config.model fileAccess tools
 
                 let execution =
                     Execution(
@@ -690,11 +679,12 @@ module internal AgentHost =
                                 invalidOp "Workspace directory is unavailable."
 
                             let authority =
-                                localAuthority
-                                |> Option.defaultWith (fun () ->
-                                    LocalAuthority.tryCreate workdir (directory :: config.localExcluded)
+                                match fileAccess.workspace with
+                                | WorkspaceAccess.Root root -> root
+                                | _ ->
+                                    LocalAuthority.tryCreate workdir excluded
                                     |> Result.mapError (sprintf "%A")
-                                    |> require)
+                                    |> require
 
                             let reads =
                                 session |> Option.map _.binding.readScope |> Option.defaultValue [ workdir ]
