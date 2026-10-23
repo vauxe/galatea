@@ -611,8 +611,10 @@ Tool names become `<prefix>_<server-name>`.
 Optional `max_message_bytes` defaults to 4 MiB, `discovery_timeout_ms` to 30,000, and `call_timeout_ms` to 120,000.
 These three bounds must be positive integers.
 Discovery negotiates MCP revision `2025-11-25` and publishes server tools only.
-An incomplete discovery fails the mount.
+An incomplete discovery fails the mount, and the backend does not start.
+This keeps a configured capability from silently disappearing.
 At most 32 mounts activate.
+After startup, a mount whose connection closes reconnects on its next call.
 
 `writes` defaults to `true`.
 For a read-only service, set `writes` to `false`.
