@@ -3,15 +3,26 @@ module Galatea.App.BackendDiscoveryTests
 open System
 open System.IO
 open System.Security.AccessControl
+open System.Security.Principal
 open System.Text
 open System.Text.Json
 open Expecto
+
+let private createOwnedDirectory path =
+    let directory = Directory.CreateDirectory path
+
+    if OperatingSystem.IsWindows() then
+        // Elevated runners can otherwise assign the Administrators group as owner.
+        use identity = WindowsIdentity.GetCurrent()
+        let security = FileSystemAclExtensions.GetAccessControl directory
+        security.SetOwner(nonNull identity.User)
+        FileSystemAclExtensions.SetAccessControl(directory, security)
 
 let private fixture action =
     let root =
         Path.Combine(Path.GetTempPath(), "galatea-discovery-" + Guid.NewGuid().ToString("N"))
 
-    Directory.CreateDirectory root |> ignore
+    createOwnedDirectory root
 
     try
         action root
@@ -39,7 +50,7 @@ let tests =
                     fixture (fun root ->
                         let directory = Path.Combine(root, "app")
                         Expect.isNone (BackendDiscovery.read directory) "first launch has no record"
-                        Directory.CreateDirectory directory |> ignore
+                        createOwnedDirectory directory
                         Expect.isNone (BackendDiscovery.read directory) "an existing directory needs no record"
                         let first = endpoint ()
                         BackendDiscovery.publish directory first
