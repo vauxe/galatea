@@ -21,6 +21,63 @@ module internal JsonValue =
         | Some text -> Ok text
         | None -> Error error
 
+    /// Raised by the strict readers below. Each message names what was expected.
+    exception InvalidJson of string
+
+    let asObject (value: JsonElement) =
+        if value.ValueKind <> JsonValueKind.Object then
+            raise (InvalidJson "Expected a JSON object.")
+
+        value
+
+    let field value name =
+        match (asObject value).TryGetProperty(name: string) with
+        | true, found -> Some found
+        | _ -> None
+
+    let requiredField value name =
+        field value name
+        |> Option.defaultWith (fun () -> raise (InvalidJson("Missing " + name)))
+
+    let optionalObject value name =
+        field value name
+        |> Option.bind (fun value ->
+            if value.ValueKind = JsonValueKind.Null then
+                None
+            else
+                Some(asObject value))
+
+    let asInt32 (value: JsonElement) =
+        let mutable number = 0
+
+        if value.ValueKind <> JsonValueKind.Number || not (value.TryGetInt32(&number)) then
+            raise (InvalidJson "Expected a 32-bit JSON integer.")
+
+        number
+
+    let asString (value: JsonElement) =
+        tryString value
+        |> Option.defaultWith (fun () -> raise (InvalidJson "Expected a JSON string."))
+
+    let stringField value name =
+        match requiredField value name |> tryString with
+        | Some text -> text
+        | None -> raise (InvalidJson(name + " must be a JSON string."))
+
+    let optionalString value name =
+        field value name
+        |> Option.bind (fun value ->
+            if value.ValueKind = JsonValueKind.Null then
+                None
+            else
+                Some(asString value))
+
+    let items (value: JsonElement) =
+        if value.ValueKind <> JsonValueKind.Array then
+            raise (InvalidJson "Expected a JSON array.")
+
+        value.EnumerateArray() |> Seq.toList
+
 module MachineJson =
 
     let rec private duplicateMember (value: JsonElement) =

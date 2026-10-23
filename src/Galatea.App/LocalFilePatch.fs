@@ -433,7 +433,7 @@ module internal LocalFilePatch =
                                 |> List.filter (fun path -> not (confirmedPaths |> List.contains path))
 
                             LocalPatchOutcome.Indeterminate(
-                                report prepared confirmedPaths unresolved (Some(sprintf "%A" localFailure.reason))
+                                report prepared confirmedPaths unresolved (Some(Failures.describe localFailure.reason))
                             )
             finally
                 for change in prepared do

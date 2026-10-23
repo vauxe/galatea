@@ -6,23 +6,22 @@ open Galatea.Core
 open Galatea.Runtime
 
 module internal Maintenance =
-    let private require =
-        function
-        | Ok value -> value
-        | Error detail -> invalidOp detail
 
     let backup directory destination =
         try
             if not (File.Exists(Path.Combine(directory, "store", "agent.sqlite"))) then
                 invalidOp "There is no store to back up."
 
-            let config = Config.load directory |> require
-            use store = Store.openDirectory (Path.Combine(directory, "store")) |> require
+            let config = Config.load directory |> Failures.require
+
+            use store =
+                Store.openDirectory (Path.Combine(directory, "store")) |> Failures.require
+
             let shells = Path.Combine(store.Directory, "shell-sessions")
 
             let unresolvedShell =
                 store.ActiveCalls()
-                |> require
+                |> Failures.require
                 |> List.exists (fun (call, state) ->
                     (state = "running" || state = "blocked")
                     && (call.exclusionKey
@@ -60,7 +59,7 @@ module internal Maintenance =
                   maxReferencedBytes = 64L * 1024L * 1024L
                   maxPreviewUtf8Bytes = 4096L }
 
-            Backup.restore limits (Path.GetFullPath source) directory |> require
+            Backup.restore limits (Path.GetFullPath source) directory |> Failures.require
             // A restore is an explicit new installation. Use the credential-free
             // profile until the operator configures providers and integrations.
             AgentDirectory.installDefaults directory

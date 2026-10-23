@@ -11,10 +11,6 @@ module internal BuiltinTools =
         { alwaysOffered = set [ "status"; "recall"; "open" ]
           discoveryTool = Some "tools" }
 
-    let private require =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp (sprintf "%A" error)
 
     let fingerprint values =
         Canonical.encodeFields values
@@ -23,7 +19,7 @@ module internal BuiltinTools =
         |> ContentDigest.toText
 
     let declaration name description schema =
-        ToolDeclaration.create name description (ExactText.tryCreate 65_536L schema |> require)
+        ToolDeclaration.create name description (ExactText.tryCreate 65_536L schema |> Failures.require)
 
     let create contentLimits (store: Store) (catalog: unit -> ToolAdapter list) =
         let status =
@@ -41,31 +37,36 @@ module internal BuiltinTools =
                   task {
                       match MachineJson.parseObject "status arguments" (ExactText.value call.arguments) with
                       | Error reason ->
-                          return CallOutcome.Refused(Problem.create (Content.text contentLimits reason |> require))
+                          return
+                              CallOutcome.Refused(
+                                  Problem.create (Content.text contentLimits reason |> Failures.require)
+                              )
                       | Ok arguments when arguments.EnumerateObject() |> Seq.isEmpty |> not ->
                           return
                               CallOutcome.Refused(
-                                  Problem.create (Content.text contentLimits "status accepts no arguments." |> require)
+                                  Problem.create (
+                                      Content.text contentLimits "status accepts no arguments." |> Failures.require
+                                  )
                               )
                       | Ok _ ->
-                          let session = store.Session context.session |> require |> Option.get
-                          let resources = store.Resources context.session |> require
-                          let goal = store.Goal context.session |> require
+                          let session = store.Session context.session |> Failures.require |> Option.get
+                          let resources = store.Resources context.session |> Failures.require
+                          let goal = store.Goal context.session |> Failures.require
 
                           let offered =
                               ToolAdapter.offered
                                   publication
                                   (goal |> Option.exists Goals.isOpen)
-                                  (store.ToolSelection context.session |> require)
+                                  (store.ToolSelection context.session |> Failures.require)
                                   session
                                   (catalog ())
 
-                          let checks = store.LatestChecks context.session |> require
+                          let checks = store.LatestChecks context.session |> Failures.require
 
-                          let calls = store.ActiveCalls(session = context.session) |> require
+                          let calls = store.ActiveCalls(session = context.session) |> Failures.require
 
                           let value =
-                              {| state = store.SessionState context.session |> require
+                              {| state = store.SessionState context.session |> Failures.require
                                  goal = goal |> Option.map GoalPresentation.snapshot
                                  latest_checks =
                                   checks
@@ -78,7 +79,7 @@ module internal BuiltinTools =
                                  tokens_charged = resources.tokens_charged
                                  capacity = resources.capacity
                                  offered_tools = offered |> List.map _.name
-                                 pending_completions = store.DeferredResults context.session |> require
+                                 pending_completions = store.DeferredResults context.session |> Failures.require
                                  calls =
                                   calls
                                   |> List.truncate 32
@@ -96,7 +97,7 @@ module internal BuiltinTools =
                                               "application/json",
                                               JsonSerializer.Serialize value
                                           )
-                                          |> require
+                                          |> Failures.require
                                       )
                                   )
                               )

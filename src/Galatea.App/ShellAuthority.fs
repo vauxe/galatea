@@ -9,8 +9,13 @@ open System.Threading
 open Galatea.Core
 open Galatea.Runtime
 
-[<RequireQualifiedAccess>]
-type ShellAuthorityFailure = | WorkspaceMismatch
+[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
+type ShellAuthorityFailure =
+    | WorkspaceMismatch
+
+    member this.Message =
+        match this with
+        | ShellAuthorityFailure.WorkspaceMismatch -> "The sandbox workspace must match the local file root."
 
 [<RequireQualifiedAccess>]
 type private ShellTarget =
@@ -56,7 +61,7 @@ module ShellAuthority =
                   terminationIsConclusive = true }
         | ShellTarget.DockerSandbox binding ->
             DockerSandbox.validatePolicy binding
-            |> Result.mapError (sprintf "%A")
+            |> Result.mapError Failures.describe
             |> Result.map (fun () ->
                 { program = DockerSandbox.cli binding
                   arguments = DockerSandbox.execArguments binding workingDirectory command

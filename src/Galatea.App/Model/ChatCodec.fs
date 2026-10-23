@@ -6,6 +6,7 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Core
 open Galatea.Runtime
+open JsonValue
 open ProviderJson
 
 module internal ChatCodec =
@@ -149,7 +150,7 @@ module internal ChatCodec =
             requiredField root "choices"
             |> items
             |> List.tryHead
-            |> Option.defaultWith (fun () -> raise (InvalidResponse "Chat response has no choice."))
+            |> Option.defaultWith (fun () -> raise (JsonValue.InvalidJson "Chat response has no choice."))
 
         let message = requiredField choice "message" |> asObject
         let result = ResizeArray<ModelItem>()
@@ -165,7 +166,7 @@ module internal ChatCodec =
         for call in field message "tool_calls" |> Option.map items |> Option.defaultValue [] do
             try
                 if stringField call "type" <> "function" then
-                    raise (InvalidResponse "Unsupported Chat tool type.")
+                    raise (JsonValue.InvalidJson "Unsupported Chat tool type.")
 
                 let definition = requiredField call "function" |> asObject
                 let arguments = stringField definition "arguments"
@@ -177,7 +178,7 @@ module internal ChatCodec =
                           name = stringField definition "name"
                           arguments = ExactText.tryCreate limits.maxInlineUtf8Bytes arguments |> require }
                 )
-            with InvalidResponse detail ->
+            with JsonValue.InvalidJson detail ->
                 result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
 
         let stop =
@@ -186,12 +187,12 @@ module internal ChatCodec =
             | "content_filter" -> StopReason.Natural
             | "tool_calls" -> StopReason.ToolUse
             | "length" -> StopReason.OutputLimit
-            | _ -> raise (InvalidResponse "Unsupported Chat stop reason.")
+            | _ -> raise (JsonValue.InvalidJson "Unsupported Chat stop reason.")
 
         let reasoningValue name =
             try
                 optionalString message name
-            with InvalidResponse detail ->
+            with JsonValue.InvalidJson detail ->
                 result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
                 None
 
@@ -285,7 +286,7 @@ module internal ChatCodec =
                                 let index = requiredField item "index" |> asInt32
 
                                 if index < 0 then
-                                    raise (InvalidResponse "Invalid Chat tool index.")
+                                    raise (JsonValue.InvalidJson "Invalid Chat tool index.")
 
                                 let parts =
                                     match calls.TryGetValue index with
@@ -316,7 +317,8 @@ module internal ChatCodec =
         member _.Finish() =
             let stop =
                 stop
-                |> Option.defaultWith (fun () -> raise (InvalidResponse "Chat stream ended without a finish reason."))
+                |> Option.defaultWith (fun () ->
+                    raise (JsonValue.InvalidJson "Chat stream ended without a finish reason."))
 
             let tools =
                 calls.Values

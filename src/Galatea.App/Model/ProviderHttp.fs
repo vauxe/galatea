@@ -45,7 +45,7 @@ module ProviderHttp =
         |> Option.orElseWith (fun () ->
             if
                 root.ValueKind = JsonValueKind.Object
-                && ProviderJson.optionalString root "type" = Some "error"
+                && JsonValue.optionalString root "type" = Some "error"
             then
                 Some root
             else
@@ -54,7 +54,7 @@ module ProviderHttp =
     // Match native error fields, never a diagnostic that merely mentions a limit.
     // Messages shape: https://platform.claude.com/docs/en/build-with-claude/context-windows
     let private contextError error =
-        let text name = ProviderJson.optionalString error name
+        let text name = JsonValue.optionalString error name
 
         text "code" = Some "context_length_exceeded"
         || (text "type" = Some "invalid_request_error"
@@ -67,7 +67,7 @@ module ProviderHttp =
         errorObject root
         |> Option.iter (fun error ->
             let detail =
-                ProviderJson.optionalString error "message"
+                JsonValue.optionalString error "message"
                 |> Option.defaultValue "Provider returned an error."
                 |> UnicodeText.prefixScalars 300
 
@@ -75,10 +75,10 @@ module ProviderHttp =
                 raise (ProviderTooLarge detail)
             elif
                 List.contains
-                    (ProviderJson.optionalString error "type" |> Option.defaultValue "")
+                    (JsonValue.optionalString error "type" |> Option.defaultValue "")
                     [ "overloaded_error"; "api_error"; "rate_limit_error"; "server_error" ]
                 || List.contains
-                    (ProviderJson.optionalString error "code" |> Option.defaultValue "")
+                    (JsonValue.optionalString error "code" |> Option.defaultValue "")
                     [ "rate_limit_exceeded"; "server_error"; "slow_down" ]
                 || (ProviderJson.count root "status"
                     |> Option.exists (fun status ->
@@ -89,7 +89,7 @@ module ProviderHttp =
             then
                 raise (ProviderHttpRetryAfter(TimeSpan.FromSeconds 1.0, detail))
             else
-                raise (ProviderJson.InvalidResponse detail))
+                raise (JsonValue.InvalidJson detail))
 
     let private isContextFailure details =
         try
@@ -98,7 +98,7 @@ module ProviderHttp =
         with
         | :? JsonException
         | :? InvalidOperationException
-        | ProviderJson.InvalidResponse _ -> false
+        | JsonValue.InvalidJson _ -> false
 
     let captureOutcome
         (limits: ContentLimits)
@@ -129,7 +129,7 @@ module ProviderHttp =
                         problem detail
                     )
             | ProviderJson.InvalidRequest detail -> return CallOutcome.Refused(problem detail)
-            | ProviderJson.InvalidResponse detail -> return CallOutcome.Failed(problem detail)
+            | JsonValue.InvalidJson detail -> return CallOutcome.Failed(problem detail)
             | :? JsonException as failure -> return CallOutcome.Failed(problem failure.Message)
             | :? InvalidDataException as failure -> return CallOutcome.Failed(problem failure.Message)
             | :? HttpRequestException as failure -> return CallOutcome.Indeterminate(problem failure.Message)

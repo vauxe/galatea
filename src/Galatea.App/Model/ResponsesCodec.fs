@@ -6,6 +6,7 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Core
 open Galatea.Runtime
+open JsonValue
 open ProviderJson
 
 module internal ResponsesCodec =
@@ -182,7 +183,7 @@ module internal ResponsesCodec =
         let output =
             field root "output"
             |> Option.map items
-            |> Option.defaultWith (fun () -> raise (InvalidResponse "Response has no output array."))
+            |> Option.defaultWith (fun () -> raise (JsonValue.InvalidJson "Response has no output array."))
 
         let result = ResizeArray<ModelItem>()
         let summaries = ResizeArray<string>()
@@ -205,7 +206,7 @@ module internal ResponsesCodec =
                         optionalString item "status"
                         |> Option.exists (fun status -> status = "in_progress" || status = "incomplete")
                     then
-                        raise (InvalidResponse "Incomplete tool call was discarded.")
+                        raise (JsonValue.InvalidJson "Incomplete tool call was discarded.")
 
                     let arguments = stringField item "arguments"
                     parse arguments |> ignore
@@ -238,7 +239,7 @@ module internal ResponsesCodec =
 
                 continuity.Add saved
             with
-            | InvalidResponse detail -> result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
+            | JsonValue.InvalidJson detail -> result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
             | :? JsonException -> result.Add(ModelItem.Invalid "Malformed provider item.")
 
         let usage =
@@ -264,8 +265,8 @@ module internal ResponsesCodec =
                 with
                 | Some "max_output_tokens" -> StopReason.OutputLimit
                 | Some "content_filter" -> StopReason.Natural
-                | _ -> raise (InvalidResponse "Response ended without a supported stopping reason.")
-            | _ -> raise (InvalidResponse "Response is not terminal.")
+                | _ -> raise (JsonValue.InvalidJson "Response ended without a supported stopping reason.")
+            | _ -> raise (JsonValue.InvalidJson "Response is not terminal.")
 
         let response =
             { items = result |> Seq.toList
@@ -309,7 +310,7 @@ module internal ResponsesCodec =
                     |> Option.defaultValue completed.Count
 
                 if index < 0 then
-                    raise (InvalidResponse "Negative response output index.")
+                    raise (JsonValue.InvalidJson "Negative response output index.")
 
                 completed[index] <- (requiredField event "item").Clone()
             | "response.completed"
@@ -328,7 +329,7 @@ module internal ResponsesCodec =
                     assembled[pair.Key] <- pair.Value
 
                 if assembled.Keys |> Seq.mapi (fun index key -> index = key) |> Seq.exists not then
-                    raise (InvalidResponse "Response output has missing items.")
+                    raise (JsonValue.InvalidJson "Response output has missing items.")
 
                 root["output"] <-
                     assembled.Values
@@ -349,7 +350,7 @@ module internal ResponsesCodec =
                 context.observeUsage decoded.usage
                 terminal <- Some decoded
             | "response.failed"
-            | "error" -> raise (InvalidResponse "Provider returned a failed response.")
+            | "error" -> raise (JsonValue.InvalidJson "Provider returned a failed response.")
             | _ -> ()
 
             terminal.IsNone
@@ -357,7 +358,8 @@ module internal ResponsesCodec =
         member _.Finish() =
             let response =
                 terminal
-                |> Option.defaultWith (fun () -> raise (InvalidResponse "Stream ended without a terminal response."))
+                |> Option.defaultWith (fun () ->
+                    raise (JsonValue.InvalidJson "Stream ended without a terminal response."))
 
             { response with
                 visibleReasoning =

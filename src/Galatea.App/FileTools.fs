@@ -24,14 +24,10 @@ type internal FileAuthority =
       notes: LocalAuthority }
 
 module internal FileTools =
-    let private require =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp (sprintf "%A" error)
 
     let limits =
         LocalFileLimits.tryCreate 4096L 262_144L 10_000 16_777_216L 2048 128 512L 32 128 4_194_304L
-        |> require
+        |> Failures.require
 
     /// The authority that owns a path for a Session: the configured root, notes when
     /// included, or the longest of the Session's own existing scopes.
@@ -128,11 +124,11 @@ module internal FileTools =
 
     let private args call =
         MachineJson.parseObject "tool arguments" (ExactText.value call.arguments)
-        |> require
+        |> Failures.require
 
     let create contentLimits (store: Store) (access: FileAuthority) =
         let body text =
-            Content.text contentLimits text |> require
+            Content.text contentLimits text |> Failures.require
 
         let problem text = Problem.create (body text)
         let json value = body (JsonSerializer.Serialize value)
@@ -147,7 +143,7 @@ module internal FileTools =
 
             let current =
                 store.Session context.session
-                |> require
+                |> Failures.require
                 |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
             let authority =
@@ -163,7 +159,7 @@ module internal FileTools =
                     authority
                     (LocalAuthority.root authority)
                     requested
-                |> require
+                |> Failures.require
 
             let scopes (binding: SessionBinding) =
                 if writing then binding.writeScope else binding.readScope
@@ -223,7 +219,7 @@ module internal FileTools =
                     ContentPart.Reference reference
 
             AgentContent.tryCreate contentLimits (AgentContent.parts metadata @ [ part ])
-            |> require
+            |> Failures.require
             |> Some
             |> ToolOutput.Content
             |> CallOutcome.Returned
@@ -283,7 +279,7 @@ module internal FileTools =
                                 { path = path
                                   offset = offset
                                   maximumBytes = Some(int count) }
-                            |> require
+                            |> Failures.require
 
                         observed
                             offset
@@ -291,19 +287,19 @@ module internal FileTools =
                             (LocalOpen.mediaType value)
                             (LocalOpen.bytes value)
                     | None, Some digest ->
-                        let parsedDigest = ContentDigest.tryParse digest |> require
+                        let parsedDigest = ContentDigest.tryParse digest |> Failures.require
 
-                        if not (store.CanReadContent(context.session, parsedDigest) |> require) then
+                        if not (store.CanReadContent(context.session, parsedDigest) |> Failures.require) then
                             invalidOp "Content is not part of this Session's retained evidence."
 
                         let reference =
-                            store.ContentReference(ContentDigest.tryParse digest |> require)
-                            |> require
+                            store.ContentReference(ContentDigest.tryParse digest |> Failures.require)
+                            |> Failures.require
                             |> Option.defaultWith (fun () -> invalidOp "Content is unavailable.")
 
                         let bytes =
                             store.ReadContent(reference, offset, int count, LocalFileLimits.maximumOpenBytes limits)
-                            |> require
+                            |> Failures.require
 
                         observed
                             offset
@@ -342,7 +338,7 @@ module internal FileTools =
                               continuation = text "continuation" root
                               pageSize = int pageSize }
                             cancellation
-                        |> require
+                        |> Failures.require
 
                     returned
                         {| hits =
@@ -365,7 +361,7 @@ module internal FileTools =
         let patchTool =
             adapter
                 "apply_patch"
-                "Create, update, or delete UTF-8 files. Update and delete require expected_digest of the entire file. Update replaces one unique old_text with new_text. All paths are validated before writing; multi-file changes may report a partial outcome. Parent directories must exist."
+                "Create, update, or delete UTF-8 files. Update and delete Failures.require expected_digest of the entire file. Update replaces one unique old_text with new_text. All paths are validated before writing; multi-file changes may report a partial outcome. Parent directories must exist."
                 """{"type":"object","properties":{"changes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["create","update","delete"]},"path":{"type":"string"},"content":{"type":"string"},"expected_digest":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["kind","path"],"additionalProperties":false}}},"required":["changes"],"additionalProperties":false}"""
                 ReplayPolicy.AtMostOnce
                 (fun context root beginEffect _ ->
@@ -401,7 +397,9 @@ module internal FileTools =
                                 | "delete" ->
                                     LocalPatchChange.Delete(
                                         path,
-                                        required "expected_digest" value |> ContentDigest.tryParse |> require
+                                        required "expected_digest" value
+                                        |> ContentDigest.tryParse
+                                        |> Failures.require
                                     )
                                 | _ ->
                                     bound context false requested |> ignore
@@ -426,7 +424,9 @@ module internal FileTools =
 
                                     LocalPatchChange.Update(
                                         path,
-                                        required "expected_digest" value |> ContentDigest.tryParse |> require,
+                                        required "expected_digest" value
+                                        |> ContentDigest.tryParse
+                                        |> Failures.require,
                                         [ { offset = int64 (Utf8.byteCount (source.Substring(0, index)))
                                             oldText = oldText
                                             newText = required "new_text" value } ]
@@ -460,7 +460,7 @@ module internal FileTools =
                         with
                         | LocalPatchOutcome.Applied value ->
                             CallOutcome.Returned(ToolOutput.Content(Some(report value)))
-                        | LocalPatchOutcome.Refused error -> CallOutcome.Refused(problem (sprintf "%A" error))
+                        | LocalPatchOutcome.Refused error -> CallOutcome.Refused(problem (Failures.describe error))
                         | LocalPatchOutcome.Indeterminate value ->
                             CallOutcome.Indeterminate(Problem.create (report value))))
 

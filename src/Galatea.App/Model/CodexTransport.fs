@@ -78,7 +78,7 @@ module internal CodexTransport =
                         raise (IOException "Codex socket closed before the response finished.")
 
                     if frame.MessageType <> WebSocketMessageType.Text then
-                        raise (ProviderJson.InvalidResponse "Unexpected binary provider frame.")
+                        raise (JsonValue.InvalidJson "Unexpected binary provider frame.")
 
                     if frame.Count > configuration.maxResponseBytes - total then
                         raise (InvalidDataException "Codex response exceeds its byte limit.")

@@ -47,13 +47,11 @@ module internal ClientWorkspace =
         |> Option.map _.GetBoolean()
         |> Option.defaultValue fallback
 
-    let private require =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp (sprintf "%A" error)
 
     let private resolve authority workdir scopes path =
-        let full = LocalFilePath.resolve FileTools.limits authority workdir path |> require
+        let full =
+            LocalFilePath.resolve FileTools.limits authority workdir path
+            |> Failures.require
 
         if scopes |> List.exists (fun scope -> LocalFilePath.within scope full) then
             full
@@ -595,7 +593,7 @@ module internal ClientWorkspace =
 
             let reference =
                 store.RetainContent(limits.maxReferencedBytes, "text/plain; charset=utf-8", None, bytes)
-                |> require
+                |> Failures.require
 
             let preview, previewTruncated, previewUnavailable = capturePreview bytes
 
@@ -627,7 +625,7 @@ module internal ClientWorkspace =
                     { path = path
                       offset = offset
                       maximumBytes = Some maximum }
-                |> require
+                |> Failures.require
 
             if LocalOpen.byteLength opened <> int64 maximum && not (LocalOpen.complete opened) then
                 invalidOp "Capture range is incomplete."
@@ -642,7 +640,8 @@ module internal ClientWorkspace =
             let media = LocalOpen.mediaType opened
 
             let reference =
-                store.RetainContent(limits.maxReferencedBytes, media, None, bytes) |> require
+                store.RetainContent(limits.maxReferencedBytes, media, None, bytes)
+                |> Failures.require
 
             let preview, previewTruncated, previewUnavailable = capturePreview bytes
 
@@ -666,11 +665,11 @@ module internal ClientWorkspace =
             let parts =
                 digests
                 |> List.map (fun text ->
-                    let digest = ContentDigest.tryParse text |> require
+                    let digest = ContentDigest.tryParse text |> Failures.require
 
                     let reference =
                         store.ContentReference digest
-                        |> require
+                        |> Failures.require
                         |> Option.defaultWith (fun () -> invalidOp "Captured content is unavailable.")
 
                     if
@@ -682,7 +681,7 @@ module internal ClientWorkspace =
                         ContentPart.Reference reference)
 
             AgentContent.tryCreate limits (AgentContent.parts body @ parts)
-            |> Result.mapError (sprintf "%A")
+            |> Result.mapError Failures.describe
         with
         | :? StoreFailure -> reraise ()
         | failure -> Error failure.Message
@@ -899,7 +898,7 @@ module internal ClientWorkspace =
                               continuation = continuation
                               pageSize = integer "page_size" 50 request }
                             cancellation
-                        |> require
+                        |> Failures.require
 
                     let hits =
                         LocalSearchPage.hits page
@@ -941,7 +940,7 @@ module internal ClientWorkspace =
                             { path = full
                               offset = offset
                               maximumBytes = Some(integer "maximum_bytes" 8192 request) }
-                        |> require
+                        |> Failures.require
 
                     if
                         (scannedLength |> Option.exists ((<>) (LocalOpen.fileByteLength opened)))

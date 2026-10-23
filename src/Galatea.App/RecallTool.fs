@@ -7,11 +7,6 @@ open Galatea.Runtime
 open Galatea.Protocol
 
 module internal RecallTool =
-    let private ok =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp (sprintf "%A" error)
-
     let private encodePage (page: RecallPage) =
         let entries =
             page.entries
@@ -125,7 +120,8 @@ module internal RecallTool =
         | failure -> Error failure.Message
 
     let create limits (store: Store) =
-        let body value = Content.text limits value |> ok
+        let body value =
+            Content.text limits value |> Failures.require
 
         let declaration =
             BuiltinTools.declaration
@@ -158,7 +154,10 @@ module internal RecallTool =
                             return
                                 CallOutcome.Returned(
                                     ToolOutput.Content(
-                                        Some(AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok)
+                                        Some(
+                                            AgentContent.tryCreate limits [ ContentPart.Reference reference ]
+                                            |> Failures.require
+                                        )
                                     )
                                 )
                 } }

@@ -20,7 +20,7 @@ type DockerSandboxProcessResult =
 
 type DockerSandboxRunner = string -> string list -> Result<DockerSandboxProcessResult, string>
 
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type DockerSandboxFailure =
     | InvalidCli
     | InvalidWorkspace
@@ -30,6 +30,19 @@ type DockerSandboxFailure =
     | InvalidOutput of command: string
     | MissingBinding
     | BindingMismatch
+
+    member this.Message =
+        match this with
+        | DockerSandboxFailure.InvalidCli -> "The sandbox CLI must be an existing absolute file path."
+        | DockerSandboxFailure.InvalidWorkspace -> "The sandbox workspace must be an existing absolute directory."
+        | DockerSandboxFailure.AgentDirectoryOverlap -> "The sandbox workspace must not overlap application data."
+        | DockerSandboxFailure.CommandUnavailable command -> "The sandbox command is unavailable: " + command
+        | DockerSandboxFailure.CommandFailed(command, exitCode) ->
+            sprintf "The sandbox command failed with exit code %d: %s" exitCode command
+        | DockerSandboxFailure.InvalidOutput command -> "The sandbox command returned unexpected output: " + command
+        | DockerSandboxFailure.MissingBinding -> "The configured sandbox does not exist."
+        | DockerSandboxFailure.BindingMismatch ->
+            "The sandbox does not match the configured agent, workspace, or policy."
 
 type DockerSandboxBinding =
     private

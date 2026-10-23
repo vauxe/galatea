@@ -18,10 +18,6 @@ module internal AgentHost =
           maxReferencedBytes = 64L * 1024L * 1024L
           maxPreviewUtf8Bytes = 4096L }
 
-    let private require =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp error
 
     let private historyLimit (report: RetentionReport option) =
         Notification.HistoryLimit(report |> Option.map _.retainedBytes)
@@ -179,7 +175,7 @@ module internal AgentHost =
                 let publish notification = transport.Publish notification
 
                 store.AbandonRunning(limits, Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
-                |> require
+                |> Failures.require
 
                 let resolveMedia session reference =
                     match store.CanReadContent(session, ExactContentRef.digest reference) with
@@ -234,8 +230,7 @@ module internal AgentHost =
                         | false, _ -> WorkspaceAccess.Disabled
                         | true, Some root ->
                             LocalAuthority.tryCreate root excluded
-                            |> Result.mapError (sprintf "%A")
-                            |> require
+                            |> Failures.require
                             |> WorkspaceAccess.Root
                         | true, None -> WorkspaceAccess.SessionScopes
                       excluded = excluded
@@ -245,8 +240,7 @@ module internal AgentHost =
 
                 let plugins =
                     AgentPlugins.activate (Path.Combine(directory, "plugins")) config.plugins
-                    |> Result.mapError (sprintf "%A")
-                    |> require
+                    |> Failures.require
 
                 for notice in plugins.notices do
                     publish (
@@ -262,8 +256,7 @@ module internal AgentHost =
                          :: (plugins.plugins |> List.choose _.skillsDirectory))
                         limits
                         store
-                    |> Result.mapError (sprintf "%A")
-                    |> require
+                    |> Failures.require
 
                 for notice in skills.notices do
                     publish (
@@ -284,7 +277,7 @@ module internal AgentHost =
                 for options in config.mcp do
                     let! result = McpTools.mount limits store (ClientBinding.workspaceWritable fileAccess) options
 
-                    mounted.Add(require result)
+                    mounted.Add(Failures.require result)
 
                 let shell =
                     config.sandbox
@@ -294,28 +287,17 @@ module internal AgentHost =
                             | WorkspaceAccess.Root root -> root
                             | WorkspaceAccess.Disabled -> invalidOp "The sandbox requires local file authority."
                             | WorkspaceAccess.SessionScopes ->
-                                LocalAuthority.tryCreate configuration.workspace excluded
-                                |> Result.mapError (sprintf "%A")
-                                |> require
+                                LocalAuthority.tryCreate configuration.workspace excluded |> Failures.require
 
-                        let binding =
-                            DockerSandbox.activate directory configuration
-                            |> Result.mapError (sprintf "%A")
-                            |> require
+                        let binding = DockerSandbox.activate directory configuration |> Failures.require
 
-                        let authority =
-                            ShellAuthority.tryCreateDocker binding local
-                            |> Result.mapError (sprintf "%A")
-                            |> require
+                        let authority = ShellAuthority.tryCreateDocker binding local |> Failures.require
 
                         let bounds =
                             ShellWorkerLimits.tryCreate 65_536L 65_536L limits.maxReferencedBytes 65_536 60_000 64
-                            |> Result.mapError (sprintf "%A")
-                            |> require
+                            |> Failures.require
 
-                        Shell.create bounds FileTools.limits limits authority store
-                        |> Result.mapError (sprintf "%A")
-                        |> require)
+                        Shell.create bounds FileTools.limits limits authority store |> Failures.require)
 
                 let mutable catalog = []
 
@@ -386,7 +368,7 @@ module internal AgentHost =
                     lock publicationGate (fun () ->
                         // List queries may have sampled this Session before another
                         // client changed it. Read the current projection before stamping it.
-                        let status = store.SessionStatus session.id |> require |> Option.get
+                        let status = store.SessionStatus session.id |> Failures.require |> Option.get
                         let basic = ClientPresentation.session config.context.windowTokens status
                         let estimate = execution.EstimateContext status.session.id
                         snapshotRevision <- snapshotRevision + 1L
@@ -401,7 +383,7 @@ module internal AgentHost =
                 publishSession <-
                     sessionPublisher
                         publicationGate
-                        (fun id -> store.Session id |> require |> Option.map snapshot)
+                        (fun id -> store.Session id |> Failures.require |> Option.map snapshot)
                         (Notification.Session >> publish)
 
                 let cleanHistory () =
@@ -442,7 +424,7 @@ module internal AgentHost =
                                     fun () ->
                                         [ yield!
                                               store.Sessions()
-                                              |> require
+                                              |> Failures.require
                                               |> List.map (snapshot >> Notification.Session)
                                           yield historyLimit execution.HistoryLimit ] },
                                 (if idleExit then
@@ -462,9 +444,9 @@ module internal AgentHost =
         task {
             try
                 AgentDirectory.initialize directory
-                let config = Config.load directory |> require
+                let config = Config.load directory |> Failures.require
 
-                match Store.tryOpenDirectory (Path.Combine(directory, "store")) |> require with
+                match Store.tryOpenDirectory (Path.Combine(directory, "store")) |> Failures.require with
                 | None -> return Ok false
                 | Some owned ->
                     use store = owned
