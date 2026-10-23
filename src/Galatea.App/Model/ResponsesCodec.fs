@@ -177,6 +177,9 @@ module internal ResponsesCodec =
 
         root.ToJsonString()
 
+    /// A non-streaming reply arrives as one complete response object with its output.
+    let isComplete (value: JsonElement) = (field value "output").IsSome
+
     let decode limits configuration (request: TurnRequest) (root: JsonElement) =
         ProviderHttp.checkResponseError root
 

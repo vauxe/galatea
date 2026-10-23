@@ -120,7 +120,7 @@ module internal ProviderFactory =
                             let media =
                                 ProviderMedia.bounded limits.maxReferencedBytes (resolve request.session)
 
-                            let body, endpoint, receive, finish, decode =
+                            let body, endpoint, receive, finish, isComplete, decode =
                                 match configuration.kind with
                                 | ProviderKind.Anthropic ->
                                     let stream = MessagesCodec.Stream(limits, configuration, request, context)
@@ -129,6 +129,7 @@ module internal ProviderFactory =
                                     "/messages",
                                     stream.Receive,
                                     stream.Finish,
+                                    MessagesCodec.isComplete,
                                     MessagesCodec.decode limits configuration request
                                 | ProviderKind.Chat ->
                                     let stream = ChatCodec.Stream(limits, configuration, request, context)
@@ -137,6 +138,7 @@ module internal ProviderFactory =
                                     "/chat/completions",
                                     stream.Receive,
                                     stream.Finish,
+                                    ChatCodec.isComplete,
                                     ChatCodec.decode limits configuration request
                                 | ProviderKind.Responses
                                 | ProviderKind.ChatGpt
@@ -147,6 +149,7 @@ module internal ProviderFactory =
                                     "/responses",
                                     stream.Receive,
                                     stream.Finish,
+                                    ResponsesCodec.isComplete,
                                     ResponsesCodec.decode limits configuration request
                                 | ProviderKind.Stub -> invalidOp "The stub provider does not use a native codec."
 
@@ -158,12 +161,8 @@ module internal ProviderFactory =
                                 else
                                     let value = parse raw
 
-                                    if
-                                        (field value "output").IsSome
-                                        || (optionalString value "type" = Some "message")
-                                        || ((field value "choices").IsSome
-                                            && (optionalString value "object" = Some "chat.completion"))
-                                    then
+                                    // A provider can answer a streaming request with its complete reply.
+                                    if isComplete value then
                                         let response = decode value
                                         context.observeUsage response.usage
                                         complete <- Some response
