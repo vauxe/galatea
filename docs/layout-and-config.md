@@ -195,7 +195,8 @@ This limited configuration does not run project code or establish new authority.
 
 The file may be committed with the project.
 Galatea's file tools can read project configuration.
-File patches refuse `.galatea` at a file authority root or beneath it.
+File patches refuse `.galatea` and `.git` at a file authority root or beneath it.
+Git hooks and configuration run on the host when the user runs Git, so model tools cannot write them.
 Separately granted notes remain writable.
 
 Shell and external tools require their own filesystem policy.
