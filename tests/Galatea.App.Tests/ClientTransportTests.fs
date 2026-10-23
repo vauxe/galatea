@@ -812,7 +812,7 @@ let tests =
                     let payload =
                         JsonSerializer.SerializeToElement {| text = String.replicate 1_100_000 "x" |}
 
-                    writer.Send(Notification.Query("workspace", "large-query", payload))
+                    writer.Send(NotificationLine.encode (Notification.Query("workspace", "large-query", payload)))
                     writer.Complete().GetAwaiter().GetResult()
                     let line = output.ToString().Trim()
                     Expect.isLessThan (Encoding.UTF8.GetByteCount line) 1_048_576 "fallback fits the client decoder"
@@ -854,9 +854,9 @@ let tests =
                               session = None
                               text = String.replicate 700 "x" }
 
-                    writer.Send notification
+                    writer.Send(NotificationLine.encode notification)
                     entered.Task.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
-                    writer.Send notification
+                    writer.Send(NotificationLine.encode notification)
                     Expect.equal closed 1 "in-flight bytes count against the bounded queue"
                     Expect.isTrue writer.Cancellation.IsCancellationRequested "blocked connection is disconnected"
                     writer.Complete().WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult() ]

@@ -36,6 +36,28 @@ type internal ClientTransport =
     abstract Run: ClientHandlers * (unit -> bool) option * CancellationToken -> Task<unit>
     abstract Complete: unit -> Task<unit>
 
+module internal NotificationLine =
+    /// Encodes a notification once for every receiver. An object over the client
+    /// line limit becomes a problem that keeps its request correlation.
+    let encode notification =
+        let text = Protocol.encode notification
+
+        if Encoding.UTF8.GetByteCount text <= ClientLimits.maxObjectUtf8Bytes then
+            text
+        else
+            let id =
+                match notification with
+                | Notification.Query(_, id, _)
+                | Notification.Accepted(id, _, _, _) -> Some id
+                | _ -> None
+
+            Protocol.encode (
+                Notification.Problem
+                    { id = id
+                      session = None
+                      text = "Notification exceeds the client line limit; narrow or page the query." }
+            )
+
 // Only this writer touches the connection's output. Producers never wait for
 // a client; a full queue closes that connection.
 type internal ClientOutput
@@ -102,27 +124,8 @@ type internal ClientOutput
 
     member _.Cancellation = stop.Token
 
-    member _.Send(notification) =
-        let text = Protocol.encode notification
-
-        let text =
-            if Encoding.UTF8.GetByteCount text > ClientLimits.maxObjectUtf8Bytes then
-                let id =
-                    match notification with
-                    | Notification.Query(_, id, _) -> Some id
-                    | Notification.Accepted(id, _, _, _) -> Some id
-                    | _ -> None
-
-                Protocol.encode (
-                    Notification.Problem
-                        { id = id
-                          session = None
-                          text = "Notification exceeds the client line limit; narrow or page the query." }
-                )
-            else
-                text
-
-        enqueue text
+    /// Queues one line from `NotificationLine.encode`.
+    member _.Send(line: string) = enqueue line
 
     member _.Heartbeat() = enqueue ""
 
