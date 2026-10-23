@@ -237,6 +237,12 @@ The journey now checks the compact Session ID and verifies the full title and ID
 The corrected journey passed in a Linux container with .NET SDK `10.0.402` on 2026-10-23.
 The App unit suite passed on macOS with 465 passing cases and two skipped cases.
 The App test project built without warnings, and Fantomas accepted the modified test file.
+CI passed all five jobs at `704937b`.
+
+The routine dependency update regenerates the full solution lock graph, including App and test dependencies on SQLite.
+Locked restore, lint, build, and unit checks passed on macOS on 2026-10-23.
+Full-suite macOS validation remains incomplete because two integration fixtures assume canonical temporary paths or unabbreviated paths in narrow status rows.
+Both failures reproduce with the previous dependencies.
 
 Build, formatting, analyzers, unit, integration, and e2e checks passed on Linux on 2026-10-23 on the working tree based on `5151e02`.
 Verification used .NET SDK `10.0.402` and runtime `10.0.13`.
