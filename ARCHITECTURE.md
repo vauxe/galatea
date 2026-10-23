@@ -599,9 +599,12 @@ Calls retain their adapter fingerprint. A fingerprint mismatch blocks recovery.
 Between turns, Session controls can narrow permissions or change bindings among
 loaded capabilities.
 
-SQLite remains the durable authority for records. This applies to adapters
+SQLite remains the durable authority for Galatea records. This applies to adapters
 that run in process or communicate through MCP, HTTP, WebSocket, subprocesses,
-or message brokers.
+or message brokers. An adapter can keep durable state about its external work.
+The [durable shell](docs/shell.md#identity-and-ordering) worker does this so that
+commands survive a backend restart. Runtime reads that state only as evidence
+during reconciliation. It never replaces a recorded Call, Attempt, or outcome.
 
 One application data directory forms one trust domain. Its Sessions share the
 content store and `recall`. They can also access shared workspaces.
