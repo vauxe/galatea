@@ -45,14 +45,8 @@ module internal AgentContext =
         Directory.CreateDirectory path |> ignore
         LocalAuthority.tryCreate path [] |> require
 
-    let prefix
-        limits
-        directory
-        (workspace: LocalAuthority option)
-        (dynamicExcluded: string list option)
-        notes
-        (session: Session)
-        =
+    let prefix limits directory (access: FileAuthority) (session: Session) =
+        let notes = LocalAuthority.root access.notes
         let fragments = ResizeArray<string>()
         fragments.Add operatingInstruction
         fragments.Add("Working directory: " + session.binding.workingDirectory)
@@ -93,11 +87,7 @@ module internal AgentContext =
 
             includeFile "User instructions" userInstructions
 
-        FileTools.authorityFor
-            (Option.toList workspace)
-            dynamicExcluded
-            session.binding
-            session.binding.workingDirectory
+        FileTools.authorityFor access false session.binding session.binding.workingDirectory
         |> Option.iter (fun authority ->
             let root = LocalAuthority.root authority
             let working = session.binding.workingDirectory

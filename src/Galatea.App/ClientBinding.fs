@@ -6,27 +6,20 @@ open Galatea.Core
 open Galatea.Runtime
 
 module internal ClientBinding =
-    let workspaceWritable
-        (workspace: LocalAuthority option)
-        (dynamicExcluded: string list option)
-        (notes: LocalAuthority)
-        (binding: SessionBinding)
-        =
+    let workspaceWritable (access: FileAuthority) (binding: SessionBinding) =
         binding.writeScope
         |> List.exists (fun path ->
-            if LocalFilePath.within (LocalAuthority.root notes) path then
+            if LocalFilePath.within (LocalAuthority.root access.notes) path then
                 false
             else
-                FileTools.authorityFor (Option.toList workspace) dynamicExcluded binding path
+                FileTools.authorityFor access false binding path
                 |> Option.exists (fun authority ->
                     LocalFilePath.resolve FileTools.limits authority (LocalAuthority.root authority) path
                     |> Result.isOk))
 
     let validate
         (configuration: ProviderConfiguration)
-        (workspace: LocalAuthority option)
-        (authorities: LocalAuthority list)
-        (dynamicExcluded: string list option)
+        (access: FileAuthority)
         (tools: ToolAdapter list)
         (binding: SessionBinding)
         =
@@ -57,24 +50,27 @@ module internal ClientBinding =
                 | Ok value -> value
                 | Error error -> invalidOp (sprintf "%A" error)
 
-            let path allowed (requested: string) =
+            let path includeNotes (requested: string) =
                 if not (Path.IsPathFullyQualified requested) then
                     invalidOp "Scope paths must be absolute."
 
                 let requested = Path.GetFullPath requested
 
                 let authority =
-                    FileTools.authorityFor allowed dynamicExcluded binding requested
+                    FileTools.authorityFor access includeNotes binding requested
                     |> Option.defaultWith (fun () -> invalidOp "Path is outside configured file authority.")
 
                 LocalFilePath.resolve FileTools.limits authority (LocalAuthority.root authority) requested
                 |> require
 
             let working = Path.GetFullPath binding.workingDirectory
-            workspace |> Option.iter (fun authority -> path [ authority ] working |> ignore)
 
-            let reads = binding.readScope |> List.map (path authorities) |> List.distinct
-            let writes = binding.writeScope |> List.map (path authorities) |> List.distinct
+            match access.workspace with
+            | WorkspaceAccess.Root _ -> path false working |> ignore
+            | _ -> ()
+
+            let reads = binding.readScope |> List.map (path true) |> List.distinct
+            let writes = binding.writeScope |> List.map (path true) |> List.distinct
             let available = tools |> List.map (fun tool -> tool.declaration.name) |> Set.ofList
 
             if not (Set.isSubset binding.tools available) then
