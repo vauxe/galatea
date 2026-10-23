@@ -155,7 +155,6 @@ type GoalSnapshot =
       requirements: string list
       deadline: string option
       reason: string
-      versions: Map<string, string>
       evidence: string list
       waiting_for: string list }
 

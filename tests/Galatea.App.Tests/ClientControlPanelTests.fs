@@ -17,7 +17,6 @@ let private goal =
       requirements = [ "Check citations"; "Review figures" ]
       deadline = Some "2026-10-01T12:00:00Z"
       reason = "Waiting for approval"
-      versions = Map.empty
       evidence = [ "report-record" ]
       waiting_for = [ "approval-call" ] }
 
@@ -598,7 +597,6 @@ let tests =
                 testCase "check recovery sends structured evidence from the rendered controls"
                 <| fun () ->
                     let state = initial "call"
-                    let version = String.replicate 64 "a"
 
                     let model =
                         { TerminalPanelModel.empty with
@@ -606,7 +604,6 @@ let tests =
                             fieldDrafts =
                                 Map.ofList
                                     [ ("draft", "call", "approval-call", "Check name"), "tests"
-                                      ("draft", "call", "approval-call", "Input digest"), version
                                       ("draft", "call", "approval-call", "Resolution evidence"),
                                       "Observed passing tests." ] }
 
@@ -680,7 +677,6 @@ let tests =
                             | Ok(Request.Control(_, ControlRequest.Resolve(target, Resolution.Check check))) ->
                                 Expect.equal target "approval-call" "the selected Call owns the result"
                                 Expect.equal check.requirement "tests" "the configured requirement is explicit"
-                                Expect.equal check.version (Some version) "the checked input is retained"
                                 Expect.equal check.verdict "pass" "the activated verdict is sent"
 
                                 Expect.equal

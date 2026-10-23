@@ -483,29 +483,23 @@ module internal StoreRecords =
                 let result =
                     match attempt.outcome with
                     | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report))) ->
-                        let requirement, version, verdict =
-                            report.requirement, report.version, report.verdict
-
-                        if verdict = CheckVerdict.Pass && version.IsNone then
-                            Dispatch.reject "A passing check must identify its input version."
+                        let requirement, verdict = report.requirement, report.verdict
 
                         if name <> Some requirement || not (Set.contains requirement transaction.checks) then
                             Dispatch.reject "The result does not match a configured check requested by this Call."
 
-                        Some(requirement, version, verdict)
-                    | Some(CallOutcome.Returned _) ->
-                        Dispatch.reject "A check must return its observed verdict and input version."
+                        Some(requirement, verdict)
+                    | Some(CallOutcome.Returned _) -> Dispatch.reject "A check must return its observed verdict."
                     | Some(CallOutcome.Refused _ | CallOutcome.Failed _ | CallOutcome.Indeterminate _) ->
-                        name |> Option.map (fun name -> name, None, CheckVerdict.Unknown)
+                        name |> Option.map (fun name -> name, CheckVerdict.Unknown)
                     | _ -> None
 
-                for requirement, version, verdict in Option.toList result do
+                for requirement, verdict in Option.toList result do
                     execute
                         transaction
-                        "INSERT INTO check_results(attempt_id, requirement, version, verdict, adapter) VALUES (@attempt, @requirement, @version, @verdict, @adapter);"
+                        "INSERT INTO check_results(attempt_id, requirement, verdict, adapter) VALUES (@attempt, @requirement, @verdict, @adapter);"
                         [ "@attempt", box (AttemptId.toText attempt.id)
                           "@requirement", box requirement
-                          "@version", version |> Option.map ContentDigest.toText |> Database.optionalText
                           "@verdict", box (CheckResults.verdict verdict)
                           "@adapter", box call.adapterFingerprint ]
                     |> ignore
@@ -577,7 +571,7 @@ module internal StoreRecords =
             | None ->
                 scalar
                     transaction
-                    "SELECT revision FROM goals WHERE session_id = @session AND state IN ('active', 'waiting');"
+                    "SELECT revision FROM goals WHERE session_id = @session AND state IN ('active', 'waiting', 'verifying');"
                     [ "@session", box (SessionId.toText call.session) ]
 
         execute
@@ -707,7 +701,7 @@ module internal StoreRecords =
             let goal =
                 query
                     transaction
-                    "SELECT payload FROM goals WHERE session_id = @session AND state IN ('active', 'waiting');"
+                    "SELECT payload FROM goals WHERE session_id = @session AND state IN ('active', 'waiting', 'verifying');"
                     [ "@session", box (SessionId.toText call.session) ]
                     (fun reader -> Serialization.decode<Goal> (reader.GetFieldValue<byte[]> 0))
                 |> List.tryHead

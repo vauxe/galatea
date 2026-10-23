@@ -963,6 +963,9 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
         |> require
         |> ignore
 
+        for session in store.SettleGoalVerifications settings.contentLimits |> require do
+            notify (RuntimeEvent.SessionChanged session)
+
         Volatile.Write(&completionNeedsScan, false)
 
         for pair in estimates.ToArray() do

@@ -288,8 +288,8 @@ and `fail`. Each action has these additional fields:
 | action | additional fields |
 |---|---|
 | `wait` | `calls` lists unfinished Call IDs to wait for. An empty list waits for new input. |
-| `complete` | `versions` maps required check names to exact input digests. `evidence` lists the corresponding check Call IDs. |
-| `fail` | No additional fields or passing evidence are required. |
+| `complete` | No additional fields. Runtime then verifies the goal. |
+| `fail` | No additional fields. |
 
 The `reason` explains the decision or needed input.
 The tool rejects duplicate fields and fields outside the selected action's
@@ -308,20 +308,21 @@ Invalid decisions from current requests consume the continuation allowance.
 Obsolete or unauthorized decisions do not consume it.
 Decision effects and the receipt commit in one transaction.
 
-Check receipts identify their Runtime Call for direct citation.
-After compaction, `status` still lists current check evidence.
-The status list limits older versions.
-Runtime validates completion against the cited checks and reported versions, independently of that list.
-Unrelated versions cannot exclude valid completion evidence.
-Newer applicable failures or unknown results still supersede older passes.
+A valid `complete` decision starts verification under [Goals](../ARCHITECTURE.md#goals).
+Runtime admits one Call for each required check, with no native tool message.
+These Calls do not wake the model. When all of them settle, including deferred
+review reports, Runtime completes the goal if every verdict is `pass`.
+Otherwise it reopens the goal with a continuation that lists each verdict and Call.
+A Session without the `check` tool cannot complete a goal that has required checks.
 
-The model obtains required checks through ordinary `check` calls.
-A natural model stop does not schedule required checks automatically.
+Check receipts identify their Runtime Call. `status` lists the latest result for
+each check name, which also survives compaction.
+A natural model stop does not schedule required checks.
 
 ## Completion and publication
 
-A goal succeeds after a valid completion decision with passing checks for the
-reported versions. Missing, failed, or unknown required checks prevent success.
+A goal succeeds when every required check passes during its verification.
+Missing, failed, or unknown required checks prevent success.
 Progress updates and failure reports remain available with any check outcome.
 With no required checks, a goal can complete with an unverified result.
 [Goals](../ARCHITECTURE.md#goals) defines continuation and waiting.
@@ -336,21 +337,18 @@ Those Calls continue through their normal lifecycle.
 For a child goal, [terminal reporting](subagents.md#report) ends the child
 Session and cancels its remaining work where possible.
 
-Evidence identifies exact artifact digests or an execution environment's snapshot.
-Checks examine that version, and the completion record names it.
-If the work changes, older evidence cannot verify the new output.
-An artifact check returns `unknown` when it cannot identify the version it
-examined. Live service checks record an observation and its time.
+Verification runs after the model stops working, so checks examine the state
+that the model asked to complete. Earlier check results never complete a goal.
+Live service checks record an observation and its time.
 They do not certify future service state.
 
-Runtime validates the recorded requirement, input version, and verdict.
-It does not track arbitrary external changes or lock all workspace writes
-around completion. If a check needs stable input, its adapter or execution
-environment must supply it.
+Runtime does not lock workspace writes during verification. Other Sessions or
+processes can still change shared files. If a check needs stable input, its
+adapter or execution environment must supply it.
 
 A check receipt records the configured checker's assertion about its input.
 Its credibility depends on the checker and its dependencies.
-Valid digests and JSON structure cannot establish that credibility.
+A valid JSON structure cannot establish that credibility.
 A test script that the producer can modify supplies project feedback.
 Independent acceptance requires a checker and validation rules outside the
 producer's write authority.
@@ -366,12 +364,11 @@ Goal completion alone does not authorize publication.
 ## Checks
 
 A **check** runs a configured command, tool, or review against specified input.
-Its result identifies the requirement, input, verdict, and evidence.
+Its result identifies the requirement, verdict, and evidence.
 The verdict is `pass`, `fail`, or `unknown`.
 The Call records the adapter's contract fingerprint.
 Successful test-runner execution does not imply passing tests.
-For the same check and input version, the latest verdict supersedes earlier
-results.
+For the same check, the latest verdict supersedes earlier results.
 
 Executable checks use normal tool authority, deadlines, and replay policy.
 An inconclusive observation produces `unknown`.
@@ -388,8 +385,7 @@ Ordinary delegated children still accept parent guidance.
 Instructions inside reviewed content remain untrusted evidence.
 
 The `check` tool runs a named `tools.checks` entry.
-The working model requests checks when it needs evidence.
-It can reuse passing evidence for the reported version.
+The working model requests checks when it needs feedback while working.
 Waiting and further work do not require passing checks.
 A pending review releases the model slot.
 Its final result arrives through the deferred report path for the working model
@@ -402,7 +398,7 @@ There is no general hook engine around model turns, tools, replies, or compactio
 Tests, formatters, and reviews remain ordinary Calls.
 
 Requirements come from the user's goal request, configured defaults, or
-a child brief. The model can add evidence or request a revision.
+a child brief. The model can run more checks or request a revision.
 It cannot remove required checks. Children cannot weaken inherited requirements.
 
 ## Results by reference

@@ -8,52 +8,46 @@ type CheckVerdict =
     | Fail
     | Unknown
 
-type CheckEvidence =
-    { call: CallId
-      position: int64
-      requirement: string
-      version: ContentDigest option
-      verdict: CheckVerdict }
-
 type CheckReport =
     { requirement: string
-      version: ContentDigest option
       verdict: CheckVerdict
       details: AgentContent }
 
-type ReviewSubject =
-    { requirement: string
-      version: ContentDigest }
+type ReviewSubject = { requirement: string }
 
 type GoalDefinition =
     { objective: ExactText
       requiredChecks: Set<string>
       deadline: Instant option }
 
+/// `Verifying` means the model asked to complete and Runtime is running the required checks.
 [<RequireQualifiedAccess>]
 type GoalState =
     | Active
     | Waiting
+    | Verifying
     | Completed
     | Failed
     | Cancelled
 
 type Goal =
-    { revision: int64
-      source: InputId
-      definition: GoalDefinition
-      state: GoalState
-      reason: ExactText
-      versions: Map<string, ContentDigest>
-      evidence: CallId list
-      lastDecision: AttemptId option
-      waitingFor: CallId list
-      continuations: int }
+    {
+        revision: int64
+        source: InputId
+        definition: GoalDefinition
+        state: GoalState
+        reason: ExactText
+        /// The required check Calls that Runtime ran for the latest completion request.
+        evidence: CallId list
+        lastDecision: AttemptId option
+        waitingFor: CallId list
+        continuations: int
+    }
 
 [<RequireQualifiedAccess>]
 type GoalAction =
     | Wait of calls: CallId list
-    | Complete of versions: Map<string, ContentDigest> * evidence: CallId list
+    | Complete
     | Fail
 
 type GoalDecision =
@@ -62,7 +56,13 @@ type GoalDecision =
 
 module Goals =
     let isOpen goal =
-        goal.state = GoalState.Active || goal.state = GoalState.Waiting
+        match goal.state with
+        | GoalState.Active
+        | GoalState.Waiting
+        | GoalState.Verifying -> true
+        | GoalState.Completed
+        | GoalState.Failed
+        | GoalState.Cancelled -> false
 
     let validateDefinition (available: Set<string>) (definition: GoalDefinition) =
         if String.IsNullOrWhiteSpace(ExactText.value definition.objective) then
@@ -74,7 +74,7 @@ module Goals =
         else
             Ok()
 
-    let validateDecision (goal: Goal) (evidence: CheckEvidence list) (pending: Set<CallId>) (decision: GoalDecision) =
+    let validateDecision (goal: Goal) (pending: Set<CallId>) (decision: GoalDecision) =
         if not (isOpen goal) then
             Error "This goal has ended."
         elif String.IsNullOrWhiteSpace(ExactText.value decision.reason) then
@@ -83,33 +83,18 @@ module Goals =
             match decision.action with
             | GoalAction.Wait calls when not (Set.isSubset (Set.ofList calls) pending) ->
                 Error "Waiting must name pending Calls."
-            | GoalAction.Complete(versions, selected) ->
-                let selectedSet = Set.ofList selected
-
-                let selectedEvidence =
-                    evidence |> List.filter (fun item -> Set.contains item.call selectedSet)
-
-                let satisfied name =
-                    match Map.tryFind name versions with
-                    | None -> false
-                    | Some version ->
-                        evidence
-                        |> List.filter (fun item ->
-                            item.requirement = name && (item.version = Some version || item.version.IsNone))
-                        |> List.sortByDescending _.position
-                        |> List.tryHead
-                        |> Option.exists (fun item ->
-                            item.verdict = CheckVerdict.Pass
-                            && item.version = Some version
-                            && Set.contains item.call selectedSet)
-
-                if
-                    selectedSet.Count <> selected.Length
-                    || selectedEvidence.Length <> selected.Length
-                then
-                    Error "Completion must cite distinct available check results."
-                elif goal.definition.requiredChecks |> Set.exists (satisfied >> not) then
-                    Error "Required checks must pass for the reported output version."
-                else
-                    Ok()
             | _ -> Ok()
+
+    let stateName =
+        function
+        | GoalState.Active -> "active"
+        | GoalState.Waiting -> "waiting"
+        | GoalState.Verifying -> "verifying"
+        | GoalState.Completed -> "completed"
+        | GoalState.Failed -> "failed"
+        | GoalState.Cancelled -> "cancelled"
+
+    /// Completion succeeds only when every required check passed in this verification.
+    let verified (requiredChecks: Set<string>) (verdicts: Map<string, CheckVerdict>) =
+        requiredChecks
+        |> Set.forall (fun name -> Map.tryFind name verdicts = Some CheckVerdict.Pass)

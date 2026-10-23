@@ -60,7 +60,8 @@ module CallStore =
                 let attempt = claimIn transaction call (Some request) now
 
                 match GoalRecords.read transaction call.session with
-                | Some goal when goal.state = GoalState.Waiting ->
+                // A new turn resumes a waiting goal and supersedes an unfinished verification.
+                | Some goal when goal.state = GoalState.Waiting || goal.state = GoalState.Verifying ->
                     GoalRecords.save
                         transaction
                         call.session
@@ -396,12 +397,10 @@ module CallStore =
                     | true, CallOutcome.Returned _ ->
                         Some(
                             try
-                                let bind =
-                                    goalBinding
-                                    |> Option.defaultWith (fun () ->
-                                        Dispatch.reject "Goal decisions require current tool bindings.")
+                                if goalBinding.IsNone then
+                                    Dispatch.reject "Goal decisions require current tool bindings."
 
-                                Ok(GoalTransitions.prepare transaction contentLimits call bind now)
+                                Ok(GoalTransitions.prepare transaction contentLimits call now)
                             with :? DispatchException as failure ->
                                 Error failure.Message
                         )
@@ -414,7 +413,7 @@ module CallStore =
                         let action =
                             match decision.action with
                             | GoalAction.Wait _ -> "wait"
-                            | GoalAction.Complete _ -> "complete"
+                            | GoalAction.Complete -> "complete"
                             | GoalAction.Fail -> "fail"
 
                         let receipt =
@@ -463,7 +462,7 @@ module CallStore =
 
                 match prepared with
                 | Some(Ok decision) ->
-                    GoalTransitions.apply transaction contentLimits call completed decision now
+                    GoalTransitions.apply transaction contentLimits call completed decision goalBinding.Value now
                     |> ignore
                 | Some(Error _) -> GoalTransitions.rejected transaction call now
                 | None -> ()

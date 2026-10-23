@@ -142,7 +142,7 @@ module internal Schema =
               session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),
               revision INTEGER NOT NULL CHECK (revision > 0),
               source_input TEXT NOT NULL REFERENCES inputs(id),
-              state TEXT NOT NULL CHECK (state IN ('active', 'waiting', 'completed', 'failed', 'cancelled')),
+              state TEXT NOT NULL CHECK (state IN ('active', 'waiting', 'verifying', 'completed', 'failed', 'cancelled')),
               continuation_id TEXT REFERENCES inputs(id),
               decision_id TEXT REFERENCES attempts(id),
               payload BLOB NOT NULL
@@ -153,10 +153,8 @@ module internal Schema =
               attempt_id TEXT UNIQUE REFERENCES attempts(id),
               input_id TEXT UNIQUE REFERENCES inputs(id),
               requirement TEXT NOT NULL,
-              version TEXT,
               verdict TEXT NOT NULL CHECK (verdict IN ('pass', 'fail', 'unknown')),
               adapter TEXT NOT NULL,
-              CHECK (verdict <> 'pass' OR version IS NOT NULL),
               CHECK ((attempt_id IS NULL) <> (input_id IS NULL))
           ) STRICT;
           """

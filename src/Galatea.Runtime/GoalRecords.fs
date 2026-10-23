@@ -5,7 +5,7 @@ open StoreRecords
 
 module internal GoalRecords =
     let continuation =
-        "Continue the authorized goal. Use ordinary tools, or call goal_decide to wait, complete with valid check evidence, or fail."
+        "Continue the authorized goal. Use ordinary tools, or call goal_decide to wait, complete, or fail."
 
     let read transaction session =
         query
@@ -15,13 +15,7 @@ module internal GoalRecords =
             (fun reader -> Serialization.decode<Goal> (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
 
-    let state =
-        function
-        | GoalState.Active -> "active"
-        | GoalState.Waiting -> "waiting"
-        | GoalState.Completed -> "completed"
-        | GoalState.Failed -> "failed"
-        | GoalState.Cancelled -> "cancelled"
+    let state = Goals.stateName
 
     let save transaction session (goal: Goal) =
         execute
@@ -120,7 +114,6 @@ module internal GoalRecords =
                   reason =
                     ExactText.tryCreate limits.maxInlineUtf8Bytes "Authorized goal."
                     |> Database.require
-                  versions = Map.empty
                   evidence = []
                   lastDecision = None
                   waitingFor = []

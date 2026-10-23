@@ -185,7 +185,6 @@ let tests =
                           requirements = []
                           deadline = None
                           reason = ""
-                          versions = Map.empty
                           evidence = []
                           waiting_for = [] }
 

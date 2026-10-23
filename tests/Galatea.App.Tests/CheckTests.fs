@@ -24,13 +24,8 @@ let private limits =
 let private text value = ExactText.tryCreate 65536L value |> ok
 let private body value = Content.text limits value |> ok
 
-let private version = ContentDigest.compute (Utf8.encode "checked artifact")
-
 let private receipt verdict =
-    JsonSerializer.Serialize
-        {| verdict = verdict
-           version = ContentDigest.toText version |}
-    |> body
+    JsonSerializer.Serialize {| verdict = verdict |} |> body
 
 let private configuration =
     Map.ofList [ "tests", CheckConfiguration.Tool("verify", text """{"suite":"fixed"}""") ]
@@ -171,12 +166,10 @@ let tests =
                         let call = List.exactlyOne calls
                         store.ClaimCall(limits, call.id, Instant 3L) |> ok |> ignore
                         store.AbandonRunning(limits, Instant 4L) |> ok |> ignore
-                        let version = ContentDigest.compute (Utf8.encode "checked artifact")
 
                         let resolve requirement =
                             let check: CheckResultRequest =
                                 { requirement = requirement
-                                  version = Some(ContentDigest.toText version)
                                   verdict = "pass"
                                   details = "Observed passing tests." }
 
@@ -198,11 +191,8 @@ let tests =
                         Expect.equal duplicate.input accepted.input "redelivery retains the receipt"
                         Expect.isTrue duplicate.duplicate "redelivery does not add evidence"
 
-                        let evidence =
-                            store.GoalDecisionContext(context.session, bind) |> ok |> List.exactlyOne
-
+                        let evidence = store.LatestChecks context.session |> ok |> List.exactlyOne
                         Expect.equal evidence.verdict CheckVerdict.Pass "typed check evidence is recorded"
-                        Expect.equal evidence.version (Some version) "the checked input identity is preserved"
                         Expect.equal (store.CallState call.id |> ok) "settled" "recovery completes the blocked Call")
 
                 testCase "selection freezes each checker policy and refuses argument replacement"
@@ -282,7 +272,6 @@ let tests =
                         for returned in
                             [ None
                               Some(body "completed")
-                              Some(body """{"verdict":"pass"}""")
                               Some multiple
                               Some(body """{"verdict":"pass","verdict":"fail"}""") ] do
                             let adapter =
@@ -292,8 +281,7 @@ let tests =
                             let report =
                                 result (CheckTool.create None None limits store [ adapter ] configuration) context
 
-                            Expect.equal report.verdict CheckVerdict.Unknown "no invented pass"
-                            Expect.isNone report.version "no invented input version")
+                            Expect.equal report.verdict CheckVerdict.Unknown "no invented pass")
                 testCase "equivalent MCP text and structured receipts describe one observation"
                 <| fun () ->
                     fixture (fun store _ context ->
@@ -307,8 +295,7 @@ let tests =
                         let report =
                             result (CheckTool.create None None limits store [ adapter ] configuration) context
 
-                        Expect.equal report.verdict CheckVerdict.Pass "equivalent representations are unambiguous"
-                        Expect.equal report.version (Some version) "same checked version")
+                        Expect.equal report.verdict CheckVerdict.Pass "equivalent representations are unambiguous")
                 testCase "large check details retain exact bytes and referenced evidence"
                 <| fun () ->
                     fixture (fun store _ context ->
@@ -505,9 +492,6 @@ let tests =
                             |> List.map fst
                             |> List.find (fun recorded -> recorded.target = CallTarget.nativeTool native)
 
-                        let evidence =
-                            store.GoalDecisionContext(context.session, tool.bind) |> ok |> List.exactlyOne
-
+                        let evidence = store.LatestChecks context.session |> ok |> List.exactlyOne
                         Expect.equal evidence.call recorded.id "evidence belongs to the committed check"
-                        Expect.equal evidence.verdict CheckVerdict.Pass "only exact version passes"
-                        Expect.equal evidence.version (Some version) "the checker records its exact input version") ] ]
+                        Expect.equal evidence.verdict CheckVerdict.Pass "the checker records its verdict") ] ]

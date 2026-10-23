@@ -432,7 +432,6 @@ module BindingRequest =
 
 type CheckResultRequest =
     { requirement: string
-      version: string option
       verdict: string
       details: string }
 
@@ -507,20 +506,14 @@ module ControlRequest =
                 let result =
                     match text root "resolution", root.TryGetProperty "check" with
                     | "returned", (true, check) ->
-                        fields [ "requirement"; "version"; "verdict" ] check
+                        fields [ "requirement"; "verdict" ] check
                         let verdict = text check "verdict"
 
                         if not (List.contains verdict [ "pass"; "fail"; "unknown" ]) then
                             invalidOp "Check verdict must be pass, fail, or unknown."
 
-                        let version = optional check "version"
-
-                        if verdict = "pass" && version.IsNone then
-                            invalidOp "A passing check requires its input digest."
-
                         Resolution.Check
                             { requirement = text check "requirement"
-                              version = version
                               verdict = verdict
                               details = evidence }
                     | _, (true, _) -> invalidOp "Only returned check results accept check evidence."
@@ -637,7 +630,6 @@ module ControlRequest =
                             "check",
                             JsonSerializer.SerializeToNode
                                 {| requirement = check.requirement
-                                   version = check.version
                                    verdict = check.verdict |}
                         )
 
