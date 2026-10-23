@@ -135,6 +135,10 @@ module internal MessagesCodec =
               cacheReadTokens = cached
               cacheWriteTokens = created }
 
+    /// A non-streaming reply arrives as one complete message object.
+    let isComplete (value: JsonElement) =
+        optionalString value "type" = Some "message"
+
     let decode limits configuration request (root: JsonElement) =
         ProviderHttp.checkResponseError root
         let result = ResizeArray<ModelItem>()
