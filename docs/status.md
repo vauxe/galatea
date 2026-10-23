@@ -26,13 +26,12 @@ Git history records changes. This page does not.
 - Stores have no migration. A store from a build with a different schema does not open.
 - Goal verification does not lock workspace writes. Other Sessions or processes can change shared files while required checks run.
 - An operation can outlive its Attempt deadline. Runtime tracks its capacity and reports a late failure, but cannot stop it.
-  The host cannot forcibly cancel synchronous file callbacks.
+  Request preparation reads instruction and notes files without cancellation, so shutdown waits for those bounded reads.
 - Real Docker termination of durable shell commands is unqualified.
   An ended Session cannot collect remaining shell output through model tools.
 
 ### Tools and providers
 
-- Client request handlers run synchronously. They do not observe the HTTP request timeout.
 - The Docker Sandbox shell can write the whole workspace, including `.git`. The [deployment checklist](../SECURITY.md#deployment-checklist) states the mitigation.
 - Built-in tools validate arguments in code beside their declared JSON schema. The schema does not express per-operation fields.
 - The selected Codex `auth.json` has a single-writer contract. A concurrent Codex CLI refresh makes Galatea fail closed with a `codex login` instruction.

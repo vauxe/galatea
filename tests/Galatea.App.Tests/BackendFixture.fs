@@ -78,7 +78,10 @@ module internal BackendFixture =
                                     |> Result.bind (Protocol.decode ClientLimits.maxObjectUtf8Bytes)
 
                                 match decoded with
-                                | Ok request -> writer.Send(NotificationLine.encode (handlers.request request))
+                                | Ok request ->
+                                    writer.Send(
+                                        NotificationLine.encode (handlers.request request CancellationToken.None)
+                                    )
                                 | Error error -> writer.Send(NotificationLine.encode (Notification.Problem error))
                     with
                     | :? OperationCanceledException
