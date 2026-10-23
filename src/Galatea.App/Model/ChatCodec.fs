@@ -143,6 +143,11 @@ module internal ChatCodec =
                 |> Option.bind (fun details -> count details "cached_tokens")
               cacheWriteTokens = None }
 
+    /// A non-streaming reply arrives as one complete chat.completion object.
+    let isComplete (value: JsonElement) =
+        (field value "choices").IsSome
+        && optionalString value "object" = Some "chat.completion"
+
     let decode limits configuration request (root: JsonElement) =
         ProviderHttp.checkResponseError root
 
