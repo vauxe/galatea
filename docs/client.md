@@ -187,7 +187,7 @@ It also enforces that limit while reading.
 `message.session_id` addresses only an existing authorized Session, including a
 child. It never creates a root. The adapter refuses messages to ended Sessions.
 `model`, `reasoning_effort`, and `workdir` apply only to a new root selector.
-Its first message and binding commit together.
+The protocol refuses them with `session_id`. Its first message and binding commit together.
 
 `context_only: true` stores text and the optional `capture` metadata as sourced
 context for the next model request. It does not make the Session runnable. The

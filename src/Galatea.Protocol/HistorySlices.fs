@@ -28,13 +28,7 @@ type ContentSlice =
 module private SliceJson =
     let utf8 = UTF8Encoding(false, true)
 
-    let text name (root: JsonElement) =
-        let value = root.GetProperty(name: string)
-
-        if value.ValueKind <> JsonValueKind.String then
-            invalidOp (name + " must be text.")
-
-        value.GetString() |> Option.ofObj |> Option.get
+    let text name (root: JsonElement) = WireJson.text root name
 
     let range totalField (root: JsonElement) =
         let number name =

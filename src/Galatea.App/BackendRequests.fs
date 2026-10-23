@@ -75,22 +75,29 @@ module internal BackendRequests =
         let store = backend.store
         let limits = backend.limits
 
-        let target =
-            match message.session_id, message.session with
-            | Some text, None -> session text
-            | None, Some selector -> SessionId.ofSelector selector |> Result.mapError (sprintf "%A") |> require
-            | _ -> invalidOp "Exactly one message target is required."
+        let requestedWorkdir, requestedModel, requestedEffort =
+            match message.target with
+            | MessageTarget.Selector(_, workdir, model, effort) -> workdir, model, effort
+            | MessageTarget.Session _ -> None, None, None
+
+        let target, explicitTarget =
+            match message.target with
+            | MessageTarget.Session id ->
+                let id = session id
+                id, Some id
+            | MessageTarget.Selector(selector, _, _, _) ->
+                SessionId.ofSelector selector |> Result.mapError (sprintf "%A") |> require, None
 
         let existing = store.Session target |> require
 
-        if message.session_id.IsSome && existing.IsNone then
+        if explicitTarget.IsSome && existing.IsNone then
             invalidOp "Session is unavailable."
 
         let workingDirectory =
             match existing with
             | Some session -> session.binding.workingDirectory
             | None ->
-                message.workdir
+                requestedWorkdir
                 |> Option.defaultWith (fun () -> invalidOp "New Sessions require an explicit workdir.")
 
         let workspaceScope =
@@ -113,26 +120,25 @@ module internal BackendRequests =
             existing
             |> Option.map _.binding
             |> Option.defaultValue
-                { model = message.model |> Option.defaultValue defaults.model
+                { model = requestedModel |> Option.defaultValue defaults.model
                   dialect = ProviderJson.dialect backend.config.model
-                  reasoningEffort = message.reasoning_effort |> Option.orElse defaults.reasoningEffort
+                  reasoningEffort = requestedEffort |> Option.orElse defaults.reasoningEffort
                   workingDirectory = Path.GetFullPath workingDirectory
                   tools = backend.tools |> List.map (fun tool -> tool.declaration.name) |> Set.ofList
                   readScope = scope
                   writeScope = scope }
 
         let selector =
-            message.session
-            |> Option.orElse (existing |> Option.map _.selector)
-            |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
-
-        let explicitTarget = if message.session_id.IsSome then Some target else None
+            match message.target, existing with
+            | MessageTarget.Selector(selector, _, _, _), _ -> selector
+            | MessageTarget.Session _, Some session -> session.selector
+            | MessageTarget.Session _, None -> invalidOp "Session is unavailable."
 
         // Runs outside Store locks; Runtime repeats the duplicate check before admission.
         let capture () =
             let current = store.Session target |> require
 
-            if current.IsSome && (message.model.IsSome || message.reasoning_effort.IsSome) then
+            if current.IsSome && (requestedModel.IsSome || requestedEffort.IsSome) then
                 invalidOp "Model selection is accepted only with a new root selector."
 
             if current.IsNone then
@@ -160,13 +166,13 @@ module internal BackendRequests =
                 limits,
                 { requestId = message.id
                   selector = selector
-                  requestedWorkdir = message.workdir
+                  requestedWorkdir = requestedWorkdir
                   binding = selectedBinding
                   content = body },
                 attachments = message.attachments,
                 captures = message.captures,
-                ?requestedModel = message.model,
-                ?requestedReasoningEffort = message.reasoning_effort,
+                ?requestedModel = requestedModel,
+                ?requestedReasoningEffort = requestedEffort,
                 ?target = explicitTarget,
                 ?contextOnly =
                     (if message.context_only then

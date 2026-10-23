@@ -130,14 +130,10 @@ module internal LocalClient =
                                     Ok(
                                         Request.Message
                                             { id = Guid.NewGuid().ToString("N")
-                                              session = Some selector
-                                              session_id = None
+                                              target = MessageTarget.Selector(selector, directory, None, None)
                                               text = line
-                                              workdir = directory
                                               attachments = []
                                               captures = []
-                                              model = None
-                                              reasoning_effort = None
                                               context_only = false
                                               capture = None }
                                     ))

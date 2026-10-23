@@ -14,18 +14,47 @@ module ClientLimits =
 
     let maxObjectUtf8Bytes = 1_048_576
 
+/// Where a message goes. A selector names a root Session; a new Session needs `workdir`
+/// and can choose its model. An existing Session is addressed by its ID alone.
+[<RequireQualifiedAccess>]
+type MessageTarget =
+    | Selector of selector: string * workdir: string option * model: string option * reasoningEffort: string option
+    | Session of id: string
+
 type Message =
     { id: string
-      session: string option
-      session_id: string option
+      target: MessageTarget
       text: string
-      workdir: string option
       attachments: string list
       captures: string list
-      model: string option
-      reasoning_effort: string option
       context_only: bool
       capture: JsonElement option }
+
+module Message =
+    let selector message =
+        match message.target with
+        | MessageTarget.Selector(selector, _, _, _) -> Some selector
+        | MessageTarget.Session _ -> None
+
+    let sessionId message =
+        match message.target with
+        | MessageTarget.Session id -> Some id
+        | MessageTarget.Selector _ -> None
+
+    let workdir message =
+        match message.target with
+        | MessageTarget.Selector(_, workdir, _, _) -> workdir
+        | MessageTarget.Session _ -> None
+
+    let model message =
+        match message.target with
+        | MessageTarget.Selector(_, _, model, _) -> model
+        | MessageTarget.Session _ -> None
+
+    let reasoningEffort message =
+        match message.target with
+        | MessageTarget.Selector(_, _, _, effort) -> effort
+        | MessageTarget.Session _ -> None
 
 [<RequireQualifiedAccess>]
 type WorkspaceOperation =
@@ -248,15 +277,7 @@ type IClientConnection =
 module Protocol =
     let private strictUtf8 = UTF8Encoding(false, true)
 
-    let private requiredString (root: JsonElement) name =
-        let value = root.GetProperty(name: string)
-
-        if value.ValueKind <> JsonValueKind.String then
-            invalidOp (name + " must be text.")
-
-        value.GetString()
-        |> Option.ofObj
-        |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
+    let private requiredString = WireJson.text
 
     let private identity root name =
         let value = requiredString root name
@@ -266,11 +287,7 @@ module Protocol =
 
         value
 
-    let private optionalString (root: JsonElement) name =
-        match root.TryGetProperty(name: string) with
-        | true, value when value.ValueKind = JsonValueKind.Null -> None
-        | true, _ -> Some(requiredString root name)
-        | _ -> None
+    let private optionalString = WireJson.optionalText
 
     let decode maximumBytes line =
         let mutable requestId = None
@@ -344,9 +361,6 @@ module Protocol =
                 let selector = target "session"
                 let sessionId = target "session_id"
 
-                if selector.IsSome = sessionId.IsSome then
-                    invalidOp "Exactly one of session and session_id is required."
-
                 let contextOnly =
                     match root.TryGetProperty "context_only" with
                     | false, _ -> false
@@ -367,20 +381,32 @@ module Protocol =
                 if capture.IsSome && not contextOnly then
                     invalidOp "capture requires context_only."
 
-                if sessionId.IsSome && (optionalString root "workdir").IsSome then
-                    invalidOp "workdir is accepted only with a root selector."
+                let target =
+                    match selector, sessionId with
+                    | Some selector, None ->
+                        MessageTarget.Selector(
+                            selector,
+                            optionalString root "workdir",
+                            optionalString root "model",
+                            optionalString root "reasoning_effort"
+                        )
+                    | None, Some id ->
+                        if
+                            [ "workdir"; "model"; "reasoning_effort" ]
+                            |> List.exists (fun name -> (optionalString root name).IsSome)
+                        then
+                            invalidOp "workdir, model, and reasoning_effort are accepted only with a root selector."
+
+                        MessageTarget.Session id
+                    | _ -> invalidOp "Exactly one of session and session_id is required."
 
                 Ok(
                     Request.Message
                         { id = id
-                          session = selector
-                          session_id = sessionId
+                          target = target
                           text = requiredString root "text"
-                          workdir = optionalString root "workdir"
                           attachments = stringList "attachments"
                           captures = stringList "captures"
-                          model = optionalString root "model"
-                          reasoning_effort = optionalString root "reasoning_effort"
                           context_only = contextOnly
                           capture = capture }
                 )

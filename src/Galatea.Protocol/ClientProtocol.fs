@@ -31,28 +31,28 @@ module ClientProtocol =
                    title = request.title |}
         | Request.Sessions(id, query) -> (SessionsQuery.toJson id query).GetRawText()
         | Request.Message message ->
-            let root =
-                (JsonSerializer.SerializeToNode(message) |> Option.ofObj |> Option.get).AsObject()
-
+            let root = JsonObject()
             root.Add("kind", JsonValue.Create "message")
+            root.Add("id", JsonValue.Create message.id)
 
-            if message.workdir.IsNone then
-                root.Remove "workdir" |> ignore
+            let optional (name: string) (value: string option) =
+                value |> Option.iter (fun value -> root.Add(name, JsonValue.Create value))
 
-            if message.session.IsNone then
-                root.Remove "session" |> ignore
+            match message.target with
+            | MessageTarget.Selector(selector, workdir, model, reasoningEffort) ->
+                root.Add("session", JsonValue.Create selector)
+                optional "workdir" workdir
+                optional "model" model
+                optional "reasoning_effort" reasoningEffort
+            | MessageTarget.Session id -> root.Add("session_id", JsonValue.Create id)
 
-            if message.session_id.IsNone then
-                root.Remove "session_id" |> ignore
+            root.Add("text", JsonValue.Create message.text)
+            root.Add("attachments", JsonSerializer.SerializeToNode message.attachments)
+            root.Add("captures", JsonSerializer.SerializeToNode message.captures)
+            root.Add("context_only", JsonValue.Create message.context_only)
 
-            if message.model.IsNone then
-                root.Remove "model" |> ignore
-
-            if message.reasoning_effort.IsNone then
-                root.Remove "reasoning_effort" |> ignore
-
-            if message.capture.IsNone then
-                root.Remove "capture" |> ignore
+            message.capture
+            |> Option.iter (fun capture -> root.Add("capture", JsonNode.Parse(capture.GetRawText())))
 
             root.ToJsonString()
 
@@ -72,21 +72,8 @@ module ClientProtocol =
             if (Set.ofList names).Count <> names.Length then
                 invalidOp "Duplicate notification property."
 
-            let text name =
-                let value = root.GetProperty(name: string)
-
-                if value.ValueKind <> JsonValueKind.String then
-                    invalidOp (name + " must be text.")
-
-                value.GetString()
-                |> Option.ofObj
-                |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
-
-            let optional name =
-                match root.TryGetProperty(name: string) with
-                | false, _ -> None
-                | true, value when value.ValueKind = JsonValueKind.Null -> None
-                | _ -> Some(text name)
+            let text = WireJson.text root
+            let optional = WireJson.optionalText root
 
             let sequence () = root.GetProperty("sequence").GetInt64()
             let session () = text "session"

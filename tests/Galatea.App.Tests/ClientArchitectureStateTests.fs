@@ -694,7 +694,7 @@ let tests =
                             switched
 
                     let sent = message effects
-                    Expect.equal sent.session (Some "main") "original conversation owns the message"
+                    Expect.equal (Message.selector sent) (Some "main") "original conversation owns the message"
                     Expect.equal sent.captures [ "captured-file" ] "captured references are used"
                     Expect.equal submitted.pending["request"].target "main" "reply routing keeps original target"
                     Expect.equal submitted.selected "other" "navigation remains on the new conversation"
@@ -1974,7 +1974,7 @@ let tests =
                             ))
                             other
 
-                    Expect.equal (message effects).session (Some "other") "other conversation sends normally"
+                    Expect.equal (Message.selector (message effects)) (Some "other") "other conversation sends normally"
                     Expect.equal submitted.interaction.editors["other:message"].Text "" "other draft clears"
                     Expect.isTrue (submitted.pending.ContainsKey "capture-main") "main capture remains pending"
 
