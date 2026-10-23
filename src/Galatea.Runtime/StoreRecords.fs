@@ -449,8 +449,8 @@ module internal StoreRecords =
                 |> List.choose (function
                     | ModelItem.Text body -> Some body
                     | _ -> None)
-            | Some(CallOutcome.Returned(AttemptOutput.Content body)) -> Option.toList body
-            | Some(CallOutcome.Returned(AttemptOutput.Check report)) -> [ report.details ]
+            | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content body))) -> Option.toList body
+            | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report))) -> [ report.details ]
             | Some(CallOutcome.Refused problem)
             | Some(CallOutcome.Failed problem)
             | Some(CallOutcome.RetryAt(_, problem))
@@ -482,7 +482,7 @@ module internal StoreRecords =
 
                 let result =
                     match attempt.outcome with
-                    | Some(CallOutcome.Returned(AttemptOutput.Check report)) ->
+                    | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report))) ->
                         let requirement, version, verdict =
                             report.requirement, report.version, report.verdict
 
@@ -511,7 +511,7 @@ module internal StoreRecords =
                     |> ignore
             | _ when
                 (match attempt.outcome with
-                 | Some(CallOutcome.Returned(AttemptOutput.Check _)) -> true
+                 | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check _))) -> true
                  | _ -> false)
                 ->
                 Dispatch.reject "Only a named check can return check evidence."

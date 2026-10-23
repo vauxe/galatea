@@ -308,8 +308,7 @@ type Call =
 [<RequireQualifiedAccess>]
 type AttemptOutput =
     | Model of TurnResponse
-    | Content of AgentContent option
-    | Check of CheckReport
+    | Tool of ToolOutput
 
 type Attempt =
     { id: AttemptId

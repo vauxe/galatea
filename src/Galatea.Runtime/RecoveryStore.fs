@@ -226,12 +226,7 @@ module RecoveryStore =
                         match resolution with
                         | BlockedCallResolution.Retry reason -> CallOutcome.RetryAt(now, reason), "admitted"
                         | BlockedCallResolution.Returned value ->
-                            let output =
-                                match value with
-                                | ToolOutput.Content body -> AttemptOutput.Content body
-                                | ToolOutput.Check report -> AttemptOutput.Check report
-
-                            CallOutcome.Returned output, "settled"
+                            CallOutcome.Returned(AttemptOutput.Tool value), "settled"
                         | BlockedCallResolution.Failed reason -> CallOutcome.Failed reason, "settled"
 
                     let attempt =
@@ -293,7 +288,7 @@ module RecoveryStore =
                                 outcome
                                 ("resolution:" + string (number: int64))
                                 (match outcome with
-                                 | CallOutcome.Returned(AttemptOutput.Check report) ->
+                                 | CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report)) ->
                                      CheckResults.content (Some call.id) report
                                  | _ -> evidence)
                             |> ignore

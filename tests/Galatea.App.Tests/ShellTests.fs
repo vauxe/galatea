@@ -776,7 +776,8 @@ let tests =
                             |> ok
                             |> List.choose (fun attempt ->
                                 match attempt.outcome with
-                                | Some(CallOutcome.Returned(AttemptOutput.Content(Some content))) -> Some content
+                                | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content(Some content)))) ->
+                                    Some content
                                 | _ -> None)
                             |> List.last
 
