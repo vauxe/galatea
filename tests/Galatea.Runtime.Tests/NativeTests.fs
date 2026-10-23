@@ -159,6 +159,36 @@ let tests =
                             |> ok
 
                         Expect.equal after repeated "receipt is durable")
+                testCase "message capture runs without holding Store locks"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let earlier =
+                            store.AdmitMessage(limits, admission directory "earlier" "hello") |> ok
+
+                        // Another thread reads and retains content while the capture is still running.
+                        let capture () =
+                            let concurrent =
+                                Task.Run(fun () ->
+                                    store.Session earlier.session |> ok |> ignore
+                                    store.RetainContent(1024L, "text/plain", None, Utf8.encode "attachment") |> ok)
+
+                            if not (concurrent.Wait(TimeSpan.FromSeconds 5.)) then
+                                failtest "a capture blocked other Store users"
+
+                            Ok(body "captured")
+
+                        let receipt =
+                            store.AdmitMessage(
+                                limits,
+                                admission directory "captured" "draft",
+                                attachments = [ "file" ],
+                                capture = capture
+                            )
+                            |> ok
+
+                        Expect.isFalse receipt.duplicate "the captured message is admitted")
                 testCase "context-only input stays idle and visible reasoning survives committed history"
                 <| fun () ->
                     let bounded = VisibleReasoningCapture(65_536)

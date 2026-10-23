@@ -349,55 +349,54 @@ module SessionStore =
                 ?requestedModel: string,
                 ?requestedReasoningEffort: string
             ) =
-            // Keep the usual content-lock -> database-lock order. Capture can retain
-            // bytes through this Store, but runs outside any SQL transaction.
-            this.WithContentLock(fun () ->
-                this.WithConnection(fun _ ->
-                    try
-                        let attachments = defaultArg attachments []
-                        let captures = defaultArg captures []
+            // Capture reads client files and retains content without holding Store locks. Content is addressed by
+            // digest, online cleanup keeps unreferenced content, and the admission transaction repeats the duplicate
+            // check, so a concurrent redelivery at most retains the same bytes twice.
+            try
+                let attachments = defaultArg attachments []
+                let captures = defaultArg captures []
 
-                        if (not attachments.IsEmpty || not captures.IsEmpty) && capture.IsNone then
-                            Dispatch.reject "Attachments need a content capture."
+                if (not attachments.IsEmpty || not captures.IsEmpty) && capture.IsNone then
+                    Dispatch.reject "Attachments need a content capture."
 
-                        let sessionId, inputId, meaning =
-                            messageIdentity
-                                admission
-                                attachments
-                                captures
-                                target
-                                contextOnly
-                                requestedModel
-                                requestedReasoningEffort
+                let sessionId, inputId, meaning =
+                    messageIdentity
+                        admission
+                        attachments
+                        captures
+                        target
+                        contextOnly
+                        requestedModel
+                        requestedReasoningEffort
 
-                        match
-                            this.Transact(fun transaction ->
-                                MessageReceipt.duplicateIn
-                                    transaction
-                                    inputId
-                                    meaning
-                                    (Some sessionId)
-                                    "Request identity was reused for different content or a different target.")
-                            |> Dispatch.require
-                        with
-                        | Some receipt -> Ok receipt
-                        | None ->
-                            let content =
-                                capture
-                                |> Option.map (fun read -> read () |> Dispatch.require)
-                                |> Option.defaultValue admission.content
+                match
+                    this.Transact(fun transaction ->
+                        MessageReceipt.duplicateIn
+                            transaction
+                            inputId
+                            meaning
+                            (Some sessionId)
+                            "Request identity was reused for different content or a different target.")
+                    |> Dispatch.require
+                with
+                | Some receipt -> Ok receipt
+                | None ->
+                    let content =
+                        capture
+                        |> Option.map (fun read -> read () |> Dispatch.require)
+                        |> Option.defaultValue admission.content
 
-                            this.AdmitPreparedMessage(
-                                limits,
-                                { admission with content = content },
-                                sessionId,
-                                inputId,
-                                meaning,
-                                target,
-                                contextOnly
-                            )
-                    with :? DispatchException as error ->
-                        Error error.Message))
+                    this.AdmitPreparedMessage(
+                        limits,
+                        { admission with content = content },
+                        sessionId,
+                        inputId,
+                        meaning,
+                        target,
+                        contextOnly
+                    )
+            with :? DispatchException as error ->
+                Error error.Message
 
         member this.Session(id) =
             this.Transact(fun transaction -> effectiveSessionIn transaction id)
