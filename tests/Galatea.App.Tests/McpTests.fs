@@ -126,6 +126,29 @@ let ``an MCP deadline ends one call and keeps the connection`` () =
     Expect.equal (result.GetProperty("tools").GetArrayLength()) 0 "a later call still receives its response"
     client.dispose ()
 
+let ``a failed transport cleanup does not replace the reason calls failed`` () =
+    let received =
+        TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let transport: McpTransport =
+        { send = fun _ -> Task.FromResult()
+          receive = fun () -> received.Task
+          dispose = fun () -> raise (TimeoutException "process did not stop") }
+
+    let client = McpJsonRpcClient.connect (TimeSpan.FromSeconds 5.0) transport
+    let pending = client.call "tools/list" (dict []) Threading.CancellationToken.None
+    received.TrySetException(IOException "server pipe closed") |> ignore
+
+    let failure =
+        try
+            pending.GetAwaiter().GetResult() |> ignore
+            failtest "the call unexpectedly completed"
+        with failure ->
+            failure
+
+    Expect.isTrue (failure :? IOException) "the caller receives the transport failure itself"
+    Expect.isTrue (client.isClosed ()) "the client is closed despite the cleanup failure"
+
 let ``a closed MCP mount reconnects with a fresh handshake`` () =
     let path = directory ()
     use store = Store.openDirectory path |> requireOk "store"
@@ -498,6 +521,9 @@ let tests =
                 testCase
                     "an MCP deadline ends one call and keeps the connection"
                     ``an MCP deadline ends one call and keeps the connection``
+                testCase
+                    "a failed transport cleanup does not replace the reason calls failed"
+                    ``a failed transport cleanup does not replace the reason calls failed``
                 testCase
                     "a closed MCP mount reconnects with a fresh handshake"
                     ``a closed MCP mount reconnects with a fresh handshake``

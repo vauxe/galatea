@@ -117,19 +117,18 @@ module internal McpJsonRpcClient =
 
         // `dispose` is the transport's synchronous cleanup boundary. Publish pending-call failure only after it returns,
         // and make concurrent close paths join the same cleanup rather than racing to report an earlier state.
+        // Callers receive the reason their calls failed; a cleanup failure, such as a process that did not stop,
+        // is an operator diagnostic and goes to the host log.
         let close (reason: exn) =
             if Interlocked.CompareExchange(&closeReason, Some reason, None) |> Option.isNone then
-                let settled =
-                    try
-                        t.dispose ()
-                        reason
-                    with cleanup ->
-                        AggregateException("mcp transport cleanup failed", reason, cleanup) :> exn
+                try
+                    t.dispose ()
+                with cleanup ->
+                    eprintfn "galatea: MCP transport cleanup failed: %s" cleanup.Message
 
-                Volatile.Write(&closeReason, Some settled)
-                failAllPending settled
-                closeCompleted.TrySetResult settled |> ignore
-                settled
+                failAllPending reason
+                closeCompleted.TrySetResult reason |> ignore
+                reason
             else
                 try
                     closeCompleted.Task.GetAwaiter().GetResult()
