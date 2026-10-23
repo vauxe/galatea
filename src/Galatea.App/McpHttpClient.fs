@@ -308,9 +308,16 @@ module internal McpHttpClient =
                             )
             }
 
-        let execute (method: string) (expectedId: int option) (message: string) : Task<JsonElement option> =
+        let execute
+            (method: string)
+            (expectedId: int option)
+            (message: string)
+            (cancellation: CancellationToken)
+            : Task<JsonElement option> =
             task {
-                use deadline = CancellationTokenSource.CreateLinkedTokenSource lifetime.Token
+                use deadline =
+                    CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, cancellation)
+
                 deadline.CancelAfter callTimeout
                 let mutable acquired = false
 
@@ -362,6 +369,11 @@ module internal McpHttpClient =
                     match error with
                     | :? OperationCanceledException when lifetime.IsCancellationRequested ->
                         return raise (ObjectDisposedException "MCP HTTP client")
+                    | :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                        return
+                            raise (
+                                OperationCanceledException(sprintf "mcp call '%s' was cancelled" method, cancellation)
+                            )
                     | :? OperationCanceledException ->
                         return
                             raise (
@@ -375,7 +387,7 @@ module internal McpHttpClient =
                         return raise error
             }
 
-        let call method params' =
+        let call method params' cancellation =
             task {
                 let id = nextRequestId ()
 
@@ -386,7 +398,7 @@ module internal McpHttpClient =
                            method = method
                            ``params`` = params' |}
 
-                match! execute method (Some id) message with
+                match! execute method (Some id) message cancellation with
                 | Some result ->
                     if method = "initialize" then
                         initializeParams <- Some params'
@@ -403,7 +415,7 @@ module internal McpHttpClient =
                            method = method
                            ``params`` = params' |}
 
-                let! _ = execute method None message
+                let! _ = execute method None message CancellationToken.None
                 return ()
             }
 
@@ -413,4 +425,5 @@ module internal McpHttpClient =
 
         { call = call
           notify = notify
+          isClosed = fun () -> Volatile.Read(&disposed) = 1
           dispose = dispose }

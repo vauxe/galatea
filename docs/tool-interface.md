@@ -556,8 +556,14 @@ Server requests cannot grant authority or bypass budgets and input admission.
 Stdio starts the configured executable.
 It exchanges newline-delimited JSON-RPC 2.0 messages over pipes.
 The transport serializes writes, and one reader routes responses by identity.
-A separate reader drains stderr. When a failed or expired transport closes,
+A separate reader drains stderr. When a failed transport closes,
 it releases pending calls and terminates the process tree.
+
+A call deadline or an Attempt cancellation ends only that call.
+For stdio, the client then sends `notifications/cancelled` and ignores a late response.
+The connection stays open for other calls.
+After a transport closes, the next call starts a new connection and repeats the `initialize` handshake.
+The tool catalog discovered at startup does not change until restart.
 
 Streamable HTTP sends one POST per JSON-RPC request.
 It accepts bounded JSON or SSE responses.

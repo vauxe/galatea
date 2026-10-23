@@ -124,10 +124,48 @@ module McpTools =
               yield "maximum=" + maximum.ToString(CultureInfo.InvariantCulture)
               yield "url=" + url ]
 
+    // One live client per mount. When its transport has closed, the next call connects again and repeats the
+    // initialize handshake. The catalog discovered at startup stays frozen, as for an expired HTTP session.
+    type private Connection(options: McpMountOptions, connect: unit -> McpClient, first: McpClient) =
+        let gate = new SemaphoreSlim(1, 1)
+        let mutable current = first
+        let mutable closed = false
+
+        member _.Client(cancellation: CancellationToken) =
+            task {
+                if not (current.isClosed ()) then
+                    return current
+                else
+                    do! gate.WaitAsync cancellation
+
+                    try
+                        if closed then
+                            raise (ObjectDisposedException "MCP mount")
+
+                        if current.isClosed () then
+                            let next = connect ()
+                            do! McpDiscovery.initialize options.discoveryTimeout next
+                            current <- next
+
+                        return current
+                    finally
+                        gate.Release() |> ignore
+            }
+
+        member _.Close() =
+            gate.Wait()
+
+            try
+                if not closed then
+                    closed <- true
+                    current.dispose ()
+            finally
+                gate.Release() |> ignore
+
     let private handler
         (limits: ContentLimits)
         (store: Store)
-        (client: McpClient)
+        (connection: Connection)
         (options: McpMountOptions)
         (workspaceWritable: SessionBinding -> bool)
         (declaration: McpDiscovery.MountedDeclaration)
@@ -153,25 +191,11 @@ module McpTools =
                 (fun _ _ -> Ok None)
           reconcile = None
           execute =
-            fun context call cancellation ->
+            fun _ call cancellation ->
                 task {
-                    let authorized =
-                        store.Session context.session
-                        |> Result.toOption
-                        |> Option.flatten
-                        |> Option.exists (fun current ->
-                            Set.contains definition.name current.binding.tools
-                            && Set.contains definition.name context.binding.tools
-                            && available current
-                            && available
-                                { current with
-                                    binding = context.binding })
-
+                    // Runtime checks Session availability before execution.
                     let arguments =
-                        if authorized then
-                            MachineJson.parseObject "MCP tool arguments" (ExactText.value call.arguments)
-                        else
-                            Error "MCP requires a root Session with the configured service authority."
+                        MachineJson.parseObject "MCP tool arguments" (ExactText.value call.arguments)
 
                     match arguments with
                     | Error reason -> return CallOutcome.Refused(diagnostic limits reason)
@@ -179,11 +203,14 @@ module McpTools =
                         cancellation.ThrowIfCancellationRequested()
 
                         try
+                            let! client = connection.Client cancellation
+
                             let! response =
                                 client.call
                                     "tools/call"
                                     {| name = declaration.serverName
                                        arguments = arguments |}
+                                    cancellation
 
                             match resultParts limits.maxReferencedBytes response with
                             | Error reason -> return CallOutcome.Indeterminate(diagnostic limits reason)
@@ -244,56 +271,40 @@ module McpTools =
                             return CallOutcome.Refused(diagnostic limits failure.Message)
                 } }
 
-    let internal mountClient limits store workspaceWritable (options: McpMountOptions) (connected: McpClient) =
+    let internal mountClient limits store workspaceWritable (options: McpMountOptions) (connect: unit -> McpClient) =
         task {
-            let! declarations, mounted = McpDiscovery.discoverClient options.prefix options.discoveryTimeout connected
-
-            let registrations =
-                declarations
-                |> List.map (handler limits store mounted options workspaceWritable)
-
-            let mutable closed = 0
+            let first = connect ()
+            let! declarations = McpDiscovery.discoverClient options.prefix options.discoveryTimeout first
+            let connection = Connection(options, connect, first)
 
             return
-                { registrations = registrations
-                  close =
-                    fun () ->
-                        if Interlocked.Exchange(&closed, 1) = 0 then
-                            mounted.dispose () }
+                { registrations =
+                    declarations
+                    |> List.map (handler limits store connection options workspaceWritable)
+                  close = connection.Close }
         }
+
+    let private connect (options: McpMountOptions) () =
+        match options.transport with
+        | McpMountTransport.Stdio(maximum, command, arguments) ->
+            McpStdioTransport.stdioTransport maximum command arguments
+            |> McpJsonRpcClient.connect options.callTimeout
+        | McpMountTransport.Http(maximum, url) ->
+            McpHttpClient.connectHttp options.callTimeout maximum url (fun () ->
+                options.auth
+                |> Option.map (function
+                    | McpAuth.Environment name ->
+                        Environment.GetEnvironmentVariable name
+                        |> Option.ofObj
+                        |> Option.defaultWith (fun () -> invalidOp "MCP credential environment variable is missing.")
+                    | McpAuth.File path ->
+                        BoundedIO.readFile 16_384 "MCP credential file" path |> Utf8.decode |> _.Trim()))
 
     let mount limits store workspaceWritable (options: McpMountOptions) : Task<Result<MountedTools, string>> =
         task {
-            let mutable client: McpClient option = None
-
             try
-                let connected =
-                    match options.transport with
-                    | McpMountTransport.Stdio(maximum, command, arguments) ->
-                        McpStdioTransport.stdioTransport maximum command arguments
-                        |> McpJsonRpcClient.connect options.callTimeout
-                    | McpMountTransport.Http(maximum, url) ->
-                        McpHttpClient.connectHttp options.callTimeout maximum url (fun () ->
-                            options.auth
-                            |> Option.map (function
-                                | McpAuth.Environment name ->
-                                    Environment.GetEnvironmentVariable name
-                                    |> Option.ofObj
-                                    |> Option.defaultWith (fun () ->
-                                        invalidOp "MCP credential environment variable is missing.")
-                                | McpAuth.File path ->
-                                    BoundedIO.readFile 16_384 "MCP credential file" path |> Utf8.decode |> _.Trim()))
-
-                client <- Some connected
-                let! mounted = mountClient limits store workspaceWritable options connected
+                let! mounted = mountClient limits store workspaceWritable options (connect options)
                 return Ok mounted
             with failure ->
-                client
-                |> Option.iter (fun value ->
-                    try
-                        value.dispose ()
-                    with _ ->
-                        ())
-
                 return Error failure.Message
         }

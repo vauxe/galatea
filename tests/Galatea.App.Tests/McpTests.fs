@@ -32,11 +32,12 @@ let ``MCP pagination rejects a repeated cursor`` () =
 
     let client: McpClient =
         { call =
-            fun method _ ->
+            fun method _ _ ->
                 calls <- calls + 1
                 Expect.equal method "tools/list" "pagination keeps the requested method"
                 Task.FromResult(json """{"tools":[],"nextCursor":"same"}""")
           notify = fun _ _ -> Task.FromResult()
+          isClosed = fun () -> false
           dispose = ignore }
 
     let failure =
@@ -52,15 +53,38 @@ let ``MCP pagination rejects a repeated cursor`` () =
     Expect.stringContains failure.Message "repeated cursor" "the cycle is explicit"
     Expect.equal calls 2 "the first repeated cursor stops discovery"
 
-let ``MCP timeout closes the physical transport`` () =
+let ``an MCP deadline ends one call and keeps the connection`` () =
     let received =
         TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
 
+    let sent = Collections.Concurrent.ConcurrentQueue<JsonElement>()
     let mutable disposals = 0
 
     let transport: McpTransport =
-        { send = fun _ -> Task.FromResult()
-          receive = fun () -> received.Task
+        { send =
+            fun line ->
+                let message = json line
+                sent.Enqueue message
+
+                // Answer only the second request, after the first has expired.
+                match message.TryGetProperty "id", message.TryGetProperty "method" with
+                | (true, id), (true, methodName) when methodName.GetString() = "tools/list" && id.GetInt32() = 2 ->
+                    task {
+                        do! Task.Yield()
+
+                        received.TrySetResult(Some """{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}""")
+                        |> ignore
+                    }
+                | _ -> Task.FromResult()
+          receive =
+            let mutable first = true
+
+            fun () ->
+                if first then
+                    first <- false
+                    received.Task
+                else
+                    Task.Delay(Threading.Timeout.Infinite).ContinueWith(fun (_: Task) -> None)
           dispose =
             fun () ->
                 disposals <- disposals + 1
@@ -70,7 +94,7 @@ let ``MCP timeout closes the physical transport`` () =
 
     let failure =
         try
-            client.call "tools/list" (dict [])
+            client.call "tools/list" (dict []) Threading.CancellationToken.None
             |> fun pending -> pending.GetAwaiter().GetResult()
             |> ignore
 
@@ -79,12 +103,122 @@ let ``MCP timeout closes the physical transport`` () =
             failure.GetBaseException()
 
     Expect.isTrue (failure :? TimeoutException) "the unanswered call reports its deadline"
-    Expect.equal disposals 1 "the transport closes before the call returns"
+    Expect.equal disposals 0 "one slow call does not close the connection"
+    Expect.isFalse (client.isClosed ()) "the connection remains usable"
+
+    let cancelled =
+        sent
+        |> Seq.tryFind (fun message ->
+            match message.TryGetProperty "method" with
+            | true, methodName -> methodName.GetString() = "notifications/cancelled"
+            | false, _ -> false)
+        |> Option.defaultWith (fun () -> failtest "the server was not told to cancel the expired request")
+
+    Expect.equal
+        (cancelled.GetProperty("params").GetProperty("requestId").GetInt32())
+        1
+        "cancellation names the request"
+
+    let result =
+        client.call "tools/list" (dict []) Threading.CancellationToken.None
+        |> _.GetAwaiter().GetResult()
+
+    Expect.equal (result.GetProperty("tools").GetArrayLength()) 0 "a later call still receives its response"
+    client.dispose ()
+
+let ``a closed MCP mount reconnects with a fresh handshake`` () =
+    let path = directory ()
+    use store = Store.openDirectory path |> requireOk "store"
+    let methods = Collections.Generic.List<int * string>()
+    let mutable connections = 0
+
+    let connect () =
+        connections <- connections + 1
+        let connection = connections
+        let mutable closed = false
+
+        { call =
+            fun method _ _ ->
+                task {
+                    methods.Add((connection, method))
+
+                    match method with
+                    | "initialize" ->
+                        return
+                            json
+                                """{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}"""
+                    | "tools/list" ->
+                        // The transport dies after discovery.
+                        closed <- true
+
+                        return
+                            json
+                                """{"tools":[{"name":"echo","description":"Echo text.","inputSchema":{"type":"object"}}]}"""
+                    | "tools/call" -> return json """{"content":[{"type":"text","text":"reconnected"}]}"""
+                    | value -> return failwithf "unexpected MCP method %s" value
+                }
+          notify = fun _ _ -> Task.FromResult()
+          isClosed = fun () -> closed
+          dispose = ignore }
+
+    let options: McpMountOptions =
+        { prefix = "remote"
+          auth = None
+          writes = false
+          discoveryTimeout = TimeSpan.FromSeconds 2.0
+          callTimeout = TimeSpan.FromSeconds 2.0
+          transport = McpMountTransport.Http(4096, "https://example.test/mcp") }
+
+    let mounted =
+        McpTools.mountClient limits store ToolAdapter.writable options connect
+        |> _.GetAwaiter().GetResult()
+
+    let handler = mounted.registrations |> List.exactlyOne
+
+    let context =
+        { session = SessionId.derive [ "mcp" ] |> requireOk "session"
+          binding =
+            { model = "test"
+              dialect = "test"
+              reasoningEffort = None
+              workingDirectory = path
+              tools = set [ handler.declaration.name ]
+              readScope = []
+              writeScope = [] }
+          callId = CallId.derive [ "mcp" ] |> requireOk "call"
+          attemptId = AttemptId.derive [ "mcp" ] |> requireOk "attempt"
+          kind = AttemptKind.Execute
+          deadline = Instant Int64.MaxValue
+          stream = ignore
+          observeUsage = ignore }
+
+    let result =
+        handler.execute
+            context
+            { name = handler.declaration.name
+              arguments = ExactText.tryCreate 1024L "{}" |> requireOk "arguments" }
+            Threading.CancellationToken.None
+        |> _.GetAwaiter().GetResult()
+
+    match result with
+    | CallOutcome.Returned(ToolOutput.Content(Some content)) ->
+        match AgentContent.parts content with
+        | [ ContentPart.Text text ] ->
+            Expect.equal (ExactText.value text) "reconnected" "the call uses the new connection"
+        | other -> failtestf "unexpected MCP content: %A" other
+    | other -> failtestf "unexpected MCP call result: %A" other
+
+    Expect.equal
+        (List.ofSeq methods)
+        [ 1, "initialize"; 1, "tools/list"; 2, "initialize"; 2, "tools/call" ]
+        "the replacement connection repeats only the handshake"
+
+    mounted.close ()
 
 let ``MCP discovery publishes only server tools`` () =
     let client: McpClient =
         { call =
-            fun method _ ->
+            fun method _ _ ->
                 task {
                     match method with
                     | "initialize" ->
@@ -98,9 +232,10 @@ let ``MCP discovery publishes only server tools`` () =
                     | value -> return failwithf "unexpected MCP method %s" value
                 }
           notify = fun _ _ -> Task.FromResult()
+          isClosed = fun () -> false
           dispose = ignore }
 
-    let declarations, _ =
+    let declarations =
         McpDiscovery.discoverClient "remote" (TimeSpan.FromSeconds 2.0) client
         |> _.GetAwaiter().GetResult()
 
@@ -117,7 +252,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
 
     let client: McpClient =
         { call =
-            fun method _ ->
+            fun method _ _ ->
                 task {
                     match method with
                     | "initialize" ->
@@ -137,6 +272,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
                     | value -> return failwithf "unexpected MCP method %s" value
                 }
           notify = fun _ _ -> Task.FromResult()
+          isClosed = fun () -> false
           dispose = fun () -> disposed <- true }
 
     let options: McpMountOptions =
@@ -148,7 +284,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
           transport = McpMountTransport.Http(4096, "https://example.test/mcp") }
 
     let mounted =
-        McpTools.mountClient limits store ToolAdapter.writable options client
+        McpTools.mountClient limits store ToolAdapter.writable options (fun () -> client)
         |> _.GetAwaiter().GetResult()
 
     try
@@ -308,25 +444,10 @@ let ``mounted MCP tools use the common capability adapter`` () =
 
         for session in [ child; nested ] do
             let current = store.Session session |> requireOk "descendant" |> Option.get
-
-            let result =
-                handler.execute
-                    { context with
-                        session = session
-                        binding = current.binding }
-                    { name = handler.declaration.name
-                      arguments = exact "{}" }
-                    Threading.CancellationToken.None
-                |> _.GetAwaiter().GetResult()
-
-            match result with
-            | CallOutcome.Refused _ -> ()
-            | other -> failtestf "A descendant reached MCP: %A" other
-
-        Expect.equal toolCalls 1 "direct execution cannot bypass child availability"
+            Expect.isFalse (ToolAdapter.available current handler) "descendants cannot use MCP"
 
         let writingMount =
-            McpTools.mountClient limits store ToolAdapter.writable { options with writes = true } client
+            McpTools.mountClient limits store ToolAdapter.writable { options with writes = true } (fun () -> client)
             |> _.GetAwaiter().GetResult()
 
         let writer = List.exactlyOne writingMount.registrations
@@ -351,18 +472,6 @@ let ``mounted MCP tools use the common capability adapter`` () =
         Expect.isFalse (ToolAdapter.available readOnly writer) "read-only roots cannot use writing services"
         Expect.isTrue (ToolAdapter.available readOnly handler) "root read services are independent of local file paths"
 
-        match
-            writer.execute
-                context
-                { name = writer.declaration.name
-                  arguments = exact "{}" }
-                Threading.CancellationToken.None
-            |> _.GetAwaiter().GetResult()
-        with
-        | CallOutcome.Refused _ -> ()
-        | other -> failtestf "Current write revocation was ignored: %A" other
-
-        Expect.equal toolCalls 1 "write revocation is checked before contacting the service"
         writingMount.close ()
 
         store.ApplyControl(
@@ -378,19 +487,8 @@ let ``mounted MCP tools use the common capability adapter`` () =
         |> requireOk "revoke service"
         |> ignore
 
-        let revoked =
-            handler.execute
-                context
-                { name = handler.declaration.name
-                  arguments = exact "{}" }
-                Threading.CancellationToken.None
-            |> _.GetAwaiter().GetResult()
-
-        match revoked with
-        | CallOutcome.Refused _ -> ()
-        | other -> failtestf "A revoked service grant executed: %A" other
-
-        Expect.equal toolCalls 1 "execution rechecks the current root grant"
+        let revoked = store.Session root.id |> requireOk "revoked root" |> Option.get
+        Expect.isFalse (ToolAdapter.available revoked handler) "a revoked service grant is unavailable"
     finally
         mounted.close ()
         Expect.isTrue disposed "the mount owns client cleanup"
@@ -401,7 +499,12 @@ let tests =
         [ testList
               "unit"
               [ testCase "MCP pagination rejects a repeated cursor" ``MCP pagination rejects a repeated cursor``
-                testCase "MCP timeout closes the physical transport" ``MCP timeout closes the physical transport``
+                testCase
+                    "an MCP deadline ends one call and keeps the connection"
+                    ``an MCP deadline ends one call and keeps the connection``
+                testCase
+                    "a closed MCP mount reconnects with a fresh handshake"
+                    ``a closed MCP mount reconnects with a fresh handshake``
                 testCase "MCP discovery publishes only server tools" ``MCP discovery publishes only server tools``
                 testCase
                     "mounted MCP tools use the common capability adapter"

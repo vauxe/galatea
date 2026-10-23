@@ -201,8 +201,20 @@ module internal McpJsonRpcClient =
 
         reader |> ignore // Hot loop ends after transport disposal makes `receive` return None.
 
-        let call (method: string) (params': obj) : Task<JsonElement> =
+        let notify (method: string) (params': obj) : Task<unit> =
+            match Volatile.Read(&closeReason) with
+            | None ->
+                t.send (
+                    JsonSerializer.Serialize
+                        {| jsonrpc = "2.0"
+                           method = method
+                           ``params`` = params' |}
+                )
+            | Some stopped -> Task.FromException<unit>(close stopped)
+
+        let call (method: string) (params': obj) (cancellation: CancellationToken) : Task<JsonElement> =
             task {
+                cancellation.ThrowIfCancellationRequested()
                 let id = Interlocked.Increment(&nextId)
 
                 if id <= 0 then
@@ -212,24 +224,39 @@ module internal McpJsonRpcClient =
                     TaskCompletionSource<JsonElement> TaskCreationOptions.RunContinuationsAsynchronously
 
                 pending.[id] <- tcs
-                // A deadline that EVICTS the pending entry if no response arrives — transport hygiene, not model-call
-                // ceiling. Without it an unresponsive server would orphan one tcs per call for the process's life.
+                // The deadline or caller cancellation ends only this call. Following the MCP base protocol, the client
+                // stops waiting and sends `notifications/cancelled`; a late response has an unknown id and is ignored.
                 // Disposed when the call resolves, so a normal response cancels the timer.
-                use cts = new CancellationTokenSource()
+                use cts = CancellationTokenSource.CreateLinkedTokenSource cancellation
 
                 use _evict =
                     cts.Token.Register(fun () ->
-                        let timeout =
-                            TimeoutException(
-                                sprintf "mcp call '%s' timed out after %gs" method callTimeout.TotalSeconds
-                            )
-
-                        // Response dispatch and the deadline compete for ownership of this exact waiter. A timer that
-                        // loses must do nothing; otherwise it can close a connection after the call already succeeded.
+                        // Response dispatch and the deadline compete for ownership of this exact waiter.
                         match pending.TryRemove id with
                         | true, waiter ->
-                            let settled = close timeout
-                            waiter.TrySetException settled |> ignore
+                            let reason: exn =
+                                if cancellation.IsCancellationRequested then
+                                    OperationCanceledException(
+                                        sprintf "mcp call '%s' was cancelled" method,
+                                        cancellation
+                                    )
+                                else
+                                    TimeoutException(
+                                        sprintf "mcp call '%s' timed out after %gs" method callTimeout.TotalSeconds
+                                    )
+
+                            if method <> "initialize" && Volatile.Read(&closeReason).IsNone then
+                                (notify
+                                    "notifications/cancelled"
+                                    {| requestId = id
+                                       reason = reason.Message |})
+                                    .ContinueWith(
+                                        (fun (failed: Task) -> failed.Exception |> ignore),
+                                        TaskContinuationOptions.OnlyOnFaulted
+                                    )
+                                |> ignore
+
+                            waiter.TrySetException reason |> ignore
                         | false, _ -> ())
                 // re-check AFTER inserting: if the reader closed the transport in the window between our check and
                 // the insert, fail this call now (failAllPending may have already passed our id) rather than awaiting
@@ -263,22 +290,12 @@ module internal McpJsonRpcClient =
                     )
                     |> ignore
 
-                    cts.CancelAfter callTimeout // arm the eviction deadline (cancelled on dispose when the call resolves)
+                    cts.CancelAfter callTimeout
 
                 return! tcs.Task
             }
 
-        let notify (method: string) (params': obj) : Task<unit> =
-            match Volatile.Read(&closeReason) with
-            | None ->
-                t.send (
-                    JsonSerializer.Serialize
-                        {| jsonrpc = "2.0"
-                           method = method
-                           ``params`` = params' |}
-                )
-            | Some stopped -> Task.FromException<unit>(close stopped)
-
         { call = call
           notify = notify
+          isClosed = fun () -> Volatile.Read(&closeReason).IsSome
           dispose = fun () -> close (ObjectDisposedException "MCP client") |> ignore }
