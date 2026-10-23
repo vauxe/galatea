@@ -66,6 +66,7 @@
     <Compile Include="ClientWorkspace.fs" />
     <Compile Include="ClientSettings.fs" />
     <Compile Include="ClientCapabilities.fs" />
+    <Compile Include="BackendRequests.fs" />
     <Compile Include="AgentHost.fs" />
     <Compile Include="Maintenance.fs" />
     <Compile Include="HostProcess.fs" />

@@ -26,6 +26,7 @@ It coordinates recovery, scheduling, client requests, and Runtime notifications.
 | [Program.fs](Program.fs), [HostProcess.fs](HostProcess.fs), [LocalClient.fs](LocalClient.fs) | Route commands, launch and detach the backend, and relay script input and output through HTTP. |
 | [Connection.fs](Connection.fs), [BackendDiscovery.fs](BackendDiscovery.fs) | Discover the private endpoint, start the backend, and share bounded HTTP communication between clients. |
 | [AgentHost.fs](AgentHost.fs) | Assemble backend services and manage host lifetime. |
+| [BackendRequests.fs](BackendRequests.fs) | Handle each client request against the running backend, including capture tokens. |
 | [Config.fs](Config.fs), [AgentDirectory.fs](AgentDirectory.fs), [Maintenance.fs](Maintenance.fs) | Load configuration, initialize application data, and perform backup and restore. |
 | [Model/ProviderTypes.fs](Model/ProviderTypes.fs), [Model/ProviderFactory.fs](Model/ProviderFactory.fs), other `Model/` files | Classify and create providers. Handle codecs, streams, media, authentication, and transports. |
 | [FileTools.fs](FileTools.fs), `LocalFile*.fs` | Enforce file scopes and apply version-checked patches. |

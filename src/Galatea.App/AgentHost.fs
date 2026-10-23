@@ -378,42 +378,6 @@ module internal AgentHost =
                         ?historyBytes = config.historyBytes
                     )
 
-                let captureGate = obj ()
-
-                let captureGrants = Dictionary<string, SessionId option * string * string * int64>()
-
-                let captureOrder = Queue<string>()
-                let mutable capturedBytes = 0L
-
-                let issueCapture target workdir digest byteLength =
-                    lock captureGate (fun () ->
-                        while captureOrder.Count >= 128 || capturedBytes + byteLength > 64L * 1024L * 1024L do
-                            if captureOrder.Count = 0 then
-                                invalidOp "Capture is too large for the pending capture limit."
-
-                            let old = captureOrder.Dequeue()
-
-                            match captureGrants.TryGetValue old with
-                            | true, (_, _, _, length) ->
-                                capturedBytes <- capturedBytes - length
-                                captureGrants.Remove old |> ignore
-                            | _ -> ()
-
-                        let token = Guid.NewGuid().ToString("N")
-                        captureGrants[token] <- target, workdir, digest, byteLength
-                        captureOrder.Enqueue token
-                        capturedBytes <- capturedBytes + byteLength
-                        token)
-
-                let redeemCaptures target workdir tokens =
-                    lock captureGate (fun () ->
-                        tokens
-                        |> List.map (fun token ->
-                            match captureGrants.TryGetValue token with
-                            | true, (selected, directory, digest, _) when selected = target && directory = workdir ->
-                                digest
-                            | _ -> invalidOp "Captured reference is unavailable for this message target."))
-
                 let publicationGate = transport.PublicationGate
                 let instance = transport.Instance
                 let mutable snapshotRevision = 0L
@@ -453,281 +417,26 @@ module internal AgentHost =
                                       text = "History cleanup: " + detail }
                             ))
 
-                let processRequest request =
-                    match request with
-                    | Request.Message message ->
-                        let receipt =
-                            let target =
-                                match message.session_id, message.session with
-                                | Some text, None ->
-                                    SessionId.tryParse text |> Result.mapError (sprintf "%A") |> require
-                                | None, Some selector ->
-                                    SessionId.ofSelector selector |> Result.mapError (sprintf "%A") |> require
-                                | _ -> invalidOp "Exactly one message target is required."
-
-                            let existing = store.Session target |> require
-
-                            if message.session_id.IsSome then
-                                match existing with
-                                | Some _ -> ()
-                                | _ -> invalidOp "Session is unavailable."
-
-                            let workingDirectory =
-                                match existing with
-                                | Some session -> session.binding.workingDirectory
-                                | None ->
-                                    message.workdir
-                                    |> Option.defaultWith (fun () ->
-                                        invalidOp "New Sessions require an explicit workdir.")
-
-                            let workspaceScope =
-                                if config.localEnabled then
-                                    [ Path.GetFullPath workingDirectory ]
-                                else
-                                    []
-
-                            let scope = workspaceScope @ [ LocalAuthority.root notes ]
-
-                            let body = Content.text limits message.text |> require
-
-                            let defaults =
-                                if existing.IsNone then
-                                    Config.projectModel directory workingDirectory config.model |> require
-                                else
-                                    config.model
-
-                            let binding =
-                                { model = message.model |> Option.defaultValue defaults.model
-                                  dialect = ProviderJson.dialect config.model
-                                  reasoningEffort = message.reasoning_effort |> Option.orElse defaults.reasoningEffort
-                                  workingDirectory = Path.GetFullPath workingDirectory
-                                  tools = tools |> List.map (fun tool -> tool.declaration.name) |> Set.ofList
-                                  readScope = scope
-                                  writeScope = scope }
-
-                            let selectedBinding =
-                                existing |> Option.map _.binding |> Option.defaultValue binding
-
-                            let selector =
-                                message.session
-                                |> Option.orElse (existing |> Option.map _.selector)
-                                |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
-
-                            store.AdmitMessage(
-                                limits,
-                                { requestId = message.id
-                                  selector = selector
-                                  requestedWorkdir = message.workdir
-                                  binding = selectedBinding
-                                  content = body },
-                                attachments = message.attachments,
-                                captures = message.captures,
-                                ?requestedModel = message.model,
-                                ?requestedReasoningEffort = message.reasoning_effort,
-                                ?target = (if message.session_id.IsSome then Some target else None),
-                                ?contextOnly =
-                                    (if message.context_only then
-                                         Some(message.capture |> Option.map _.GetRawText() |> Option.defaultValue "{}")
-                                     else
-                                         None),
-                                capture =
-                                    (fun () ->
-                                        let current = store.Session target |> require
-
-                                        if
-                                            current.IsSome && (message.model.IsSome || message.reasoning_effort.IsSome)
-                                        then
-                                            invalidOp "Model selection is accepted only with a new root selector."
-
-                                        if current.IsNone then
-                                            if
-                                                not (Path.IsPathFullyQualified workingDirectory)
-                                                || not (Directory.Exists workingDirectory)
-                                            then
-                                                invalidOp "workdir must be an existing absolute directory."
-
-                                            validateBinding selectedBinding |> require |> ignore
-
-                                        let attachmentDirectory =
-                                            current
-                                            |> Option.map _.binding.workingDirectory
-                                            |> Option.defaultValue workingDirectory
-
-                                        let digests =
-                                            redeemCaptures
-                                                (if message.session_id.IsSome then Some target else None)
-                                                attachmentDirectory
-                                                message.captures
-
-                                        Attachments.capture limits store attachmentDirectory body message.attachments
-                                        |> Result.bind (fun assembled ->
-                                            ClientWorkspace.attachCaptured limits store assembled digests))
-                            )
-                            |> require
-
-                        publishSession receipt.session
-
-                        execution.Wake()
-
-                        Notification.Accepted(
-                            message.id,
-                            SessionId.toText receipt.session,
-                            InputId.toText receipt.input,
-                            receipt.position
-                        )
-
-                    | Request.Rename(id, request) ->
-                        let target =
-                            request.session_id
-                            |> SessionId.tryParse
-                            |> Result.mapError (sprintf "%A")
-                            |> require
-
-                        store.SetSessionTitle(target, request.title) |> require |> ignore
-
-                        publishSession target
-
-                        Notification.Query(
-                            "renamed",
-                            id,
-                            JsonSerializer.SerializeToElement {| session = SessionId.toText target |}
-                        )
-                    | Request.Control(id, control) ->
-                        let receipt = ClientControl.admit limits store validateBinding id control |> require
-
-                        publishSession receipt.session
-
-                        execution.Wake()
-
-                        Notification.Accepted(
-                            id,
-                            SessionId.toText receipt.session,
-                            InputId.toText receipt.input,
-                            receipt.position
-                        )
-                    | Request.Sessions(id, request) ->
-                        let page =
-                            store.ListSessions(
-                                request.include_ended,
-                                request.query,
-                                request.directory,
-                                request.state,
-                                request.cursor,
-                                defaultArg request.page_size 30,
-                                attentionOnly = request.attention_only,
-                                ?sessionId =
-                                    (request.session_id
-                                     |> Option.map (fun value ->
-                                         SessionId.tryParse value |> Result.mapError (sprintf "%A") |> require))
-                            )
-                            |> require
-
-                        let result =
-                            JsonSerializer.SerializeToElement
-                                {| entries =
-                                    page.sessions
-                                    |> List.map (fun entry ->
-                                        let node =
-                                            JsonSerializer.SerializeToNode(snapshot entry.session)
-                                            |> Option.ofObj
-                                            |> Option.defaultWith (fun () ->
-                                                invalidOp "Session snapshot is unavailable.")
-
-                                        let item = node :?> JsonObject
-
-                                        item["activity"] <- JsonValue.Create(entry.activity)
-                                        item["priority"] <- JsonValue.Create(entry.priority)
-                                        item["last_activity"] <- JsonValue.Create(entry.lastActivity)
-                                        item)
-                                   cursor = page.continuation |}
-
-                        Notification.Query("sessions", id, result)
-                    | Request.ReadHistory(id, request) ->
-                        Notification.Query("recall", id, ClientRecall.read store request)
-                    | Request.Execute(id, RequestOperation.Recall, request) ->
-                        Notification.Query("recall", id, ClientRecall.handle store request)
-                    | Request.Execute(id, RequestOperation.Workspace operation, request) ->
-                        let output =
-                            let textCapture =
-                                operation = WorkspaceOperation.Capture && fst (request.TryGetProperty "text")
-
-                            if not config.localEnabled && not textCapture then
-                                invalidOp "Workspace access is disabled."
-
-                            let session =
-                                ProviderJson.optionalString request "session_id"
-                                |> Option.map (fun value ->
-                                    let target = SessionId.tryParse value |> Result.mapError (sprintf "%A") |> require
-
-                                    store.Session target
-                                    |> require
-                                    |> Option.defaultWith (fun () -> invalidOp "Session is unavailable."))
-
-                            let workdir =
-                                session
-                                |> Option.map _.binding.workingDirectory
-                                |> Option.orElse (ProviderJson.optionalString request "workdir")
-                                |> Option.defaultWith (fun () ->
-                                    invalidOp "Workspace requires a Session or draft workdir.")
-                                |> fun value ->
-                                    if not (Path.IsPathFullyQualified value) then
-                                        invalidOp "Workspace workdir must be absolute."
-
-                                    Path.GetFullPath value
-
-                            if not (Directory.Exists workdir) then
-                                invalidOp "Workspace directory is unavailable."
-
-                            let authority =
-                                match fileAccess.workspace with
-                                | WorkspaceAccess.Root root -> root
-                                | _ ->
-                                    LocalAuthority.tryCreate workdir excluded
-                                    |> Result.mapError (sprintf "%A")
-                                    |> require
-
-                            let reads =
-                                session |> Option.map _.binding.readScope |> Option.defaultValue [ workdir ]
-
-                            let writes =
-                                session |> Option.map _.binding.writeScope |> Option.defaultValue [ workdir ]
-
-                            ClientWorkspace.handle limits store authority workdir reads writes operation request
-                            |> Result.map (fun output ->
-                                if operation = WorkspaceOperation.Capture then
-                                    let digest = ProviderJson.stringField output "digest"
-                                    let length = output.GetProperty("byte_length").GetInt64()
-
-                                    let token = issueCapture (session |> Option.map _.id) workdir digest length
-
-                                    let data =
-                                        System.Text.Json.Nodes.JsonNode.Parse(output.GetRawText())
-                                        |> Option.ofObj
-                                        |> Option.defaultWith (fun () -> invalidOp "Capture response is empty.")
-                                        |> _.AsObject()
-
-                                    data["token"] <- System.Text.Json.Nodes.JsonValue.Create token
-                                    JsonSerializer.SerializeToElement data
-                                else
-                                    output)
-                            |> require
-
-                        Notification.Query("workspace", id, output)
-                    | Request.Execute(id, RequestOperation.Settings operation, request) ->
-                        let result =
-                            if operation = SettingsOperation.Capabilities then
-                                ClientCapabilities.handle store tools capabilities request
-                            else
-                                ClientSettings.handle directory config operation request
-
-                        Notification.Query("settings", id, require result)
+                let backend: BackendRequests.Backend =
+                    { directory = directory
+                      config = config
+                      limits = limits
+                      store = store
+                      execution = execution
+                      tools = tools
+                      capabilities = capabilities
+                      fileAccess = fileAccess
+                      validateBinding = validateBinding
+                      captures = BackendRequests.CaptureGrants()
+                      snapshot = snapshot
+                      publishSession = publishSession }
 
                 return!
                     runLifecycle
                         (fun token -> execution.Run token)
                         (fun failed token ->
                             transport.Run(
-                                { request = ClientHandlers.respond processRequest
+                                { request = ClientHandlers.respond (BackendRequests.handle backend)
                                   failed = failed
                                   snapshots =
                                     fun () ->
