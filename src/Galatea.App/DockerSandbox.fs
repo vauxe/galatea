@@ -314,7 +314,7 @@ module DockerSandbox =
                                   runnerValue = runner
                                   policyDigestValue = policyDigest
                                   fingerprintValue =
-                                    BuiltinTools.fingerprint
+                                    ToolContracts.fingerprint
                                         [ "docker-sandbox"
                                           "cli=" + cli
                                           "version=" + version.Trim()

@@ -8,7 +8,7 @@ open Galatea.Runtime
 module internal ToolDiscovery =
     let create limits (store: Store) (tools: ToolAdapter list) =
         let declaration =
-            BuiltinTools.declaration
+            ToolContracts.declaration
                 "tools"
                 "Search authorized tools, then select exact contract keys for following turns. Selection replaces the previous selection. status, recall, open, and tools remain available."
                 (sprintf
@@ -22,7 +22,7 @@ module internal ToolDiscovery =
           isAvailable = fun _ -> true
           bind =
             ToolAdapter.binding
-                (BuiltinTools.fingerprint (
+                (ToolContracts.fingerprint (
                     declaration.contractKey
                     :: (tools |> List.map _.declaration.contractKey |> List.sort)
                 ))

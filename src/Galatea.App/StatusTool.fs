@@ -6,26 +6,12 @@ open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 
-module internal BuiltinTools =
-    let publication =
-        { alwaysOffered = set [ "status"; "recall"; "open" ]
-          discoveryTool = Some "tools" }
-
-
-    let fingerprint values =
-        Canonical.encodeFields values
-        |> Utf8.encode
-        |> ContentDigest.compute
-        |> ContentDigest.toText
-
-    let declaration name description schema =
-        ToolDeclaration.create name description (ExactText.tryCreate 65_536L schema |> Failures.require)
-
+module internal StatusTool =
     let create contentLimits (store: Store) (catalog: unit -> ToolAdapter list) =
         let status =
-            declaration
+            ToolContracts.declaration
                 "status"
-                "Show Session state, token usage, unfinished Calls, and recorded check evidence for goal_decide."
+                "Show Session state, token usage, unfinished Calls, and the latest result of each check."
                 "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 
         [ { declaration = status
@@ -55,7 +41,7 @@ module internal BuiltinTools =
 
                           let offered =
                               ToolAdapter.offered
-                                  publication
+                                  ToolContracts.publication
                                   (goal |> Option.exists Goals.isOpen)
                                   (store.ToolSelection context.session |> Failures.require)
                                   session

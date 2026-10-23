@@ -10,7 +10,7 @@ module internal ShellCommandCheck =
 
     let create localLimits limits authority (store: Store) (backend: ShellWorker.Backend) =
         let declaration =
-            BuiltinTools.declaration "shell" "Execute a configured command check in the sandbox." "{}"
+            ToolContracts.declaration "shell" "Execute a configured command check in the sandbox." "{}"
 
         let body value =
             Content.text limits value |> Failures.require
@@ -199,7 +199,7 @@ module internal ShellCommandCheck =
                     request call |> ignore
 
                     Ok(
-                        BuiltinTools.fingerprint (
+                        ToolContracts.fingerprint (
                             [ declaration.contractKey
                               ExactText.value call.arguments
                               LocalAuthority.root (ShellAuthority.local authority) ]

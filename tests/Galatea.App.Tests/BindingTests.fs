@@ -84,7 +84,7 @@ let tests =
                         let authority = LocalAuthority.tryCreate root [ directory ] |> ok
 
                         let validate =
-                            ClientBinding.validate
+                            BindingValidation.validate
                                 configuration.model
                                 { workspace = WorkspaceAccess.Root authority
                                   excluded = []
@@ -152,7 +152,7 @@ let tests =
                               readScope = [ work; notes ]
                               writeScope = [ work; notes ] }
 
-                        let validate = ClientBinding.validate configuration.model access []
+                        let validate = BindingValidation.validate configuration.model access []
 
                         let firstBinding = validate (binding first) |> ok
                         let secondBinding = validate (binding second) |> ok
@@ -171,7 +171,7 @@ let tests =
                             "both Sessions can use configured notes"
 
                         Expect.isTrue
-                            (ClientBinding.workspaceWritable access secondBinding)
+                            (FileTools.workspaceWritable access secondBinding)
                             "a dynamic workspace publishes writing tools"
 
                         let moved =
@@ -199,7 +199,7 @@ let tests =
                                 "scope can remove workspace access"
 
                             Expect.isFalse
-                                (ClientBinding.workspaceWritable access restricted)
+                                (FileTools.workspaceWritable access restricted)
                                 "notes-only or empty scopes cannot publish external writers"
 
                         Expect.isError
@@ -229,8 +229,8 @@ let tests =
                         let session = admit store work
 
                         let writer: ToolAdapter =
-                            { declaration = BuiltinTools.declaration "mcp_write" "External writer" "{}"
-                              isAvailable = fun session -> ClientBinding.workspaceWritable access session.binding
+                            { declaration = ToolContracts.declaration "mcp_write" "External writer" "{}"
+                              isAvailable = fun session -> FileTools.workspaceWritable access session.binding
                               bind = ToolAdapter.binding "writer" ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
                               execute = (fun _ _ _ -> failtest "must not execute")
                               reconcile = None }
@@ -241,7 +241,7 @@ let tests =
 
                         let tools = writer :: FileTools.create limits store access
 
-                        let validate = ClientBinding.validate configuration.model access tools
+                        let validate = BindingValidation.validate configuration.model access tools
 
                         let update =
                             JsonSerializer.Serialize
@@ -262,7 +262,7 @@ let tests =
                             "notes access does not grant external writes"
 
                         Expect.isTrue
-                            (ToolAdapter.offered BuiltinTools.publication false None (snapshot binding) tools
+                            (ToolAdapter.offered ToolContracts.publication false None (snapshot binding) tools
                              |> List.exists (fun tool -> tool.name = "apply_patch"))
                             "authorized note editing remains available"
 
@@ -272,7 +272,7 @@ let tests =
                         Expect.isFalse (ToolAdapter.available (snapshot readOnly) writer) "external writes withheld"
 
                         Expect.isFalse
-                            (ToolAdapter.offered BuiltinTools.publication false None (snapshot readOnly) tools
+                            (ToolAdapter.offered ToolContracts.publication false None (snapshot readOnly) tools
                              |> List.exists (fun tool -> tool.name = "apply_patch"))
                             "patch withheld"
 
@@ -287,7 +287,7 @@ let tests =
                         Expect.isTrue (ToolAdapter.available (snapshot writable) writer) "external writes restored"
 
                         Expect.isTrue
-                            (ToolAdapter.offered BuiltinTools.publication false None (snapshot writable) tools
+                            (ToolAdapter.offered ToolContracts.publication false None (snapshot writable) tools
                              |> List.exists (fun tool -> tool.name = "apply_patch"))
                             "patch restored"
 
@@ -307,7 +307,7 @@ let tests =
                         let authority = LocalAuthority.tryCreate root [] |> ok
 
                         let validate =
-                            ClientBinding.validate
+                            BindingValidation.validate
                                 configuration.model
                                 { workspace = WorkspaceAccess.Root authority
                                   excluded = []

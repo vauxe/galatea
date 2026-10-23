@@ -74,6 +74,18 @@ module internal FileTools =
               Canonical.encodeFields access.excluded
               authority access.notes ]
 
+    /// Whether the binding can write workspace files, apart from notes.
+    let workspaceWritable (access: FileAuthority) (binding: SessionBinding) =
+        binding.writeScope
+        |> List.exists (fun path ->
+            if LocalFilePath.within (LocalAuthority.root access.notes) path then
+                false
+            else
+                authorityFor access false binding path
+                |> Option.exists (fun authority ->
+                    LocalFilePath.resolve limits authority (LocalAuthority.root authority) path
+                    |> Result.isOk))
+
     // Bounded shared locks cover the entire read/precondition/write operation.
     let private locks = Array.init 257 (fun _ -> obj ())
 
@@ -225,7 +237,7 @@ module internal FileTools =
             |> CallOutcome.Returned
 
         let adapter name description schema policy execute =
-            let declaration = BuiltinTools.declaration name description schema
+            let declaration = ToolContracts.declaration name description schema
 
             let identity =
                 [ "files"; declaration.contractKey; identity access ]

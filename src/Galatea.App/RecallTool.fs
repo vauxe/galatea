@@ -124,7 +124,7 @@ module internal RecallTool =
             Content.text limits value |> Failures.require
 
         let declaration =
-            BuiltinTools.declaration
+            ToolContracts.declaration
                 "recall"
                 "Search retained Session history or content metadata. Cursors freeze the history snapshot and may return empty pages during bounded scans. Read a large record with record, offset, and max_bytes; a record slice may use base64 at UTF-8 boundaries."
                 """{"type":"object","properties":{"scope":{"type":"string","enum":["history","content"]},"query":{"type":"string"},"record_kind":{"type":"string","enum":["input","call","attempt","content"]},"source":{"type":"string"},"record":{"type":"string"},"from_ms":{"type":"integer"},"until_ms":{"type":"integer"},"cursor":{"type":"string"},"page_size":{"type":"integer","minimum":1,"maximum":32},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":16384}},"additionalProperties":false}"""

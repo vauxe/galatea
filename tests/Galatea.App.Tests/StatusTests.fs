@@ -44,13 +44,13 @@ let tests =
                         let mutable catalog = []
 
                         let writer =
-                            { declaration = BuiltinTools.declaration "writer" "Writer" "{}"
+                            { declaration = ToolContracts.declaration "writer" "Writer" "{}"
                               isAvailable = fun session -> ToolAdapter.writable session.binding
                               bind = ToolAdapter.binding "writer" ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
                               reconcile = None
                               execute = fun _ _ _ -> failtest "read-only session cannot execute writer" }
 
-                        catalog <- BuiltinTools.create limits store (fun () -> catalog) @ [ writer ]
+                        catalog <- StatusTool.create limits store (fun () -> catalog) @ [ writer ]
 
                         let receipt =
                             store.AdmitMessage(
@@ -128,7 +128,7 @@ let tests =
                               model = fun _ -> adapter
                               compactionModel = None
                               tools = catalog
-                              toolPublication = BuiltinTools.publication
+                              toolPublication = ToolContracts.publication
                               prefix = fun _ -> body "Instructions."
                               presentation = fun _ -> None
                               notify = ignore

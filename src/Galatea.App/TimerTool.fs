@@ -9,7 +9,7 @@ open Galatea.Runtime
 module internal TimerTool =
     let create limits (store: Store) =
         let declaration =
-            BuiltinTools.declaration
+            ToolContracts.declaration
                 "timer"
                 "Schedule a UTC reminder or cancel one by its handle. Scheduling returns immediately; the reminder arrives later, including after restart."
                 """{"type":"object","properties":{"operation":{"type":"string","enum":["schedule","cancel"]},"due":{"type":"string","description":"UTC ISO 8601 instant, ending in Z"},"text":{"type":"string"},"handle":{"type":"string"}},"required":["operation"],"additionalProperties":false}"""
