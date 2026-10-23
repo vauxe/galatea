@@ -38,7 +38,7 @@ let private native =
 let private call = ToolRequest.ofNative native
 
 let private checker write policy execute =
-    { declaration = BuiltinTools.declaration "verify" "Configured checker" "{}"
+    { declaration = ToolContracts.declaration "verify" "Configured checker" "{}"
       isAvailable = fun session -> not write || ToolAdapter.writable session.binding
       bind = ToolAdapter.binding "checker:v1" policy (fun _ _ -> Ok(Some "fixture"))
       reconcile = None
@@ -139,7 +139,7 @@ let tests =
                               binding = context.binding
                               prefix = body "instructions"
                               prefixDigest = "prefix"
-                              tools = [ BuiltinTools.declaration "check" "Run a check" "{}" ]
+                              tools = [ ToolContracts.declaration "check" "Run a check" "{}" ]
                               conversation = Transcript.appendInputs [] inputs
                               envelopes = []
                               inputs = inputs |> List.map _.id }
@@ -203,7 +203,7 @@ let tests =
 
                         let oneShot =
                             { repeatable with
-                                declaration = BuiltinTools.declaration "publish-test" "test" "{}"
+                                declaration = ToolContracts.declaration "publish-test" "test" "{}"
                                 bind =
                                     ToolAdapter.binding "other" ReplayPolicy.AtMostOnce (fun _ _ ->
                                         Ok(Some "other-resource")) }
@@ -472,7 +472,7 @@ let tests =
                                   model = fun _ -> model
                                   compactionModel = None
                                   tools = [ tool; adapter ]
-                                  toolPublication = BuiltinTools.publication
+                                  toolPublication = ToolContracts.publication
                                   prefix = fun _ -> body "instructions"
                                   presentation = fun _ -> None
                                   notify = ignore

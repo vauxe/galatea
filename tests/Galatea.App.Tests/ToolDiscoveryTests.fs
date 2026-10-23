@@ -29,10 +29,10 @@ let private native name providerId arguments =
           arguments = ExactText.tryCreate 4096L arguments |> ok }
 
 let private publicationBoundaries () =
-    let catalog = BuiltinTools.declaration "catalog" "" "{}"
+    let catalog = ToolContracts.declaration "catalog" "" "{}"
 
     let make name description =
-        BuiltinTools.declaration name description "{}"
+        ToolContracts.declaration name description "{}"
 
     let offered declarations =
         let session =
@@ -97,7 +97,7 @@ let tests =
                         [ "catalog"; "inspect"; "status"; "tools" ]
                         @ [ for index in 1..40 -> "operation_" + string index ]
                         |> List.map (fun name ->
-                            { declaration = BuiltinTools.declaration name "Fixture" "{}"
+                            { declaration = ToolContracts.declaration name "Fixture" "{}"
                               isAvailable = fun _ -> true
                               bind = ToolAdapter.binding name ReplayPolicy.Repeatable (fun _ _ -> Ok None)
                               reconcile = None
@@ -178,7 +178,7 @@ let tests =
                                     [ 1..40 ]
                                     |> List.map (fun index ->
                                         { declaration =
-                                            BuiltinTools.declaration
+                                            ToolContracts.declaration
                                                 ("tool_" + string index)
                                                 "Fixture tool"
                                                 "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
@@ -192,7 +192,7 @@ let tests =
                                 let selected = tools[39].declaration
                                 let discovery = ToolDiscovery.create limits store tools
                                 let mutable catalog = []
-                                catalog <- tools @ [ discovery ] @ BuiltinTools.create limits store (fun () -> catalog)
+                                catalog <- tools @ [ discovery ] @ StatusTool.create limits store (fun () -> catalog)
                                 let tools = catalog
 
                                 let owner = InputSource.User
@@ -317,7 +317,7 @@ let tests =
                                           model = fun _ -> model
                                           compactionModel = None
                                           tools = tools
-                                          toolPublication = BuiltinTools.publication
+                                          toolPublication = ToolContracts.publication
                                           prefix = (fun _ -> body "test")
                                           presentation = fun _ -> None
                                           notify = ignore

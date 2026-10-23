@@ -33,6 +33,38 @@ module McpTools =
             |> Result.defaultWith (fun failure -> invalidOp (sprintf "invalid MCP diagnostic: %A" failure))
             |> Problem.create
 
+    let private decodeMedia maximumBytes label acceptsMediaType (mediaType: string) (encoded: string) =
+        if not (acceptsMediaType mediaType) then
+            Error(sprintf "%s has unsupported media type: %s" label mediaType)
+        elif int64 encoded.Length > maximumBytes / 3L * 4L + 8L then
+            Error(sprintf "%s exceeded the configured content bound" label)
+        else
+            try
+                let bytes = Convert.FromBase64String encoded
+
+                if bytes.LongLength <= maximumBytes then
+                    Ok bytes
+                else
+                    Error(sprintf "%s exceeded the configured content bound" label)
+            with :? FormatException ->
+                Error(sprintf "%s contained invalid base64" label)
+
+    let private decodeImage maximumBytes label mediaType encoded =
+        decodeMedia
+            maximumBytes
+            label
+            (fun media -> List.contains media [ "image/png"; "image/jpeg"; "image/gif"; "image/webp" ])
+            mediaType
+            encoded
+
+    let private decodeAudio maximumBytes label mediaType encoded =
+        decodeMedia
+            maximumBytes
+            label
+            (fun media -> List.contains media [ "audio/wav"; "audio/mpeg"; "audio/ogg"; "audio/flac" ])
+            mediaType
+            encoded
+
     let private resultParts maximumMediaBytes (response: JsonElement) =
         if response.ValueKind <> JsonValueKind.Object then
             Error "MCP tools/call result must be an object"
@@ -84,13 +116,13 @@ module McpTools =
                             | Some "image" ->
                                 match stringProperty "data" item, stringProperty "mimeType" item with
                                 | Some data, Some mediaType ->
-                                    McpDiscovery.decodeImage maximumMediaBytes "MCP image" mediaType data
+                                    decodeImage maximumMediaBytes "MCP image" mediaType data
                                     |> Result.bind (fun bytes -> convert (Media(mediaType, bytes) :: converted) tail)
                                 | _ -> Error "MCP image content requires string fields 'data' and 'mimeType'"
                             | Some "audio" ->
                                 match stringProperty "data" item, stringProperty "mimeType" item with
                                 | Some data, Some mediaType ->
-                                    McpDiscovery.decodeAudio maximumMediaBytes "MCP audio" mediaType data
+                                    decodeAudio maximumMediaBytes "MCP audio" mediaType data
                                     |> Result.bind (fun bytes -> convert (Media(mediaType, bytes) :: converted) tail)
                                 | _ -> Error "MCP audio content requires string fields 'data' and 'mimeType'"
                             | Some value -> Error(sprintf "unsupported MCP content type '%s'" value)
@@ -171,7 +203,7 @@ module McpTools =
         (declaration: McpDiscovery.MountedDeclaration)
         =
         let definition =
-            BuiltinTools.declaration declaration.publicName declaration.description declaration.schema
+            ToolContracts.declaration declaration.publicName declaration.description declaration.schema
 
         let available (session: Session) =
             session.assignment.IsNone
@@ -181,7 +213,7 @@ module McpTools =
           isAvailable = available
           bind =
             ToolAdapter.binding
-                (BuiltinTools.fingerprint (
+                (ToolContracts.fingerprint (
                     "mcp-root-service"
                     :: definition.contractKey
                     :: declaration.serverName

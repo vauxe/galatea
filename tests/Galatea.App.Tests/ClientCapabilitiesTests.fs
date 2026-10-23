@@ -57,7 +57,7 @@ let private fixture action =
             Directory.Delete(directory, true)
 
 let private tool name available =
-    { declaration = BuiltinTools.declaration name ("Description of " + name) "{\"type\":\"object\"}"
+    { declaration = ToolContracts.declaration name ("Description of " + name) "{\"type\":\"object\"}"
       isAvailable = available
       bind = fun _ _ -> failtest "Inspection must not bind a Call."
       reconcile = None

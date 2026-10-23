@@ -5,18 +5,8 @@ open System.IO
 open Galatea.Core
 open Galatea.Runtime
 
-module internal ClientBinding =
-    let workspaceWritable (access: FileAuthority) (binding: SessionBinding) =
-        binding.writeScope
-        |> List.exists (fun path ->
-            if LocalFilePath.within (LocalAuthority.root access.notes) path then
-                false
-            else
-                FileTools.authorityFor access false binding path
-                |> Option.exists (fun authority ->
-                    LocalFilePath.resolve FileTools.limits authority (LocalAuthority.root authority) path
-                    |> Result.isOk))
-
+/// Validates a Session binding against configured provider, tools, and file authority.
+module internal BindingValidation =
     let validate
         (configuration: ProviderConfiguration)
         (access: FileAuthority)

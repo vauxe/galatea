@@ -305,7 +305,7 @@ module Shell =
             }
 
         let declaration =
-            BuiltinTools.declaration
+            ToolContracts.declaration
                 "shell"
                 ("Run, interact with, or terminate a durable command session through "
                  + ShellAuthority.description authority
@@ -372,7 +372,7 @@ module Shell =
           isAvailable = fun session -> fullScope session.binding
           bind =
             ToolAdapter.binding
-                (BuiltinTools.fingerprint (
+                (ToolContracts.fingerprint (
                     [ declaration.contractKey
                       "root=" + LocalAuthority.root (ShellAuthority.local authority) ]
                     @ ShellAuthority.fingerprintMaterial authority

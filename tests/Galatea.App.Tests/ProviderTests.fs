@@ -54,7 +54,7 @@ let private session = SessionId.derive [ "fixture" ] |> ok
 let private source = InputSource.User
 
 let private declaration =
-    BuiltinTools.declaration
+    ToolContracts.declaration
         "sum"
         "Add numbers"
         "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"},\"note\":{\"type\":\"string\"}},\"required\":[\"value\"]}"
@@ -1055,7 +1055,7 @@ let tests =
                 testCase "capabilities control strict publication and optional parallel fields"
                 <| fun () ->
                     let strictTool =
-                        BuiltinTools.declaration
+                        ToolContracts.declaration
                             "sum"
                             "Add numbers"
                             """{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}"""

@@ -113,7 +113,7 @@ module internal CheckTool =
                     adapter)
 
         let declaration =
-            BuiltinTools.declaration
+            ToolContracts.declaration
                 "check"
                 ("Run a configured check for feedback. Completing a goal reruns its required checks. Available checks: "
                  + (configuration |> Map.keys |> String.concat ", "))
@@ -130,7 +130,7 @@ module internal CheckTool =
 
                 ToolAdapter.bind id request adapter
                 |> Result.map (fun (fingerprint, policy, key) ->
-                    BuiltinTools.fingerprint
+                    ToolContracts.fingerprint
                         [ "check"; name; request.name; ExactText.value request.arguments; fingerprint ],
                     policy,
                     key)

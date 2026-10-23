@@ -106,7 +106,7 @@ let private run (store: Store) tools turn action =
               model = fun _ -> { adapter = "model"; turn = turn }
               compactionModel = None
               tools = tools
-              toolPublication = BuiltinTools.publication
+              toolPublication = ToolContracts.publication
               prefix = fun _ -> body "instructions"
               presentation = (fun _ -> None)
               notify = ignore

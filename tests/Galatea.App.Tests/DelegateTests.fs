@@ -184,7 +184,7 @@ let tests =
                                                     model.turn context request cancellation }
                                   compactionModel = None
                                   tools = [ delegateTool ]
-                                  toolPublication = BuiltinTools.publication
+                                  toolPublication = ToolContracts.publication
                                   prefix = fun _ -> body "instructions"
                                   presentation = fun _ -> None
                                   notify = ignore

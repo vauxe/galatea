@@ -8,7 +8,7 @@ open Galatea.Runtime
 module internal DelegateTool =
     let create limits (store: Store) (tools: ToolAdapter list) (presets: Map<string, DelegationPreset>) =
         let declaration =
-            BuiltinTools.declaration
+            ToolContracts.declaration
                 "delegate"
                 ("Start a child task, steer it, or cancel it. Give a clear objective and selected context. The handle identifies the start Call; progress and a final report arrive later. Children share workspace files and the root budget, and can only narrow inherited access. Assign separate write ownership for concurrent edits. Configured presets: "
                  + (presets |> Map.toList |> List.map fst |> String.concat ", "))
@@ -64,7 +64,7 @@ module internal DelegateTool =
                         Canonical.encodeOptionalString (preset.writeScope |> Option.map Canonical.encodeFields) ])
               |> Canonical.encodeFields
               tools |> List.map _.declaration.name |> List.sort |> Canonical.encodeFields ]
-            |> BuiltinTools.fingerprint
+            |> ToolContracts.fingerprint
 
         { declaration = declaration
           isAvailable = fun _ -> true
