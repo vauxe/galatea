@@ -21,8 +21,8 @@ module internal GoalSnapshots =
                         [ (Serialization.decode<Input> bytes).content ]
                     else
                         match (decodeAttempt transaction bytes).outcome with
-                        | Some(CallOutcome.Returned(AttemptOutput.Content(Some body))) -> [ body ]
-                        | Some(CallOutcome.Returned(AttemptOutput.Check report)) -> [ report.details ]
+                        | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content(Some body)))) -> [ body ]
+                        | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report))) -> [ report.details ]
                         | Some(CallOutcome.Returned(AttemptOutput.Model response)) ->
                             response.items
                             |> List.choose (function

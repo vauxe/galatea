@@ -640,9 +640,9 @@ let tests =
                                     |> ok
                                     |> List.find (fun attempt ->
                                         match attempt.outcome with
-                                        | Some(CallOutcome.Returned(AttemptOutput.Content(Some value))) ->
+                                        | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content(Some value)))) ->
                                             not (AgentContent.references value).IsEmpty
-                                        | Some(CallOutcome.Returned(AttemptOutput.Check report)) ->
+                                        | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report))) ->
                                             not (AgentContent.references report.details).IsEmpty
                                         | _ -> false)
 
@@ -650,7 +650,7 @@ let tests =
 
                                 if name = "check" then
                                     match attempt.outcome with
-                                    | Some(CallOutcome.Returned(AttemptOutput.Check report)) ->
+                                    | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report))) ->
                                         Expect.equal report.verdict CheckVerdict.Pass "receipt survives retention"
                                     | _ -> failtest "check outcome missing")
                 testCase "a binding change during composition is applied before the next dispatch"

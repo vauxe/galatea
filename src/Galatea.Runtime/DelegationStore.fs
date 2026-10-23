@@ -331,7 +331,7 @@ module DelegationStore =
                         completeIn
                             transaction
                             attemptId
-                            (CallOutcome.Returned(AttemptOutput.Content None))
+                            (CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content None)))
                             "settled"
                             now
 

@@ -325,7 +325,9 @@ let tests =
                              |> List.exists (fun item ->
                                  item.call = active.id
                                  && item.outcome = Some(
-                                     CallOutcome.Returned(AttemptOutput.Content(Some(body "known effect")))
+                                     CallOutcome.Returned(
+                                         AttemptOutput.Tool(ToolOutput.Content(Some(body "known effect")))
+                                     )
                                  )))
                             "known tool effect is not erased"
 

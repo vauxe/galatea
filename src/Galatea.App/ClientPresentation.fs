@@ -133,8 +133,8 @@ module ClientPresentation =
         | ConversationPayload.Attempt attempt ->
             let kind, body, state =
                 match attempt.outcome with
-                | Some(CallOutcome.Returned(AttemptOutput.Content body)) -> "attempt", body, "returned"
-                | Some(CallOutcome.Returned(AttemptOutput.Check report)) ->
+                | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content body))) -> "attempt", body, "returned"
+                | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report))) ->
                     "attempt", Some(CheckResults.content (Some attempt.call) report), "returned"
                 | Some(CallOutcome.Returned(AttemptOutput.Model response)) when
                     (attempt.request
@@ -410,8 +410,9 @@ module ClientPresentation =
 
         let result, problem, retry =
             match attempt |> Option.bind _.outcome with
-            | Some(CallOutcome.Returned(AttemptOutput.Content body)) -> body |> Option.map preview, None, None
-            | Some(CallOutcome.Returned(AttemptOutput.Check report)) ->
+            | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content body))) ->
+                body |> Option.map preview, None, None
+            | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report))) ->
                 Some(CheckResults.content (Some call.id) report |> preview), None, None
             | Some(CallOutcome.Refused detail)
             | Some(CallOutcome.Failed detail)

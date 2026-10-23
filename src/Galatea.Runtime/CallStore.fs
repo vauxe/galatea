@@ -433,12 +433,12 @@ module CallStore =
                 let recorded, body, state, due =
                     match outcome with
                     | CallOutcome.Returned(ToolOutput.Check report) ->
-                        CallOutcome.Returned(AttemptOutput.Check report),
+                        CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report)),
                         CheckResults.content (Some call.id) report,
                         "settled",
                         0L
                     | CallOutcome.Returned(ToolOutput.Content value) ->
-                        CallOutcome.Returned(AttemptOutput.Content value),
+                        CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content value)),
                         value |> Option.defaultWith (fun () -> content contentLimits "Completed."),
                         "settled",
                         0L

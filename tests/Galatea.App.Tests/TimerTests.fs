@@ -119,7 +119,7 @@ let private timerCompletes maximum () =
             |> ok
             |> List.choose _.outcome
             |> List.exists (function
-                | CallOutcome.Returned(AttemptOutput.Content(Some _)) -> true
+                | CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content(Some _))) -> true
                 | _ -> false)
 
         Expect.isTrue outcome "a scheduled timer has a returned outcome even when its receipt needs a reference"
