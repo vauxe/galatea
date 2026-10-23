@@ -110,7 +110,7 @@ module internal ReviewCheck =
                                             invalidOp "Review file is outside local authority.")
 
                                     let file =
-                                        LocalFiles.openPath
+                                        LocalFileOpen.openPath
                                             FileTools.limits
                                             authority
                                             (LocalAuthority.root authority)

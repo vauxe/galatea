@@ -26,7 +26,7 @@ The selected `cwd` must remain inside the local root and outside every exclusion
 
 The JSON tool supports three operations:
 
-- `run` starts one command with optional `cwd`, `wait_ms`, and `terminal`.
+- `run` starts one command with optional `cwd` and `wait_ms`.
 - `interact` sends exact UTF-8 `input`, closes stdin with `eof`, polls, or waits.
 - `terminate` requests termination and optionally waits for a new state.
 
@@ -70,10 +70,9 @@ The wait ends after 60 seconds or at the current Attempt deadline, whichever occ
 It does not bound the command's lifetime.
 One call can return while the session continues.
 
-`eof` and `terminal` default to `false`.
+`eof` defaults to `false`.
 If `cwd` is omitted, the command uses the Session's working directory.
-The adapter provides pipes.
-The adapter refuses `terminal: true`.
+The adapter provides pipes, not a terminal.
 A REPL, debugger, server, or other long-running pipe process remains addressable through the returned session handle.
 
 ## Identity and ordering
