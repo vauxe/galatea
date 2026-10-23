@@ -6,25 +6,23 @@ open Galatea.Protocol
 open Galatea.Runtime
 
 module internal ClientControl =
-    let private require =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp (sprintf "%A" error)
 
     let resolveSession (store: Store) (selected: string) =
         let identity =
             match SessionId.tryParse selected with
             | Ok id -> id
-            | Error _ -> SessionId.ofSelector selected |> require
+            | Error _ -> SessionId.ofSelector selected |> Failures.require
 
         store.Session identity
-        |> require
+        |> Failures.require
         |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
     let admit limits (store: Store) validateBinding id request =
         try
             let now = Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
-            let body value = Content.text limits value |> require
+
+            let body value =
+                Content.text limits value |> Failures.require
 
             match request with
             | ControlRequest.Resolve(call, result) ->
@@ -41,7 +39,7 @@ module internal ClientControl =
                                   details = body check.details }
                         )
 
-                store.Resolve(limits, CallId.tryParse call |> require, id, InputSource.User, output, now)
+                store.Resolve(limits, CallId.tryParse call |> Failures.require, id, InputSource.User, output, now)
             | _ ->
                 let selected, control =
                     match request with
@@ -69,9 +67,11 @@ module internal ClientControl =
                             goal.definition
                             |> Option.map (fun definition ->
                                 { objective =
-                                    ExactText.tryCreate limits.maxInlineUtf8Bytes definition.objective |> require
+                                    ExactText.tryCreate limits.maxInlineUtf8Bytes definition.objective
+                                    |> Failures.require
                                   requiredChecks = Set.ofList definition.requirements
-                                  deadline = definition.deadline |> Option.map (Instant.tryParseUtc >> require) })
+                                  deadline =
+                                    definition.deadline |> Option.map (Instant.tryParseUtc >> Failures.require) })
 
                         goal.session, SessionControl.Goal(goal.expected_revision, definition)
                     | ControlRequest.Resolve _ -> invalidOp "Expected a Session control."

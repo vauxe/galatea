@@ -6,6 +6,7 @@ open System.IO
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
+open JsonValue
 open ProviderJson
 
 module internal ProviderFactory =

@@ -45,10 +45,6 @@ module internal ClientBinding =
             then
                 invalidOp "workdir must be an existing absolute directory."
 
-            let require =
-                function
-                | Ok value -> value
-                | Error error -> invalidOp (sprintf "%A" error)
 
             let path includeNotes (requested: string) =
                 if not (Path.IsPathFullyQualified requested) then
@@ -61,7 +57,7 @@ module internal ClientBinding =
                     |> Option.defaultWith (fun () -> invalidOp "Path is outside configured file authority.")
 
                 LocalFilePath.resolve FileTools.limits authority (LocalAuthority.root authority) requested
-                |> require
+                |> Failures.require
 
             let working = Path.GetFullPath binding.workingDirectory
 

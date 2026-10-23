@@ -6,11 +6,6 @@ open Galatea.Core
 open Galatea.Runtime
 
 module internal ToolDiscovery =
-    let private ok =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp (sprintf "%A" error)
-
     let create limits (store: Store) (tools: ToolAdapter list) =
         let declaration =
             BuiltinTools.declaration
@@ -20,7 +15,8 @@ module internal ToolDiscovery =
                     """{"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer","minimum":0},"select":{"type":"array","items":{"type":"string"},"maxItems":%d}},"additionalProperties":false}"""
                     ToolPublicationPolicy.maximumTools)
 
-        let body value = Content.text limits value |> ok
+        let body value =
+            Content.text limits value |> Failures.require
 
         { declaration = declaration
           isAvailable = fun _ -> true
@@ -41,7 +37,7 @@ module internal ToolDiscovery =
                     try
                         let root =
                             MachineJson.parseObject "tool discovery arguments" (ExactText.value call.arguments)
-                            |> ok
+                            |> Failures.require
 
                         for field in root.EnumerateObject() do
                             if not (List.contains field.Name [ "query"; "offset"; "select" ]) then
@@ -49,7 +45,7 @@ module internal ToolDiscovery =
 
                         let current =
                             store.Session context.session
-                            |> ok
+                            |> Failures.require
                             |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
                         let authorized =
@@ -109,7 +105,7 @@ module internal ToolDiscovery =
                                         (ToolPublicationPolicy.maximumBytes / 1024L)
                                 )
 
-                            store.SelectTools(context.callId, keys) |> ok
+                            store.SelectTools(context.callId, keys) |> Failures.require
                             selected <- Some keys
                         | _ -> ()
 

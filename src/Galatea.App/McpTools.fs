@@ -261,7 +261,7 @@ module McpTools =
                                             { limits with
                                                 maxReferencedBytes = Int64.MaxValue }
                                             [ ContentPart.Reference reference ]
-                                        |> Result.defaultWith (fun error -> invalidOp (sprintf "%A" error))
+                                        |> Result.defaultWith (fun error -> invalidOp (Failures.describe error))
 
                                     if failed then
                                         return CallOutcome.Failed(Problem.create content)

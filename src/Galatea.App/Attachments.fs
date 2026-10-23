@@ -66,7 +66,7 @@ module internal Attachments =
                         ContentPart.Reference reference)
 
             AgentContent.tryCreate limits (initial @ parts)
-            |> Result.mapError (sprintf "%A")
+            |> Result.mapError Failures.describe
         with
         | :? StoreFailure -> reraise ()
         | error -> Error error.Message

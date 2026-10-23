@@ -41,10 +41,6 @@ type HostConfiguration =
       plugins: string list }
 
 module Config =
-    let private require =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp (sprintf "%A" error)
 
     let private fields names (value: JsonElement) =
         if value.ValueKind <> JsonValueKind.Object then
@@ -54,8 +50,8 @@ module Config =
             if not (List.contains field.Name names) then
                 invalidOp ("Unknown configuration field: " + field.Name)
 
-    let private optional root name = ProviderJson.field root name
-    let private text root name = ProviderJson.optionalString root name
+    let private optional root name = JsonValue.field root name
+    let private text root name = JsonValue.optionalString root name
 
     let private number root name fallback =
         match optional root name with
@@ -83,7 +79,7 @@ module Config =
 
     let parse raw =
         try
-            let root = MachineJson.parseObject "configuration" raw |> require
+            let root = MachineJson.parseObject "configuration" raw |> Failures.require
 
             fields
                 [ "model"
@@ -270,9 +266,7 @@ module Config =
                                 fields [ "rubric"; "files"; "preset" ] review
 
                                 let files =
-                                    review.GetProperty "files"
-                                    |> ProviderJson.items
-                                    |> List.map ProviderJson.asString
+                                    review.GetProperty "files" |> JsonValue.items |> List.map JsonValue.asString
 
                                 if files.IsEmpty || files |> List.exists String.IsNullOrWhiteSpace then
                                     invalidOp "A review requires nonempty file paths."
@@ -281,7 +275,7 @@ module Config =
                                     invalidOp "Review file paths must be distinct."
 
                                 CheckConfiguration.Review(
-                                    ExactText.tryCreate 65_536L (required review "rubric") |> require,
+                                    ExactText.tryCreate 65_536L (required review "rubric") |> Failures.require,
                                     files,
                                     text review "preset"
                                 )
@@ -289,7 +283,7 @@ module Config =
                                 fields [ "command"; "workdir" ] entry.Value
 
                                 CheckConfiguration.Command(
-                                    ExactText.tryCreate 65_536L (required entry.Value "command") |> require,
+                                    ExactText.tryCreate 65_536L (required entry.Value "command") |> Failures.require,
                                     text entry.Value "workdir"
                                 )
                             else
@@ -301,7 +295,7 @@ module Config =
 
                                 CheckConfiguration.Tool(
                                     required entry.Value "tool",
-                                    ExactText.tryCreate 65_536L (arguments.GetRawText()) |> require
+                                    ExactText.tryCreate 65_536L (arguments.GetRawText()) |> Failures.require
                                 )
 
                         entry.Name, check)
@@ -496,7 +490,7 @@ module Config =
 
                         let strings name =
                             optional entry.Value name
-                            |> Option.map (fun values -> ProviderJson.items values |> List.map ProviderJson.asString)
+                            |> Option.map (fun values -> JsonValue.items values |> List.map JsonValue.asString)
 
                         let paths name =
                             strings name
@@ -644,7 +638,7 @@ module Config =
                         BoundedIO.readDirectFile 65_536 "project configuration" path
                         |> Utf8.decode
                         |> MachineJson.parseObject "project configuration"
-                        |> require
+                        |> Failures.require
 
                     fields [ "model"; "reasoning_effort" ] root
 

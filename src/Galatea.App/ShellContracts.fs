@@ -28,8 +28,13 @@ type ShellWorkerLimit =
     | WaitMilliseconds
     | Sessions
 
-[<RequireQualifiedAccess>]
-type ShellWorkerLimitsError = Invalid of ShellWorkerLimit
+[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
+type ShellWorkerLimitsError =
+    | Invalid of ShellWorkerLimit
+
+    member this.Message =
+        match this with
+        | ShellWorkerLimitsError.Invalid limit -> sprintf "The shell worker limit %A is invalid." limit
 
 type ShellWorkerLimits =
     private
@@ -119,10 +124,15 @@ module ShellSnapshot =
     let moreOutput value = value.moreOutputValue
     let ownershipComplete value = value.ownershipCompleteValue
 
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type ShellBackendFailure =
     | Refused of reason: string
     | Indeterminate of reason: string
+
+    member this.Message =
+        match this with
+        | ShellBackendFailure.Refused reason -> "Refused: " + reason
+        | ShellBackendFailure.Indeterminate reason -> "Outcome unknown: " + reason
 
 [<RequireQualifiedAccess>]
 type ShellOperationState =

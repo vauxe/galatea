@@ -6,20 +6,16 @@ open Galatea.Core
 open Galatea.Runtime
 
 module internal CheckTool =
-    let private require =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp (sprintf "%A" error)
 
     let private select (checks: Map<string, ToolRequest * ToolAdapter>) (call: ToolRequest) =
         let arguments =
             MachineJson.parseObject "check arguments" (ExactText.value call.arguments)
-            |> require
+            |> Failures.require
 
         if arguments.EnumerateObject() |> Seq.exists (fun field -> field.Name <> "name") then
             invalidOp "check accepts only a configured name."
 
-        let name = arguments.GetProperty "name" |> ProviderJson.asString
+        let name = arguments.GetProperty "name" |> JsonValue.asString
 
         let request, adapter =
             checks
@@ -44,14 +40,12 @@ module internal CheckTool =
         let observations =
             candidates
             |> List.map (fun candidate ->
-                let value = require candidate
+                let value = Failures.require candidate
 
                 let verdict =
-                    value.GetProperty "verdict"
-                    |> ProviderJson.asString
-                    |> CheckResults.parseVerdict
+                    value.GetProperty "verdict" |> JsonValue.asString |> CheckResults.parseVerdict
 
-                let requirement = ProviderJson.optionalString value "requirement"
+                let requirement = JsonValue.optionalString value "requirement"
 
                 if requirement |> Option.exists ((<>) name) then
                     invalidOp "The checker returned a different requirement."
@@ -88,7 +82,8 @@ module internal CheckTool =
                 | CheckConfiguration.Review(rubric, files, preset) ->
                     let adapter =
                         reviewCheck
-                        |> Option.defaultWith (fun () -> invalidOp "Review checks require local file authority.")
+                        |> Option.defaultWith (fun () ->
+                            invalidOp "Review checks Failures.require local file authority.")
 
                     let arguments =
                         System.Text.Json.JsonSerializer.Serialize
@@ -98,13 +93,13 @@ module internal CheckTool =
                                preset = preset |}
 
                     { name = "delegate"
-                      arguments = ExactText.tryCreate 65_536L arguments |> require },
+                      arguments = ExactText.tryCreate 65_536L arguments |> Failures.require },
                     adapter
                 | CheckConfiguration.Command(command, workdir) ->
                     let adapter =
                         commandCheck
                         |> Option.defaultWith (fun () ->
-                            invalidOp "Command checks require a configured Docker Sandbox.")
+                            invalidOp "Command checks Failures.require a configured Docker Sandbox.")
 
                     let arguments = System.Text.Json.Nodes.JsonObject()
                     arguments.Add("command", System.Text.Json.Nodes.JsonValue.Create(ExactText.value command))
@@ -114,7 +109,7 @@ module internal CheckTool =
                         arguments.Add("workdir", System.Text.Json.Nodes.JsonValue.Create value))
 
                     { name = "shell"
-                      arguments = ExactText.tryCreate 65_536L (arguments.ToJsonString()) |> require },
+                      arguments = ExactText.tryCreate 65_536L (arguments.ToJsonString()) |> Failures.require },
                     adapter)
 
         let declaration =
@@ -124,7 +119,9 @@ module internal CheckTool =
                  + (configuration |> Map.keys |> String.concat ", "))
                 """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"""
 
-        let body text = Content.text limits text |> require
+        let body text =
+            Content.text limits text |> Failures.require
+
         let problem text = body text |> Problem.create
 
         let bind id call =
@@ -153,7 +150,7 @@ module internal CheckTool =
                                 ExactText.tryCreate
                                     limits.maxInlineUtf8Bytes
                                     ("The check is inconclusive: " + failure.Message)
-                                |> require
+                                |> Failures.require
                             )
 
                         let details =
@@ -175,7 +172,7 @@ module internal CheckTool =
                         if not reconcile then
                             let current =
                                 store.Session context.session
-                                |> require
+                                |> Failures.require
                                 |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
                             if

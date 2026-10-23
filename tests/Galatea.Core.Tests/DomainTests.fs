@@ -127,12 +127,24 @@ let ``UTC instants accept exact timestamps and reject ambiguous dates`` () =
           "2030-02-29T03:04:05Z" ] do
         Expect.isError (Instant.tryParseUtc value) ("invalid UTC instant: " + value)
 
+let ``errors format as readable text`` () =
+    Expect.equal
+        (sprintf "%A" (ContentError.LimitExceeded ContentLimit.InlineUtf8Bytes))
+        "Content exceeds the inline text size limit."
+        "content errors describe the exceeded limit"
+
+    Expect.equal
+        (sprintf "%A" (Error IdentityError.InvalidFormat: Result<unit, IdentityError>))
+        "Error The identity has an invalid format."
+        "identity errors stay readable inside results"
+
 let tests =
     testList
         "Galatea.Core.DomainTests"
         [ testList
               "unit"
-              [ testCase
+              [ testCase "errors format as readable text" ``errors format as readable text``
+                testCase
                     "UTC instants accept exact timestamps and reject ambiguous dates"
                     ``UTC instants accept exact timestamps and reject ambiguous dates``
                 testCase

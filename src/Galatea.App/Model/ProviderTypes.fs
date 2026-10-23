@@ -105,13 +105,12 @@ type ProviderConfiguration =
       maxEnvelopeBytes: int }
 
 module internal ProviderJson =
-    exception InvalidResponse of string
     exception InvalidRequest of string
 
     let require =
         function
         | Ok value -> value
-        | Error error -> raise (InvalidResponse(sprintf "%A" error))
+        | Error error -> raise (JsonValue.InvalidJson(sprintf "%A" error))
 
     let node (fields: (string * (JsonNode | null)) list) =
         let value = JsonObject()
@@ -135,66 +134,11 @@ module internal ProviderJson =
 
         array
 
-    let asObject (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.Object then
-            raise (InvalidResponse "Expected a JSON object.")
-
-        value
-
-    let field value name =
-        match (asObject value).TryGetProperty(name: string) with
-        | true, found -> Some found
-        | _ -> None
-
-    let requiredField value name =
-        field value name
-        |> Option.defaultWith (fun () -> raise (InvalidResponse("Missing " + name)))
-
-    let optionalObject value name =
-        field value name
-        |> Option.bind (fun value ->
-            if value.ValueKind = JsonValueKind.Null then
-                None
-            else
-                Some(asObject value))
-
     let objectNode value =
-        (JsonNode.Parse((asObject value).GetRawText()) |> nonNull).AsObject()
-
-    let asInt32 (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.Number then
-            raise (InvalidResponse "Expected a 32-bit JSON integer.")
-
-        match value.TryGetInt32() with
-        | true, value -> value
-        | false, _ -> raise (InvalidResponse "Expected a 32-bit JSON integer.")
-
-    let asString (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.String then
-            raise (InvalidResponse "Expected a JSON string.")
-
-        value.GetString()
-        |> Option.ofObj
-        |> Option.defaultWith (fun () -> raise (InvalidResponse "Missing string."))
-
-    let stringField value name = requiredField value name |> asString
-
-    let optionalString value name =
-        field value name
-        |> Option.bind (fun value ->
-            if value.ValueKind = JsonValueKind.Null then
-                None
-            else
-                Some(asString value))
-
-    let items (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.Array then
-            raise (InvalidResponse "Expected a JSON array.")
-
-        value.EnumerateArray() |> Seq.toList
+        (JsonNode.Parse((JsonValue.asObject value).GetRawText()) |> nonNull).AsObject()
 
     let count value name =
-        field value name
+        JsonValue.field value name
         |> Option.bind (fun value ->
             if value.ValueKind <> JsonValueKind.Number then
                 None

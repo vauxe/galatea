@@ -7,10 +7,15 @@ open System.Text
 open System.Text.Json
 open Galatea.Core
 
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type AgentPluginsFailure =
     | InvalidDirectory of string
     | InvalidPlugin of string
+
+    member this.Message =
+        match this with
+        | AgentPluginsFailure.InvalidDirectory reason -> "Invalid plugin directory: " + reason
+        | AgentPluginsFailure.InvalidPlugin reason -> "Invalid plugin: " + reason
 
 type PluginNotice =
     { selection: string
@@ -154,12 +159,12 @@ module AgentPlugins =
                         | "author" ->
                             match validateAuthor selection property.Value with
                             | Error(AgentPluginsFailure.InvalidPlugin message) -> Some message
-                            | Error failure -> Some(sprintf "%A" failure)
+                            | Error failure -> Some(Failures.describe failure)
                             | Ok() -> None
                         | "keywords" ->
                             match validateKeywords selection property.Value with
                             | Error(AgentPluginsFailure.InvalidPlugin message) -> Some message
-                            | Error failure -> Some(sprintf "%A" failure)
+                            | Error failure -> Some(Failures.describe failure)
                             | Ok() -> None
                         | _ -> None)
 
