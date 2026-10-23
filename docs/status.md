@@ -233,9 +233,10 @@ The two macOS failures pass locally with a linked temporary directory on Linux.
 The corrected Windows and macOS jobs still require a CI rerun.
 
 Build, formatting, analyzers, unit, integration, and e2e checks passed on Linux on 2026-10-23 on the working tree based on `5151e02`.
+Verification used .NET SDK `10.0.402` and runtime `10.0.13`.
 **1002 cases passed: Core 18, Runtime 200, App 681, and Terminal 103.**
 One Windows-only test was skipped on Linux.
-Locked restore and dependency audits passed. Dependencies remain unchanged.
+Locked restore and dependency audits passed. NuGet dependencies remain unchanged.
 The `check` target passed, including the graph build, Fantomas check, and the `unit` and `full` targets.
 New regressions cover fatal command-result retention failures and strict retained-slice decoding, including preservation of previews after malformed copy responses.
 Scheduler tests cover multiple retention batches, protected-budget notices, periodic retries, and preservation of unadmitted client captures.
