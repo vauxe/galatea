@@ -15,7 +15,7 @@ Git history records earlier changes.
 | context | Native history, recorded goal and notes presentations, compaction, recall, retention, and conservative token estimates | [Context and memory](memory.md) |
 | providers | Responses, Messages, Chat Completions, and Codex HTTP/WebSocket adapters; native replay, visible reasoning, streaming, usage, images, and context-limit recovery | [Provider boundary](providers.md) |
 | tools | Scoped files, version-checked patches, Docker Sandbox shell, installed Skills and supported plugin components, MCP, discovery, recall, timers, and configured checks | [Tool interface](tool-interface.md) |
-| delegation and goals | Child Sessions, shared workspaces, steering, deferred reports, native goal decisions, bounded continuation, and evidence-bound reviews | [Delegation](subagents.md) |
+| delegation and goals | Child Sessions, shared workspaces, steering, deferred reports, native goal decisions, Runtime-run completion verification, bounded continuation, and snapshot reviews | [Delegation](subagents.md) |
 | clients | One shared backend per store, automatic startup and idle exit, local HTTP requests and NDJSON events, script relay, and the Protocol/Terminal-based TUI | [Protocol](client.md), [terminal interactions](terminal-client.md) |
 | configuration | User configuration and data in the selected application directory; workspace model and reasoning defaults for new local Sessions | [Layout and configuration](layout-and-config.md) |
 
@@ -40,7 +40,7 @@ Command checks and durable shell observations preserve this failure boundary ins
 HTTP request failures signal the host before transport cleanup, so active requests cannot delay scheduler cancellation.
 Expected transaction rejections use a dedicated exception. Unexpected logic exceptions remain fatal store failures.
 App no longer has access to Runtime transaction internals.
-Check verdicts and versions remain typed through execution, persistence, recovery, and client presentation.
+Check verdicts remain typed through execution, persistence, recovery, and client presentation.
 Operator recovery carries structured check evidence through the client protocol. Displayed receipts are not parsed back into execution evidence.
 
 Ordinary root text publishes directly from a committed model result, without a reply Call or Attempt.
@@ -78,11 +78,11 @@ It then activates providers and tools.
 If configuration loading fails, startup does not reach the step that records abandoned Attempts.
 
 The working model uses `goal_decide` to wait, complete, or fail a goal.
-A natural response stop can trigger an automatic goal continuation.
-It does not start an independent assessment or automatically run required checks.
+A completion request makes Runtime run every required check before the goal can complete.
+A natural response stop can trigger an automatic goal continuation, but it runs no checks.
 Ordinary children follow separate [reporting rules](subagents.md#report), which can schedule checks before reporting.
 
-Deterministic tests cover revisions, evidence checks, atomic decisions and continuations, waiting, cancellation, restart, and ordinary child reports.
+Deterministic tests cover revisions, verification, atomic decisions and continuations, waiting, cancellation, restart, and ordinary child reports.
 These tests do not establish an improvement in task quality.
 
 ## Client architecture

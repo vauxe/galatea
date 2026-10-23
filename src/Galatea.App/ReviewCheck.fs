@@ -143,9 +143,6 @@ module internal ReviewCheck =
 
                             let manifestText = ExactText.tryCreate limits.maxInlineUtf8Bytes manifest |> require
 
-                            let version =
-                                manifestText |> ExactText.value |> Utf8.encode |> ContentDigest.compute
-
                             let instructions =
                                 "Evaluate only the supplied immutable file snapshots against this rubric:\n"
                                 + ProviderJson.stringField arguments "rubric"
@@ -178,14 +175,7 @@ module internal ReviewCheck =
                                   goal = false
                                   deadline = store.CallDeadline context.callId |> require }
 
-                            store.StartChild(
-                                limits,
-                                context.callId,
-                                brief,
-                                review =
-                                    { requirement = requirement
-                                      version = version }
-                            )
+                            store.StartChild(limits, context.callId, brief, review = { requirement = requirement })
                             |> require
 
                     let assignment =
@@ -198,7 +188,6 @@ module internal ReviewCheck =
                     let receipt =
                         JsonSerializer.Serialize
                             {| requirement = subject.requirement
-                               version = ContentDigest.toText subject.version
                                verdict = "unknown"
                                status = "pending"
                                child = SessionId.toText child

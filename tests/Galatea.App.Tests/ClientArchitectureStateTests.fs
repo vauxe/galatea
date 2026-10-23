@@ -1094,7 +1094,6 @@ let tests =
                           requirements = [ "build" ]
                           deadline = Some "2026-10-01T10:00:00Z"
                           reason = ""
-                          versions = Map.empty
                           evidence = []
                           waiting_for = [] }
 

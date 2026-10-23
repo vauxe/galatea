@@ -370,11 +370,9 @@ let tests =
                                 |> ok
 
                             store.AbandonRunning(limits, Instant 4L) |> ok
-                            let version = ContentDigest.compute (Utf8.encode "artifact")
 
                             let report =
                                 { requirement = "artifact"
-                                  version = Some version
                                   verdict = CheckVerdict.Pass
                                   details = body "Verified by the operator." }
 
@@ -432,20 +430,13 @@ let tests =
                                     "the delivered check receipt names the actual Runtime Call"
                             | _ -> failtest "Check receipt is missing"
 
-                            let evidence =
-                                store.GoalDecisionContext(
-                                    session,
-                                    ToolAdapter.binding "tool-v1" ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
-                                )
-                                |> ok
-                                |> List.exactlyOne
+                            let evidence = store.LatestChecks session |> ok |> List.exactlyOne
 
                             Expect.equal
                                 evidence.call
                                 call.id
                                 "the receipt and durable check evidence identify the same Call"
 
-                            Expect.equal evidence.version (Some version) "resolution retains the exact checked version"
 
                             let repeated = resolve ()
                             Expect.isTrue repeated.duplicate "resolution redelivery is deduplicated"

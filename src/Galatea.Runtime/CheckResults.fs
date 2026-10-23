@@ -7,7 +7,6 @@ module CheckResults =
     type private Header =
         { kind: string
           requirement: string
-          version: string option
           verdict: string
           call: string option }
 
@@ -43,7 +42,6 @@ module CheckResults =
     let header call (report: CheckReport) =
         { kind = "check-result"
           requirement = report.requirement
-          version = report.version |> Option.map ContentDigest.toText
           verdict = verdict report.verdict
           call = call |> Option.map CallId.toText }
         |> Serialization.encode

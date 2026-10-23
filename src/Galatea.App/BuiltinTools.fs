@@ -60,29 +60,18 @@ module internal BuiltinTools =
                                   session
                                   (catalog ())
 
-                          let evidence =
-                              if goal |> Option.exists Goals.isOpen then
-                                  let bind id request =
-                                      catalog ()
-                                      |> List.tryFind (fun tool -> tool.declaration.name = request.name)
-                                      |> Option.map (ToolAdapter.bind id request)
-                                      |> Option.defaultValue (Error "Tool adapter is unavailable.")
-
-                                  store.GoalDecisionContext(context.session, bind) |> require
-                              else
-                                  []
+                          let checks = store.LatestChecks context.session |> require
 
                           let calls = store.ActiveCalls(session = context.session) |> require
 
                           let value =
                               {| state = store.SessionState context.session |> require
                                  goal = goal |> Option.map GoalPresentation.snapshot
-                                 check_evidence =
-                                  evidence
+                                 latest_checks =
+                                  checks
                                   |> List.map (fun item ->
                                       {| call = CallId.toText item.call
                                          requirement = item.requirement
-                                         version = item.version |> Option.map ContentDigest.toText
                                          verdict = CheckResults.verdict item.verdict |})
                                  binding = session.binding
                                  balance = resources.balance

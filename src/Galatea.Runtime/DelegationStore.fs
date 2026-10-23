@@ -512,25 +512,22 @@ module DelegationStore =
                                     [ "@call", box (CallId.toText attempt.call) ]
                                     (fun reader -> reader.GetString 0)
 
-                        let evidence = GoalSnapshots.evidence transaction child.id bind
+                        let observed =
+                            GoalSnapshots.latestChecks transaction child.id
+                            |> List.filter (fun item -> Set.contains item.requirement assignment.brief.requiredChecks)
 
                         let checks =
                             assignment.brief.requiredChecks
                             |> Set.toList
                             |> List.map (fun name ->
-                                let latest =
-                                    evidence
-                                    |> List.filter (fun item -> item.requirement = name)
-                                    |> List.sortByDescending _.position
-                                    |> List.tryHead
+                                let latest = observed |> List.tryFind (fun item -> item.requirement = name)
 
                                 {| requirement = name
                                    call = latest |> Option.map (fun item -> CallId.toText item.call)
                                    verdict =
                                     latest
                                     |> Option.map (fun item -> CheckResults.verdict item.verdict)
-                                    |> Option.defaultValue "unknown"
-                                   version = latest |> Option.bind _.version |> Option.map ContentDigest.toText |})
+                                    |> Option.defaultValue "unknown" |})
 
                         let reviewResult =
                             assignment.review
@@ -562,8 +559,6 @@ module DelegationStore =
                                         {| revision = goal.revision
                                            state = GoalRecords.state goal.state
                                            reason = ExactText.value goal.reason
-                                           versions =
-                                            goal.versions |> Map.map (fun _ digest -> ContentDigest.toText digest)
                                            evidence = goal.evidence |> List.map CallId.toText |})
                                    reason = reason
                                    unresolved =
@@ -581,7 +576,6 @@ module DelegationStore =
                                 CheckResults.content
                                     (Some assignment.call)
                                     { requirement = subject.requirement
-                                      version = Some subject.version
                                       verdict = verdict
                                       details =
                                         AgentContent.tryCreate
@@ -615,8 +609,7 @@ module DelegationStore =
                         appendInput transaction input "child-report"
 
                         let checkContent =
-                            evidence
-                            |> List.filter (fun item -> Set.contains item.requirement assignment.brief.requiredChecks)
+                            observed
                             |> List.collect (fun item -> GoalSnapshots.resultContent transaction item.position)
 
                         for body in checkContent do
@@ -644,10 +637,9 @@ module DelegationStore =
 
                             execute
                                 transaction
-                                "INSERT INTO check_results(input_id, requirement, version, verdict, adapter) VALUES (@input, @requirement, @version, @verdict, @adapter);"
+                                "INSERT INTO check_results(input_id, requirement, verdict, adapter) VALUES (@input, @requirement, @verdict, @adapter);"
                                 [ "@input", box (InputId.toText input.id)
                                   "@requirement", box subject.requirement
-                                  "@version", box (ContentDigest.toText subject.version)
                                   "@verdict", box (CheckResults.verdict verdict)
                                   "@adapter", box source.adapterFingerprint ]
                             |> ignore

@@ -51,24 +51,17 @@ module internal CheckTool =
                     |> ProviderJson.asString
                     |> CheckResults.parseVerdict
 
-                let version =
-                    ProviderJson.optionalString value "version"
-                    |> Option.map (ContentDigest.tryParse >> require)
-
                 let requirement = ProviderJson.optionalString value "requirement"
 
                 if requirement |> Option.exists ((<>) name) then
                     invalidOp "The checker returned a different requirement."
 
-                if verdict = CheckVerdict.Pass && version.IsNone then
-                    invalidOp "The checker did not identify the version it examined."
-
-                verdict, version)
+                verdict)
             |> List.distinct
 
         match observations with
         | [ observation ] -> observation
-        | _ -> invalidOp "The checker must return a consistent verdict and input version."
+        | _ -> invalidOp "The checker must return one consistent verdict."
 
     let create
         commandCheck
@@ -127,7 +120,7 @@ module internal CheckTool =
         let declaration =
             BuiltinTools.declaration
                 "check"
-                ("Run a configured check. A pass identifies the input version examined. Available checks: "
+                ("Run a configured check for feedback. Completing a goal reruns its required checks. Available checks: "
                  + (configuration |> Map.keys |> String.concat ", "))
                 """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"""
 
@@ -148,13 +141,12 @@ module internal CheckTool =
                 Error failure.Message
 
         let report name content =
-            let verdict, version, details =
+            let verdict, details =
                 match content with
-                | None -> CheckVerdict.Unknown, None, body "The checker returned no receipt."
+                | None -> CheckVerdict.Unknown, body "The checker returned no receipt."
                 | Some content ->
                     try
-                        let verdict, version = observation name content
-                        verdict, version, content
+                        observation name content, content
                     with failure ->
                         let explanation =
                             ContentPart.Text(
@@ -168,10 +160,9 @@ module internal CheckTool =
                             AgentContent.tryCreate limits (explanation :: AgentContent.parts content)
                             |> Result.defaultValue content
 
-                        CheckVerdict.Unknown, None, details
+                        CheckVerdict.Unknown, details
 
             { requirement = name
-              version = version
               verdict = verdict
               details = details }
 

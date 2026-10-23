@@ -1766,7 +1766,7 @@ Common actions have these direct commands:
 | `/model` | choose a model and supported reasoning effort |
 | `/copy` | copy the latest completed agent reply in the current Session |
 | `/compact` | open the context-compaction controls |
-| `/goal` | inspect goal state and evidence, then explicitly edit or clear automatic continuation |
+| `/goal` | inspect goal state and verification checks, then explicitly edit or clear automatic continuation |
 | `/settings` | edit current-Session settings, defaults, and interface preferences with explicit scope |
 | `/help` | show effective shortcuts and basic interaction guidance |
 | `/quit` | exit this client |

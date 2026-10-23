@@ -602,7 +602,6 @@ let tests =
                                             if name = "check" then
                                                 ToolOutput.Check
                                                     { requirement = "artifact"
-                                                      version = Some(ContentDigest.compute [| 1uy |])
                                                       verdict = CheckVerdict.Pass
                                                       details = body returned }
                                             else
@@ -1168,7 +1167,7 @@ let tests =
                             (store.Goal receipt.session |> ok |> Option.get).state
                             GoalState.Waiting
                             "decision commits")
-                testCase "a refreshed Respond retry can complete using a check received after its first attempt"
+                testCase "a refreshed Respond retry can request completion after a check arrives"
                 <| fun () ->
                     temporary (fun root store ->
                         store.ConfigureChecks(set [ "artifact" ])
@@ -1230,11 +1229,9 @@ let tests =
                         |> ok
                         |> ignore
 
-                        let version = ContentDigest.compute (Utf8.encode "verified artifact")
 
                         let report =
                             { requirement = "artifact"
-                              version = Some version
                               verdict = CheckVerdict.Pass
                               details = body "The artifact passed after the first response attempt." }
 
@@ -1262,9 +1259,7 @@ let tests =
                                     exact (
                                         System.Text.Json.JsonSerializer.Serialize
                                             {| action = "complete"
-                                               reason = "The refreshed request read a passing check."
-                                               versions = Map.ofList [ "artifact", ContentDigest.toText version ]
-                                               evidence = [ CallId.toText check.id ] |}
+                                               reason = "The refreshed request read a passing check." |}
                                     ) }
 
                         let _, decisions, _ =
@@ -1283,10 +1278,14 @@ let tests =
                         |> ok
                         |> ignore
 
+                        let goal = store.Goal session |> ok |> Option.get
+
                         Expect.equal
-                            (store.Goal session |> ok |> Option.get).state
-                            GoalState.Completed
-                            "the successful retry snapshot accepts the newer evidence")
+                            goal.state
+                            GoalState.Verifying
+                            "the retried request snapshot authorizes completion, which Runtime then verifies"
+
+                        Expect.equal goal.evidence.Length 1 "Runtime admits its own required check")
                 testCase "new guidance wakes a waiting goal and natural stops share the continuation limit"
                 <| fun () ->
                     temporary (fun root store ->

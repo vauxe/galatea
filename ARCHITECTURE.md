@@ -186,7 +186,7 @@ model cannot weaken the objective or required checks. Plans and notes do not
 grant authority.
 
 The working model uses ordinary tools to pursue the goal.
-It requests checks through `check` and submits `goal_decide` to wait, complete, or fail.
+It can request checks through `check` for feedback, and submits `goal_decide` to wait, complete, or fail.
 The decision must be the response's only tool request.
 This prevents completion from racing sibling actions that the model has not observed.
 [Goal decisions](docs/tool-interface.md#goal-decisions) defines the arguments, validation, and receipt rules.
@@ -194,16 +194,18 @@ This prevents completion from racing sibling actions that the model has not obse
 Success requires the [completion conditions](docs/tool-interface.md#completion-and-publication).
 A pause or exhausted resource never counts as success.
 
-A natural stop does not automatically run required checks or start a separate model assessment.
+A completion request starts verification. The goal enters `verifying`, and Runtime
+runs every required check on the current state. If all pass, the goal completes.
+Otherwise the goal returns to `active`, and a continuation names each check result.
+A new model turn during verification makes that verification obsolete.
+A natural stop does not run required checks or start a separate model assessment.
 Ordinary children follow separate [reporting rules](docs/subagents.md#report).
-If completion evidence is missing or stale, Runtime refuses completion and
-returns the reason to the working model.
 
 When an active goal stops naturally without a decision, Runtime records one
 bounded automatic continuation for that stop. A waiting goal remains quiet
 until useful input arrives or a named pending Call finishes.
 
-Goal states are `active`, `waiting`, `completed`, `failed`, and `cancelled`.
+Goal states are `active`, `waiting`, `verifying`, `completed`, `failed`, and `cancelled`.
 A finished goal leaves its root Session open. A child returns its
 [report](docs/subagents.md#report). Ordinary children report without a goal decision.
 
@@ -214,8 +216,8 @@ Runtime checks it within the update transaction. A conflict preserves the curren
 The [client protocol](docs/client.md) defines revision and redelivery rules.
 
 Each goal retains its objective, authorizing Input, revision, required checks,
-and optional UTC deadline. It also retains its state, reason, evidence, and
-continuation count. Runtime applies these rules:
+and optional UTC deadline. It also retains its state, reason, verification check Calls,
+and continuation count. Runtime applies these rules:
 
 - [Request composition](docs/memory.md#request) presents the recorded goal outside the stable instruction prefix.
   Continuation Inputs use one short instruction and do not repeat the objective.
@@ -233,14 +235,14 @@ continuation count. Runtime applies these rules:
 - Each decision belongs to the committed response that requested its native
   tool. Its model Attempt retains the request position after completion.
   A retry that composes a fresh request records that request's position.
-  New guidance, newer model requests, or superseding check observations can
-  invalidate decisions. Unrelated settled results do not invalidate them.
+  New guidance or newer model requests can invalidate decisions.
+  Unrelated settled results do not invalidate them.
 - A decision, its native receipt, and any child waiting notice commit together.
   Clients observe committed goal state through Session snapshots.
   Runtime records each automatic continuation once for its source turn.
   Recovery does not reapply completed decisions or duplicate continuations.
-- Automatic continuations and invalid decisions from current requests consume
-  one shared allowance. At its limit, Runtime pauses work. Tool activity does
+- Automatic continuations, invalid decisions from current requests, and failed
+  verifications consume one shared allowance. At its limit, Runtime pauses work. Tool activity does
   not prove semantic progress. Ordinary tool-result turns and waiting neither
   consume nor replenish this allowance.
 - `resume` resets the allowance. A new goal revision also resets the counter,
@@ -541,7 +543,7 @@ Deployment configuration controls those tools.
 
 | layer | owns |
 |---|---|
-| [Galatea.Core](src/Galatea.Core/README.md) | Record types, bounded content, pure admission and transcript rules, model-item validation, requested Calls, and goal evidence. |
+| [Galatea.Core](src/Galatea.Core/README.md) | Record types, bounded content, pure admission and transcript rules, model-item validation, requested Calls, and goal verification rules. |
 | [Galatea.Runtime](src/Galatea.Runtime/README.md) | SQLite records, durable order, goal continuation, scheduling, Attempts, recovery, budgets, retention, and backup. |
 | [Galatea.App](src/Galatea.App/README.md) | Configuration, credentials, model/call/input adapters, packages, processes and networks, automatic initialization, shared client communication, and host lifecycle. |
 | [Galatea.Protocol](src/Galatea.Protocol/README.md) | Client wire types, codecs, and bounded line framing. |

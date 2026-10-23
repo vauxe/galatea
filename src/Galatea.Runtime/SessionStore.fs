@@ -468,7 +468,7 @@ module SessionStore =
                 let goals =
                     query
                         transaction
-                        "SELECT payload FROM goals WHERE state IN ('active', 'waiting');"
+                        "SELECT payload FROM goals WHERE state IN ('active', 'waiting', 'verifying');"
                         []
                         (fun reader -> Serialization.decode<Goal> (reader.GetFieldValue<byte[]> 0))
                     |> List.choose (fun goal -> goal.definition.deadline)
@@ -490,7 +490,7 @@ module SessionStore =
                                   AND i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1)
                            OR json_extract(s.controls, '$.compactRequested') = 1
                            OR EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id
-                                     AND g.state IN ('active', 'waiting'))
+                                     AND g.state IN ('active', 'waiting', 'verifying'))
                            OR EXISTS(SELECT 1 FROM deferred_results d WHERE d.session_id = s.id
                                      AND d.state = 'pending')
                        ))

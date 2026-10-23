@@ -292,13 +292,9 @@ let tests =
                             (ShellWorkerStore.readState shellDirectory).capturedBytes
                             "committed check output is fully collected for backup"
 
-                        let evidence =
-                            store.Transact(fun transaction ->
-                                GoalSnapshots.evidence transaction call.session tool.bind)
-                            |> ok
-
+                        let evidence = store.LatestChecks call.session |> ok
                         Expect.equal evidence.Length 1 "confirmed observation supersedes prior unknown for this Call"
-                        Expect.equal evidence.Head.verdict CheckVerdict.Pass "goal policy sees the confirmed version")
+                        Expect.equal evidence.Head.verdict CheckVerdict.Pass "goal policy sees the confirmed result")
                 testCase "a command check with missing worker evidence cannot relaunch or enter a portable backup"
                 <| fun () ->
                     temporary (fun root ->

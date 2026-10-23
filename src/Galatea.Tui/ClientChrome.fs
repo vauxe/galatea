@@ -414,6 +414,8 @@ module ClientChrome =
                     Some(StatusRole.Attention, "Blocked")
                 | Some value when value.goal |> Option.exists (fun goal -> goal.state = "waiting") ->
                     Some(StatusRole.Attention, "Waiting")
+                | Some value when value.goal |> Option.exists (fun goal -> goal.state = "verifying") ->
+                    Some(StatusRole.Secondary, "Verifying")
                 | Some value when value.state = "ended" -> Some(StatusRole.Secondary, "Ended")
                 | None when conversation.session.IsSome -> Some(StatusRole.Attention, "Unavailable")
                 | _ -> None
