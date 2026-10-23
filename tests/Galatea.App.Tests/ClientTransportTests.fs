@@ -523,7 +523,7 @@ let tests =
                           startedAt = Instant 0L
                           completedAt = Some(Instant 1L)
                           request = None
-                          outcome = Some(CallOutcome.Returned(AttemptOutput.Content(Some content)))
+                          outcome = Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content(Some content))))
                           usage = ModelUsage.unknown }
 
                     let record =
