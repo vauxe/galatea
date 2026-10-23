@@ -471,6 +471,12 @@ let tests =
                                     (fun () -> presentation.FocusedEditor = Some("draft survives", 0))
                                     cancellation.Token
 
+                            // A pending Settings request adds a Loading row above the tabs. Its
+                            // response removes the row and moves the tabs, so wait until it applies.
+                            let awaitSettings () =
+                                waitFor presentation "Interface" cancellation.Token
+                                waitAbsent presentation "Loading" cancellation.Token
+
                             let openWorkspace () =
                                 openCompletion ()
                                 presentation.Push("Workspace")
@@ -824,10 +830,8 @@ let tests =
                             clickText presentation "19 bytes"
                             waitFor presentation "LayoutMarker" cancellation.Token
                             await (presentation.WaitForFocusedRegion("reader", cancellation.Token))
-
-                            Expect.isTrue
-                                (presentation.ScreenContains "captured snapshot")
-                                "retained content is distinguished from a current file"
+                            // Retained content is distinguished from a current file.
+                            waitFor presentation "captured snapshot" cancellation.Token
 
                             presentation.Push("\u001b")
                             waitAbsent presentation "LayoutMarker" cancellation.Token
@@ -850,7 +854,7 @@ let tests =
                                 respond writer "settings" id settings cancellation.Token
                             | request -> failtestf "Expected Settings get, got %A" request
 
-                            waitFor presentation "Interface" cancellation.Token
+                            awaitSettings ()
                             clickControl presentation "settings:button:Interface" cancellation.Token
                             waitFor presentation "Preview — unapplied preferences" cancellation.Token
                             waitFor presentation "Symbols: Unicode" cancellation.Token
@@ -897,12 +901,12 @@ let tests =
                                 respond writer "settings" id settings cancellation.Token
                             | request -> failtestf "Expected Settings get after Ctrl+C, got %A" request
 
+                            awaitSettings ()
+
                             waitUntil
                                 presentation
-                                "reopened Settings is ready"
-                                (fun () ->
-                                    presentation.Bounds "settings:button:Interface" |> Option.isSome
-                                    && presentation.FocusedRegion = Some "settings")
+                                "reopened Settings has focus"
+                                (fun () -> presentation.FocusedRegion = Some "settings")
                                 cancellation.Token
 
                             clickControl presentation "settings:button:Interface" cancellation.Token
