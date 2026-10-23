@@ -16,6 +16,15 @@ module ContextPolicy =
           keepRecentTurns = 2
           summaryBytes = 4096L }
 
+/// How Runtime uses a composed model request.
+[<RequireQualifiedAccess>]
+type TurnPlan =
+    | Send
+    | Compact
+    /// Keep required context and send only the ordinary messages that fit.
+    | FitPending
+    | Refuse
+
 module Context =
     // Count the content sent to models, not the persistence encoding of F# records.
     // One token per UTF-8 byte and 128 per structured item are conservative
@@ -153,6 +162,28 @@ module Context =
                     full <- true
 
             Ok(compose selected, refused)
+
+    /// Compaction is wanted on request, after a provider context rejection, above the
+    /// threshold, or when the reserved output would not fit the window.
+    let wantsCompaction policy maxOutput compactRequested rejected estimated =
+        compactRequested
+        || rejected
+        || estimated > policy.thresholdTokens
+        || estimated + maxOutput > policy.windowTokens
+
+    /// Without an available compaction cut, an ordinary request still sends when it fits,
+    /// and otherwise defers messages. A forced compaction that cannot run is refused.
+    let turnPlan policy maxOutput compactRequested rejected estimated compactionAvailable =
+        if not (wantsCompaction policy maxOutput compactRequested rejected estimated) then
+            TurnPlan.Send
+        elif compactionAvailable then
+            TurnPlan.Compact
+        elif compactRequested || rejected then
+            TurnPlan.Refuse
+        elif estimated + maxOutput <= policy.windowTokens then
+            TurnPlan.Send
+        else
+            TurnPlan.FitPending
 
     let closed (items: TranscriptItem list) =
         let mutable pending = Set.empty
