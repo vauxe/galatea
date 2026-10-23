@@ -42,13 +42,8 @@ module Context =
                 // replaces this allowance, including any excess.
                 | ContentPart.Media reference -> framing + referenceText reference + 8192L)
 
-        let source (value: InputSource) =
-            // Adapters present attribution as text, so its JSON is model-visible.
-            JsonSerializer.Serialize
-                {| principal = value.principal
-                   channel = value.channel
-                   origin = sprintf "%A" value.origin |}
-            |> fun attribution -> bytes ("Source: " + attribution + "\n")
+        // Adapters present attribution as text, so it is model-visible.
+        let source (value: InputSource) = bytes (InputSource.header value + "\n")
 
         let items = List.toArray request.conversation
         let covered = Array.create items.Length false

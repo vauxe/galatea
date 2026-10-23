@@ -294,8 +294,7 @@ let tests =
                   AgentDirectory.initialize home
                   run home [ message "create" "main" root None ] |> ignore
 
-                  let session =
-                      SessionId.derive [ "operator"; "local"; "main" ] |> ok |> SessionId.toText
+                  let session = SessionId.ofSelector "main" |> ok |> SessionId.toText
 
                   let admitted =
                       JsonSerializer.Serialize

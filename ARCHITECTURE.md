@@ -96,9 +96,9 @@ records. If Runtime can rebuild these calculations, it can save them in the same
 Executor capacity also includes unfinished underlying operations.
 An operation can remain active after its Attempt times out.
 
-The **operator** is the single user who runs Galatea and controls its Sessions.
-A record's **principal** identifies its input source, such as that user or a parent Session.
-These source identities preserve attribution and deduplication.
+The **user** is the single person who runs Galatea and controls its Sessions.
+An Input's **source** is the user, a Session, a Call, or a named Runtime action.
+The source preserves attribution and request deduplication.
 A parent Session retains its delegation scope when sending input.
 
 Runtime records its own actions, such as timer notifications, with their actual
@@ -122,7 +122,7 @@ receive input -> call model -> commit response -> execute actions
 
 1. **Admit:** An App input adapter converts an external request into an Input.
    Runtime can also produce Inputs. Each Input has bounded content, a stable
-   identity, and a principal. Admission validates the Input and applies any
+   identity, and a source. Admission validates the Input and applies any
    control to the Session. Runtime commits the Input before it acknowledges the
    source. Redelivery of the same Input finds its existing record.
 2. **Claim a turn:** For a runnable Session, Runtime records a turn Call and its
@@ -159,14 +159,12 @@ turns and restarts. Its logical properties are:
 
 - **Identity and access:** Each Session belongs to the user and has a stable identity.
   Its binding selects a model, working directory, and access scope.
-- **Reply destination:** The first Input establishes the root Session's principal
-  and origin channel. Replies and goal updates return to that channel.
+- **Reply destination:** Replies and goal updates go to the clients that observe the Session.
 - **Optional work:** A goal authorizes continued work. A root token budget covers
   the root and its children. Ordinary conversations require neither.
 
 Delegation creates a child Session with the same execution loop. The child
-identity derives from the `delegate` Call. The child inherits the root principal
-and reports to its parent. Children use shared workspace files under inherited permissions. [Delegation](docs/subagents.md) defines child access
+identity derives from the `delegate` Call. The child reports to its parent. Children use shared workspace files under inherited permissions. [Delegation](docs/subagents.md) defines child access
 and coordination.
 
 `bind` changes execution settings between turns without changing Session
@@ -262,9 +260,8 @@ An input adapter maps a local conversation selector to a root Session.
 It saves the mapping with the first Input.
 One local client can address several Sessions.
 
-Later Inputs with that key join the same Session. Replies and goal updates
-identify the Session and return to its origin. Call controls can address
-descendants of that root, but cannot cross into another channel.
+Later Inputs with that selector join the same Session. Replies and goal updates
+identify the Session. Call controls can address descendants of that root.
 The [client protocol](docs/client.md#inbound-objects) defines local selectors.
 
 ### Session state
@@ -355,11 +352,11 @@ The sole parent exception permits child-goal revision within the admitted
 delegation scope.
 
 Action confirmation follows [Tool authority](docs/tool-interface.md#authority).
-A `steer` message retains the parent Session as its principal.
+A `steer` message retains the parent Session as its source.
 Control notices reach the model on its next turn.
 
 Admission validates bounds, source, identity, and capacity. It deduplicates
-Inputs by identity, Session, principal, kind, and content digest.
+Inputs by identity, Session, source, kind, and content digest.
 If an identity collision has a different meaning, admission refuses it.
 An ended Session refuses Inputs except derived Inputs.
 

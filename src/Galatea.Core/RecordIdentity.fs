@@ -67,6 +67,9 @@ module SessionId =
     let derive material =
         StableIdentity.derive "session" material |> Result.map SessionId
 
+    /// A root Session's identity derives from its local selector.
+    let ofSelector (selector: string) = derive [ "root"; selector ]
+
     let tryParse value =
         StableIdentity.tryParse "session" value |> Result.map SessionId
 

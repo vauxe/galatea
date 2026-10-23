@@ -21,7 +21,7 @@ let private filter =
     { scope = "history"
       query = None
       kind = None
-      principal = None
+      source = None
       identity = None
       fromTime = None
       untilTime = None }
@@ -43,10 +43,6 @@ let private temporary action =
                 { requestId = id
                   selector = selector
                   requestedWorkdir = None
-                  source =
-                    { principal = "owner"
-                      channel = "test"
-                      origin = InputOrigin.Principal }
                   binding =
                     { model = "test"
                       dialect = "test"
@@ -92,7 +88,7 @@ let tests =
                                 "conversation paging rejects external cursor data"
 
                             Expect.isError
-                                (store.ListSessions("owner", "test", false, true, None, None, None, Some cursor, 1))
+                                (store.ListSessions(true, None, None, None, Some cursor, 1))
                                 "Session paging rejects external cursor data"
 
                         let page = store.Recall(receipt.session, filter, None, 1, 0L, 4096) |> ok
@@ -365,7 +361,7 @@ let tests =
                     temporary (fun store admit ->
                         let bootstrap = admit "bootstrap" "binding" (body "initial binding")
                         let binding = store.Session bootstrap.session |> ok |> Option.get |> _.binding
-                        let principal = "审阅者𠮷\"\\"
+                        let source = InputSource.key InputSource.User
 
                         let admitHistory id text =
                             store.AdmitMessage(
@@ -373,10 +369,6 @@ let tests =
                                 { requestId = id
                                   selector = "retained"
                                   requestedWorkdir = None
-                                  source =
-                                    { principal = principal
-                                      channel = "test"
-                                      origin = InputOrigin.Principal }
                                   binding = binding
                                   content = body text }
                             )
@@ -460,10 +452,10 @@ let tests =
                             )
                             |> ok
 
-                        let old = search principal |> _.entries |> List.exactlyOne
+                        let old = search source |> _.entries |> List.exactlyOne
                         Expect.isFalse old.available "retention leaves searchable metadata without payload"
                         Expect.isEmpty old.bytes "search does not reconstruct deleted evidence"
-                        Expect.equal old.principal principal "the surviving source remains exact"
+                        Expect.equal old.source source "the surviving source remains exact"
                         Expect.isEmpty (search "payload-only-你好").entries "deleted text is not searchable")
                 testCase "content references grant access only to receiving Sessions"
                 <| fun () ->

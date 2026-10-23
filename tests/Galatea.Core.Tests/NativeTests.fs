@@ -116,10 +116,7 @@ let tests =
                 <| fun () ->
                     let session = SessionId.derive [ "s" ] |> ok
 
-                    let source =
-                        { principal = "operator"
-                          channel = "local"
-                          origin = InputOrigin.Principal }
+                    let source = InputSource.User
 
                     let input id position kind text =
                         { id = InputId.derive [ id ] |> ok

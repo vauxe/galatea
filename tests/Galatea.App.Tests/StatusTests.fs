@@ -39,10 +39,7 @@ let tests =
                         let now () =
                             Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
 
-                        let source =
-                            { principal = "owner"
-                              channel = "test"
-                              origin = InputOrigin.Principal }
+                        let source = InputSource.User
 
                         let mutable catalog = []
 
@@ -61,7 +58,6 @@ let tests =
                                 { requestId = "first"
                                   selector = "main"
                                   requestedWorkdir = None
-                                  source = source
                                   binding =
                                     { model = "fixture"
                                       dialect = "test"
@@ -97,7 +93,7 @@ let tests =
                                     for item in request.conversation do
                                         match item with
                                         | TranscriptItem.ToolResult(_, value)
-                                        | TranscriptItem.Input({ origin = InputOrigin.Call _ }, value) ->
+                                        | TranscriptItem.Input(InputSource.Call _, value) ->
                                             let raw = Content.preview value
 
                                             if raw.StartsWith("{", StringComparison.Ordinal) then

@@ -40,7 +40,6 @@ type MessageAdmission =
     { requestId: string
       selector: string
       requestedWorkdir: string option
-      source: InputSource
       binding: SessionBinding
       content: AgentContent }
 

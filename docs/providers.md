@@ -351,7 +351,7 @@ The task determines team structure and planning effort.
 
 ## Stub
 
-If the last conversation item is a principal Input, the stub returns its original content as one reply.
+If the last conversation item is a user Input, the stub returns its original content as one reply.
 Otherwise, it returns an empty turn.
 It selects no tools.
 It needs no credentials.

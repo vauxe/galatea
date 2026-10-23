@@ -660,10 +660,7 @@ let tests =
                               readScope = []
                               writeScope = [] }
 
-                        let source =
-                            { principal = "alice"
-                              channel = "local"
-                              origin = InputOrigin.Principal }
+                        let source = InputSource.User
 
                         let resolve (_: SessionId) (_: ExactContentRef) : Result<byte[], string> =
                             Error "No media in this fixture."
@@ -798,10 +795,7 @@ let tests =
                         let content value = Content.text limits value |> ok
                         let session = SessionId.derive [ "codex-conformance" ] |> ok
 
-                        let source =
-                            { principal = "alice"
-                              channel = "local"
-                              origin = InputOrigin.Principal }
+                        let source = InputSource.User
 
                         let declaration =
                             BuiltinTools.declaration
@@ -965,10 +959,7 @@ let tests =
                         let content value = Content.text limits value |> ok
                         let session = SessionId.derive [ "codex-fallback" ] |> ok
 
-                        let source =
-                            { principal = "alice"
-                              channel = "local"
-                              origin = InputOrigin.Principal }
+                        let source = InputSource.User
 
                         let call =
                             { providerCallId = "native-call"

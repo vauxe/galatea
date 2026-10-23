@@ -267,9 +267,7 @@ module internal DelegateTool =
                                         limits,
                                         child.id,
                                         CallId.toText context.callId,
-                                        { principal = SessionId.toText context.session
-                                          channel = child.channel
-                                          origin = InputOrigin.Session context.session },
+                                        InputSource.Session context.session,
                                         SessionControl.Cancel,
                                         Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
                                     )

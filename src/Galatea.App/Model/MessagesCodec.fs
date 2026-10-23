@@ -37,7 +37,7 @@ module internal MessagesCodec =
             match item with
             | TranscriptItem.Input(source, body) ->
                 if ProviderMedia.hasMedia body then
-                    for block in ProviderMedia.blocks "messages" resolve (Some(sourceHeader source)) body do
+                    for block in ProviderMedia.blocks "messages" resolve (Some(InputSource.header source)) body do
                         add "user" block
                 else
                     add "user" (node [ "type", text "text"; "text", text (sourceText source body) ])

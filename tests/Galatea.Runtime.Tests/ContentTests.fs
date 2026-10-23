@@ -22,10 +22,7 @@ let private body value = Content.text limits value |> ok
 let private exact value =
     ExactText.tryCreate limits.maxInlineUtf8Bytes value |> ok
 
-let private source =
-    { principal = "operator"
-      channel = "local"
-      origin = InputOrigin.Principal }
+let private source = InputSource.User
 
 let private request directory =
     { session = SessionId.derive [ "context-estimate" ] |> ok
@@ -66,7 +63,6 @@ let private compactionFixture (store: Store) path id historyText =
             { requestId = id
               selector = "test"
               requestedWorkdir = None
-              source = source
               binding = template.binding
               content = body historyText }
         )
@@ -219,8 +215,7 @@ let tests =
 
                     let attributed =
                         { complete with
-                            conversation =
-                                [ TranscriptItem.Input({ source with principal = metadata }, body "question") ] }
+                            conversation = [ TranscriptItem.Input(InputSource.Runtime metadata, body "question") ] }
 
                     Expect.isGreaterThan
                         (Context.estimate attributed)
@@ -427,7 +422,6 @@ let tests =
                                 { requestId = "estimate"
                                   selector = "test"
                                   requestedWorkdir = None
-                                  source = source
                                   binding = template.binding
                                   content = body (String.replicate 2000 "你好") }
                             )
@@ -508,12 +502,7 @@ let tests =
                             $"Conversation summary through position %d{cut.position}. Kept %d{cut.retainedTurns} recent turns. Earlier records remain available through recall; this summary may omit details.\n"
 
                         let rebuilt =
-                            TranscriptItem.Input(
-                                { principal = "runtime"
-                                  channel = "context"
-                                  origin = InputOrigin.Call call.id },
-                                body (header + summary)
-                            )
+                            TranscriptItem.Input((InputSource.Call call.id), body (header + summary))
                             :: cut.retained
 
                         Expect.isLessThan

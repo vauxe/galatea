@@ -132,10 +132,7 @@ module internal GoalRecords =
                 { source with
                     id = InputId.derive [ "goal"; InputId.toText source.id ] |> Database.require
                     position = nextPosition transaction
-                    source =
-                        { principal = "runtime"
-                          channel = "goal"
-                          origin = InputOrigin.Runtime "goal" }
+                    source = InputSource.Runtime "goal"
                     kind = InputKind.Continuation
                     content = content limits continuation }
 

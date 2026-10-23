@@ -361,10 +361,7 @@ module DelegationStore =
                             { id = id
                               session = assignment.parent
                               position = nextPosition transaction
-                              source =
-                                { principal = SessionId.toText child.id
-                                  channel = child.channel
-                                  origin = InputOrigin.Session child.id }
+                              source = InputSource.Session child.id
                               kind = InputKind.Message
                               content = body }
 
@@ -611,10 +608,7 @@ module DelegationStore =
                             { id = InputId.derive [ CallId.toText assignment.call; "deferred" ] |> Database.require
                               session = assignment.parent
                               position = nextPosition transaction
-                              source =
-                                { principal = SessionId.toText child.id
-                                  channel = child.channel
-                                  origin = InputOrigin.Session child.id }
+                              source = InputSource.Session child.id
                               kind = InputKind.Completion
                               content = report }
 
@@ -749,8 +743,6 @@ module DelegationStore =
 
                     let child =
                         { id = id
-                          principal = parent.principal
-                          channel = parent.channel
                           selector = "child:" + CallId.toText sourceCall
                           title = None
                           preview = None
@@ -759,12 +751,10 @@ module DelegationStore =
 
                     execute
                         transaction
-                        "INSERT INTO sessions(id, root_id, assignment_call, principal, channel, selector, controls, payload) VALUES (@id, @root, @call, @principal, @channel, @selector, @controls, @payload);"
+                        "INSERT INTO sessions(id, root_id, assignment_call, selector, controls, payload) VALUES (@id, @root, @call, @selector, @controls, @payload);"
                         [ "@id", box (SessionId.toText id)
                           "@root", box (SessionId.toText (rootSessionIn transaction parent.id))
                           "@call", box (CallId.toText sourceCall)
-                          "@principal", box child.principal
-                          "@channel", box child.channel
                           "@selector", box child.selector
                           "@controls", Database.blob ControlState.initial
                           "@payload", Database.blob child ]
@@ -774,10 +764,7 @@ module DelegationStore =
                         { id = InputId.derive [ CallId.toText sourceCall; "assignment" ] |> Database.require
                           session = id
                           position = nextPosition transaction
-                          source =
-                            { principal = SessionId.toText parent.id
-                              channel = parent.channel
-                              origin = InputOrigin.Session parent.id }
+                          source = InputSource.Session parent.id
                           kind = InputKind.Message
                           content = content limits "Begin the recorded assignment." }
 
@@ -943,10 +930,7 @@ module DelegationStore =
                         { id = id
                           session = child.id
                           position = nextPosition transaction
-                          source =
-                            { principal = SessionId.toText parent
-                              channel = child.channel
-                              origin = InputOrigin.Session parent }
+                          source = InputSource.Session parent
                           kind = InputKind.Message
                           content = body }
 

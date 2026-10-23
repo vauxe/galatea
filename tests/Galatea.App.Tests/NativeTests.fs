@@ -489,10 +489,6 @@ let tests =
                                 { requestId = id
                                   selector = "main"
                                   requestedWorkdir = None
-                                  source =
-                                    { principal = "operator"
-                                      channel = "local"
-                                      origin = InputOrigin.Principal }
                                   binding =
                                     { model = "fixture"
                                       dialect = "test"
@@ -605,8 +601,7 @@ let tests =
                         let message =
                             """{"kind":"message","id":"start","session":"main","text":"Work."}""" + "\n"
 
-                        let session =
-                            SessionId.derive [ "operator"; "local"; "main" ] |> ok |> SessionId.toText
+                        let session = SessionId.ofSelector "main" |> ok |> SessionId.toText
 
                         let goal =
                             JsonSerializer.Serialize

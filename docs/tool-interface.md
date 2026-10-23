@@ -547,7 +547,7 @@ already have performed the action. Content retention failures follow the
 
 The adapter negotiates MCP capabilities. Resources and prompts can map to
 content with a recorded source. Sampling and elicitation require an explicitly
-enabled path through recorded model Calls or principal input.
+enabled path through recorded model Calls or user input.
 Unsupported requests receive a protocol error.
 Server requests cannot grant authority or bypass budgets and input admission.
 
@@ -595,7 +595,7 @@ Additional integrations use the existing adapter boundaries as needed.
 
 Tool arguments, declarations, results, files, process output, package content,
 and Inputs are untrusted data. Their adapters use strict bounded decoders.
-They preserve principal and source identity and expose only configured
+They preserve source identity and expose only configured
 authority. Content cannot grant authority or change requirements;
 see [Design principles](../ARCHITECTURE.md#design-principles).
 Runtime supplies durable request and outcome records.

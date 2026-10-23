@@ -229,14 +229,9 @@ let tests =
                               maxReferencedBytes = 1048576L
                               maxPreviewUtf8Bytes = 1024L }
 
-                        let owner =
-                            { principal = "owner"
-                              channel = "test"
-                              origin = InputOrigin.Principal }
-
                         Expect.throwsT<StoreFailure>
                             (fun () ->
-                                ClientControl.admit limits store owner Ok "control" (ControlRequest.Pause "main")
+                                ClientControl.admit limits store Ok "control" (ControlRequest.Pause "main")
                                 |> ignore)
                             "the admission boundary preserves fatal storage failures")
 
@@ -328,10 +323,7 @@ let tests =
                         { id = InputId.derive [ "refusal" ] |> ok
                           session = session
                           position = 7L
-                          source =
-                            { principal = "operator"
-                              channel = "local"
-                              origin = InputOrigin.Runtime "context" }
+                          source = InputSource.Runtime "context"
                           kind = InputKind.Control
                           content =
                             Content.resultText "Input large was refused because it cannot fit the context window." }

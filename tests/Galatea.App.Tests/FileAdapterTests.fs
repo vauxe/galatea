@@ -42,17 +42,13 @@ let private temporary action =
               writeScope = [ work ]
               tools = tools |> List.map _.declaration.name |> Set.ofList }
 
-        let source =
-            { principal = "owner"
-              channel = "test"
-              origin = InputOrigin.Principal }
+        let source = InputSource.User
 
         let receipt =
             store.AdmitMessage(
                 limits,
                 { requestId = "first"
                   selector = "main"
-                  source = source
                   requestedWorkdir = None
                   binding = binding
                   content = Content.text limits "edit" |> ok }

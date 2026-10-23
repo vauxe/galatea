@@ -11,17 +11,17 @@ module internal ClientControl =
         | Ok value -> value
         | Error error -> invalidOp (sprintf "%A" error)
 
-    let resolveSession (store: Store) (source: InputSource) (selected: string) =
+    let resolveSession (store: Store) (selected: string) =
         let identity =
             match SessionId.tryParse selected with
             | Ok id -> id
-            | Error _ -> SessionId.derive [ source.principal; source.channel; selected ] |> require
+            | Error _ -> SessionId.ofSelector selected |> require
 
         store.Session identity
         |> require
         |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
-    let admit limits (store: Store) source validateBinding id request =
+    let admit limits (store: Store) validateBinding id request =
         try
             let now = Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
             let body value = Content.text limits value |> require
@@ -42,7 +42,7 @@ module internal ClientControl =
                                   details = body check.details }
                         )
 
-                store.Resolve(limits, CallId.tryParse call |> require, id, source, output, now, isOperator = true)
+                store.Resolve(limits, CallId.tryParse call |> require, id, InputSource.User, output, now)
             | _ ->
                 let selected, control =
                     match request with
@@ -77,16 +77,15 @@ module internal ClientControl =
                         goal.session, SessionControl.Goal(goal.expected_revision, definition)
                     | ControlRequest.Resolve _ -> invalidOp "Expected a Session control."
 
-                let session = (resolveSession store source selected).id
+                let session = (resolveSession store selected).id
 
                 store.ApplyControl(
                     limits,
                     session,
                     id,
-                    source,
+                    InputSource.User,
                     control,
                     now,
-                    isOperator = true,
                     validateBinding = validateBinding
                 )
         with

@@ -299,10 +299,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
               readScope = [ path ]
               writeScope = [ path ] }
 
-        let owner =
-            { principal = "owner"
-              channel = "test"
-              origin = InputOrigin.Principal }
+        let owner = InputSource.User
 
         let body text =
             Content.text limits text |> requireOk "body"
@@ -316,7 +313,6 @@ let ``mounted MCP tools use the common capability adapter`` () =
                 { requestId = "first"
                   selector = "main"
                   requestedWorkdir = None
-                  source = owner
                   binding = binding
                   content = body "start" }
             )

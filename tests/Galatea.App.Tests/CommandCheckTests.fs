@@ -69,10 +69,6 @@ let private admit (store: Store) work (tool: ToolAdapter) =
             limits,
             { requestId = "start"
               selector = "main"
-              source =
-                { principal = "owner"
-                  channel = "test"
-                  origin = InputOrigin.Principal }
               requestedWorkdir = None
               binding =
                 { model = "test"
@@ -262,9 +258,7 @@ let tests =
                             limits,
                             call.session,
                             "narrow-before-reconcile",
-                            { principal = "owner"
-                              channel = "test"
-                              origin = InputOrigin.Principal },
+                            (InputSource.User),
                             SessionControl.Bind
                                 { BindingChange.empty with
                                     workingDirectory = Some(Path.Combine(root, "removed-workdir"))

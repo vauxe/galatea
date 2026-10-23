@@ -20,10 +20,7 @@ let private limits =
 let private body value = Content.text limits value |> ok
 let private exact value = ExactText.tryCreate 65536L value |> ok
 
-let private owner =
-    { principal = "owner"
-      channel = "test"
-      origin = InputOrigin.Principal }
+let private owner = InputSource.User
 
 let private response items =
     { items = items
@@ -81,7 +78,6 @@ let private prepareWithGoal (store: Store) root count goal =
             { requestId = "start"
               selector = "main"
               requestedWorkdir = None
-              source = owner
               binding = binding
               content = body "divide work" }
         )
@@ -193,18 +189,7 @@ let tests =
                             "brief objective provides a readable child preview"
 
                         let matching =
-                            store.ListSessions(
-                                "owner",
-                                "test",
-                                false,
-                                true,
-                                Some "useful result",
-                                None,
-                                None,
-                                None,
-                                10
-                            )
-                            |> ok
+                            store.ListSessions(true, Some "useful result", None, None, None, 10) |> ok
 
                         Expect.equal matching.sessions.Head.session.id child "brief objective is searchable")
                 testCase "large child reports become exact references and survive restart without redelivery"
@@ -397,7 +382,7 @@ let tests =
                             (store.PendingInputs parent
                              |> ok
                              |> List.exists (fun input ->
-                                 input.source.origin = InputOrigin.Session child
+                                 input.source = InputSource.Session child
                                  && Content.preview input.content = "Select an output format."))
                             "waiting need reaches parent"
 
@@ -1092,8 +1077,8 @@ let tests =
                             |> List.find (fun input -> input.kind = InputKind.Completion)
 
                         Expect.equal
-                            report.source.origin
-                            (InputOrigin.Session child)
+                            report.source
+                            (InputSource.Session child)
                             "child report never impersonates the user"
 
                         Expect.stringContains
@@ -1162,7 +1147,6 @@ let tests =
                             { requestId = "guidance"
                               selector = "main"
                               requestedWorkdir = None
-                              source = owner
                               binding = binding
                               content = body "new guidance" }
                         )
@@ -1215,7 +1199,6 @@ let tests =
                             { requestId = "guidance"
                               selector = "main"
                               requestedWorkdir = None
-                              source = owner
                               binding = binding
                               content = body "new guidance" }
                         )
@@ -1234,7 +1217,7 @@ let tests =
                         Expect.isFalse
                             (store.PendingInputs parent
                              |> ok
-                             |> List.exists (fun input -> input.source.origin = InputOrigin.Session child))
+                             |> List.exists (fun input -> input.source = InputSource.Session child))
                             "failed transaction admitted no parent message"
 
                         let _, consuming = store.ClaimTurn(request store parent, "model", Instant 9L) |> ok
@@ -1249,7 +1232,7 @@ let tests =
                         let delivered =
                             store.PendingInputs parent
                             |> ok
-                            |> List.find (fun input -> input.source.origin = InputOrigin.Session child)
+                            |> List.find (fun input -> input.source = InputSource.Session child)
 
                         Expect.isLessThan completed.position delivered.position "receipt precedes its delivered input"
 
@@ -1265,7 +1248,7 @@ let tests =
                         Expect.equal
                             (store.PendingInputs parent
                              |> ok
-                             |> List.filter (fun input -> input.source.origin = InputOrigin.Session child)
+                             |> List.filter (fun input -> input.source = InputSource.Session child)
                              |> List.length)
                             1
                             "exactly one parent message")
@@ -1524,7 +1507,7 @@ let tests =
                         Expect.isFalse
                             (store.PendingInputs parent
                              |> ok
-                             |> List.exists (fun input -> input.source.origin = InputOrigin.Session child))
+                             |> List.exists (fun input -> input.source = InputSource.Session child))
                             "old child cannot wake the new objective")
                 testCase "revised parent deadlines constrain old children and clearing retains assignments"
                 <| fun () ->

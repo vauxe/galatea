@@ -25,10 +25,7 @@ let private exact value = ExactText.tryCreate 65536L value |> ok
 let private now () =
     Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
 
-let private owner =
-    { principal = "owner"
-      channel = "test"
-      origin = InputOrigin.Principal }
+let private owner = InputSource.User
 
 let private declaration name =
     { name = name
@@ -133,7 +130,6 @@ let tests =
                                     limits,
                                     { requestId = "start"
                                       selector = "main"
-                                      source = owner
                                       requestedWorkdir = None
                                       binding =
                                         { model = "test"

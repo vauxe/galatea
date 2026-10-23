@@ -36,10 +36,6 @@ let private admission directory id text =
     { requestId = id
       selector = "test"
       requestedWorkdir = None
-      source =
-        { principal = "operator"
-          channel = "local"
-          origin = InputOrigin.Principal }
       binding = binding directory
       content = body text }
 
@@ -111,7 +107,7 @@ let private admittedTool (store: Store) directory name =
 let private deliveredResults (store: Store) session call =
     store.PendingInputs session
     |> ok
-    |> List.filter (fun input -> input.source.origin = InputOrigin.Call call)
+    |> List.filter (fun input -> input.source = InputSource.Call call)
 
 let tests =
     testList
@@ -147,8 +143,8 @@ let tests =
                             "changed target is refused"
 
                         Expect.equal
-                            ((store.PendingInputs first.session |> ok).Head.source.principal)
-                            "operator"
+                            ((store.PendingInputs first.session |> ok).Head.source)
+                            InputSource.User
                             "text cannot change source identity"
 
                         (store :> IDisposable).Dispose()
@@ -382,7 +378,7 @@ let tests =
                                   verdict = CheckVerdict.Pass
                                   details = body "Verified by the operator." }
 
-                            let source = (admission directory "request" "").source
+                            let source = InputSource.User
 
                             Expect.isError
                                 (store.Resolve(
@@ -478,7 +474,7 @@ let tests =
                                 |> ok
 
                             store.AbandonRunning(limits, Instant 4L) |> ok
-                            let source = (admission directory "request" "").source
+                            let source = InputSource.User
 
                             let resolve () =
                                 store.Resolve(
@@ -538,7 +534,7 @@ let tests =
                     temporary (fun directory ->
                         use store = Store.openDirectory directory |> ok
                         let session, call, _ = admittedTool store directory "sum"
-                        let source = (admission directory "request" "").source
+                        let source = InputSource.User
 
                         store.ApplyControl(limits, session, "cancel", source, SessionControl.Cancel, Instant 4L)
                         |> ok

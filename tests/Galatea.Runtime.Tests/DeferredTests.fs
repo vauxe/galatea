@@ -20,10 +20,7 @@ let private limits =
 let private body text = Content.text limits text |> ok
 let private exact text = ExactText.tryCreate 65536L text |> ok
 
-let private source =
-    { principal = "owner"
-      channel = "local"
-      origin = InputOrigin.Principal }
+let private source = InputSource.User
 
 let private temporary action =
     let root =
@@ -51,7 +48,6 @@ let private timer (store: Store) selector identity =
             { requestId = identity
               selector = selector
               requestedWorkdir = None
-              source = source
               binding = binding
               content = body "remind me" }
         )
@@ -221,7 +217,6 @@ let tests =
                                 { requestId = "new"
                                   selector = "main"
                                   requestedWorkdir = None
-                                  source = source
                                   binding = binding
                                   content = body "new input" }
                             )
@@ -297,10 +292,7 @@ let tests =
                         Expect.equal inputs[0].kind (InputKind.PendingResult "start") "native pair remains unique"
                         Expect.equal inputs[1].kind InputKind.Completion "later result is a sourced user item"
 
-                        Expect.equal
-                            inputs[1].source.origin
-                            (InputOrigin.Call call)
-                            "Call attribution survives restart"
+                        Expect.equal inputs[1].source (InputSource.Call call) "Call attribution survives restart"
 
                         Expect.stringContains
                             (Content.preview inputs[1].content)
