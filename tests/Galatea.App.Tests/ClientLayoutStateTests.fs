@@ -2,6 +2,7 @@ module Galatea.App.ClientLayoutStateTests
 
 open System.Text.Json
 open Expecto
+open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.Tui
 
@@ -27,7 +28,7 @@ let private previewData path (text: string) =
     let length = int64 (System.Text.Encoding.UTF8.GetByteCount text)
 
     json
-        {| path = "/project/" + path
+        {| path = absolutePath ("/project/" + path)
            text = text
            source_version = "v1"
            media_type = "text/plain"
@@ -37,7 +38,7 @@ let private previewData path (text: string) =
            complete = true |}
 
 let private withSession sessionState runningCalls blockedCalls =
-    let initial = ClientState.create "/project" "first"
+    let initial = ClientState.create (absolutePath "/project") "first"
 
     let session =
         { session = "session-1"
@@ -50,7 +51,7 @@ let private withSession sessionState runningCalls blockedCalls =
           binding =
             { model = "fixture"
               reasoning_effort = None
-              workdir = "/project"
+              workdir = (absolutePath "/project")
               tools = []
               read_scope = []
               write_scope = [] }
@@ -83,7 +84,7 @@ let tests =
               "unit"
               [ testCase "picker dismissal preserves a reader and ignores its late reply"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
 
                     let requested, effects =
                         act
@@ -118,7 +119,7 @@ let tests =
                     Expect.isNone restored.panel "restoration needs no picker"
                 testCase "responses stay with the originating Session and request"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
 
                     let first, firstEffects =
                         act
@@ -158,7 +159,7 @@ let tests =
                         "first reader retained per Session"
                 testCase "an old picker reply cannot overwrite a newly opened picker"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, oldEffects = act (ClientAction.OpenPanel "files") initial
                     let oldId = sentId oldEffects
                     let dismissed, _ = act ClientAction.ClosePanel opened
@@ -170,7 +171,7 @@ let tests =
                     Expect.isNone late.panel.Value.data "old result does not replace new picker"
                 testCase "an obsolete reader failure does not cover the current reader"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
 
                     let first, firstEffects =
                         act
@@ -198,7 +199,7 @@ let tests =
                         "current file stays pending"
                 testCase "attachment preview stays in its reference picker"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, _ = act (ClientAction.OpenPanel "reference") initial
 
                     let preview, effects =
@@ -225,7 +226,7 @@ let tests =
                         "picker owns reply"
                 testCase "settings survives a picker and does not steal the view on response"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
                     let settings, effects = act ClientAction.OpenSettings initial
                     let requestId = sentId effects
                     Expect.equal settings.workView ClientWorkView.Settings "settings owns work area"
@@ -247,7 +248,7 @@ let tests =
                         "settings retained"
                 testCase "settings apply keeps its receipt and failure on the settings view"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, getEffects = act ClientAction.OpenSettings initial
 
                     let loaded =
@@ -298,7 +299,7 @@ let tests =
                         "saved data survives failure"
                 testCase "capture completion updates its originating Session without changing selection"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (absolutePath "/project") "first"
 
                     let request =
                         ClientState.query
@@ -314,7 +315,10 @@ let tests =
                         reply
                             "workspace"
                             (sentId effects)
-                            (WorkspaceResponseFixtures.captureFile "ref-1" "/project/src/One.fs" "source excerpt")
+                            (WorkspaceResponseFixtures.captureFile
+                                "ref-1"
+                                (absolutePath "/project/src/One.fs")
+                                "source excerpt")
                             second
 
                     Expect.equal received.selected "second" "capture does not switch Session"
@@ -382,7 +386,7 @@ let tests =
                         | None -> ()
                 testCase "uncreated and ended Sessions explain unavailable controls"
                 <| fun _ ->
-                    let draft = ClientState.create "/project" "first"
+                    let draft = ClientState.create (absolutePath "/project") "first"
                     let ended = withSession "ended" 0 []
 
                     for name in [ "pause"; "resume"; "cancel"; "close"; "goal"; "budget"; "compact" ] do

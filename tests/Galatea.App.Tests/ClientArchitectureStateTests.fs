@@ -3,6 +3,7 @@ module Galatea.App.ClientArchitectureStateTests
 open System
 open System.Text.Json
 open Expecto
+open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
@@ -33,9 +34,9 @@ let private session =
       binding =
         { model = "echo"
           reasoning_effort = None
-          workdir = "/project"
+          workdir = (absolutePath "/project")
           tools = []
-          read_scope = [ "/project" ]
+          read_scope = [ (absolutePath "/project") ]
           write_scope = [] }
       budget_owner = "s"
       budget_limit = None
@@ -60,7 +61,7 @@ let tests =
                         ClientTransition.update 100 30 event state |> fst
 
                     let initial =
-                        ClientState.create "/project" "main"
+                        ClientState.create (absolutePath "/project") "main"
                         |> step (ClientEvent.Received(Notification.Session session))
 
                     let opened = initial |> step (ClientEvent.Act(ClientAction.OpenPanel "changes"))
@@ -72,7 +73,7 @@ let tests =
                             revision = 1L
                             binding =
                                 { session.binding with
-                                    workdir = "/other" } }
+                                    workdir = (absolutePath "/other") } }
 
                     let moved = covered |> step (ClientEvent.Received(Notification.Session changed))
                     Expect.isFalse (moved.pending.ContainsKey id) "snapshot retires old binding requests"
@@ -95,7 +96,7 @@ let tests =
                     let step action state =
                         ClientTransition.update 100 30 (ClientEvent.Act action) state |> fst
 
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
                     let opened = initial |> step (ClientAction.InsertComposerText "@")
 
                     Expect.equal
@@ -132,7 +133,7 @@ let tests =
                             100
                             30
                             (ClientEvent.Received(Notification.Session session))
-                            (ClientState.create "/project" "main")
+                            (ClientState.create (absolutePath "/project") "main")
 
                     let opened =
                         initial
@@ -166,7 +167,7 @@ let tests =
 
                 testCase "ended Session admission preserves the composer across submission paths"
                 <| fun () ->
-                    let state = ClientState.create "/project" "main"
+                    let state = ClientState.create (absolutePath "/project") "main"
 
                     let state, _ =
                         ClientState.update
@@ -200,7 +201,7 @@ let tests =
                             revision = 7L
                             state = "running" }
 
-                    let initial = ClientState.create "/project" "main" |> receive old
+                    let initial = ClientState.create (absolutePath "/project") "main" |> receive old
                     let offline, _ = ClientState.update (ClientEvent.Disconnected "lost") initial
                     let reconnect, requests = ClientState.update ClientEvent.Reconnected offline
 
@@ -251,7 +252,7 @@ let tests =
 
                 testCase "a newer metadata response survives an older intervening live snapshot"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
 
                     let seeded, _ =
                         ClientState.update (ClientEvent.Received(Notification.Session session)) initial
@@ -287,7 +288,7 @@ let tests =
 
                 testCase "disconnect labels provisional output as incomplete and committed text replaces it"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
 
                     let seeded, _ =
                         ClientState.update (ClientEvent.Received(Notification.Session session)) initial
@@ -359,7 +360,7 @@ let tests =
                         { SessionsQuery.empty with
                             session_id = Some "session"
                             query = Some "hello"
-                            directory = Some "/project"
+                            directory = Some(absolutePath "/project")
                             state = Some "idle"
                             include_ended = true
                             attention_only = true
@@ -481,7 +482,8 @@ let tests =
                     let editor = TextEditor "draft"
 
                     let created =
-                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor "main:message" editor
 
                     let initial =
                         { created with
@@ -555,7 +557,10 @@ let tests =
                             | ClientEffect.ReadGitBranch(target, _, directory) -> Some(target, directory)
                             | _ -> None)
 
-                    Expect.equal reads [ "main", "/project" ] "new selected binding requests Git metadata once"
+                    Expect.equal
+                        reads
+                        [ "main", (absolutePath "/project") ]
+                        "new selected binding requests Git metadata once"
 
                     let _, sameEffects =
                         transition (ClientEvent.Received(Notification.Session session)) bound
@@ -581,7 +586,7 @@ let tests =
                             state = "running"
                             running_calls = 1 }
 
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
 
                     let online, _ =
                         ClientState.update (ClientEvent.Received(Notification.Session running)) initial
@@ -634,7 +639,8 @@ let tests =
                     let editor = TextEditor("message")
 
                     let initial =
-                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor "main:message" editor
 
                     let disconnected, _ = ClientState.update (ClientEvent.Disconnected "lost") initial
 
@@ -666,7 +672,8 @@ let tests =
                     let editor = TextEditor("from main")
 
                     let initial =
-                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor "main:message" editor
 
                     let main = initial.conversations["main"]
 
@@ -704,7 +711,8 @@ let tests =
                     let editor = TextEditor("first")
 
                     let initial =
-                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor "main:message" editor
 
                     let reference =
                         { token = "capture"
@@ -766,7 +774,8 @@ let tests =
                     let editor = TextEditor("message")
 
                     let initial =
-                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor "main:message" editor
 
                     let view = initial.conversations["main"]
 
@@ -829,7 +838,8 @@ let tests =
                     let editor = TextEditor("first")
 
                     let initial =
-                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor "main:message" editor
 
                     let view = initial.conversations["main"]
 
@@ -903,7 +913,8 @@ let tests =
                     let edited = captured.Insert " more"
 
                     let initial =
-                        ClientState.create "/project" "main" |> withEditor "main:message" edited
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor "main:message" edited
 
                     let submitted, effects =
                         apply
@@ -944,7 +955,8 @@ let tests =
                     let editor = TextEditor("alpha beta").SetCursor(2).SetCursor(7, true)
 
                     let initial =
-                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor "main:message" editor
 
                     let submitted, _ =
                         apply
@@ -980,7 +992,8 @@ let tests =
                     let editor = TextEditor("request")
 
                     let initial =
-                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor "main:message" editor
 
                     let submitted, _ =
                         apply
@@ -1004,7 +1017,7 @@ let tests =
 
                 testCase "capabilities keep the latest query and reject an old page"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
 
                     let initial =
                         { initial with
@@ -1090,7 +1103,7 @@ let tests =
                     let initial, _ =
                         ClientState.update
                             (ClientEvent.Received(Notification.Session { session with goal = Some goal }))
-                            (ClientState.create "/project" "main")
+                            (ClientState.create (absolutePath "/project") "main")
 
                     let editing, _ = apply ClientAction.BeginGoalEdit initial
                     let model = ClientState.panelModel editing
@@ -1184,7 +1197,7 @@ let tests =
                     let bound, _ =
                         ClientState.update
                             (ClientEvent.Received(Notification.Session session))
-                            (ClientState.create "/project" "main")
+                            (ClientState.create (absolutePath "/project") "main")
 
                     let editing, _ = apply ClientAction.BeginGoalEdit bound
                     let model = ClientState.panelModel editing
@@ -1214,7 +1227,7 @@ let tests =
                         let bound, _ =
                             ClientState.update
                                 (ClientEvent.Received(Notification.Session session))
-                                (ClientState.create "/project" "main")
+                                (ClientState.create (absolutePath "/project") "main")
 
                         let editing, _ = apply ClientAction.BeginGoalEdit bound
 
@@ -1263,12 +1276,12 @@ let tests =
 
                 testCase "attention opens a server-filtered Sessions view and restores prior filters"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
 
                     let model =
                         { TerminalPanelModel.empty with
                             sessionQuery = "keep"
-                            directoryFilter = "/project"
+                            directoryFilter = (absolutePath "/project")
                             stateFilter = "running" }
 
                     let initial =
@@ -1288,12 +1301,12 @@ let tests =
                     let closed, _ = apply ClientAction.ClosePanel opened
                     let restored = ClientState.panelModel closed
                     Expect.equal restored.sessionQuery "keep" "prior search is restored"
-                    Expect.equal restored.directoryFilter "/project" "prior directory is restored"
+                    Expect.equal restored.directoryFilter (absolutePath "/project") "prior directory is restored"
                     Expect.equal restored.stateFilter "running" "prior state filter is restored"
 
                 testCase "archived selection hydrates exact metadata before local shell use"
                 <| fun _ ->
-                    let initial = ClientState.create "/client-cwd" "draft"
+                    let initial = ClientState.create (absolutePath "/client-cwd") "draft"
                     let selected, effects = apply (ClientAction.SelectSession "archived") initial
 
                     let requestId, payload =
@@ -1323,7 +1336,7 @@ let tests =
                             state = "ended"
                             binding =
                                 { session.binding with
-                                    workdir = "/archived-work" } }
+                                    workdir = (absolutePath "/archived-work") } }
 
                     let response = JsonSerializer.SerializeToElement {| entries = [| archived |] |}
 
@@ -1334,12 +1347,12 @@ let tests =
 
                     Expect.equal
                         (ClientState.selectedSession hydrated).Value.binding.workdir
-                        "/archived-work"
+                        (absolutePath "/archived-work")
                         "snapshot is exact"
 
                     Expect.equal
                         (ClientState.conversation hydrated).workdir
-                        "/archived-work"
+                        (absolutePath "/archived-work")
                         "binding reaches conversation"
 
                     let _, shellEffects = apply (ClientAction.RunShell("shell", "pwd")) hydrated
@@ -1347,14 +1360,15 @@ let tests =
                     Expect.isTrue
                         (shellEffects
                          |> List.exists (function
-                             | ClientEffect.RunShell(_, _, directory, _, _) -> directory = "/archived-work"
+                             | ClientEffect.RunShell(_, _, directory, _, _) ->
+                                 directory = (absolutePath "/archived-work")
                              | _ -> false))
                         "local command uses the archived Session directory"
 
                 testCase "empty or late archived metadata cannot invent or replace a live binding"
                 <| fun _ ->
                     let selected, effects =
-                        ClientState.create "/client-cwd" "draft"
+                        ClientState.create (absolutePath "/client-cwd") "draft"
                         |> apply (ClientAction.SelectSession "archived")
 
                     let requestId =
@@ -1390,7 +1404,7 @@ let tests =
                             revision = 2L
                             binding =
                                 { session.binding with
-                                    workdir = "/live-work" } }
+                                    workdir = (absolutePath "/live-work") } }
 
                     let updated, _ =
                         ClientState.update (ClientEvent.Received(Notification.Session live)) retrying
@@ -1403,7 +1417,7 @@ let tests =
                             revision = 1L
                             binding =
                                 { live.binding with
-                                    workdir = "/old-work" } }
+                                    workdir = (absolutePath "/old-work") } }
 
                     let response = JsonSerializer.SerializeToElement {| entries = [| stale |] |}
 
@@ -1414,7 +1428,7 @@ let tests =
 
                     Expect.equal
                         (ClientState.selectedSession afterLate).Value.binding.workdir
-                        "/live-work"
+                        (absolutePath "/live-work")
                         "late lookup cannot replace live metadata"
 
                 testCase "visiting a child source routes by identity and Back returns to the originating Session"
@@ -1422,7 +1436,7 @@ let tests =
                     let initial, _ =
                         ClientState.update
                             (ClientEvent.Received(Notification.Session session))
-                            (ClientState.create "/project" "main")
+                            (ClientState.create (absolutePath "/project") "main")
 
                     let child =
                         { session with
@@ -1465,7 +1479,7 @@ let tests =
                     let initial, _ =
                         ClientState.update
                             (ClientEvent.Received(Notification.Session session))
-                            (ClientState.create "/project" "main")
+                            (ClientState.create (absolutePath "/project") "main")
 
                     let child =
                         { session with
@@ -1483,7 +1497,7 @@ let tests =
                     let model =
                         { ClientState.panelModel sessions with
                             sessionQuery = "child"
-                            directoryFilter = "/project"
+                            directoryFilter = (absolutePath "/project")
                             focusedSessionId = Some "child" }
 
                     let sessions =
@@ -1504,7 +1518,11 @@ let tests =
                     Expect.equal returned.selected "main" "Back returns to original Session"
                     Expect.equal (returned.panel |> Option.map _.name) (Some "sessions") "Sessions overview returns"
                     Expect.equal (ClientState.panelModel returned).sessionQuery "child" "search remains"
-                    Expect.equal (ClientState.panelModel returned).directoryFilter "/project" "filter remains"
+
+                    Expect.equal
+                        (ClientState.panelModel returned).directoryFilter
+                        (absolutePath "/project")
+                        "filter remains"
 
                     Expect.equal
                         (ClientState.panelModel returned).focusedSessionId
@@ -1521,7 +1539,7 @@ let tests =
 
                 testCase "panel focus intent and origin are restored by pure navigation"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
 
                     let initial =
                         { initial with
@@ -1552,7 +1570,7 @@ let tests =
 
                 testCase "invalid preferences preserve the unapplied draft for correction"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
 
                     let draft =
                         { initial.interaction.preferences with
@@ -1585,7 +1603,7 @@ let tests =
                         let next, _ = apply action state
                         ClientNavigation.afterUpdate state (ClientEvent.Act action) next
 
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
                     let browser = step (ClientAction.OpenPanel "sessions") initial
 
                     let browser =
@@ -1687,7 +1705,7 @@ let tests =
 
                 testCase "opening settings requests its Back control before tab navigation"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
                     let opened, _ = apply ClientAction.OpenSettings initial
 
                     let focused =
@@ -1726,10 +1744,10 @@ let tests =
                         Request.Execute(
                             id,
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
+                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
                         )
 
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
 
                     let opened =
@@ -1744,7 +1762,8 @@ let tests =
 
                     use payload =
                         JsonDocument.Parse(
-                            (WorkspaceResponseFixtures.captureFile "token-1" "/project/file" "content").GetRawText()
+                            (WorkspaceResponseFixtures.captureFile "token-1" (absolutePath "/project/file") "content")
+                                .GetRawText()
                         )
 
                     let received, effects =
@@ -1788,7 +1807,7 @@ let tests =
 
                 testCase "reference capture cannot change a newer composer draft"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
                     let editor = TextEditor("see @file")
 
@@ -1803,7 +1822,7 @@ let tests =
                         Request.Execute(
                             "stale-capture",
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
+                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -1816,7 +1835,8 @@ let tests =
 
                     use payload =
                         JsonDocument.Parse(
-                            (WorkspaceResponseFixtures.captureFile "late-token" "/project/file" "content").GetRawText()
+                            (WorkspaceResponseFixtures.captureFile "late-token" (absolutePath "/project/file") "content")
+                                .GetRawText()
                         )
 
                     let received, _ =
@@ -1841,7 +1861,8 @@ let tests =
                           source = ClientJson.empty }
 
                     let initial =
-                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor "main:message" editor
 
                     let view = initial.conversations["main"]
 
@@ -1855,7 +1876,7 @@ let tests =
                         Request.Execute(
                             "capture-1",
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
+                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -1891,7 +1912,10 @@ let tests =
 
                     use payload =
                         JsonDocument.Parse(
-                            (WorkspaceResponseFixtures.captureFile "captured-token" "/project/file" "content")
+                            (WorkspaceResponseFixtures.captureFile
+                                "captured-token"
+                                (absolutePath "/project/file")
+                                "content")
                                 .GetRawText()
                         )
 
@@ -1931,10 +1955,10 @@ let tests =
                         Request.Execute(
                             "capture-main",
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
+                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
                         )
 
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
                     let other, _ = apply (ClientAction.NewSession "other") waiting
@@ -1962,7 +1986,8 @@ let tests =
                     let editor = TextEditor()
 
                     let initial =
-                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor "main:message" editor
 
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
 
@@ -1970,7 +1995,7 @@ let tests =
                         Request.Execute(
                             "capture-empty",
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
+                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -2006,7 +2031,8 @@ let tests =
                     let editor = TextEditor("Inspect the file")
 
                     let initial =
-                        ClientState.create "/project" "main" |> withEditor "main:message" editor
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor "main:message" editor
 
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
 
@@ -2014,7 +2040,7 @@ let tests =
                         Request.Execute(
                             "capture-failed",
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
+                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -2061,14 +2087,14 @@ let tests =
 
                 testCase "old capture response does not close a reopened reference picker"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
 
                     let request =
                         Request.Execute(
                             "old-capture",
                             RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value "/project/file" ]
+                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -2077,7 +2103,8 @@ let tests =
 
                     use payload =
                         JsonDocument.Parse(
-                            (WorkspaceResponseFixtures.captureFile "old-token" "/project/file" "content").GetRawText()
+                            (WorkspaceResponseFixtures.captureFile "old-token" (absolutePath "/project/file") "content")
+                                .GetRawText()
                         )
 
                     let received, _ =
@@ -2095,41 +2122,45 @@ let tests =
 
                 testCase "Git branch refresh coalesces and rejects a stale directory result"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
                     let pending, effects = apply ClientAction.RefreshGitBranch initial
 
                     let firstId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.ReadGitBranch("main", id, "/project") -> Some id
+                            | ClientEffect.ReadGitBranch("main", id, workdir) when workdir = (absolutePath "/project") ->
+                                Some id
                             | _ -> None)
 
                     let repeated, effects = apply ClientAction.RefreshGitBranch pending
                     Expect.isEmpty effects "one read is in flight for this directory"
                     Expect.equal repeated.requestSequence pending.requestSequence "coalescing allocates no request"
 
-                    let moved, _ = apply (ClientAction.SetBinding(Some "/other", None, None)) repeated
+                    let moved, _ =
+                        apply (ClientAction.SetBinding(Some(absolutePath "/other"), None, None)) repeated
+
                     Expect.isNone (ClientState.gitBranch moved) "old branch is hidden immediately"
                     let refreshed, effects = apply ClientAction.RefreshGitBranch moved
 
                     let secondId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.ReadGitBranch("main", id, "/other") -> Some id
+                            | ClientEffect.ReadGitBranch("main", id, workdir) when workdir = (absolutePath "/other") ->
+                                Some id
                             | _ -> None)
 
                     Expect.isFalse (firstId = secondId) "binding change starts a distinct read"
 
                     let afterOld, _ =
                         ClientState.update
-                            (ClientEvent.GitBranchRead("main", firstId, "/project", Some "old"))
+                            (ClientEvent.GitBranchRead("main", firstId, (absolutePath "/project"), Some "old"))
                             refreshed
 
                     Expect.isNone (ClientState.gitBranch afterOld) "old directory result cannot apply"
 
                     let afterNew, _ =
                         ClientState.update
-                            (ClientEvent.GitBranchRead("main", secondId, "/other", Some "topic"))
+                            (ClientEvent.GitBranchRead("main", secondId, (absolutePath "/other"), Some "topic"))
                             afterOld
 
                     Expect.equal (ClientState.gitBranch afterNew) (Some "topic") "current result is shown"
@@ -2137,7 +2168,8 @@ let tests =
                 testCase "Git branch read cannot cross a Session identity change"
                 <| fun _ ->
                     let pending, effects =
-                        ClientState.create "/project" "main" |> apply ClientAction.RefreshGitBranch
+                        ClientState.create (absolutePath "/project") "main"
+                        |> apply ClientAction.RefreshGitBranch
 
                     let id =
                         effects
@@ -2149,7 +2181,9 @@ let tests =
                         ClientState.update (ClientEvent.Received(Notification.Session session)) pending
 
                     let late, _ =
-                        ClientState.update (ClientEvent.GitBranchRead("main", id, "/project", Some "old")) bound
+                        ClientState.update
+                            (ClientEvent.GitBranchRead("main", id, (absolutePath "/project"), Some "old"))
+                            bound
 
                     Expect.isNone (ClientState.gitBranch late) "draft lookup cannot fill a bound Session"
 
@@ -2158,7 +2192,8 @@ let tests =
                     Expect.isTrue
                         (effects
                          |> List.exists (function
-                             | ClientEffect.ReadGitBranch("main", _, "/project") -> true
+                             | ClientEffect.ReadGitBranch("main", _, workdir) when workdir = (absolutePath "/project") ->
+                                 true
                              | _ -> false))
                         "bound Session starts its own lookup"
 

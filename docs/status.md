@@ -225,7 +225,14 @@ They do not establish current end-to-end latency. Responsiveness across differen
 
 ## Verification
 
-Build, formatting, analyzers, unit, integration, and e2e checks passed on 2026-10-23 on the working tree based on `cc41d5a`.
+Cross-platform CI fixture corrections use fully qualified paths for client workspace responses and Git effects.
+Authority-scoped temporary workspaces resolve existing directory links before creation.
+Windows discovery fixtures explicitly assign directory ownership to the current user.
+Production path, link, and ownership checks remain enforced.
+The two macOS failures pass locally with a linked temporary directory on Linux.
+The corrected Windows and macOS jobs still require a CI rerun.
+
+Build, formatting, analyzers, unit, integration, and e2e checks passed on Linux on 2026-10-23 on the working tree based on `5151e02`.
 **1002 cases passed: Core 18, Runtime 200, App 681, and Terminal 103.**
 One Windows-only test was skipped on Linux.
 Locked restore and dependency audits passed. Dependencies remain unchanged.

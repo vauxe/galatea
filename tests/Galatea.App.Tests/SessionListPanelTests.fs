@@ -6,6 +6,7 @@ open System.Collections.Concurrent
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.App.TerminalInteractionTests
 open Galatea.Tui
@@ -22,7 +23,7 @@ let private item id parent selector activity priority lastActivity =
            activity = activity
            priority = priority
            last_activity = lastActivity
-           binding = {| workdir = "/project" |} |}
+           binding = {| workdir = (absolutePath "/project") |} |}
 
 let private snapshot id state =
     { session = id
@@ -35,7 +36,7 @@ let private snapshot id state =
       binding =
         { model = "test"
           reasoning_effort = None
-          workdir = "/project"
+          workdir = (absolutePath "/project")
           tools = []
           read_scope = []
           write_scope = [] }
@@ -60,7 +61,7 @@ let private withSessionPanel entries check =
     let selected = ConcurrentQueue<string>()
 
     let mutable state =
-        let initial = ClientState.create "/project" "draft"
+        let initial = ClientState.create (absolutePath "/project") "draft"
 
         let panel =
             { name = "sessions"
@@ -207,7 +208,7 @@ let tests =
               [ testCase "prepared reading canvases reuse completed rows at their actual widths"
                 <| fun () ->
                     let initial =
-                        ClientState.create "/project" "draft"
+                        ClientState.create (absolutePath "/project") "draft"
                         |> ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 24
 
                     let source =
@@ -268,7 +269,7 @@ let tests =
                         "source reconciliation retains the prepared cache"
                 testCase "rendering panels keeps the client snapshot and emits no interaction actions"
                 <| fun () ->
-                    let initial = ClientState.create "/project" "draft"
+                    let initial = ClientState.create (absolutePath "/project") "draft"
                     let mutable dispatched = []
 
                     let actions =
@@ -304,7 +305,7 @@ let tests =
                     Expect.isEmpty dispatched "rendering never performs an interaction transition"
                 testCase "editor and reader snapshots remain owned by their original session"
                 <| fun () ->
-                    let initial = ClientState.create "/project" "draft"
+                    let initial = ClientState.create (absolutePath "/project") "draft"
                     let editor = (TextEditor "draft").Insert " text"
 
                     let saved, effects =
@@ -337,7 +338,7 @@ let tests =
                                  activity = "Idle"
                                  priority = 2
                                  last_activity = 3L
-                                 binding = {| workdir = "/project" |} |}
+                                 binding = {| workdir = (absolutePath "/project") |} |}
                           JsonSerializer.SerializeToElement
                               {| session = "two"
                                  selector = "random-two"
@@ -347,7 +348,7 @@ let tests =
                                  activity = "Idle"
                                  priority = 2
                                  last_activity = 2L
-                                 binding = {| workdir = "/project" |} |}
+                                 binding = {| workdir = (absolutePath "/project") |} |}
                           JsonSerializer.SerializeToElement
                               {| session = "three"
                                  selector = "random-three"
@@ -357,10 +358,13 @@ let tests =
                                  activity = "Idle"
                                  priority = 2
                                  last_activity = 1L
-                                 binding = {| workdir = "/project" |} |} ]
+                                 binding = {| workdir = (absolutePath "/project") |} |} ]
 
                     let rows =
-                        SessionListPresentation.rows (ClientState.create "/project" "draft") entries Set.empty
+                        SessionListPresentation.rows
+                            (ClientState.create (absolutePath "/project") "draft")
+                            entries
+                            Set.empty
 
                     Expect.equal (rows |> List.map _.id) [ "one"; "two"; "three" ] "IDs remain routing keys"
                     Expect.stringContains rows[0].label "会议计划" "title wins"
@@ -372,7 +376,7 @@ let tests =
                         "selectors are hidden"
 
                     let renamed =
-                        { ClientState.create "/project" "draft" with
+                        { ClientState.create (absolutePath "/project") "draft" with
                             sessions =
                                 Map.ofList
                                     [ "one",
@@ -391,7 +395,10 @@ let tests =
                           item "root-c" None "Project C" "Idle" 2 30L ]
 
                     let initial =
-                        SessionListPresentation.rows (ClientState.create "/project" "draft") loaded Set.empty
+                        SessionListPresentation.rows
+                            (ClientState.create (absolutePath "/project") "draft")
+                            loaded
+                            Set.empty
 
                     Expect.equal
                         (initial |> List.map _.id)
@@ -402,7 +409,7 @@ let tests =
 
                     let expanded =
                         SessionListPresentation.rows
-                            (ClientState.create "/project" "draft")
+                            (ClientState.create (absolutePath "/project") "draft")
                             loaded
                             (Set.singleton "root-a")
 
@@ -426,7 +433,7 @@ let tests =
                           retry_at = None }
 
                     let live =
-                        { ClientState.create "/project" "draft" with
+                        { ClientState.create (absolutePath "/project") "draft" with
                             sessions = Map.ofList [ "child-a", snapshot "child-a" "idle" ]
                             calls = Map.ofList [ blockedCall.call, blockedCall ] }
 
@@ -458,7 +465,7 @@ let tests =
                     let opened, _ =
                         ClientState.update
                             (ClientEvent.Act(ClientAction.OpenPanel "sessions"))
-                            (ClientState.create "/project" "draft")
+                            (ClientState.create (absolutePath "/project") "draft")
 
                     let firstId = opened.panel.Value.request.Value
                     let first = panelResponse [ item "one" None "One" "Idle" 2 1L ]
@@ -510,7 +517,7 @@ let tests =
                     let opened, _ =
                         ClientState.update
                             (ClientEvent.Act(ClientAction.OpenPanel "sessions"))
-                            (ClientState.create "/project" "a")
+                            (ClientState.create (absolutePath "/project") "a")
 
                     let requestId = opened.panel.Value.request.Value
 
@@ -532,7 +539,7 @@ let tests =
 
                 testCase "reader response updates its cache under an open picker"
                 <| fun () ->
-                    let initial = ClientState.create "/project" "draft"
+                    let initial = ClientState.create (absolutePath "/project") "draft"
 
                     let preview =
                         ClientState.query
@@ -549,7 +556,7 @@ let tests =
 
                     let data =
                         JsonSerializer.SerializeToElement
-                            {| path = "/project/note.txt"
+                            {| path = (absolutePath "/project/note.txt")
                                source_version = "preview-v1"
                                media_type = "text/plain"
                                text = "preview"
@@ -570,7 +577,7 @@ let tests =
                          |> Option.bind ClientPanelData.workspaceText
                          |> Option.get)
                             .path
-                        "/project/note.txt"
+                        (absolutePath "/project/note.txt")
                         "reader cache follows its own response" ]
           testList
               "integration"
@@ -585,7 +592,7 @@ let tests =
                                     { snapshot "s" "idle" with
                                         selector = "draft" }
                             ))
-                            (ClientState.create "/project" "draft")
+                            (ClientState.create (absolutePath "/project") "draft")
 
                     let opened, _ =
                         ClientState.update (ClientEvent.Act(ClientAction.OpenPanel "rename")) bound
@@ -641,7 +648,7 @@ let tests =
 
                 testCase "model menu keeps candidate separate until explicit Apply"
                 <| fun () ->
-                    let initial = ClientState.create "/project" "draft"
+                    let initial = ClientState.create (absolutePath "/project") "draft"
 
                     let data =
                         JsonSerializer.SerializeToElement
@@ -748,7 +755,7 @@ let tests =
                                activity = activity
                                priority = 2
                                last_activity = if id = "first" then 20L else 10L
-                               binding = {| workdir = "/project" |} |}
+                               binding = {| workdir = (absolutePath "/project") |} |}
 
                     let entries =
                         [ entry "first" "  investigate\nstartup   timing " "Idle"

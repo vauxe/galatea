@@ -93,8 +93,7 @@ let tests =
               "unit"
               [ testCase "AgentHost routes capability inspection without waking the model"
                 <| fun () ->
-                    let directory =
-                        Path.Combine(Path.GetTempPath(), "galatea-capability-host-" + Guid.NewGuid().ToString("N"))
+                    let directory = TestPaths.temporaryPath "galatea-capability-host-"
 
                     try
                         Directory.CreateDirectory directory |> ignore
