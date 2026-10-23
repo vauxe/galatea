@@ -2898,11 +2898,26 @@ let tests =
                                 """{"entries":[],"cursor":null}"""
                                 cancellation.Token
 
-                            presentation.WaitFor("Child analysis", cancellation.Token).GetAwaiter().GetResult()
+                            // Wait for the conversation frame, not the title still visible in the Sessions picker.
+                            // The compact footer can abbreviate the title, but retains the Session ID.
+                            presentation.WaitFor("#chil", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
 
                             Expect.isFalse
                                 (presentation.ScreenContains "Describe what you want to do.")
                                 "an existing empty Session does not display new-conversation guidance"
+
+                            presentation.Push("/status\r")
+
+                            presentation
+                                .WaitFor("Conversation: Child analysis", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            presentation.WaitFor("Session: child-id", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b")
+                            presentation.WaitForAbsent("Copy full status", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
 
                             let call =
                                 { session = "child-id"
