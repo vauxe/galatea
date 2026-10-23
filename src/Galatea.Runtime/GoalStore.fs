@@ -40,9 +40,9 @@ module internal GoalSnapshots =
             [ "@session", box (SessionId.toText session); "@position", box position ]
             (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
         |> List.exists (fun input ->
-            match input.source.origin with
-            | InputOrigin.Principal -> true
-            | InputOrigin.Session source ->
+            match input.source with
+            | InputSource.User -> true
+            | InputSource.Session source ->
                 owner.assignment |> Option.exists (fun assignment -> assignment.parent = source)
             | _ -> false)
 

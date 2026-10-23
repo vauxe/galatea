@@ -94,8 +94,7 @@ The backend publishes its endpoint and per-instance access key in private `backe
 Only the store owner publishes or removes discovery.
 Clients validate ownership, permissions, and the loopback address before sending credentials.
 
-All user requests use the fixed `operator`/`local` source.
-The host rejects stores with other Session sources before recovery and transport creation.
+All client requests use the `user` source.
 Parent, child, Call, and Runtime sources retain their original attribution.
 Clients supply explicit directories for new Sessions and preserve request content for redelivery.
 The TUI receives a Protocol interface; App owns discovery, startup, HTTP, and script input.

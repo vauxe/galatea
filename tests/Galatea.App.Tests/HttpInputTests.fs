@@ -394,13 +394,16 @@ let tests =
 
                         use store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
 
-                        let owners =
+                        let sources =
                             store.Sessions()
                             |> ok
-                            |> List.map (fun session -> session.principal, session.channel)
+                            |> List.collect (fun session -> store.PendingInputs session.id |> ok)
+                            |> List.map _.source
                             |> Set.ofList
 
-                        Expect.equal owners (set [ "operator", "local" ]) "user records retain one fixed source")
+                        Expect.isTrue
+                            (Set.isSubset sources (set [ Galatea.Core.InputSource.User ]))
+                            "user records keep one fixed source")
 
                 testCase "slow POST bodies cannot consume event subscription capacity"
                 <| fun () ->

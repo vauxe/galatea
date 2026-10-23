@@ -84,8 +84,7 @@ module internal ProviderFactory =
                 fun context request _ ->
                     let body =
                         match List.tryLast request.conversation with
-                        | Some(TranscriptItem.Input(source, body)) when source.origin = InputOrigin.Principal ->
-                            Some body
+                        | Some(TranscriptItem.Input(source, body)) when source = InputSource.User -> Some body
                         | _ -> None
 
                     body

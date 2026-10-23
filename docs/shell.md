@@ -205,6 +205,6 @@ The backup command refuses running or blocked shell Calls, including command che
 Before you create a backup, commit or resolve those outcomes.
 
 If the worker record is missing, reconciliation cannot launch the command.
-Its outcome remains unknown until the principal supplies evidence.
+Its outcome remains unknown until the user supplies evidence.
 Even after scope narrowing or working-directory removal, reconciliation reads existing worker evidence.
 Reconciliation cannot start a new command.

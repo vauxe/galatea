@@ -138,10 +138,7 @@ module PresentationStore =
                                 |> Database.require
                               session = session
                               position = position
-                              source =
-                                { principal = "runtime"
-                                  channel = "context"
-                                  origin = InputOrigin.Runtime "context" }
+                              source = InputSource.Runtime "context"
                               kind = InputKind.Presentation
                               content = body }
 

@@ -131,7 +131,7 @@ module RecoveryStore =
 
                 call, attempt)
 
-        member this.Resolve(contentLimits, id, requestId, source: InputSource, resolution, now, ?isOperator: bool) =
+        member this.Resolve(contentLimits, id, requestId, source: InputSource, resolution, now) =
             this.Transact(fun transaction ->
                 let sessionId =
                     query
@@ -142,21 +142,14 @@ module RecoveryStore =
                     |> List.tryHead
                     |> Option.defaultWith (fun () -> Dispatch.reject "Call not found.")
 
-                let session =
-                    sessionIn transaction sessionId
-                    |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
+                if (sessionIn transaction sessionId).IsNone then
+                    Dispatch.reject "Session not found."
 
-                Admission.source source |> Dispatch.require |> ignore
-
-                if
-                    not (defaultArg isOperator false)
-                    && (source.channel <> session.channel || source.principal <> session.principal)
-                then
+                // Resolution supplies evidence about an external effect; only the user provides it.
+                if source <> InputSource.User then
                     Dispatch.reject "Source cannot resolve this Call."
 
-                let inputId =
-                    InputId.derive [ source.principal; source.channel; requestId ]
-                    |> Database.require
+                let inputId = InputSource.request source requestId |> Database.require
 
                 let meaning =
                     Serialization.encode (id, source, resolution)

@@ -9,7 +9,7 @@ type RecallFilter =
     { scope: string
       query: string option
       kind: string option
-      principal: string option
+      source: string option
       identity: string option
       fromTime: int64 option
       untilTime: int64 option }
@@ -19,7 +19,7 @@ type RecallEntry =
       id: string
       position: int64
       recordedAt: int64
-      principal: string
+      source: string
       byteLength: int64
       offset: int64
       bytes: byte[]
@@ -113,19 +113,19 @@ module RecallStore =
                 let source =
                     if filter.scope = "history" then
                         """
-                        SELECT 'input' AS kind, i.id, i.position, i.recorded_at, json_extract(i.metadata, '$.principal') AS principal, i.payload, i.metadata
+                        SELECT 'input' AS kind, i.id, i.position, i.recorded_at, COALESCE(json_extract(i.metadata, '$.source'), '') AS source, i.payload, i.metadata
                         FROM inputs i WHERE i.session_id = @session
                         UNION ALL
-                        SELECT 'call', c.id, c.position, c.recorded_at, s.principal, c.payload, c.metadata
-                        FROM calls c JOIN sessions s ON s.id = c.session_id WHERE c.session_id = @session
+                        SELECT 'call', c.id, c.position, c.recorded_at, '', c.payload, c.metadata
+                        FROM calls c WHERE c.session_id = @session
                         UNION ALL
-                        SELECT 'attempt', a.id, a.position, a.recorded_at, s.principal, a.payload, a.metadata
-                        FROM attempts a JOIN calls c ON c.id = a.call_id JOIN sessions s ON s.id = c.session_id
+                        SELECT 'attempt', a.id, a.position, a.recorded_at, '', a.payload, a.metadata
+                        FROM attempts a JOIN calls c ON c.id = a.call_id
                         WHERE c.session_id = @session AND a.completed = 1
                         """
                     else
                         """
-                        SELECT 'content' AS kind, o.digest AS id, o.position, o.recorded_at, '' AS principal,
+                        SELECT 'content' AS kind, o.digest AS id, o.position, o.recorded_at, '' AS source,
                         CAST(json_object('digest', o.digest, 'byte_length', o.byte_length, 'media_type', o.media_type, 'available', o.available) AS BLOB) AS payload, CAST('{}' AS BLOB) AS metadata
                         FROM content_objects o JOIN content_access access ON access.digest = o.digest
                         WHERE access.session_id = @session AND access.position <= @snapshot
@@ -140,8 +140,8 @@ module RecallStore =
                         SELECT * FROM records WHERE position > @after AND position <= @snapshot
                         AND (@id IS NULL OR id = @id) ORDER BY position LIMIT 129
                     )
-                    SELECT kind, id, position, recorded_at, principal, COALESCE(length(payload), json_extract(metadata, '$.byteLength')), CASE WHEN kind = 'attempt' THEN COALESCE(payload, X'') ELSE substr(COALESCE(payload, X''), @offset + 1, @bytes) END,
-                        (@kind IS NULL OR kind = @kind) AND (@principal IS NULL OR principal = @principal)
+                    SELECT kind, id, position, recorded_at, source, COALESCE(length(payload), json_extract(metadata, '$.byteLength')), CASE WHEN kind = 'attempt' THEN COALESCE(payload, X'') ELSE substr(COALESCE(payload, X''), @offset + 1, @bytes) END,
+                        (@kind IS NULL OR kind = @kind) AND (@source IS NULL OR source = @source)
                         AND (@from IS NULL OR recorded_at >= @from) AND (@until IS NULL OR recorded_at <= @until)
                         AND (@query IS NULL OR (kind = 'attempt' AND payload IS NOT NULL) OR EXISTS (
                             SELECT 1 FROM json_tree(CAST(COALESCE(payload, metadata) AS TEXT)) AS text
@@ -162,7 +162,7 @@ module RecallStore =
                           "@snapshot", box cursor.snapshot
                           "@kind", Database.optionalText filter.kind
                           "@id", Database.optionalText filter.identity
-                          "@principal", Database.optionalText filter.principal
+                          "@source", Database.optionalText filter.source
                           "@query", Database.optionalText filter.query
                           "@from", optionalNumber filter.fromTime
                           "@until", optionalNumber filter.untilTime
@@ -174,7 +174,7 @@ module RecallStore =
                               id = reader.GetString 1
                               position = reader.GetInt64 2
                               recordedAt = reader.GetInt64 3
-                              principal = reader.GetString 4
+                              source = reader.GetString 4
                               byteLength = reader.GetInt64 5
                               offset = offset
                               bytes =

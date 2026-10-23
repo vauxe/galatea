@@ -21,10 +21,7 @@ let private limits =
 
 let private body text = Content.text limits text |> ok
 
-let private owner =
-    { principal = "owner"
-      channel = "local"
-      origin = InputOrigin.Principal }
+let private owner = InputSource.User
 
 let private configuration =
     Config.parse """{"model":{"kind":"openai-responses","model":"initial","key_env":"UNUSED_TEST_KEY"}}"""
@@ -46,7 +43,6 @@ let private admit (store: Store) root =
         limits,
         { requestId = "message"
           selector = "main"
-          source = owner
           requestedWorkdir = None
           binding =
             { model = "initial"
@@ -72,7 +68,7 @@ let private control store validate id fields =
         )
 
     match Protocol.decode 1_048_576 (request.RootElement.GetRawText()) with
-    | Ok(Request.Control(_, control)) -> ClientControl.admit limits store owner validate id control
+    | Ok(Request.Control(_, control)) -> ClientControl.admit limits store validate id control
     | Ok _ -> failtest "Expected a control operation."
     | Error error -> Error error.text
 

@@ -21,10 +21,7 @@ let private limits =
 
 let private body text = Content.text limits text |> ok
 
-let private source =
-    { principal = "owner"
-      channel = "test"
-      origin = InputOrigin.Principal }
+let private source = InputSource.User
 
 let private now () =
     Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
@@ -63,7 +60,6 @@ let private admit (store: Store) root selector id text =
         limits,
         { requestId = id
           selector = selector
-          source = source
           binding = binding root
           requestedWorkdir = None
           content = body text }

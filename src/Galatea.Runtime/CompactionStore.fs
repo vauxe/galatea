@@ -298,10 +298,7 @@ module CompactionStore =
 
                     let body = content limits (header + text)
 
-                    let source =
-                        { principal = "runtime"
-                          channel = "context"
-                          origin = InputOrigin.Call call.id }
+                    let source = InputSource.Call call.id
 
                     let rebuilt = TranscriptItem.Input(source, body) :: cut.retained
 

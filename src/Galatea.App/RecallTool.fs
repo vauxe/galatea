@@ -26,7 +26,7 @@ module internal RecallTool =
                    id = entry.id
                    position = entry.position
                    recorded_at_ms = entry.recordedAt
-                   principal = entry.principal
+                   source = entry.source
                    metadata = entry.metadata
                    availability =
                     if not entry.available then
@@ -70,7 +70,7 @@ module internal RecallTool =
                   "scope"
                   "query"
                   "record_kind"
-                  "principal"
+                  "source"
                   "record"
                   "from_ms"
                   "until_ms"
@@ -87,7 +87,7 @@ module internal RecallTool =
                 { scope = text "scope" |> Option.defaultValue "history"
                   query = text "query"
                   kind = text "record_kind"
-                  principal = text "principal"
+                  source = text "source"
                   identity = text "record"
                   fromTime = number "from_ms"
                   untilTime = number "until_ms" }
@@ -131,7 +131,7 @@ module internal RecallTool =
             BuiltinTools.declaration
                 "recall"
                 "Search retained Session history or content metadata. Cursors freeze the history snapshot and may return empty pages during bounded scans. Read a large record with record, offset, and max_bytes; a record slice may use base64 at UTF-8 boundaries."
-                """{"type":"object","properties":{"scope":{"type":"string","enum":["history","content"]},"query":{"type":"string"},"record_kind":{"type":"string","enum":["input","call","attempt","content"]},"principal":{"type":"string"},"record":{"type":"string"},"from_ms":{"type":"integer"},"until_ms":{"type":"integer"},"cursor":{"type":"string"},"page_size":{"type":"integer","minimum":1,"maximum":32},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":16384}},"additionalProperties":false}"""
+                """{"type":"object","properties":{"scope":{"type":"string","enum":["history","content"]},"query":{"type":"string"},"record_kind":{"type":"string","enum":["input","call","attempt","content"]},"source":{"type":"string"},"record":{"type":"string"},"from_ms":{"type":"integer"},"until_ms":{"type":"integer"},"cursor":{"type":"string"},"page_size":{"type":"integer","minimum":1,"maximum":32},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":16384}},"additionalProperties":false}"""
 
         { declaration = declaration
           isAvailable = fun _ -> true

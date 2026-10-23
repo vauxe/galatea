@@ -284,7 +284,7 @@ Important changes arrive as Inputs, without a need for polling.
 | `history` | This scope contains the Session's Inputs, Calls, completed Attempts, usage, latency, and pending completions. Parents also receive child progress and reports. |
 | `content` | This scope contains retained content metadata and exact references granted to the Session. |
 
-Filters select text, principal, kind, identity, and inclusive recorded-time bounds.
+Filters select text, Input source, kind, identity, and inclusive recorded-time bounds.
 Text queries match case-sensitive substrings of decoded JSON string values.
 If the payload exists, queries search its string values.
 If retention removed the payload, queries search the surviving metadata strings.
@@ -335,7 +335,7 @@ Ended Sessions release their context protection, including history that was neve
 The remaining dependency protections still apply.
 After consumption, earlier goal revisions and steering messages follow ordinary retention rules unless protected work still needs them.
 
-Identities, positions, principals, lifecycle, outcomes, and digests remain durable.
+Identities, positions, sources, lifecycle, outcomes, and digests remain durable.
 `recall` marks removed detail as `unavailable`.
 The host runs retention after recording abandoned Attempts at startup.
 It runs retention again after execution shutdown.

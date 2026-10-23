@@ -391,13 +391,12 @@ module internal AgentHost =
 
                 let captureGate = obj ()
 
-                let captureGrants =
-                    Dictionary<string, InputSource * SessionId option * string * string * int64>()
+                let captureGrants = Dictionary<string, SessionId option * string * string * int64>()
 
                 let captureOrder = Queue<string>()
                 let mutable capturedBytes = 0L
 
-                let issueCapture source target workdir digest byteLength =
+                let issueCapture target workdir digest byteLength =
                     lock captureGate (fun () ->
                         while captureOrder.Count >= 128 || capturedBytes + byteLength > 64L * 1024L * 1024L do
                             if captureOrder.Count = 0 then
@@ -406,25 +405,23 @@ module internal AgentHost =
                             let old = captureOrder.Dequeue()
 
                             match captureGrants.TryGetValue old with
-                            | true, (_, _, _, _, length) ->
+                            | true, (_, _, _, length) ->
                                 capturedBytes <- capturedBytes - length
                                 captureGrants.Remove old |> ignore
                             | _ -> ()
 
                         let token = Guid.NewGuid().ToString("N")
-                        captureGrants[token] <- source, target, workdir, digest, byteLength
+                        captureGrants[token] <- target, workdir, digest, byteLength
                         captureOrder.Enqueue token
                         capturedBytes <- capturedBytes + byteLength
                         token)
 
-                let redeemCaptures source target workdir tokens =
+                let redeemCaptures target workdir tokens =
                     lock captureGate (fun () ->
                         tokens
                         |> List.map (fun token ->
                             match captureGrants.TryGetValue token with
-                            | true, (owner, selected, directory, digest, _) when
-                                owner = source && selected = target && directory = workdir
-                                ->
+                            | true, (selected, directory, digest, _) when selected = target && directory = workdir ->
                                 digest
                             | _ -> invalidOp "Captured reference is unavailable for this message target."))
 
@@ -468,8 +465,6 @@ module internal AgentHost =
                             ))
 
                 let processRequest request =
-                    let source = ClientTransports.operatorSource
-
                     match request with
                     | Request.Message message ->
                         let receipt =
@@ -478,9 +473,7 @@ module internal AgentHost =
                                 | Some text, None ->
                                     SessionId.tryParse text |> Result.mapError (sprintf "%A") |> require
                                 | None, Some selector ->
-                                    SessionId.derive [ source.principal; source.channel; selector ]
-                                    |> Result.mapError (sprintf "%A")
-                                    |> require
+                                    SessionId.ofSelector selector |> Result.mapError (sprintf "%A") |> require
                                 | _ -> invalidOp "Exactly one message target is required."
 
                             let existing = store.Session target |> require
@@ -536,7 +529,6 @@ module internal AgentHost =
                                 { requestId = message.id
                                   selector = selector
                                   requestedWorkdir = message.workdir
-                                  source = source
                                   binding = selectedBinding
                                   content = body },
                                 attachments = message.attachments,
@@ -574,7 +566,6 @@ module internal AgentHost =
 
                                         let digests =
                                             redeemCaptures
-                                                source
                                                 (if message.session_id.IsSome then Some target else None)
                                                 attachmentDirectory
                                                 message.captures
@@ -613,8 +604,7 @@ module internal AgentHost =
                             JsonSerializer.SerializeToElement {| session = SessionId.toText target |}
                         )
                     | Request.Control(id, control) ->
-                        let receipt =
-                            ClientControl.admit limits store source validateBinding id control |> require
+                        let receipt = ClientControl.admit limits store validateBinding id control |> require
 
                         publishSession receipt.session
 
@@ -629,9 +619,6 @@ module internal AgentHost =
                     | Request.Sessions(id, request) ->
                         let page =
                             store.ListSessions(
-                                source.principal,
-                                source.channel,
-                                true,
                                 request.include_ended,
                                 request.query,
                                 request.directory,
@@ -669,7 +656,7 @@ module internal AgentHost =
                     | Request.ReadHistory(id, request) ->
                         Notification.Query("recall", id, ClientRecall.read store request)
                     | Request.Execute(id, RequestOperation.Recall, request) ->
-                        Notification.Query("recall", id, ClientRecall.handle store source request)
+                        Notification.Query("recall", id, ClientRecall.handle store request)
                     | Request.Execute(id, RequestOperation.Workspace operation, request) ->
                         let output =
                             let textCapture =
@@ -721,7 +708,7 @@ module internal AgentHost =
                                     let digest = ProviderJson.stringField output "digest"
                                     let length = output.GetProperty("byte_length").GetInt64()
 
-                                    let token = issueCapture source (session |> Option.map _.id) workdir digest length
+                                    let token = issueCapture (session |> Option.map _.id) workdir digest length
 
                                     let data =
                                         System.Text.Json.Nodes.JsonNode.Parse(output.GetRawText())
@@ -782,13 +769,6 @@ module internal AgentHost =
                 | None -> return Ok false
                 | Some owned ->
                     use store = owned
-
-                    for principal, channel in store.SessionSources() |> require do
-                        let owner = ClientTransports.operatorSource
-
-                        if principal <> owner.principal || channel <> owner.channel then
-                            invalidOp
-                                "This store contains unsupported Session sources. Use a separate application directory for single-user operation."
 
                     use transport: ClientTransport = create config
                     let! outcome = runCore directory config store transport idleExit cancellation

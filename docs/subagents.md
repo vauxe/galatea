@@ -32,8 +32,8 @@ Waiting for the report does not occupy an execution slot.
 
 ## Scope
 
-The child inherits the root principal. Parent messages retain the parent's
-Session identity. A child report never becomes a human instruction.
+Parent messages retain the parent's Session identity.
+A child report never becomes a human instruction.
 The brief can narrow tools, data access, deadlines, and execution authority.
 It cannot widen them. Further delegation remains within those limits.
 

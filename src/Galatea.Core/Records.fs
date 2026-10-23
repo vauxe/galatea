@@ -1,16 +1,28 @@
 namespace Galatea.Core
 
+/// Who produced an Input. Galatea serves one user; every other source is a Session,
+/// a Call result, or a named Runtime action.
 [<RequireQualifiedAccess>]
-type InputOrigin =
-    | Principal
+type InputSource =
+    | User
     | Session of SessionId
     | Call of CallId
     | Runtime of string
 
-type InputSource =
-    { principal: string
-      channel: string
-      origin: InputOrigin }
+module InputSource =
+    /// Canonical text for identities, history, and model-visible attribution.
+    let key =
+        function
+        | InputSource.User -> "user"
+        | InputSource.Session id -> "session:" + SessionId.toText id
+        | InputSource.Call id -> "call:" + CallId.toText id
+        | InputSource.Runtime name -> "runtime:" + name
+
+    let header source = "Source: " + key source
+
+    /// The Input identity of a request that a source identifies by its own request ID.
+    let request source (requestId: string) =
+        InputId.derive [ key source; requestId ]
 
 type SessionBinding =
     { model: string
@@ -75,8 +87,6 @@ type ChildAssignment =
 
 type Session =
     { id: SessionId
-      principal: string
-      channel: string
       selector: string
       title: string option
       preview: string option

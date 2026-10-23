@@ -331,21 +331,15 @@ module internal StoreRecords =
         | CallOutcome.Indeterminate _ -> "indeterminate"
 
     let recordMetadata transaction session value name source parent outcome usage started completed covered =
-        let owner =
-            sessionIn transaction session
-            |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
+        if (sessionIn transaction session).IsNone then
+            Dispatch.reject "Session not found."
 
         let bytes = Serialization.encode value
 
         Database.blob
             {| digest = ContentDigest.compute bytes |> ContentDigest.toText
                byteLength = bytes.LongLength
-               principal =
-                source
-                |> Option.map (fun (value: InputSource) -> value.principal)
-                |> Option.defaultValue owner.principal
-               channel = source |> Option.map _.channel |> Option.defaultValue owner.channel
-               source = source
+               source = source |> Option.map InputSource.key
                parent = parent |> Option.map CallId.toText
                name = name
                outcome = outcome
@@ -356,8 +350,8 @@ module internal StoreRecords =
 
     let inputMetadata transaction (input: Input) =
         let parent =
-            match input.source.origin with
-            | InputOrigin.Call id -> Some id
+            match input.source with
+            | InputSource.Call id -> Some id
             | _ -> None
 
         let covered =
@@ -966,18 +960,14 @@ module internal StoreRecords =
         |> Database.require
 
     let derivedInput transaction session sourceCall suffix kind body =
-        let owner =
-            sessionIn transaction session
-            |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
+        if (sessionIn transaction session).IsNone then
+            Dispatch.reject "Session not found."
 
         let input =
             { id = InputId.derive [ CallId.toText sourceCall; suffix ] |> Database.require
               session = session
               position = nextPosition transaction
-              source =
-                { principal = owner.principal
-                  channel = owner.channel
-                  origin = InputOrigin.Call sourceCall }
+              source = InputSource.Call sourceCall
               kind = kind
               content = body }
 
