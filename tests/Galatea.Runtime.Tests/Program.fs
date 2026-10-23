@@ -5,6 +5,8 @@ open Galatea.TestSupport
 
 [<EntryPoint>]
 let main argv =
+    usePhysicalTempRoot ()
+
     match validateKnownTestFilter argv with
     | Some code -> code
     | None ->
