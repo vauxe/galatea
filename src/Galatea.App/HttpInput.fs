@@ -47,25 +47,7 @@ module internal HttpInput =
 
         let write (context: HttpListenerContext) status notification cancellation =
             task {
-                let encoded = Utf8.encode (Protocol.encode notification)
-
-                let bytes =
-                    if encoded.Length <= maximumInput then
-                        encoded
-                    else
-                        let id =
-                            match notification with
-                            | Notification.Query(_, id, _)
-                            | Notification.Accepted(id, _, _, _) -> Some id
-                            | _ -> None
-
-                        Protocol.encode (
-                            Notification.Problem
-                                { id = id
-                                  session = None
-                                  text = "Response exceeds output limit; use bounded recall queries." }
-                        )
-                        |> Utf8.encode
+                let bytes = Utf8.encode (NotificationLine.encode notification)
 
                 try
                     context.Response.StatusCode <- status
@@ -161,7 +143,7 @@ module internal HttpInput =
 
                                 lock publicationGate (fun () ->
                                     clients[id] <- writer
-                                    handlers.snapshots () |> List.iter writer.Send
+                                    handlers.snapshots () |> List.iter (NotificationLine.encode >> writer.Send)
                                     // Flush headers even when the initial Session set is empty.
                                     writer.Heartbeat())
 
@@ -224,10 +206,13 @@ module internal HttpInput =
             member _.Instance = instance
             member _.PublicationGate = publicationGate
 
+            // The gate orders snapshots and events; encoding happens once, before it.
             member _.Publish notification =
+                let line = NotificationLine.encode notification
+
                 lock publicationGate (fun () ->
                     for writer in clients.Values do
-                        writer.Send notification)
+                        writer.Send line)
 
             member _.Run(handlers, canExit, cancellation) =
                 task {

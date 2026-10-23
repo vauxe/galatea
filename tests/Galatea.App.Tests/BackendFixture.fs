@@ -46,7 +46,7 @@ module internal BackendFixture =
             member _.PublicationGate = gate
 
             member _.Publish notification =
-                lock gate (fun () -> writer.Send notification)
+                lock gate (fun () -> writer.Send(NotificationLine.encode notification))
 
             member _.Run(handlers, _, cancellation) =
                 task {
@@ -57,7 +57,9 @@ module internal BackendFixture =
                     use _closeInput = reading.Token.Register(fun () -> input.Close())
 
                     try
-                        lock gate (fun () -> handlers.snapshots () |> List.iter writer.Send)
+                        lock gate (fun () ->
+                            handlers.snapshots () |> List.iter (NotificationLine.encode >> writer.Send))
+
                         let reader = LineReader(input, ClientLimits.maxObjectUtf8Bytes)
                         let mutable active = true
 
@@ -76,8 +78,8 @@ module internal BackendFixture =
                                     |> Result.bind (Protocol.decode ClientLimits.maxObjectUtf8Bytes)
 
                                 match decoded with
-                                | Ok request -> writer.Send(handlers.request request)
-                                | Error error -> writer.Send(Notification.Problem error)
+                                | Ok request -> writer.Send(NotificationLine.encode (handlers.request request))
+                                | Error error -> writer.Send(NotificationLine.encode (Notification.Problem error))
                     with
                     | :? OperationCanceledException
                     | :? ObjectDisposedException
