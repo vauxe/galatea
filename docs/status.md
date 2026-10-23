@@ -32,7 +32,6 @@ Git history records changes. This page does not.
 
 ### Tools and providers
 
-- A cancelled stdio MCP call sends `notifications/cancelled`. A cancelled HTTP MCP call aborts its request but sends no notification.
 - Client request handlers run synchronously. They do not observe the HTTP request timeout.
 - The Docker Sandbox shell can write the whole workspace, including `.git`. The [deployment checklist](../SECURITY.md#deployment-checklist) states the mitigation.
 - Built-in tools validate arguments in code beside their declared JSON schema. The schema does not express per-operation fields.
