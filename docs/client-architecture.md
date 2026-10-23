@@ -17,6 +17,8 @@ App supplies the terminal and script interfaces with the same communication oper
 These operations own local endpoint discovery, the access key, pooled HTTP requests, and NDJSON event subscription.
 They bound message I/O, reconnect event streams, and associate responses with pending requests.
 Protocol owns wire types, request construction, codecs, and framing.
+Capability pages share `CapabilityEntry` and `CapabilityPage` across App and Tui.
+Protocol rejects malformed pages before Tui updates accepted entries. Rendering reads typed entries without parsing JSON.
 Tui selects a typed `RequestOperation` and supplies its data.
 The decoded request retains its operation type through backend dispatch.
 Clients construct `ControlRequest` values directly. JSON control decoding occurs only at the inbound wire boundary.

@@ -59,16 +59,7 @@ module CallStore =
                 appendCall transaction call
                 let attempt = claimIn transaction call (Some request) now
 
-                match GoalRecords.read transaction call.session with
-                // A new turn resumes a waiting goal and supersedes an unfinished verification.
-                | Some goal when goal.state = GoalState.Waiting || goal.state = GoalState.Verifying ->
-                    GoalRecords.save
-                        transaction
-                        call.session
-                        { goal with
-                            state = GoalState.Active
-                            waitingFor = [] }
-                | _ -> ()
+                WorkRecords.resume transaction call.session
 
                 call, attempt)
 
@@ -402,7 +393,7 @@ module CallStore =
                                     |> Option.defaultWith (fun () ->
                                         Dispatch.reject "Goal decisions require current tool bindings.")
 
-                                Ok(GoalTransitions.prepare transaction contentLimits call attempt bind now)
+                                Ok(WorkTransitions.prepare transaction contentLimits call attempt bind now)
                             with :? DispatchException as failure ->
                                 Error failure.Message
                         )
@@ -464,9 +455,9 @@ module CallStore =
 
                 match prepared with
                 | Some(Ok decision) ->
-                    GoalTransitions.apply transaction contentLimits call completed decision now
+                    WorkTransitions.apply transaction contentLimits call completed decision now
                     |> ignore
-                | Some(Error _) -> GoalTransitions.rejected transaction call now
+                | Some(Error _) -> WorkTransitions.rejected transaction call now
                 | None -> ()
 
 

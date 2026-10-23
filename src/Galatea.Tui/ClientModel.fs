@@ -753,7 +753,7 @@ type RetainedNewerDraft =
 
 type CapabilityView =
     { query: string
-      entries: JsonElement list
+      entries: CapabilityEntry list
       cursor: string option
       version: string
       sessionId: string

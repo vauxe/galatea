@@ -282,27 +282,27 @@ let tests =
                                 let assignment = (store.Session child |> ok |> Option.get).assignment.Value
 
                                 Expect.equal
-                                    assignment.brief.binding.model
+                                    assignment.grant.binding.model
                                     "review-model"
                                     "preset selects the reviewer model"
 
                                 Expect.equal
-                                    assignment.brief.binding.reasoningEffort
+                                    assignment.grant.binding.reasoningEffort
                                     (Some "high")
                                     "reasoning setting survives"
 
                                 Expect.equal
-                                    assignment.brief.binding.tools
+                                    assignment.grant.binding.tools
                                     (set [ "open" ])
                                     "read-only tool subset survives"
 
                                 Expect.isEmpty
-                                    assignment.brief.binding.readScope
+                                    assignment.grant.binding.readScope
                                     "review has no live workspace read scope"
 
-                                Expect.isEmpty assignment.brief.binding.writeScope "review has no write scope"
+                                Expect.isEmpty assignment.grant.binding.writeScope "review has no write scope"
 
-                                let snapshot = AgentContent.references assignment.brief.inputs |> List.exactlyOne
+                                let snapshot = AgentContent.references assignment.grant.inputs |> List.exactlyOne
 
                                 Expect.equal
                                     (store.ReadContent(snapshot, 0L, 1024, 1024) |> ok |> Utf8.decode)
@@ -364,7 +364,7 @@ let tests =
                                             "producer conversation is omitted"
 
                                         let reference =
-                                            AgentContent.references assignment.brief.inputs |> List.exactlyOne
+                                            AgentContent.references assignment.grant.inputs |> List.exactlyOne
 
                                         Expect.equal
                                             (store.ReadContent(reference, 0L, 1024, 1024) |> ok |> Utf8.decode)
@@ -431,7 +431,7 @@ let tests =
                             let evidence = store.LatestChecks session |> ok
 
                             Expect.equal
-                                (evidence |> List.map _.requirement |> Set.ofList)
+                                (evidence |> List.map _.checkName |> Set.ofList)
                                 (set [ "correctness"; "quality" ])
                                 "every required review has a result"
 
@@ -446,7 +446,7 @@ let tests =
 
                             Expect.equal
                                 (store.Goal session |> ok |> Option.get).state
-                                GoalState.Completed
+                                WorkState.Completed
                                 "deferred review results complete the goal"
 
                             Expect.isEmpty (store.DeferredResults session |> ok) "all review reports delivered"))
@@ -709,7 +709,7 @@ let tests =
                                         let assignment = (store.Session child |> ok |> Option.get).assignment.Value
 
                                         let reference =
-                                            AgentContent.references assignment.brief.inputs |> List.exactlyOne
+                                            AgentContent.references assignment.grant.inputs |> List.exactlyOne
 
                                         Expect.equal
                                             (store.ReadContent(reference, 0L, 1024, 1024) |> ok |> Utf8.decode)

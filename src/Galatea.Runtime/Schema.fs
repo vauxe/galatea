@@ -44,7 +44,7 @@ module internal Schema =
               position INTEGER NOT NULL UNIQUE CHECK (position > 0),
               recorded_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
               parent_id TEXT REFERENCES calls(id),
-              goal_revision INTEGER,
+              work_revision INTEGER,
               cancelled INTEGER NOT NULL DEFAULT 0 CHECK (cancelled IN (0, 1)),
               exclusion_key TEXT,
               eligible_at INTEGER NOT NULL DEFAULT 0,
@@ -138,8 +138,9 @@ module internal Schema =
           """
           "CREATE INDEX deferred_results_due ON deferred_results(session_id, due_at) WHERE state = 'pending';"
           """
-          CREATE TABLE goals (
+          CREATE TABLE work (
               session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),
+              policy TEXT NOT NULL CHECK (policy IN ('return', 'continue')),
               revision INTEGER NOT NULL CHECK (revision > 0),
               source_input TEXT NOT NULL REFERENCES inputs(id),
               state TEXT NOT NULL CHECK (state IN ('active', 'waiting', 'verifying', 'completed', 'failed', 'cancelled')),
@@ -152,7 +153,7 @@ module internal Schema =
           CREATE TABLE check_results (
               attempt_id TEXT UNIQUE REFERENCES attempts(id),
               input_id TEXT UNIQUE REFERENCES inputs(id),
-              requirement TEXT NOT NULL,
+              check_name TEXT NOT NULL,
               verdict TEXT NOT NULL CHECK (verdict IN ('pass', 'fail', 'unknown')),
               adapter TEXT NOT NULL,
               CHECK ((attempt_id IS NULL) <> (input_id IS NULL))

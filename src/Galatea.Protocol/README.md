@@ -10,6 +10,7 @@ without exposing database records.
 | file | responsibility |
 |---|---|
 | [ClientContracts.fs](ClientContracts.fs) | Define typed controls, history reads, Session-query filters, retained conversation items, and their codecs. |
+| [CapabilityPage.fs](CapabilityPage.fs) | Define capability pages and validate entries, bindings, and pagination data. |
 | [HistorySlices.fs](HistorySlices.fs) | Validate retained text and content responses and expose typed byte slices to clients. |
 | [WorkspaceResponse.fs](WorkspaceResponse.fs) | Validate directory, search, Git status, capture, and directory creation responses. |
 | [WorkspaceText.fs](WorkspaceText.fs) | Decode file previews and Git diffs with explicit byte ranges and source metadata. |

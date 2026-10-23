@@ -83,11 +83,19 @@ module PresentationStore =
                         [ "@session", box (SessionId.toText session) ]
 
                 if presented <> box epoch then
+                    let goal = WorkRecords.read transaction session |> Option.filter Work.isOpen
+
                     let presentations =
                         [ match sessionIn transaction session |> Option.bind _.assignment with
+                          | Some assignment when
+                              goal
+                              |> Option.exists (fun goal -> goal.definition = assignment.grant.definition)
+                              ->
+                              // The goal presents the same definition with its authorization and checks.
+                              yield "brief", assignment.grant.inputs
                           | Some assignment -> yield "brief", Delegation.presentation limits assignment
                           | None -> ()
-                          match GoalRecords.read transaction session |> Option.filter Goals.isOpen with
+                          match goal with
                           | Some goal ->
                               let deadline =
                                   goal.definition.deadline
@@ -96,7 +104,10 @@ module PresentationStore =
                                   |> Option.defaultValue "none"
 
                               let header =
-                                  "Authorized goal revision "
+                                  (if goal.policy = WorkPolicy.ContinueUntilAccepted then
+                                       "Authorized goal revision "
+                                   else
+                                       "Assigned work revision ")
                                   + string goal.revision
                                   + " from Input "
                                   + InputId.toText goal.source

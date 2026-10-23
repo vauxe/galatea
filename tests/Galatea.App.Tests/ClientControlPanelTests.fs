@@ -366,19 +366,18 @@ let tests =
 
                 testCase "Tools names host availability without claiming a model offer"
                 <| fun _ ->
-                    let entry =
-                        JsonSerializer.SerializeToElement
-                            {| id = "tool:file.read"
-                               kind = "tool"
-                               name = "file.read"
-                               description = "Read a file"
-                               source = "built-in"
-                               contract_key = "file.read"
-                               selected = true
-                               available = false
-                               activation = ""
-                               reason = "Scope denied"
-                               shortened = false |}
+                    let entry: CapabilityEntry =
+                        { id = "tool:file.read"
+                          kind = "tool"
+                          name = "file.read"
+                          description = "Read a file"
+                          source = Some "built-in"
+                          contract_key = Some "file.read"
+                          selected = Some true
+                          available = Some false
+                          activation = None
+                          reason = Some "Scope denied"
+                          shortened = false }
 
                     let state = initial "tools"
 

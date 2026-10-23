@@ -370,12 +370,12 @@ let tests =
                         |> ignore
 
                         Expect.isTrue
-                            (store.ExpireGoal(session, contentLimits, Instant 100L) |> ok)
+                            (store.ExpireWork(session, contentLimits, Instant 100L) |> ok)
                             "expiry commits without a delivery Call"
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
-                            GoalState.Failed
+                            WorkState.Failed
                             "terminal state is available while dispatch is stopped")
                 testCase "current goal deadlines constrain Calls from earlier revisions"
                 <| fun () ->
@@ -438,7 +438,7 @@ let tests =
                         |> ok
                         |> ignore
 
-                        store.ExpireGoal(session, contentLimits, Instant 100L) |> ok |> ignore
+                        store.ExpireWork(session, contentLimits, Instant 100L) |> ok |> ignore
 
                         Expect.isTrue
                             (store.CallCancelled call.id |> ok)
@@ -854,7 +854,7 @@ let tests =
                             "the goal still needs continuation and deadline checks"
 
                         Expect.isSome
-                            (store.PrepareGoalWork(receipt.session, contentLimits) |> ok)
+                            (store.PrepareContinuation(receipt.session, contentLimits) |> ok)
                             "the candidate produces its bounded continuation")
                 testCase "host liveness includes queued work and future retries but excludes paused work"
                 <| fun () ->
@@ -1662,12 +1662,13 @@ let tests =
                                     store.StartChild(
                                         contentLimits,
                                         call.id,
-                                        { objective = exact "Produce a useful result."
+                                        { definition =
+                                            { objective = exact "Produce a useful result."
+                                              requiredChecks = Set.empty
+                                              deadline = None }
                                           inputs = body "Selected context."
                                           binding = call.binding
-                                          requiredChecks = Set.empty
-                                          goal = false
-                                          deadline = None }
+                                          goal = false }
                                     )
                                     |> ok
 
@@ -1752,7 +1753,7 @@ let tests =
                                             reportsBeforeCleanup <-
                                                 store.PendingInputs parent.session
                                                 |> ok
-                                                |> List.filter (fun input -> input.kind = InputKind.Completion)
+                                                |> List.filter (fun input -> input.kind = InputKind.DeferredResult)
                                                 |> List.length
 
                                             stop.Cancel()
@@ -1769,7 +1770,7 @@ let tests =
                         let reports () =
                             store.PendingInputs parent.session
                             |> ok
-                            |> List.filter (fun input -> input.kind = InputKind.Completion)
+                            |> List.filter (fun input -> input.kind = InputKind.DeferredResult)
 
                         Expect.equal visited candidates.Length "the test stops after one complete host round"
                         Expect.equal visitedSessions (Set.ofList candidates) "the round visits each candidate once"
@@ -2552,7 +2553,7 @@ let tests =
                         let results =
                             store.PendingInputs session
                             |> ok
-                            |> List.filter (fun input -> input.kind = InputKind.Completion)
+                            |> List.filter (fun input -> input.kind = InputKind.DeferredResult)
 
                         Expect.equal results.Length 1 "exactly one later completion follows the unknown result"
 

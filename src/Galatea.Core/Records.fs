@@ -60,12 +60,10 @@ module BindingChange =
             writeScope = change.writeScope |> Option.defaultValue binding.writeScope }
 
 type DelegationBrief =
-    { objective: ExactText
+    { definition: WorkDefinition
       inputs: AgentContent
       binding: SessionBinding
-      requiredChecks: Set<string>
-      goal: bool
-      deadline: Instant option }
+      goal: bool }
 
 type DelegationRevision =
     { objective: ExactText option
@@ -78,11 +76,17 @@ type DelegationRevision =
       goal: bool option
       deadline: Instant option }
 
+/// The parent's assignment and authority bounds; execution policy belongs to Work.
+type DelegationGrant =
+    { definition: WorkDefinition
+      inputs: AgentContent
+      binding: SessionBinding }
+
 type ChildAssignment =
     { call: CallId
       parent: SessionId
       revision: int64
-      brief: DelegationBrief
+      grant: DelegationGrant
       review: ReviewSubject option }
 
 type Session =
@@ -99,12 +103,13 @@ type InputKind =
     | ContextOnly of metadata: string
     | ToolResult of providerCallId: string
     | PendingResult of providerCallId: string
-    | Completion
+    | DeferredResult
     | Control
     | Continuation
     | Summary of coveredThrough: int64
     | Presentation
 
+/// A Session inbox record, including external messages and Runtime-produced context.
 type Input =
     { id: InputId
       session: SessionId
@@ -288,12 +293,13 @@ type AttemptKind =
 type CallTarget =
     | Model
     | Tool of ToolRequest * providerCallId: string option
-    | Reply of AgentContent * goal: Goal option
+    | Reply of AgentContent * goal: Work option
 
 module CallTarget =
     let nativeTool (call: NativeToolCall) =
         CallTarget.Tool(ToolRequest.ofNative call, Some call.providerCallId)
 
+/// A logical operation. Each model Attempt retains the request composed for that execution.
 type Call =
     { id: CallId
       session: SessionId
@@ -378,7 +384,7 @@ type SessionControl =
     | Close
     | Budget of int64
     | Bind of BindingChange
-    | Goal of expectedRevision: int64 * definition: GoalDefinition option
+    | Goal of expectedRevision: int64 * definition: WorkDefinition option
 
 type ControlState =
     { compactRequested: bool

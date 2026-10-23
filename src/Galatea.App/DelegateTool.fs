@@ -167,17 +167,18 @@ module internal DelegateTool =
                                             |> Option.orElse (store.CallDeadline context.callId |> Failures.require)
 
                                         let brief =
-                                            { objective =
-                                                ExactText.tryCreate limits.maxInlineUtf8Bytes (text "objective")
-                                                |> Failures.require
+                                            { definition =
+                                                { objective =
+                                                    ExactText.tryCreate limits.maxInlineUtf8Bytes (text "objective")
+                                                    |> Failures.require
+                                                  requiredChecks = strings "requirements" [] |> Set.ofList
+                                                  deadline = deadline }
                                               inputs = inputs
                                               binding = binding
-                                              requiredChecks = strings "requirements" [] |> Set.ofList
                                               goal =
                                                 JsonValue.field arguments "goal"
                                                 |> Option.map (fun value -> value.GetBoolean())
-                                                |> Option.defaultValue false
-                                              deadline = deadline }
+                                                |> Option.defaultValue false }
 
                                         store.StartChild(limits, context.callId, brief) |> Failures.require
 
