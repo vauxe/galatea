@@ -943,12 +943,22 @@ type TerminalPanels(actions: TerminalPanelActions) =
         else
             let title = panel.name.Substring(0, 1).ToUpperInvariant() + panel.name.Substring(1)
 
+            // Pending state shares the title row, so controls below keep their positions
+            // when the response arrives and a click cannot land on a shifted control.
+            let loading =
+                if panel.notice.IsNone && panel.request.IsSome then
+                    [ TerminalTheme.secondary palette (" · Loading" + ellipsis) ]
+                else
+                    []
+
             if fileBrowser then
                 rows.Add(
                     Ui.horizontal
-                        [ (TerminalTheme.line
+                        [ (TerminalTheme.line (
                               [ TerminalTheme.strong palette (safeDisplay title)
-                                TerminalTheme.secondary palette (safeDisplay (" · " + view.workdir)) ])
+                                TerminalTheme.secondary palette (safeDisplay (" · " + view.workdir)) ]
+                              @ loading
+                          ))
                               .FillWidth()
                           button "Back" close ]
                     |> Ui.fixedHeight 1
@@ -956,12 +966,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
             else
                 rows.Add(
                     buttons
-                        [ TerminalTheme.line [ TerminalTheme.strong palette (safeDisplay title) ]
+                        [ TerminalTheme.line (TerminalTheme.strong palette (safeDisplay title) :: loading)
                           button "Back" close ]
                 )
 
-            if panel.notice.IsSome || panel.request.IsSome then
-                rows.Add(text (panel.notice |> Option.defaultValue ("Loading" + ellipsis)))
+            panel.notice |> Option.iter (text >> rows.Add)
 
         if readerActions then
             rows.Add(

@@ -400,6 +400,29 @@ let tests =
                         shown presentation token "file.read · selected · unavailable"
                         shown presentation token "request offer.")
 
+                testCase "a pending panel response does not move the controls below the title"
+                <| fun _ ->
+                    let settled = initial "settings"
+
+                    let pending =
+                        { settled with
+                            panel =
+                                settled.panel
+                                |> Option.map (fun panel ->
+                                    { panel with
+                                        request = Some "settings-get" }) }
+
+                    inspect pending (fun presentation token _ replace _ ->
+                        shown presentation token "Loading"
+
+                        let tabRow () =
+                            presentation.Bounds "settings:button:Interface" |> Option.map _.Y
+
+                        let loadingY = tabRow ()
+                        Expect.isSome loadingY "the tabs render while the request is pending"
+                        replace settled
+                        absent presentation token "Loading"
+                        Expect.equal (tabRow ()) loadingY "the response leaves each control in place")
                 testCase "Tools Edit access opens current Session settings and Apply binds this Session"
                 <| fun _ ->
                     let state = initial "tools"
