@@ -78,7 +78,13 @@ let tests =
                         File.WriteAllText(path, "Follow the project checks.")
 
                         let prefix () =
-                            AgentContext.prefix limits data (Some workspace) None (LocalAuthority.root notes) session
+                            AgentContext.prefix
+                                limits
+                                data
+                                { workspace = WorkspaceAccess.Root workspace
+                                  excluded = []
+                                  notes = notes }
+                                session
 
                         let first = prefix ()
                         Expect.equal (prefix ()) first "same sources produce the exact same prefix"
@@ -126,7 +132,13 @@ let tests =
                         let path = Path.Combine(data, "AGENTS.md")
 
                         let prefix () =
-                            AgentContext.prefix limits data (Some workspace) None (LocalAuthority.root notes) session
+                            AgentContext.prefix
+                                limits
+                                data
+                                { workspace = WorkspaceAccess.Root workspace
+                                  excluded = []
+                                  notes = notes }
+                                session
                             |> ignore
 
                         for bytes in [ [| 0xFFuy |]; Array.create 65_537 (byte 'x') ] do
@@ -179,7 +191,15 @@ let tests =
                             |> ok
 
                         let binding = (store.Session second.session |> ok |> Option.get).binding
-                        let tools = FileTools.create limits store [ notes ] (Some [ data ])
+
+                        let tools =
+                            FileTools.create
+                                limits
+                                store
+                                { workspace = WorkspaceAccess.SessionScopes
+                                  excluded = [ data ]
+                                  notes = notes }
+
                         let openTool = tools |> List.find (fun tool -> tool.declaration.name = "open")
 
                         let context =
@@ -241,9 +261,9 @@ let tests =
                                     AgentContext.prefix
                                         limits
                                         data
-                                        (Some workspace)
-                                        None
-                                        (LocalAuthority.root notes)
+                                        { workspace = WorkspaceAccess.Root workspace
+                                          excluded = []
+                                          notes = notes }
                                         session
                                   prefixDigest = "prefix"
                                   tools = []
@@ -338,7 +358,15 @@ let tests =
                         let session = store.Session receipt.session |> ok |> Option.get
                         let note = Path.Combine(LocalAuthority.root notes, "index.md")
                         File.WriteAllText(note, "old note")
-                        let tools = FileTools.create limits store [ workspace; notes ] None
+
+                        let tools =
+                            FileTools.create
+                                limits
+                                store
+                                { workspace = WorkspaceAccess.Root workspace
+                                  excluded = []
+                                  notes = notes }
+
                         let patch = tools |> List.find (fun tool -> tool.declaration.name = "apply_patch")
 
                         let badDigest =

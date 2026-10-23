@@ -11,27 +11,12 @@ module internal ReviewCheck =
         | Ok value -> value
         | Error error -> invalidOp (sprintf "%A" error)
 
-    let create
-        limits
-        (store: Store)
-        (authorities: LocalAuthority list)
-        (dynamicExcluded: string list option)
-        (presets: Map<string, DelegationPreset>)
-        =
+    let create limits (store: Store) (access: FileAuthority) (presets: Map<string, DelegationPreset>) =
         let declaration =
             BuiltinTools.declaration "delegate" "Run a configured review of saved file contents." "{}"
 
         let fingerprint =
-            BuiltinTools.fingerprint
-                [ "review"
-                  Json.serialize presets
-                  authorities
-                  |> List.map (fun authority ->
-                      Canonical.encodeFields (LocalAuthority.root authority :: LocalAuthority.excluded authority))
-                  |> Canonical.encodeFields
-                  dynamicExcluded
-                  |> Option.map Canonical.encodeFields
-                  |> Canonical.encodeOptionalString ]
+            BuiltinTools.fingerprint [ "review"; Json.serialize presets; FileTools.identity access ]
 
         let execute (context: AttemptContext) (call: ToolRequest) _ =
             task {
@@ -105,7 +90,7 @@ module internal ReviewCheck =
                                         invalidOp "Review file is outside the current or admitted read scope."
 
                                     let authority =
-                                        FileTools.authorityFor authorities dynamicExcluded context.binding path
+                                        FileTools.authorityFor access true context.binding path
                                         |> Option.defaultWith (fun () ->
                                             invalidOp "Review file is outside local authority.")
 
