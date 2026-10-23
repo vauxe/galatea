@@ -93,8 +93,9 @@ module ToolAdapter =
     let bind id call adapter =
         try
             adapter.bind id call
-        with _ ->
-            Error "Tool binding could not be established."
+        with
+        | :? StoreFailure -> reraise ()
+        | failure -> Error("Tool binding could not be established: " + failure.Message)
 
     let matches (call: Call) tool adapter =
         bind call.id tool adapter = Ok(call.adapterFingerprint, call.replayPolicy, call.exclusionKey)
@@ -749,6 +750,23 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
         for event in events do
             notify event
 
+    // An operation can fail after its Attempt deadline closed the wait. Its outcome is already
+    // recorded as unknown; report the late failure as evidence, but keep ledger failures fatal.
+    let observeLateFailure (call: Call) (work: Task) =
+        match work.Exception with
+        | null -> ()
+        | failure ->
+            match failure.InnerExceptions |> Seq.tryFind (fun inner -> inner :? StoreFailure) with
+            | Some ledger -> ExceptionDispatchInfo.Capture(ledger).Throw()
+            | None ->
+                notify (
+                    RuntimeEvent.Problem(
+                        call.session,
+                        "An operation that outlived its Attempt later failed: "
+                        + failure.GetBaseException().Message
+                    )
+                )
+
     let collectResult (pending: RunningAttempt) =
         let result = pending.work.GetAwaiter().GetResult()
 
@@ -764,7 +782,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                 physical[pending.call.id] <- pending.call, work
                 work.ContinueWith((fun (_: Task) -> wake ()), TaskScheduler.Default) |> ignore
             elif work.IsFaulted then
-                work.Exception |> ignore)
+                observeLateFailure pending.call work)
 
         let committed =
             match pending.committed with
@@ -974,13 +992,11 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                 | None -> preparations.TryRemove pair.Key |> ignore
 
         for pair in physical.ToArray() do
-            let _, work = pair.Value
+            let call, work = pair.Value
 
             if work.IsCompleted then
-                if work.IsFaulted then
-                    work.Exception |> ignore
-
                 physical.TryRemove pair.Key |> ignore
+                observeLateFailure call work
 
         match historyBytes with
         | Some maximum when settings.clock () >= retentionAt ->
