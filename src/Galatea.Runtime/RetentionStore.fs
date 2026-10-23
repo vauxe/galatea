@@ -64,15 +64,15 @@ module RetentionStore =
                                             UNION
                                             SELECT call_id FROM deferred_results WHERE state = 'pending'
                                             UNION
-                                            SELECT a.call_id FROM goals g JOIN attempts a ON a.id = g.decision_id WHERE g.state IN ('active', 'waiting', 'verifying')
+                                            SELECT a.call_id FROM work g JOIN attempts a ON a.id = g.decision_id WHERE g.state IN ('active', 'waiting', 'verifying')
                                             UNION
-                                            SELECT a.call_id FROM goals g JOIN calls c ON c.session_id = g.session_id AND c.goal_revision = g.revision
+                                            SELECT a.call_id FROM work g JOIN calls c ON c.session_id = g.session_id AND c.work_revision = g.revision
                                             JOIN attempts a ON a.call_id = c.id WHERE g.state IN ('active', 'waiting', 'verifying') AND a.purpose = 'respond'
-                                            AND a.position = (SELECT MAX(x.position) FROM attempts x JOIN calls y ON y.id = x.call_id WHERE y.session_id = g.session_id AND y.goal_revision = g.revision AND x.purpose = 'respond' AND x.context_committed = 1)
+                                            AND a.position = (SELECT MAX(x.position) FROM attempts x JOIN calls y ON y.id = x.call_id WHERE y.session_id = g.session_id AND y.work_revision = g.revision AND x.purpose = 'respond' AND x.context_committed = 1)
                                             UNION
-                                            SELECT r.call_id FROM goals g JOIN calls c ON c.session_id = g.session_id
+                                            SELECT r.call_id FROM work g JOIN calls c ON c.session_id = g.session_id
                                             JOIN check_observations r ON r.call_id = c.id WHERE g.state IN ('active', 'waiting', 'verifying')
-                                            AND NOT EXISTS (SELECT 1 FROM check_observations newer JOIN calls nc ON nc.id = newer.call_id WHERE nc.session_id = g.session_id AND newer.requirement = r.requirement AND newer.adapter = r.adapter AND newer.position > r.position)
+                                            AND NOT EXISTS (SELECT 1 FROM check_observations newer JOIN calls nc ON nc.id = newer.call_id WHERE nc.session_id = g.session_id AND newer.check_name = r.check_name AND newer.adapter = r.adapter AND newer.position > r.position)
                                             UNION
                                             SELECT assignment_call FROM sessions WHERE ended = 0 AND assignment_call IS NOT NULL
                                             UNION
@@ -82,7 +82,7 @@ module RetentionStore =
                                             UNION
                                             SELECT r.call_id FROM sessions s JOIN calls c ON c.session_id = s.id
                                             JOIN check_observations r ON r.call_id = c.id WHERE s.assignment_call IS NOT NULL AND s.ended = 0
-                                            AND NOT EXISTS (SELECT 1 FROM check_observations newer JOIN calls nc ON nc.id = newer.call_id WHERE nc.session_id = s.id AND newer.requirement = r.requirement AND newer.adapter = r.adapter AND newer.position > r.position)
+                                            AND NOT EXISTS (SELECT 1 FROM check_observations newer JOIN calls nc ON nc.id = newer.call_id WHERE nc.session_id = s.id AND newer.check_name = r.check_name AND newer.adapter = r.adapter AND newer.position > r.position)
                                             UNION
                                             SELECT json_extract(metadata, '$.parent') FROM inputs WHERE consumed_by IS NULL AND retired = 0
                                             UNION
@@ -91,7 +91,7 @@ module RetentionStore =
                                             SELECT 'input' AS kind, i.id, i.position, length(i.payload) AS size FROM inputs i JOIN boundaries b ON b.session_id = i.session_id
                                             WHERE i.payload IS NOT NULL AND i.position <= b.cut AND (b.summary IS NULL OR i.id <> b.summary)
                                             AND (b.ended = 1 OR i.consumed_by IS NOT NULL OR i.retired = 1)
-                                            AND NOT EXISTS (SELECT 1 FROM goals g WHERE g.source_input = i.id AND g.state IN ('active', 'waiting', 'verifying'))
+                                            AND NOT EXISTS (SELECT 1 FROM work g WHERE g.source_input = i.id AND g.state IN ('active', 'waiting', 'verifying'))
                                             AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = i.consumed_by OR p.id = json_extract(i.metadata, '$.parent'))
                                             AND NOT EXISTS (SELECT 1 FROM check_observations r JOIN protected p ON p.id = r.call_id WHERE r.input_id = i.id)
                                             UNION ALL

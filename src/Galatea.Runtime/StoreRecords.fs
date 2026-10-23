@@ -483,23 +483,23 @@ module internal StoreRecords =
                 let result =
                     match attempt.outcome with
                     | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report))) ->
-                        let requirement, verdict = report.requirement, report.verdict
+                        let checkName, verdict = report.checkName, report.verdict
 
-                        if name <> Some requirement || not (Set.contains requirement transaction.checks) then
+                        if name <> Some checkName || not (Set.contains checkName transaction.checks) then
                             Dispatch.reject "The result does not match a configured check requested by this Call."
 
-                        Some(requirement, verdict)
+                        Some(checkName, verdict)
                     | Some(CallOutcome.Returned _) -> Dispatch.reject "A check must return its observed verdict."
                     | Some(CallOutcome.Refused _ | CallOutcome.Failed _ | CallOutcome.Indeterminate _) ->
                         name |> Option.map (fun name -> name, CheckVerdict.Unknown)
                     | _ -> None
 
-                for requirement, verdict in Option.toList result do
+                for checkName, verdict in Option.toList result do
                     execute
                         transaction
-                        "INSERT INTO check_results(attempt_id, requirement, verdict, adapter) VALUES (@attempt, @requirement, @verdict, @adapter);"
+                        "INSERT INTO check_results(attempt_id, check_name, verdict, adapter) VALUES (@attempt, @check_name, @verdict, @adapter);"
                         [ "@attempt", box (AttemptId.toText attempt.id)
-                          "@requirement", box requirement
+                          "@check_name", box checkName
                           "@verdict", box (CheckResults.verdict verdict)
                           "@adapter", box call.adapterFingerprint ]
                     |> ignore
@@ -531,7 +531,7 @@ module internal StoreRecords =
                   | InputKind.ContextOnly _ -> "context_only"
                   | InputKind.ToolResult _ -> "result"
                   | InputKind.PendingResult _ -> "pending"
-                  | InputKind.Completion -> "completion"
+                  | InputKind.DeferredResult -> "completion"
                   | InputKind.Continuation -> "continuation"
               )
               "@meaning", box meaning
@@ -566,17 +566,17 @@ module internal StoreRecords =
             | Some parent ->
                 scalar
                     transaction
-                    "SELECT goal_revision FROM calls WHERE id = @id;"
+                    "SELECT work_revision FROM calls WHERE id = @id;"
                     [ "@id", box (CallId.toText parent) ]
             | None ->
                 scalar
                     transaction
-                    "SELECT revision FROM goals WHERE session_id = @session AND state IN ('active', 'waiting', 'verifying');"
+                    "SELECT revision FROM work WHERE session_id = @session AND state IN ('active', 'waiting', 'verifying');"
                     [ "@session", box (SessionId.toText call.session) ]
 
         execute
             transaction
-            "INSERT INTO calls(id, session_id, position, parent_id, goal_revision, exclusion_key, kind, state, initial_result, metadata, payload) VALUES (@id, @session, @position, @parent, @revision, @key, @kind, 'admitted', @initial, @metadata, @payload);"
+            "INSERT INTO calls(id, session_id, position, parent_id, work_revision, exclusion_key, kind, state, initial_result, metadata, payload) VALUES (@id, @session, @position, @parent, @revision, @key, @kind, 'admitted', @initial, @metadata, @payload);"
             [ "@id", box (CallId.toText call.id)
               "@session", box (SessionId.toText call.session)
               "@position", box call.position
@@ -631,13 +631,13 @@ module internal StoreRecords =
         match
             query
                 transaction
-                "SELECT payload FROM goals WHERE session_id = @session;"
+                "SELECT payload FROM work WHERE session_id = @session;"
                 [ "@session", box (SessionId.toText session) ]
-                (fun reader -> Serialization.decode<Goal> (reader.GetFieldValue<byte[]> 0))
+                (fun reader -> Serialization.decode<Work> (reader.GetFieldValue<byte[]> 0))
             |> List.tryHead
         with
         | None -> epoch
-        | Some goal -> epoch + ":goal:" + string goal.revision + ":" + string (Goals.isOpen goal)
+        | Some goal -> epoch + ":goal:" + string goal.revision + ":" + string (Work.isOpen goal)
 
     let validateBinding transaction session binding =
         if (effectiveSessionIn transaction session |> Option.get).binding <> binding then
@@ -701,14 +701,14 @@ module internal StoreRecords =
             let goal =
                 query
                     transaction
-                    "SELECT payload FROM goals WHERE session_id = @session AND state IN ('active', 'waiting', 'verifying');"
+                    "SELECT payload FROM work WHERE session_id = @session AND state IN ('active', 'waiting', 'verifying');"
                     [ "@session", box (SessionId.toText call.session) ]
-                    (fun reader -> Serialization.decode<Goal> (reader.GetFieldValue<byte[]> 0))
+                    (fun reader -> Serialization.decode<Work> (reader.GetFieldValue<byte[]> 0))
                 |> List.tryHead
                 |> Option.bind (fun goal -> goal.definition.deadline)
 
             [ goal
-              assignment |> Option.bind (fun value -> value.brief.deadline)
+              assignment |> Option.bind (fun value -> value.grant.definition.deadline)
               assignment
               |> Option.bind (fun value -> callIn transaction value.call |> fst |> callDeadlineIn transaction) ]
             |> List.choose id
@@ -1011,7 +1011,7 @@ module internal StoreRecords =
                         elif initial = 0L then
                             InputKind.ToolResult providerCallId, "initial"
                         else
-                            InputKind.Completion, completionSuffix
+                            InputKind.DeferredResult, completionSuffix
 
                     Some(derivedInput transaction call.session call.id suffix kind body)
 
@@ -1027,7 +1027,7 @@ module internal StoreRecords =
     let cancelCalls transaction contentLimits sessionId now (revision: int64 option) =
         execute
             transaction
-            "UPDATE calls SET cancelled = 1 WHERE session_id = @session AND (@revision IS NULL OR goal_revision = @revision);"
+            "UPDATE calls SET cancelled = 1 WHERE session_id = @session AND (@revision IS NULL OR work_revision = @revision);"
             [ "@session", box (SessionId.toText sessionId)
               "@revision", revision |> Option.map box |> Option.defaultValue (box DBNull.Value) ]
         |> ignore

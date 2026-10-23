@@ -87,7 +87,31 @@ let tests =
         "client capabilities"
         [ testList
               "unit"
-              [ testCase "AgentHost routes capability inspection without waking the model"
+              [ testCase "capability pages share strict wire types with the backend"
+                <| fun () ->
+                    fixture (fun _ store session ->
+                        let data = inspect store [ tool "first" (fun _ -> true) ] session "" None 30 |> ok
+                        let page = CapabilityPage.decode data |> ok
+                        Expect.equal page.session_id (SessionId.toText session) "typed page retains its owner"
+                        Expect.isNonEmpty page.entries "backend output satisfies the shared contract"
+
+                        for field in [ "session_id"; "version"; "binding"; "entries" ] do
+                            let node = System.Text.Json.Nodes.JsonNode.Parse(data.GetRawText()) |> nonNull
+                            node.AsObject().Remove field |> ignore
+
+                            Expect.isError
+                                (CapabilityPage.decode (JsonSerializer.SerializeToElement node))
+                                ("missing " + field + " cannot become a default value")
+
+                        for field, badValue in [ "id", "null"; "selected", "\"yes\""; "shortened", "0" ] do
+                            let node = System.Text.Json.Nodes.JsonNode.Parse(data.GetRawText()) |> nonNull
+                            let entry = (node["entries"] |> nonNull).AsArray()[0] |> nonNull
+                            entry[field] <- System.Text.Json.Nodes.JsonNode.Parse badValue
+
+                            Expect.isError
+                                (CapabilityPage.decode (JsonSerializer.SerializeToElement node))
+                                ("malformed " + field + " cannot enter client state"))
+                testCase "AgentHost routes capability inspection without waking the model"
                 <| fun () ->
                     let directory = TestPaths.temporaryPath "galatea-capability-host-"
 

@@ -12,7 +12,7 @@ type SessionStatus =
     { session: Session
       preview: string
       state: string
-      goal: Goal option
+      goal: Work option
       budgetOwner: SessionId
       budgetLimit: int64 option
       tokensCharged: int64
@@ -88,7 +88,7 @@ module SessionStore =
     let private sessionPreviewIn (session: Session) =
         match session.preview, session.assignment with
         | Some preview, _ -> Some preview
-        | None, Some assignment -> normalizedPreviewText (ExactText.value assignment.brief.objective)
+        | None, Some assignment -> normalizedPreviewText (ExactText.value assignment.grant.definition.objective)
         | None, None -> None
 
     let private validatedTitle (title: string) =
@@ -166,8 +166,8 @@ module SessionStore =
             |> List.tryHead
 
         let waiting =
-            GoalRecords.read transaction session
-            |> Option.filter (fun goal -> goal.state = GoalState.Waiting)
+            WorkRecords.read transaction session
+            |> Option.filter (fun goal -> goal.state = WorkState.Waiting)
 
         match active with
         | Some(target, "blocked") -> 0, "Needs resolution: " + target
@@ -263,6 +263,8 @@ module SessionStore =
                     | Some _ when admission.requestedWorkdir.IsSome ->
                         Dispatch.reject "workdir is accepted only when creating a Session."
                     | Some session ->
+                        WorkRecords.requireOpenAssignment transaction session
+
                         if contextOnly.IsNone && session.preview.IsNone then
                             match normalizedPreview admission.content with
                             | Some preview ->
@@ -318,6 +320,9 @@ module SessionStore =
                           content = admission.content }
 
                     appendInput transaction input meaning
+
+                    if contextOnly.IsNone then
+                        WorkRecords.resume transaction input.session
 
                     { input = input.id
                       session = input.session
@@ -403,7 +408,7 @@ module SessionStore =
                     { session = session
                       preview = sessionPreviewIn session |> Option.defaultValue ""
                       state = sessionStateIn transaction id
-                      goal = GoalRecords.read transaction id
+                      goal = WorkRecords.goal transaction id
                       budgetOwner = rootSessionIn transaction id
                       budgetLimit = (dispatchControlsIn transaction id).budget
                       tokensCharged = budgetUsageIn transaction id
@@ -439,8 +444,11 @@ module SessionStore =
 
                     true)
 
+        member this.Work(id) =
+            this.Transact(fun transaction -> WorkRecords.read transaction id)
+
         member this.Goal(id) =
-            this.Transact(fun transaction -> GoalRecords.read transaction id)
+            this.Transact(fun transaction -> WorkRecords.goal transaction id)
 
         member this.Sessions() =
             this.Transact(fun transaction ->
@@ -465,16 +473,16 @@ module SessionStore =
                         """ [ "@now", box now; "@window", box (int64 resultWindow.TotalMilliseconds) ] (fun reader ->
                         Instant(reader.GetInt64 0))
 
-                let goals =
+                let work =
                     query
                         transaction
-                        "SELECT payload FROM goals WHERE state IN ('active', 'waiting', 'verifying');"
+                        "SELECT payload FROM work WHERE state IN ('active', 'waiting', 'verifying');"
                         []
-                        (fun reader -> Serialization.decode<Goal> (reader.GetFieldValue<byte[]> 0))
+                        (fun reader -> Serialization.decode<Work> (reader.GetFieldValue<byte[]> 0))
                     |> List.choose (fun goal -> goal.definition.deadline)
                     |> List.filter (fun (Instant due) -> due > now)
 
-                due @ goals |> List.sort |> List.tryHead)
+                due @ work |> List.sort |> List.tryHead)
 
         member internal this.SchedulingSessions() =
             this.Transact(fun transaction ->
@@ -489,7 +497,7 @@ module SessionStore =
                            EXISTS(SELECT 1 FROM inputs i WHERE i.session_id = s.id
                                   AND i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1)
                            OR json_extract(s.controls, '$.compactRequested') = 1
-                           OR EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id
+                           OR EXISTS(SELECT 1 FROM work g WHERE g.session_id = s.id AND g.policy = 'continue'
                                      AND g.state IN ('active', 'waiting', 'verifying'))
                            OR EXISTS(SELECT 1 FROM deferred_results d WHERE d.session_id = s.id
                                      AND d.state = 'pending')
@@ -837,7 +845,7 @@ module SessionStore =
                     match control with
                     | SessionControl.Goal(expected, _) ->
                         let revision =
-                            GoalRecords.read transaction sessionId
+                            WorkRecords.goal transaction sessionId
                             |> Option.map _.revision
                             |> Option.defaultValue 0L
 
@@ -894,7 +902,7 @@ module SessionStore =
 
                             match session.assignment with
                             | Some assignment ->
-                                Authority.validateChild assignment.brief.binding binding
+                                Authority.validateChild assignment.grant.binding binding
 
                                 Authority.validateChild
                                     (effectiveSessionIn transaction assignment.parent |> Option.get).binding
@@ -936,15 +944,15 @@ module SessionStore =
                     appendInput transaction input meaning
 
                     match control with
-                    | SessionControl.Goal(_, definition) -> GoalRecords.set transaction contentLimits input definition
+                    | SessionControl.Goal(_, definition) -> WorkRecords.set transaction contentLimits input definition
                     | SessionControl.Cancel
                     | SessionControl.Close ->
-                        GoalRecords.cancel transaction contentLimits sessionId "Work was cancelled."
+                        WorkRecords.cancel transaction contentLimits sessionId "Work was cancelled."
                     | SessionControl.Resume ->
-                        GoalRecords.read transaction sessionId
-                        |> Option.filter Goals.isOpen
+                        WorkRecords.read transaction sessionId
+                        |> Option.filter Work.isOpen
                         |> Option.iter (fun goal ->
-                            GoalRecords.save transaction sessionId { goal with continuations = 0 })
+                            WorkRecords.save transaction sessionId { goal with continuations = 0 })
                     | _ -> ()
 
                     { input = id

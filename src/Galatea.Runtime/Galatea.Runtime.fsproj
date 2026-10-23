@@ -13,12 +13,12 @@
     <Compile Include="Context.fs" />
     <Compile Include="Authority.fs" />
     <Compile Include="StoreRecords.fs" />
-    <Compile Include="GoalRecords.fs" />
+    <Compile Include="WorkRecords.fs" />
     <Compile Include="GoalTool.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="SessionStore.fs" />
     <Compile Include="CheckWork.fs" />
-    <Compile Include="GoalStore.fs" />
+    <Compile Include="WorkStore.fs" />
     <Compile Include="CallStore.fs" />
     <Compile Include="RecoveryStore.fs" />
     <Compile Include="HistoryStore.fs" />

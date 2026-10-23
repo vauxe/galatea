@@ -3296,57 +3296,47 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 rows.Add(text ("Inspection: " + capabilities.status))
                 capabilities.notice |> Option.iter (fun notice -> rows.Add(text notice))
 
-                let entries =
-                    capabilities.entries
-                    |> List.sortBy (fun item -> ClientJson.text "kind" item, ClientJson.text "name" item)
+                let entries = capabilities.entries |> List.sortBy (fun item -> item.kind, item.name)
 
                 if capabilities.status = "ready" && entries.IsEmpty then
                     rows.Add(text "No capabilities match this search.")
 
-                let label entry =
-                    let kind = ClientJson.text "kind" entry
-
+                let label (entry: CapabilityEntry) =
                     let selected =
-                        match ClientJson.field "selected" entry with
-                        | Some value when value.ValueKind = JsonValueKind.True -> "selected"
-                        | Some value when value.ValueKind = JsonValueKind.False -> "not selected"
-                        | _ -> "selection unavailable"
+                        match entry.selected with
+                        | Some true -> "selected"
+                        | Some false -> "not selected"
+                        | None -> "selection unavailable"
 
                     let state =
-                        match ClientJson.field "available" entry with
-                        | Some value when value.ValueKind = JsonValueKind.True -> "available"
-                        | Some value when value.ValueKind = JsonValueKind.False -> "unavailable"
-                        | _ ->
-                            let activation = ClientJson.text "activation" entry
-                            if activation = "" then "state unavailable" else activation
+                        match entry.available with
+                        | Some true -> "available"
+                        | Some false -> "unavailable"
+                        | None -> entry.activation |> Option.defaultValue "state unavailable"
 
-                    kind + " · " + ClientJson.text "name" entry + " · " + selected + " · " + state
+                    entry.kind + " · " + entry.name + " · " + selected + " · " + state
 
-                rows.Add(
-                    listNamed
-                        "capabilities"
-                        (entries |> List.map (fun item -> ClientJson.text "id" item, label item, ignore))
-                )
+                rows.Add(listNamed "capabilities" (entries |> List.map (fun item -> item.id, label item, ignore)))
 
                 let selectedId = listSelections.TryFind(metricName "list" "capabilities")
 
                 selectedId
-                |> Option.bind (fun id -> entries |> List.tryFind (fun item -> ClientJson.text "id" item = id))
+                |> Option.bind (fun id -> entries |> List.tryFind (fun item -> item.id = id))
                 |> Option.iter (fun item ->
-                    let optional name =
-                        let value = ClientJson.text name item
-                        if value = "" then "Unavailable" else value
+                    let optional =
+                        Option.filter (String.IsNullOrWhiteSpace >> not)
+                        >> Option.defaultValue "Unavailable"
 
                     rows.Add(
                         text (
                             String.concat
                                 "\n"
-                                [ "Description: " + optional "description"
-                                  "Source: " + optional "source"
-                                  "Contract key: " + optional "contract_key"
-                                  "Activation: " + optional "activation"
-                                  "Reason: " + optional "reason"
-                                  if ClientJson.flag "shortened" item then
+                                [ "Description: " + optional (Some item.description)
+                                  "Source: " + optional item.source
+                                  "Contract key: " + optional item.contract_key
+                                  "Activation: " + optional item.activation
+                                  "Reason: " + optional item.reason
+                                  if item.shortened then
                                       "Description shortened by the backend." ]
                         )
                     ))

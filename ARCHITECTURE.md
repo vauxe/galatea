@@ -60,13 +60,14 @@ and configured requirements.
 
 ## Records
 
-Galatea saves four kinds of record:
+The principal records are:
 
 | record | meaning |
 |---|---|
 | `Session` | A conversation with an identity, permissions, and an optional goal. |
 | `Input` | A received message, result, control, summary, or instruction to continue, with its source. |
-| `Call` | One request to a model, tool, or reply destination. |
+| `Work` | Authorized requirements, execution policy, lifecycle, and outcome for a Session. |
+| `Call` | One logical operation targeting a model, tool, or reply destination. |
 | `Attempt` | One execution of a request, or one check of its external result. |
 
 Galatea saves images, large tool results, and other referenced content separately
@@ -86,6 +87,9 @@ A retry keeps the original Call identity and creates another Attempt.
 This links the request to all its execution results. The
 [adapter contract](docs/tool-interface.md#adapter-contract) determines whether a
 retry is safe.
+
+Tool Calls retain their admitted arguments. Model Attempts can compose a fresh request under the same Call.
+Each model Attempt records the exact request it sends.
 
 A **turn** is one model request and response, recorded through a Call and its
 Attempts. One user task can require many turns. After a turn commits, Runtime
@@ -176,6 +180,26 @@ If a control removes write access, tools from MCP mounts marked `writes` become
 unavailable. Separately granted [plan-file access](docs/memory.md#notes) remains
 available.
 
+### Work
+
+A Session has at most one current `Work` record. Ordinary root conversations need no work record.
+Every child assignment creates one. A root goal creates work with continued execution authority.
+
+`WorkDefinition` contains the objective, required checks, and deadline.
+`WorkPolicy.ReturnWhenStopped` returns observations after the model stops and outstanding operations settle.
+`WorkPolicy.ContinueUntilAccepted` permits bounded continuation until the completion criteria pass or the work ends otherwise.
+Both policies use the same verification and terminal transitions.
+Returning observations does not assert that their verdicts passed.
+
+`WorkPhase` owns lifecycle data: active work, waiting dependencies, a completion candidate, or a terminal outcome.
+A completion candidate binds its source Attempt to one Call for each required check.
+Accepted candidates retain those identities. Failed verification remains in execution history when continued work resumes.
+Query and client state summaries derive from the phase.
+
+A delegation brief is a creation or revision request.
+The saved `DelegationGrant` retains the parent's assignment and authority bounds. It contains no execution policy or completion state.
+The current work can strengthen those bounds. Local goal changes cannot weaken the parent's requirements or extend its deadline.
+
 ### Goals
 
 A goal authorizes a Session to keep working across turns and restarts.
@@ -198,6 +222,10 @@ A completion request starts verification. The goal enters `verifying`, and Runti
 runs every required check on the current state. If all pass, the goal completes.
 Otherwise the goal returns to `active`, and a continuation names each check result.
 A new model turn during verification makes that verification obsolete.
+User guidance, parent guidance, and model dispatch invalidate an unfinished candidate in the transaction that accepts them.
+Revision replaces the candidate. Cancellation and deadline expiry end work.
+Settlement reads only the current candidate and its check results, after enforcing inherited cancellation and the deadline.
+Resumption does not consume the continuation allowance.
 A natural stop does not run required checks or start a separate model assessment.
 Ordinary children follow separate [reporting rules](docs/subagents.md#report).
 

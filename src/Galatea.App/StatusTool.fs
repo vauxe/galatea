@@ -42,7 +42,7 @@ module internal StatusTool =
                           let offered =
                               ToolAdapter.offered
                                   ToolContracts.publication
-                                  (goal |> Option.exists Goals.isOpen)
+                                  (goal |> Option.exists Work.isOpen)
                                   (store.ToolSelection context.session |> Failures.require)
                                   session
                                   (catalog ())
@@ -58,7 +58,7 @@ module internal StatusTool =
                                   checks
                                   |> List.map (fun item ->
                                       {| call = CallId.toText item.call
-                                         requirement = item.requirement
+                                         requirement = item.checkName
                                          verdict = CheckResults.verdict item.verdict |})
                                  binding = session.binding
                                  balance = resources.balance

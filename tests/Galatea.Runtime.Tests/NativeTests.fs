@@ -372,7 +372,7 @@ let tests =
                             store.AbandonRunning(limits, Instant 4L) |> ok
 
                             let report =
-                                { requirement = "artifact"
+                                { checkName = "artifact"
                                   verdict = CheckVerdict.Pass
                                   details = body "Verified by the operator." }
 
@@ -415,7 +415,7 @@ let tests =
                             Expect.equal
                                 result.kind
                                 (if acknowledged then
-                                     InputKind.Completion
+                                     InputKind.DeferredResult
                                  else
                                      InputKind.ToolResult "native-tool")
                                 "resolution respects whether the native result was already paired"
@@ -518,7 +518,7 @@ let tests =
 
                             Expect.equal
                                 (deliveredResults store session call.id |> List.map _.kind)
-                                [ InputKind.PendingResult "native-tool"; InputKind.Completion ]
+                                [ InputKind.PendingResult "native-tool"; InputKind.DeferredResult ]
                                 "execution acknowledgement and deferred completion stay distinct")
                 testCase "resolution after cancellation preserves native pairing without waking the cancelled tool"
                 <| fun () ->
@@ -613,10 +613,13 @@ let tests =
                                 "matching structure opens regardless of unused version metadata"
 
                         updateDatabase
-                            "ALTER TABLE metadata ADD COLUMN unexpected INTEGER; PRAGMA wal_checkpoint(TRUNCATE);"
+                            "ALTER TABLE check_results RENAME COLUMN check_name TO requirement; PRAGMA wal_checkpoint(TRUNCATE);"
 
                         let before = File.ReadAllBytes database
-                        Expect.isError (Store.openDirectory directory) "an incompatible SQL structure is refused"
+
+                        Expect.isError
+                            (Store.openDirectory directory)
+                            "the previous check format is refused before stored records are read"
 
                         Expect.equal
                             (File.ReadAllBytes database)

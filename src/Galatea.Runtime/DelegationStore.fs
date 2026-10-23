@@ -15,40 +15,29 @@ module internal Delegation =
                 ("Assignment from Session "
                  + SessionId.toText assignment.parent
                  + ". Objective:\n"
-                 + ExactText.value assignment.brief.objective)
+                 + ExactText.value assignment.grant.definition.objective)
 
-        AgentContent.tryCreate limits (AgentContent.parts heading @ AgentContent.parts assignment.brief.inputs)
+        AgentContent.tryCreate limits (AgentContent.parts heading @ AgentContent.parts assignment.grant.inputs)
         |> Database.require
 
     let meaning value =
         Serialization.encode value |> ContentDigest.compute |> ContentDigest.toText
 
-    let validateDeadline parent child =
-        match parent, child with
-        | Some(Instant bound), Some(Instant due) when due <= bound -> ()
-        | Some _, _ -> Dispatch.reject "A child must retain or shorten its inherited deadline."
-        | _ -> ()
-
     let deadline transaction (session: Session) =
-        [ session.assignment |> Option.bind (fun assignment -> assignment.brief.deadline)
-          GoalRecords.read transaction session.id
-          |> Option.filter Goals.isOpen
+        [ session.assignment
+          |> Option.bind (fun assignment -> assignment.grant.definition.deadline)
+          WorkRecords.read transaction session.id
+          |> Option.filter Work.isOpen
           |> Option.bind (fun goal -> goal.definition.deadline) ]
         |> List.choose id
         |> List.sort
         |> List.tryHead
 
-    let goalDefinition (brief: DelegationBrief) : GoalDefinition =
-        { objective = brief.objective
-          requiredChecks = brief.requiredChecks
-          deadline = brief.deadline }
-
     let validateBrief transaction (brief: DelegationBrief) =
-        Goals.validateDefinition transaction.checks (goalDefinition brief)
-        |> Dispatch.require
+        WorkDefinition.validate transaction.checks brief.definition |> Dispatch.require
 
         if
-            not brief.requiredChecks.IsEmpty
+            not brief.definition.requiredChecks.IsEmpty
             && not (Set.contains "check" brief.binding.tools)
         then
             Dispatch.reject "Required checks need the check tool in the child's scope."
@@ -112,7 +101,7 @@ module internal Delegation =
           owed: int64
           latest: Attempt option
           failure: (CallId * Problem) option
-          goal: Goal option
+          work: Work
           final: bool
           canCheck: bool }
 
@@ -127,7 +116,8 @@ module internal Delegation =
         let cancelled = controls.ended || sourceCancelled
 
         let expired =
-            assignment.brief.deadline |> Option.exists (fun (Instant due) -> now >= due)
+            assignment.grant.definition.deadline
+            |> Option.exists (fun (Instant due) -> now >= due)
 
         let active =
             query
@@ -158,7 +148,7 @@ module internal Delegation =
                 (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
             |> List.tryHead
 
-        let goal = GoalRecords.read transaction child.id
+        let work = WorkRecords.read transaction child.id |> Option.get
 
         let failure =
             query
@@ -201,13 +191,15 @@ module internal Delegation =
           owed = owed
           latest = latest
           failure = failure
-          goal = goal
+          work = work
           final = final
           canCheck = canCheck }
 
     let ordinaryFinished state =
-        state.goal.IsNone
+        state.work.policy = WorkPolicy.ReturnWhenStopped
+        && state.work.phase = WorkPhase.Active
         && state.failure.IsNone
+        && state.active.IsEmpty
         && state.final
         && state.pending = 0L
         && state.owed = 0L
@@ -218,46 +210,24 @@ module internal Delegation =
           string (state.assignment.revision: int64)
           AttemptId.toText attempt.id ]
 
-    let workSettled state checkIds =
-        state.active
-        |> List.forall (fun (id, _, callState) -> callState = "blocked" && Set.contains id checkIds)
+    let reportOutcome state =
+        match state.work.phase with
+        | WorkPhase.Finished(outcome, _) ->
+            let status =
+                match outcome with
+                | WorkOutcome.Cancelled -> "cancelled"
+                | WorkOutcome.Failed -> "failed"
+                | WorkOutcome.Accepted
+                | WorkOutcome.Returned -> "returned"
 
-    let reportOutcome state ordinaryReady =
-        if
-            state.cancelled
-            || (state.goal |> Option.exists (fun goal -> goal.state = GoalState.Cancelled))
-        then
             Some(
-                "cancelled",
-                if state.expired && not state.cancelled then
-                    Some "Assignment deadline expired."
+                status,
+                if outcome = WorkOutcome.Failed then
+                    Some(ExactText.value state.work.reason)
                 else
                     None
             )
-        elif state.expired then
-            Some("failed", Some "Assignment deadline expired.")
-        else
-            match state.goal, state.failure with
-            | Some goal, _ when not (Goals.isOpen goal) ->
-                Some(
-                    (if goal.state = GoalState.Failed then
-                         "failed"
-                     else
-                         "returned"),
-                    None
-                )
-            | None, Some(call, problem) ->
-                let details =
-                    AgentContent.parts problem.detail
-                    |> List.choose (function
-                        | ContentPart.Text text -> Some(ExactText.value text)
-                        | _ -> None)
-                    |> String.concat "\n"
-                    |> ContentPreview.text 4096L
-
-                Some("failed", Some($"Model Call %s{CallId.toText call} failed.\n%s{details}"))
-            | None, None when ordinaryFinished state && ordinaryReady -> Some("returned", None)
-            | _ -> None
+        | _ -> None
 
 [<AutoOpen>]
 module DelegationStore =
@@ -278,36 +248,22 @@ module DelegationStore =
                 |> List.exists (fun (child, sourceState, initial) ->
                     let state = Delegation.reportState transaction child now
 
-                    let checkIds =
-                        state.latest
-                        |> Option.map (fun attempt ->
-                            state.assignment.brief.requiredChecks
-                            |> Set.map (fun name ->
-                                CallId.derive (Delegation.checkIdentity state attempt @ [ name ])
-                                |> Database.require
-                                |> CallId.toText))
-                        |> Option.defaultValue Set.empty
-
                     let canPrepareChecks =
-                        not state.canCheck
+                        state.work.definition.requiredChecks.IsEmpty
+                        || not state.canCheck
                         || (not state.controls.paused && not state.controls.budgetPaused)
-                        || (checkIds
-                            |> Set.forall (fun id ->
-                                scalar
-                                    transaction
-                                    "SELECT EXISTS(SELECT 1 FROM calls WHERE id = @call);"
-                                    [ "@call", box id ]
-                                |> unbox<int64>
-                                <> 0L))
 
                     let ready =
-                        Delegation.reportOutcome state (canPrepareChecks && Delegation.workSettled state checkIds)
-                        |> Option.isSome
+                        (Delegation.reportOutcome state |> Option.isSome)
+                        || (Delegation.ordinaryFinished state && canPrepareChecks)
+                        || (state.work.policy = WorkPolicy.ReturnWhenStopped && state.failure.IsSome)
+                        || (state.work.state = WorkState.Verifying
+                            && WorkQueries.verificationSettled transaction child.id state.work)
 
                     state.cancelled
                     || (sourceState = "settled"
                         && initial = 1L
-                        && (state.assignment.brief.deadline.IsSome || ready))))
+                        && (state.assignment.grant.definition.deadline.IsSome || ready))))
 
         member this.CompleteChildReply(limits, attemptId, body: AgentContent, now) =
             this.Transact(fun transaction ->
@@ -448,59 +404,72 @@ module DelegationStore =
                     let expired = state.expired
                     let active = state.active
                     let latest = state.latest
-                    let goal = state.goal
                     let canCheck = state.canCheck
 
-                    let checks =
-                        if Delegation.ordinaryFinished state && not cancelled && not expired then
-                            let stopped = latest.Value
-                            let parent, _ = callIn transaction stopped.call
+                    if cancelled then
+                        WorkRecords.cancel transaction limits child.id "Assignment was cancelled."
+                    elif expired then
+                        WorkTransitions.expire transaction limits child.id instant |> ignore
+                    elif state.work.policy = WorkPolicy.ReturnWhenStopped && state.failure.IsSome then
+                        let call, problem = state.failure.Value
 
+                        let reason =
+                            ExactText.tryCreate
+                                limits.maxInlineUtf8Bytes
+                                ($"Model Call %s{CallId.toText call} failed.\n"
+                                 + (AgentContent.parts problem.detail
+                                    |> List.choose (function
+                                        | ContentPart.Text text -> Some(ExactText.value text)
+                                        | _ -> None)
+                                    |> String.concat "\n"
+                                    |> ContentPreview.text 4096L))
+                            |> Database.require
+
+                        Work.finish WorkOutcome.Failed reason state.work
+                        |> WorkRecords.save transaction child.id
+                    elif Delegation.ordinaryFinished state then
+                        let stopped = latest.Value
+                        let parent, _ = callIn transaction stopped.call
+
+                        let checks =
                             CheckWork.admit
                                 transaction
                                 child.id
                                 parent
                                 (Delegation.checkIdentity state stopped)
-                                assignment.brief.requiredChecks
+                                state.work.definition.requiredChecks
                                 (canCheck && not controls.paused && not controls.budgetPaused)
                                 bind
-                        else
-                            []
 
-                    let checkerIds = checks |> List.map (fst >> _.id >> CallId.toText) |> Set.ofList
+                        if not canCheck then
+                            Work.finish WorkOutcome.Returned state.work.reason state.work
+                            |> WorkRecords.save transaction child.id
+                        elif checks.Length = state.work.definition.requiredChecks.Count then
+                            let candidate =
+                                { source = stopped.id
+                                  checkCalls =
+                                    List.zip
+                                        (Set.toList state.work.definition.requiredChecks)
+                                        (checks |> List.map (fst >> _.id))
+                                    |> Map.ofList }
 
-                    let checksSettled =
-                        not canCheck
-                        || (checks.Length = assignment.brief.requiredChecks.Count
-                            // ordinaryFinished already excludes owed results; admission only adds Calls in this transaction.
-                            && (checks
-                                |> List.forall (fun (_, state) -> state <> "admitted" && state <> "running")))
+                            Work.propose candidate state.work
+                            |> Dispatch.require
+                            |> WorkRecords.save transaction child.id
 
-                    let outcome =
-                        Delegation.reportOutcome state (checksSettled && Delegation.workSettled state checkerIds)
+                    let work = WorkRecords.read transaction child.id |> Option.get
+
+                    match work.phase with
+                    | WorkPhase.Verifying candidate when WorkQueries.verificationSettled transaction child.id work ->
+                        WorkTransitions.settleVerification transaction limits child.id work candidate
+                    | _ -> ()
+
+                    let work = WorkRecords.read transaction child.id |> Option.get
+                    let outcome = Delegation.reportOutcome { state with work = work }
 
                     match outcome with
                     | Some(status, reason) when cancelled || (sourceState = "settled" && initial = 1L) ->
-                        if cancelled then
-                            GoalRecords.cancel transaction limits child.id "Assignment was cancelled."
-                        elif expired then
-                            match goal |> Option.filter Goals.isOpen with
-                            | Some active ->
-                                GoalRecords.retireContinuation transaction child.id
-
-                                GoalRecords.save
-                                    transaction
-                                    child.id
-                                    { active with
-                                        state = GoalState.Failed
-                                        reason =
-                                            ExactText.tryCreate
-                                                limits.maxInlineUtf8Bytes
-                                                "Assignment deadline expired."
-                                            |> Database.require }
-                            | _ -> ()
-
-                        let goal = GoalRecords.read transaction child.id
+                        let goal = WorkRecords.goal transaction child.id
 
                         let replies =
                             match latest with
@@ -513,14 +482,15 @@ module DelegationStore =
                                     (fun reader -> reader.GetString 0)
 
                         let observed =
-                            GoalSnapshots.latestChecks transaction child.id
-                            |> List.filter (fun item -> Set.contains item.requirement assignment.brief.requiredChecks)
+                            WorkQueries.latestChecks transaction child.id
+                            |> List.filter (fun item ->
+                                Set.contains item.checkName assignment.grant.definition.requiredChecks)
 
                         let checks =
-                            assignment.brief.requiredChecks
+                            assignment.grant.definition.requiredChecks
                             |> Set.toList
                             |> List.map (fun name ->
-                                let latest = observed |> List.tryFind (fun item -> item.requirement = name)
+                                let latest = observed |> List.tryFind (fun item -> item.checkName = name)
 
                                 {| requirement = name
                                    call = latest |> Option.map (fun item -> CallId.toText item.call)
@@ -557,9 +527,9 @@ module DelegationStore =
                                     goal
                                     |> Option.map (fun goal ->
                                         {| revision = goal.revision
-                                           state = GoalRecords.state goal.state
+                                           state = WorkRecords.state goal.state
                                            reason = ExactText.value goal.reason
-                                           evidence = goal.evidence |> List.map CallId.toText |})
+                                           evidence = goal.verificationCalls |> List.map CallId.toText |})
                                    reason = reason
                                    unresolved =
                                     active
@@ -575,13 +545,13 @@ module DelegationStore =
                             | Some subject, Some(verdict, _) ->
                                 CheckResults.content
                                     (Some assignment.call)
-                                    { requirement = subject.requirement
+                                    { checkName = subject.checkName
                                       verdict = verdict
                                       details =
                                         AgentContent.tryCreate
                                             limits
                                             (AgentContent.parts report
-                                             @ (AgentContent.references assignment.brief.inputs
+                                             @ (AgentContent.references assignment.grant.inputs
                                                 |> List.map ContentPart.Reference))
                                         |> Database.require }
                             | _ -> report
@@ -603,14 +573,14 @@ module DelegationStore =
                               session = assignment.parent
                               position = nextPosition transaction
                               source = InputSource.Session child.id
-                              kind = InputKind.Completion
+                              kind = InputKind.DeferredResult
                               content = report }
 
                         appendInput transaction input "child-report"
 
                         let checkContent =
                             observed
-                            |> List.collect (fun item -> GoalSnapshots.resultContent transaction item.position)
+                            |> List.collect (fun item -> WorkQueries.resultContent transaction item.position)
 
                         for body in checkContent do
                             grantContent transaction assignment.parent input.position body
@@ -637,9 +607,9 @@ module DelegationStore =
 
                             execute
                                 transaction
-                                "INSERT INTO check_results(input_id, requirement, verdict, adapter) VALUES (@input, @requirement, @verdict, @adapter);"
+                                "INSERT INTO check_results(input_id, check_name, verdict, adapter) VALUES (@input, @check_name, @verdict, @adapter);"
                                 [ "@input", box (InputId.toText input.id)
-                                  "@requirement", box subject.requirement
+                                  "@check_name", box subject.checkName
                                   "@verdict", box (CheckResults.verdict verdict)
                                   "@adapter", box source.adapterFingerprint ]
                             |> ignore
@@ -678,12 +648,12 @@ module DelegationStore =
                     use arguments = System.Text.Json.JsonDocument.Parse(ExactText.value tool.arguments)
 
                     if
-                        arguments.RootElement.GetProperty("name").GetString() <> subject.requirement
-                        || not (Set.contains subject.requirement transaction.checks)
+                        arguments.RootElement.GetProperty("name").GetString() <> subject.checkName
+                        || not (Set.contains subject.checkName transaction.checks)
                     then
                         Dispatch.reject "The review subject must match its configured check."
 
-                    if brief.goal || not brief.requiredChecks.IsEmpty then
+                    if brief.goal || not brief.definition.requiredChecks.IsEmpty then
                         Dispatch.reject "A configured review cannot recursively require further checks."
                 | _ -> ()
 
@@ -706,11 +676,10 @@ module DelegationStore =
                     Authority.validateChild source.binding brief.binding
                     Authority.validateChild parent.binding brief.binding
 
-                    if String.IsNullOrWhiteSpace(ExactText.value brief.objective) then
-                        Dispatch.reject "A child requires an objective."
-
                     Delegation.validateBrief transaction brief
-                    Delegation.validateDeadline (Delegation.deadline transaction parent) brief.deadline
+
+                    WorkDefinition.validateDeadline (Delegation.deadline transaction parent) brief.definition.deadline
+                    |> Dispatch.require
 
                     let count =
                         scalar transaction "SELECT COUNT(*) FROM sessions WHERE root_id <> id AND ended = 0;" []
@@ -728,7 +697,10 @@ module DelegationStore =
                         { call = sourceCall
                           parent = parent.id
                           revision = 1L
-                          brief = brief
+                          grant =
+                            { definition = brief.definition
+                              inputs = brief.inputs
+                              binding = brief.binding }
                           review = review }
 
                     let presentation = Delegation.presentation limits assignment
@@ -762,8 +734,15 @@ module DelegationStore =
 
                     appendInput transaction input "assignment"
 
-                    if brief.goal then
-                        GoalRecords.set transaction limits input (Some(Delegation.goalDefinition brief))
+                    WorkRecords.start
+                        transaction
+                        limits
+                        input
+                        (if brief.goal then
+                             WorkPolicy.ContinueUntilAccepted
+                         else
+                             WorkPolicy.ReturnWhenStopped)
+                        brief.definition
 
                     rememberContent transaction "assignment" (SessionId.toText id) [ presentation ]
 
@@ -776,7 +755,7 @@ module DelegationStore =
                           "@parent", box (SessionId.toText parent.id)
                           "@meaning", box meaning
                           "@deadline",
-                          (brief.deadline
+                          (brief.definition.deadline
                            |> Option.map (fun (Instant value) -> box value)
                            |> Option.defaultValue (box DBNull.Value)) ]
                     |> ignore
@@ -830,83 +809,105 @@ module DelegationStore =
                     if (dispatchControlsIn transaction child.id).ended then
                         Dispatch.reject "The child has ended."
 
+                    WorkRecords.requireOpenAssignment transaction child
+
                     Delegation.validateReferences transaction parent body
 
-                    revision
-                    |> Option.iter (fun revision ->
-                        let assignment = child.assignment.Value
-                        let previous = assignment.brief
-                        let inherited = (effectiveSessionIn transaction child.id |> Option.get).binding
+                    let revisedPolicy =
+                        revision
+                        |> Option.map (fun revision ->
+                            let assignment = child.assignment.Value
+                            let granted = assignment.grant
 
-                        let binding =
-                            { inherited with
-                                tools = revision.tools |> Option.defaultValue inherited.tools
-                                workingDirectory =
-                                    revision.workingDirectory |> Option.defaultValue inherited.workingDirectory
-                                readScope = revision.readScope |> Option.defaultValue inherited.readScope
-                                writeScope = revision.writeScope |> Option.defaultValue inherited.writeScope }
+                            let previous: DelegationBrief =
+                                { definition = granted.definition
+                                  inputs = granted.inputs
+                                  binding = granted.binding
+                                  goal =
+                                    (WorkRecords.read transaction child.id |> Option.get).policy = WorkPolicy.ContinueUntilAccepted }
 
-                        let brief =
-                            { previous with
-                                objective = revision.objective |> Option.defaultValue previous.objective
-                                inputs = revision.inputs |> Option.defaultValue previous.inputs
-                                binding = binding
-                                requiredChecks =
-                                    revision.requiredChecks |> Option.defaultValue previous.requiredChecks
-                                goal = revision.goal |> Option.defaultValue previous.goal
-                                deadline = revision.deadline |> Option.orElse previous.deadline }
+                            let inherited = (effectiveSessionIn transaction child.id |> Option.get).binding
 
-                        if String.IsNullOrWhiteSpace(ExactText.value brief.objective) then
-                            Dispatch.reject "A child requires an objective."
+                            let binding =
+                                { inherited with
+                                    tools = revision.tools |> Option.defaultValue inherited.tools
+                                    workingDirectory =
+                                        revision.workingDirectory |> Option.defaultValue inherited.workingDirectory
+                                    readScope = revision.readScope |> Option.defaultValue inherited.readScope
+                                    writeScope = revision.writeScope |> Option.defaultValue inherited.writeScope }
 
-                        Delegation.validateBrief transaction brief
+                            let brief =
+                                { previous with
+                                    definition =
+                                        { objective =
+                                            revision.objective |> Option.defaultValue previous.definition.objective
+                                          requiredChecks =
+                                            revision.requiredChecks
+                                            |> Option.defaultValue previous.definition.requiredChecks
+                                          deadline = revision.deadline |> Option.orElse previous.definition.deadline }
+                                    inputs = revision.inputs |> Option.defaultValue previous.inputs
+                                    binding = binding
+                                    goal = revision.goal |> Option.defaultValue previous.goal }
 
-                        if not (Set.isSubset previous.requiredChecks brief.requiredChecks) then
-                            Dispatch.reject "A revision cannot remove assigned requirements."
+                            Delegation.validateBrief transaction brief
 
-                        let caller = Delegation.admittedSource transaction (set [ "delegate" ]) sourceCall
-                        Authority.validateChild previous.binding binding
-                        Authority.validateChild caller.binding binding
-                        Authority.validateChild (effectiveSessionIn transaction parent |> Option.get).binding binding
-                        Delegation.validateDeadline previous.deadline brief.deadline
-                        Delegation.validateReferences transaction parent brief.inputs
+                            WorkDefinition.validateRevision previous.definition brief.definition
+                            |> Dispatch.require
 
-                        let assignment =
-                            { assignment with
-                                brief = brief
-                                revision = assignment.revision + 1L }
+                            let caller = Delegation.admittedSource transaction (set [ "delegate" ]) sourceCall
+                            Authority.validateChild previous.binding binding
+                            Authority.validateChild caller.binding binding
 
-                        let presentation = Delegation.presentation limits assignment
+                            Authority.validateChild
+                                (effectiveSessionIn transaction parent |> Option.get).binding
+                                binding
 
-                        let updated =
-                            { child with
-                                binding = binding
-                                assignment = Some assignment }
+                            Delegation.validateReferences transaction parent brief.inputs
 
-                        execute
-                            transaction
-                            "UPDATE sessions SET payload = @payload WHERE id = @session;"
-                            [ "@payload", Database.blob updated
-                              "@session", box (SessionId.toText child.id) ]
-                        |> ignore
+                            let assignment =
+                                { assignment with
+                                    grant =
+                                        { definition = brief.definition
+                                          inputs = brief.inputs
+                                          binding = brief.binding }
+                                    revision = assignment.revision + 1L }
 
-                        execute
-                            transaction
-                            "UPDATE deferred_results SET due_at = @due WHERE call_id = @call;"
-                            [ "@call", box (CallId.toText handle)
-                              "@due",
-                              brief.deadline
-                              |> Option.map (fun (Instant due) -> box due)
-                              |> Option.defaultValue (box DBNull.Value) ]
-                        |> ignore
+                            let presentation = Delegation.presentation limits assignment
 
-                        execute
-                            transaction
-                            "DELETE FROM record_content WHERE record_kind = 'assignment' AND record_id = @session;"
-                            [ "@session", box (SessionId.toText child.id) ]
-                        |> ignore
+                            let updated =
+                                { child with
+                                    binding = binding
+                                    assignment = Some assignment }
 
-                        rememberContent transaction "assignment" (SessionId.toText child.id) [ presentation ])
+                            execute
+                                transaction
+                                "UPDATE sessions SET payload = @payload WHERE id = @session;"
+                                [ "@payload", Database.blob updated
+                                  "@session", box (SessionId.toText child.id) ]
+                            |> ignore
+
+                            execute
+                                transaction
+                                "UPDATE deferred_results SET due_at = @due WHERE call_id = @call;"
+                                [ "@call", box (CallId.toText handle)
+                                  "@due",
+                                  brief.definition.deadline
+                                  |> Option.map (fun (Instant due) -> box due)
+                                  |> Option.defaultValue (box DBNull.Value) ]
+                            |> ignore
+
+                            execute
+                                transaction
+                                "DELETE FROM record_content WHERE record_kind = 'assignment' AND record_id = @session;"
+                                [ "@session", box (SessionId.toText child.id) ]
+                            |> ignore
+
+                            rememberContent transaction "assignment" (SessionId.toText child.id) [ presentation ]
+
+                            if brief.goal then
+                                WorkPolicy.ContinueUntilAccepted
+                            else
+                                WorkPolicy.ReturnWhenStopped)
 
                     let pending =
                         scalar
@@ -927,11 +928,9 @@ module DelegationStore =
                           content = body }
 
                     appendInput transaction input meaning
+                    WorkRecords.resume transaction child.id
 
-                    if revision.IsSome then
-                        let brief = (sessionIn transaction child.id |> Option.get).assignment.Value.brief
-
-                        if brief.goal then
-                            GoalRecords.set transaction limits input (Some(Delegation.goalDefinition brief))
-                        elif GoalRecords.read transaction child.id |> Option.exists Goals.isOpen then
-                            GoalRecords.set transaction limits input None)
+                    revisedPolicy
+                    |> Option.iter (fun policy ->
+                        let grant = (sessionIn transaction child.id |> Option.get).assignment.Value.grant
+                        WorkRecords.start transaction limits input policy grant.definition))

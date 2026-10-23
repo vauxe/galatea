@@ -138,8 +138,11 @@ module internal ReviewCheck =
                                 |> Failures.require
 
                             let brief =
-                                { objective =
-                                    ExactText.tryCreate limits.maxInlineUtf8Bytes instructions |> Failures.require
+                                { definition =
+                                    { objective =
+                                        ExactText.tryCreate limits.maxInlineUtf8Bytes instructions |> Failures.require
+                                      requiredChecks = Set.empty
+                                      deadline = store.CallDeadline context.callId |> Failures.require }
                                   inputs = inputs
                                   binding =
                                     { parent.binding with
@@ -152,11 +155,9 @@ module internal ReviewCheck =
                                         tools = offered
                                         readScope = []
                                         writeScope = [] }
-                                  requiredChecks = Set.empty
-                                  goal = false
-                                  deadline = store.CallDeadline context.callId |> Failures.require }
+                                  goal = false }
 
-                            store.StartChild(limits, context.callId, brief, review = { requirement = requirement })
+                            store.StartChild(limits, context.callId, brief, review = { checkName = requirement })
                             |> Failures.require
 
                     let assignment =
@@ -168,7 +169,7 @@ module internal ReviewCheck =
 
                     let receipt =
                         JsonSerializer.Serialize
-                            {| requirement = subject.requirement
+                            {| requirement = subject.checkName
                                verdict = "unknown"
                                status = "pending"
                                child = SessionId.toText child
@@ -178,7 +179,7 @@ module internal ReviewCheck =
                     let body =
                         Content.result (
                             AgentContent.parts receipt
-                            @ (AgentContent.references assignment.brief.inputs
+                            @ (AgentContent.references assignment.grant.inputs
                                |> List.map ContentPart.Reference)
                         )
 

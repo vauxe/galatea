@@ -64,6 +64,7 @@ Examples include goal revisions, deadline exhaustion, and child blockers.
 Cache reuse follows the provider's rules.
 
 Runtime presents the current goal or delegation brief from records.
+When both have the same work definition, Runtime presents that definition once and retains the brief's selected context.
 The presentation includes requirements, deadline, and source references.
 It appears on the first turn, after compaction, and after relevant changes.
 Runtime retains this bounded presentation with the request.

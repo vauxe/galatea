@@ -18,8 +18,12 @@ Runtime then admits the resulting replies and tool requests.
 `Transcript` converts records into conversation items.
 `NativeEnvelope` holds provider-specific replay data.
 
-A goal records an authorized objective, state, check evidence, and continuation
-count. `goal_decide` requests waiting, completion, or failure.
+A `WorkDefinition` records an objective, required checks, and deadline.
+Goals and delegation briefs share its validation and narrowing rules.
+
+A `Work` record owns execution policy, phase, completion candidates, and the continuation count.
+Ordinary assignments and continued goals use the same lifecycle rules.
+`goal_decide` requests waiting, completion, or failure.
 Runtime can schedule bounded continuation after a natural model stop.
 A delegated task uses the same record model in a child Session.
 
@@ -31,12 +35,12 @@ A delegated task uses the same record model in a child Session.
 | [Admission.fs](Admission.fs) | Validates input sources and model output items. Builds transcript items and orders new inputs. |
 | [Content.fs](Content.fs) | Defines validated text, content digests, references, and content parts. Enforces size checks. |
 | [RecordIdentity.fs](RecordIdentity.fs) | Defines distinct identity types and stable derivation for Sessions, Inputs, Calls, and Attempts. |
-| [Goals.fs](Goals.fs) | Defines goal and check types. Validates goal definitions and decisions against recorded evidence. |
+| [Work.fs](Work.fs) | Defines work policies, phases, completion candidates, and checks. Owns pure completion, resumption, and settlement rules. |
 | [Primitives.fs](Primitives.fs) | Provides UTC instants, strict UTF-8, unambiguous field encoding, and SHA-256 helpers. |
 
 Read `Records.fs` and `Admission.fs` first.
 Then follow their content and identity types.
-For continued work or delegation, read `Goals.fs`.
+For continued work or delegation, read `Work.fs`.
 [Galatea.Core.fsproj](Galatea.Core.fsproj) lists the required F# compilation order.
 
 The [architecture](../../ARCHITECTURE.md) owns the execution model.

@@ -103,9 +103,8 @@ Repository tests also check the following behavior without a real provider:
   separate charges. Unknown usage retains its reservation.
 - Content-reference reads work without workspace access. Concurrent patches
   cannot both pass a stale version check and overwrite each other.
-- Changes to cited evidence invalidate a goal decision. Unrelated settled
-  results do not invalidate it. Evidence for an older output cannot verify a
-  new output.
+- Unread guidance invalidates goal verification, including after restart. Unrelated settled results do not invalidate a decision.
+  Runtime runs fresh required checks for each completion request. Artifact adapters own binding checks to the delivered version.
 - Pending timer notices survive compaction, retention, backup, and restart in
   the tested cases. Delivery occurs once, unless cancellation removes the
   obligation.

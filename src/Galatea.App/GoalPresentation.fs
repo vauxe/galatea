@@ -5,9 +5,9 @@ open Galatea.Core
 open Galatea.Protocol
 
 module internal GoalPresentation =
-    let snapshot (goal: Goal) : GoalSnapshot =
+    let snapshot (goal: Work) : GoalSnapshot =
         { revision = goal.revision
-          state = Goals.stateName goal.state
+          state = Work.stateName goal.state
           objective = ExactText.value goal.definition.objective
           requirements = Set.toList goal.definition.requiredChecks
           deadline =
@@ -17,5 +17,5 @@ module internal GoalPresentation =
                     .FromUnixTimeMilliseconds(instant)
                     .UtcDateTime.ToString("O", Globalization.CultureInfo.InvariantCulture))
           reason = ExactText.value goal.reason
-          evidence = goal.evidence |> List.map CallId.toText
+          evidence = goal.verificationCalls |> List.map CallId.toText
           waiting_for = goal.waitingFor |> List.map CallId.toText }

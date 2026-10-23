@@ -226,12 +226,13 @@ let tests =
                                 store.StartChild(
                                     limits,
                                     source.id,
-                                    { objective = exact "Finish child work."
+                                    { definition =
+                                        { objective = exact "Finish child work."
+                                          requiredChecks = Set.empty
+                                          deadline = None }
                                       inputs = body "Selected context."
                                       binding = source.binding
-                                      requiredChecks = Set.empty
-                                      goal = false
-                                      deadline = None }
+                                      goal = false }
                                 )
                                 |> ok
 
@@ -601,7 +602,7 @@ let tests =
                                         let value =
                                             if name = "check" then
                                                 ToolOutput.Check
-                                                    { requirement = "artifact"
+                                                    { checkName = "artifact"
                                                       verdict = CheckVerdict.Pass
                                                       details = body returned }
                                             else
@@ -1044,7 +1045,7 @@ let tests =
 
                             Expect.equal
                                 (store.Goal receipt.session |> ok |> Option.get).state
-                                GoalState.Waiting
+                                WorkState.Waiting
                                 "the decision remains executable with restricted selection"
 
                             control store receipt.session "clear" (SessionControl.Goal(1L, None))
@@ -1165,7 +1166,7 @@ let tests =
 
                         Expect.equal
                             (store.Goal receipt.session |> ok |> Option.get).state
-                            GoalState.Waiting
+                            WorkState.Waiting
                             "decision commits")
                 testCase "a refreshed Respond retry can request completion after a check arrives"
                 <| fun () ->
@@ -1231,7 +1232,7 @@ let tests =
 
 
                         let report =
-                            { requirement = "artifact"
+                            { checkName = "artifact"
                               verdict = CheckVerdict.Pass
                               details = body "The artifact passed after the first response attempt." }
 
@@ -1282,10 +1283,10 @@ let tests =
 
                         Expect.equal
                             goal.state
-                            GoalState.Verifying
+                            WorkState.Verifying
                             "the retried request snapshot authorizes completion, which Runtime then verifies"
 
-                        Expect.equal goal.evidence.Length 1 "Runtime admits its own required check")
+                        Expect.equal goal.verificationCalls.Length 1 "Runtime admits its own required check")
                 testCase "new guidance wakes a waiting goal and natural stops share the continuation limit"
                 <| fun () ->
                     temporary (fun root store ->
@@ -1331,13 +1332,13 @@ let tests =
 
                         Expect.equal
                             (store.Goal receipt.session |> ok |> Option.get).state
-                            GoalState.Waiting
+                            WorkState.Waiting
                             "the goal waits for guidance"
 
                         admit store root "guidance" [] |> ignore
                         run store configuration receipt.session
                         let goal = store.Goal receipt.session |> ok |> Option.get
-                        Expect.equal goal.state GoalState.Active "consuming guidance leaves the old wait"
+                        Expect.equal goal.state WorkState.Active "consuming guidance leaves the old wait"
                         Expect.equal turns 3 "guidance and one continuation each receive an ordinary response"
                         Expect.equal goal.continuations 2 "natural stops consume the continuation allowance"
 

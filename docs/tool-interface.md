@@ -147,7 +147,8 @@ Runtime applies content limits to result presentation.
 Ledger failures stop dispatch.
 Adapters propagate `StoreFailure`; they must not convert it into an external outcome.
 
-`ToolOutput.Content` carries optional ordinary content. `ToolOutput.Check` carries a `CheckReport` with its requirement, verdict, and details.
+`ToolOutput.Content` carries optional ordinary content. `ToolOutput.Check` carries a `CheckReport` with its `checkName`, verdict, and details.
+The external receipt field `requirement` identifies this configured check name.
 Runtime saves the check fields independently of displayed text and applies presentation retention to the details.
 Only a named check can return check evidence. Runtime validates its requirement against the admitted Call and configured checks.
 Model-facing receipts add the Runtime Call identity when rendered. Adapter execution evidence never derives from those receipts.
@@ -311,8 +312,8 @@ Decision effects and the receipt commit in one transaction.
 A valid `complete` decision starts verification under [Goals](../ARCHITECTURE.md#goals).
 Runtime admits one Call for each required check, with no native tool message.
 These Calls do not wake the model. When all of them settle, including deferred
-review reports, Runtime completes the goal if every verdict is `pass`.
-Otherwise it reopens the goal with a continuation that lists each verdict and Call.
+review reports, Runtime completes the goal if every verdict is `pass` and the decision remains current.
+If current verification fails, Runtime reopens the goal with a continuation that lists each verdict and Call.
 A Session without the `check` tool cannot complete a goal that has required checks.
 
 Runtime binds every required checker before it admits verification Calls.
@@ -340,8 +341,8 @@ Those Calls continue through their normal lifecycle.
 For a child goal, [terminal reporting](subagents.md#report) ends the child
 Session and cancels its remaining work where possible.
 
-Verification runs after the model stops working, so checks examine the state
-that the model asked to complete. Earlier check results never complete a goal.
+Verification runs after the completion request. Each check examines the input supplied by its adapter at execution time.
+Earlier check results never complete a goal.
 Live service checks record an observation and its time.
 They do not certify future service state.
 
@@ -358,6 +359,8 @@ producer's write authority.
 
 Evidence for several objects does not prove that they form the final
 deliverable. If required, the artifact adapter must bind that relationship.
+`Work.verificationCalls` projects the current or terminal completion candidate. Failed or superseded candidates remain in execution history.
+These references do not certify a common artifact version.
 
 Publication, deployment, and artifact delivery are ordinary tool actions.
 Their adapters bind the exact output and check required evidence and

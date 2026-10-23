@@ -126,6 +126,111 @@ let private checkCalls (store: Store) root names =
 
     session, calls
 
+/// A committed completion decision and its running Runtime-owned check.
+let private beginVerification (store: Store) root deadline =
+    let session = prepare store root
+
+    store.ApplyControl(
+        limits,
+        session,
+        "grant",
+        owner,
+        SessionControl.Bind
+            { BindingChange.empty with
+                tools = Some(set [ "check" ]) },
+        Instant 1L
+    )
+    |> ok
+    |> ignore
+
+    store.ApplyControl(
+        limits,
+        session,
+        "goal",
+        owner,
+        SessionControl.Goal(
+            0L,
+            Some
+                { definition "Finish" with
+                    deadline = deadline }
+        ),
+        Instant 2L
+    )
+    |> ok
+    |> ignore
+
+    let inputs = store.PendingInputs session |> ok
+
+    let request: TurnRequest =
+        { session = session
+          purpose = ModelPurpose.Respond
+          binding = (store.Session session |> ok |> Option.get).binding
+          prefix = body "instructions"
+          prefixDigest = "prefix"
+          tools = [ GoalTool.declaration ]
+          conversation = Transcript.appendInputs [] inputs
+          envelopes = []
+          inputs = inputs |> List.map _.id }
+
+    let _, model = store.ClaimTurn(request, "model", Instant 3L) |> ok
+
+    let response: TurnResponse =
+        { items =
+            [ ModelItem.ToolCall
+                  { name = "goal_decide"
+                    providerCallId = "complete"
+                    arguments = text """{"action":"complete","reason":"Finished."}""" } ]
+          envelope = None
+          visibleReasoning = None
+          stopReason = StopReason.ToolUse
+          usage = ModelUsage.unknown }
+
+    let _, calls, _ =
+        store.CommitTurn(
+            limits,
+            model.id,
+            response,
+            (fun _ _ -> Ok(GoalTool.fingerprint, ReplayPolicy.Repeatable, None)),
+            Instant 4L
+        )
+        |> ok
+
+    let _, decision = store.ClaimCall(limits, calls.Head.id, Instant 5L) |> ok
+
+    store.CompleteCall(
+        limits,
+        decision.id,
+        CallOutcome.Returned(ToolOutput.Content None),
+        Instant 6L,
+        goalBinding = checkBinding
+    )
+    |> ok
+    |> ignore
+
+    let goal = store.Goal session |> ok |> Option.get
+    Expect.equal goal.state WorkState.Verifying "completion awaits checks"
+
+    let _, check =
+        store.ClaimCall(limits, List.exactlyOne goal.verificationCalls, Instant 7L)
+        |> ok
+
+    session, request, check
+
+let private completeVerificationCheck (store: Store) (check: Attempt) verdict =
+    store.CompleteCall(
+        limits,
+        check.id,
+        CallOutcome.Returned(
+            ToolOutput.Check
+                { checkName = "tests"
+                  verdict = verdict
+                  details = body "Observed check result." }
+        ),
+        Instant 8L
+    )
+    |> ok
+    |> ignore
+
 let tests =
     testList
         "goals"
@@ -406,7 +511,7 @@ let tests =
                                         Task.FromResult(
                                             CallOutcome.Returned(
                                                 ToolOutput.Check
-                                                    { requirement = "tests"
+                                                    { checkName = "tests"
                                                       verdict = verdict
                                                       details =
                                                         AgentContent.tryCreate
@@ -462,7 +567,10 @@ let tests =
                             let goal = store.Goal session |> ok |> Option.get
                             let latest = store.LatestChecks session |> ok |> List.exactlyOne
 
-                            Expect.equal goal.evidence [ latest.call ] "the goal names the check Call that verified it"
+                            Expect.equal
+                                goal.verificationCalls
+                                (if verdict = CheckVerdict.Pass then [ latest.call ] else [])
+                                "only accepted verification remains attached to the work; failed checks remain in history"
 
                             let conversation, _ = store.Conversation(session, limits) |> ok
 
@@ -486,12 +594,12 @@ let tests =
                             if verdict = CheckVerdict.Pass then
                                 Expect.equal turns 1 "a verified completion needs no extra model turn"
                                 Expect.equal checks 1 "Runtime ran the required check once"
-                                Expect.equal goal.state GoalState.Completed "passing checks complete the goal"
+                                Expect.equal goal.state WorkState.Completed "passing checks complete the goal"
                                 Expect.isFalse (store.HasUsefulInput session |> ok) "completion leaves no work"
                             else
                                 Expect.notEqual
                                     goal.state
-                                    GoalState.Completed
+                                    WorkState.Completed
                                     "a failed check never completes the goal"
 
                                 Expect.isTrue
@@ -618,7 +726,7 @@ let tests =
                         Expect.isSome receipt "the decision keeps its native result"
                         Expect.isTrue (store.HasUsefulInput session |> ok) "the model can correct the decision"
                         let goal = store.Goal session |> ok |> Option.get
-                        Expect.equal goal.state GoalState.Active "failed admission cannot start verification"
+                        Expect.equal goal.state WorkState.Active "failed admission cannot start verification"
                         Expect.equal goal.continuations 1 "the rejected decision consumes its allowance"
                         // The next ordinary model turn can still be claimed.
                         let history, envelopes = store.Conversation(session, limits) |> ok
@@ -634,19 +742,152 @@ let tests =
                         )
                         |> ok
                         |> ignore)
+                testCase "unread guidance invalidates verification before settlement and after restart"
+                <| fun () ->
+                    for restart in [ false; true ] do
+                        for settleBeforeResult in [ false; true ] do
+                            for verdict in [ CheckVerdict.Pass; CheckVerdict.Fail ] do
+                                temporary (fun root ->
+                                    let arrange (store: Store) =
+                                        let session, request, check = beginVerification store root None
+
+                                        let receipt =
+                                            store.AdmitMessage(
+                                                limits,
+                                                { requestId = "new-guidance"
+                                                  selector = "main"
+                                                  requestedWorkdir = None
+                                                  binding = request.binding
+                                                  content = body "Fix the missing requirement before completing." }
+                                            )
+                                            |> ok
+
+                                        Expect.equal
+                                            (store.Goal session |> ok |> Option.get).phase
+                                            WorkPhase.Active
+                                            "guidance invalidates at admission, before any maintenance scan"
+
+                                        if settleBeforeResult then
+                                            store.SettleWorkVerifications(limits, Instant 8L) |> ok |> ignore
+
+                                            Expect.equal
+                                                (store.Goal session |> ok |> Option.get).state
+                                                WorkState.Active
+                                                "guidance invalidates even a running verification"
+
+                                        completeVerificationCheck store check verdict
+                                        session, request, receipt
+
+                                    let finish (store: Store) (session, request, receipt: MessageReceipt) =
+                                        store.SettleWorkVerifications(limits, Instant 9L) |> ok |> ignore
+                                        let goal = store.Goal session |> ok |> Option.get
+
+                                        Expect.equal
+                                            goal.state
+                                            WorkState.Active
+                                            "stale checks cannot finish or fail the revised work"
+
+                                        Expect.equal
+                                            goal.continuations
+                                            0
+                                            "supersession does not spend the continuation allowance"
+
+                                        Expect.isEmpty
+                                            goal.verificationCalls
+                                            "obsolete checks are not current verification"
+
+                                        let pending = store.PendingInputs session |> ok
+
+                                        Expect.isTrue
+                                            (pending |> List.exists (fun input -> input.id = receipt.input))
+                                            "guidance remains available to the next request"
+
+                                        let history, envelopes = store.Conversation(session, limits) |> ok
+
+                                        store.ClaimTurn(
+                                            { request with
+                                                conversation = Transcript.appendInputs history pending
+                                                envelopes = envelopes
+                                                inputs = pending |> List.map _.id },
+                                            "model",
+                                            Instant 10L
+                                        )
+                                        |> ok
+                                        |> ignore
+
+                                        Expect.equal
+                                            (store.Goal session |> ok |> Option.get).state
+                                            WorkState.Active
+                                            "the next turn retains authorization to continue"
+
+                                    if restart then
+                                        let prepared =
+                                            use store = Store.openDirectory root |> ok
+                                            arrange store
+
+                                        use reopened = Store.openDirectory root |> ok
+                                        finish reopened prepared
+                                    else
+                                        use store = Store.openDirectory root |> ok
+                                        finish store (arrange store))
+                testCase "context-only input does not invalidate completed checks"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session, request, check = beginVerification store root None
+
+                        store.AdmitMessage(
+                            limits,
+                            { requestId = "context"
+                              selector = "main"
+                              requestedWorkdir = None
+                              binding = request.binding
+                              content = body "Additional reference data." },
+                            contextOnly = "reference"
+                        )
+                        |> ok
+                        |> ignore
+
+                        completeVerificationCheck store check CheckVerdict.Pass
+                        store.SettleWorkVerifications(limits, Instant 9L) |> ok |> ignore
+
+                        Expect.equal
+                            (store.Goal session |> ok |> Option.get).state
+                            WorkState.Completed
+                            "context without requested work does not supersede the decision")
+                testCase "verification rechecks its deadline in the completion transaction"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session, _, check = beginVerification store root (Some(Instant 9L))
+                        completeVerificationCheck store check CheckVerdict.Pass
+                        store.SettleWorkVerifications(limits, Instant 9L) |> ok |> ignore
+
+                        Expect.equal
+                            (store.Goal session |> ok |> Option.get).state
+                            WorkState.Failed
+                            "passing checks cannot complete an expired goal")
                 testCase "a new model turn supersedes an unfinished verification"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
-                        let session = prepare store root
-                        let goal = goalForChecks store session (Instant 1L)
+                        let session, _, check = beginVerification store root None
 
-                        let verifying =
-                            { goal with
-                                state = GoalState.Verifying }
-
-                        store.Transact(fun transaction -> GoalRecords.save transaction session verifying)
+                        store.Transact(fun transaction ->
+                            StoreRecords.derivedInput
+                                transaction
+                                session
+                                check.call
+                                "followup"
+                                InputKind.Continuation
+                                (body "Resume work."))
                         |> ok
+                        |> ignore
+
+                        Expect.equal
+                            (store.Goal session |> ok |> Option.get).state
+                            WorkState.Verifying
+                            "non-guidance input does not invalidate the candidate at admission"
 
                         let current = store.Session session |> ok |> Option.get
                         let inputs = store.PendingInputs session |> ok
@@ -658,18 +899,19 @@ let tests =
                               prefix = body "instructions"
                               prefixDigest = "prefix"
                               tools = []
-                              conversation = Transcript.appendInputs [] inputs
+                              conversation =
+                                Transcript.appendInputs (store.Conversation(session, limits) |> ok |> fst) inputs
                               envelopes = []
                               inputs = inputs |> List.map _.id },
                             "model",
-                            Instant 2L
+                            Instant 10L
                         )
                         |> ok
                         |> ignore
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
-                            GoalState.Active
+                            WorkState.Active
                             "new work makes the earlier verification obsolete")
                 testCase "goal creation revision and redelivery commit one ready continuation"
                 <| fun () ->
@@ -768,7 +1010,7 @@ let tests =
                         use restored = Store.openDirectory root |> ok
                         let current = restored.Goal session |> ok |> Option.get
                         Expect.equal current.source source "authorization survives restart"
-                        Expect.equal current.state GoalState.Active "restart preserves the goal"
+                        Expect.equal current.state WorkState.Active "restart preserves the goal"
                         Expect.equal (ready restored session).Length 1 "restart creates no duplicate continuation")
                 testCase "actions from an in-flight turn retain their admitted goal revision"
                 <| fun () ->
@@ -845,7 +1087,7 @@ let tests =
                                 store.Transact(fun transaction ->
                                     StoreRecords.scalar
                                         transaction
-                                        "SELECT goal_revision FROM calls WHERE id = @id;"
+                                        "SELECT work_revision FROM calls WHERE id = @id;"
                                         [ "@id", box (CallId.toText recorded.id) ]
                                     |> unbox<int64>)
                                 |> ok
@@ -931,7 +1173,7 @@ let tests =
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
-                            GoalState.Cancelled
+                            WorkState.Cancelled
                             "cleared pursuit is recorded"
 
                         Expect.isEmpty (ready store session) "queued automatic continuation retired"
@@ -963,7 +1205,7 @@ let tests =
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
-                            GoalState.Cancelled
+                            WorkState.Cancelled
                             "resume does not recreate cancelled goals"
 
                         Expect.isEmpty (ready store session) "old goal stays stopped")
@@ -979,7 +1221,7 @@ let tests =
                             let _, first = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
 
                             let report =
-                                { requirement = "tests"
+                                { checkName = "tests"
                                   verdict = CheckVerdict.Pass
                                   details = body "passed" }
 
@@ -1004,7 +1246,7 @@ let tests =
                     temporary (fun root ->
 
                         let report =
-                            { requirement = "tests"
+                            { checkName = "tests"
                               verdict = CheckVerdict.Pass
                               details = body "Observed passing tests." }
 
@@ -1063,7 +1305,7 @@ let tests =
                             let session, calls = checkCalls store root [ "check"; "check"; "echo"; "check" ]
 
                             let receipt verdict =
-                                { requirement = "tests"
+                                { checkName = "tests"
                                   verdict = verdict
                                   details = body "Observed result." }
 
@@ -1112,7 +1354,7 @@ let tests =
                             let _, unknown = store.ClaimCall(limits, calls[3].id, Instant 10L) |> ok
 
                             let undetermined =
-                                { requirement = "tests"
+                                { checkName = "tests"
                                   verdict = CheckVerdict.Unknown
                                   details = body "The result could not be established." }
 
@@ -1146,7 +1388,7 @@ let tests =
                         let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
 
                         let passing =
-                            { requirement = "tests"
+                            { checkName = "tests"
                               verdict = CheckVerdict.Pass
                               details = body "passed" }
 
@@ -1187,7 +1429,7 @@ let tests =
                         let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
 
                         let report: CheckReport =
-                            { requirement = "wrong"
+                            { checkName = "wrong"
                               verdict = CheckVerdict.Pass
                               details = body "Result" }
 
@@ -1215,7 +1457,7 @@ let tests =
                         store.CompleteCall(
                             limits,
                             attempt.id,
-                            CallOutcome.Returned(ToolOutput.Check { report with requirement = "tests" }),
+                            CallOutcome.Returned(ToolOutput.Check { report with checkName = "tests" }),
                             Instant 5L
                         )
                         |> ok

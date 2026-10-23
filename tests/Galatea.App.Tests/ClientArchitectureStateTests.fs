@@ -1056,7 +1056,7 @@ let tests =
 
                     use newPage =
                         JsonDocument.Parse
-                            "{\"session_id\":\"s\",\"version\":\"v2\",\"entries\":[{\"id\":\"new\"}],\"cursor\":\"next\"}"
+                            "{\"session_id\":\"s\",\"version\":\"v2\",\"entries\":[{\"id\":\"new\",\"kind\":\"tool\",\"name\":\"new\",\"description\":\"\",\"shortened\":false}],\"cursor\":\"next\",\"binding\":{\"model\":\"test\",\"workdir\":\"/project\",\"tools\":[],\"read_scope\":[],\"write_scope\":[]}}"
 
                     let loaded, _ =
                         ClientState.update
@@ -1075,7 +1075,8 @@ let tests =
                             | _ -> None)
 
                     use changed =
-                        JsonDocument.Parse "{\"session_id\":\"s\",\"version\":\"v3\",\"entries\":[{\"id\":\"other\"}]}"
+                        JsonDocument.Parse
+                            "{\"session_id\":\"s\",\"version\":\"v3\",\"entries\":[{\"id\":\"other\",\"kind\":\"tool\",\"name\":\"other\",\"description\":\"\",\"shortened\":false}],\"binding\":{\"model\":\"test\",\"workdir\":\"/project\",\"tools\":[],\"read_scope\":[],\"write_scope\":[]}}"
 
                     let rejected, _ =
                         ClientState.update
@@ -1084,6 +1085,68 @@ let tests =
 
                     Expect.equal rejected.capabilities["main"].status "failed" "changed snapshot cannot mix pages"
                     Expect.equal rejected.capabilities["main"].entries.Length 1 "first page remains inspectable"
+
+                testCase "invalid capability pages preserve accepted entries and own their failure"
+                <| fun _ ->
+                    let initial = ClientState.create (absolutePath "/project") "main"
+
+                    let entry: CapabilityEntry =
+                        { id = "known"
+                          kind = "tool"
+                          name = "known"
+                          description = "accepted"
+                          source = None
+                          contract_key = None
+                          selected = Some true
+                          available = Some true
+                          activation = None
+                          reason = None
+                          shortened = false }
+
+                    let initial =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    { initial.conversations["main"] with
+                                        session = Some "s" }
+                                )
+                            capabilities =
+                                Map.ofList
+                                    [ "main",
+                                      { query = ""
+                                        entries = [ entry ]
+                                        cursor = Some "next"
+                                        version = "v1"
+                                        sessionId = "s"
+                                        status = "ready"
+                                        notice = None } ] }
+
+                    let pending, effects =
+                        apply (ClientAction.RefreshCapabilities("", Some "next")) initial
+
+                    let requestId =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(SettingsRequest(id, _)) -> Some id
+                            | _ -> None)
+
+                    use malformed =
+                        JsonDocument.Parse """{"session_id":"s","version":"v1","entries":[]} """
+
+                    let failed, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Query("settings", requestId, malformed.RootElement)))
+                            pending
+
+                    Expect.equal
+                        failed.capabilities["main"].entries
+                        [ entry ]
+                        "malformed data preserves accepted entries"
+
+                    Expect.equal failed.capabilities["main"].status "failed" "malformed data is not an empty success"
+                    Expect.isSome failed.capabilities["main"].notice "the response failure is visible"
+                    Expect.isFalse (failed.pending.ContainsKey requestId) "invalid responses retire their requests"
 
                 testCase "goal edit sends a complete definition and requires explicit review of a newer revision"
                 <| fun _ ->

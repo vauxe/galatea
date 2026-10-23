@@ -303,7 +303,7 @@ module ClientState =
 
         send target "session_metadata" request next
 
-    let private sendRequest operation request state =
+    let private sendRequest operation request (state: ClientSnapshot) =
         let next, effects = send state.selected operation request state
 
         if effects.IsEmpty then
@@ -3024,33 +3024,39 @@ module ClientState =
                             | _ -> "", None
 
                         match current with
-                        | Some view when
-                            pending.current
-                            && view.query = requestQuery
-                            && view.sessionId = ClientJson.text "session_id" data
-                            ->
-                            let version = ClientJson.text "version" data
+                        | Some view when pending.current && view.query = requestQuery ->
+                            let page =
+                                CapabilityPage.decode data
+                                |> Result.bind (fun page ->
+                                    if page.session_id <> view.sessionId then
+                                        Error "Capability response belongs to another Session."
+                                    elif
+                                        requestCursor.IsSome
+                                        && (view.version <> page.version || view.cursor <> requestCursor)
+                                    then
+                                        Error "Capabilities changed while paging. Refresh the list."
+                                    else
+                                        Ok page)
 
-                            let compatible =
-                                requestCursor.IsNone || (view.version = version && view.cursor = requestCursor)
-
-                            let updated =
-                                if compatible then
+                            let updated, feedback =
+                                match page with
+                                | Ok page ->
                                     { view with
-                                        entries =
-                                            (view.entries @ ClientJson.array "entries" data)
-                                            |> List.distinctBy (ClientJson.text "id")
-                                        cursor = ClientJson.text "cursor" data |> nonempty
-                                        version = version
+                                        entries = (view.entries @ page.entries) |> List.distinctBy _.id
+                                        cursor = page.cursor
+                                        version = page.version
                                         status = "ready"
-                                        notice = None }
-                                else
+                                        notice = None },
+                                    next.feedback
+                                | Error reason ->
                                     { view with
                                         status = "failed"
                                         cursor = None
-                                        notice = Some "Capabilities changed while paging. Refresh the list." }
+                                        notice = Some reason },
+                                    requestFeedback pending id reason next
 
                             { next with
+                                feedback = feedback
                                 capabilities = next.capabilities.Add(pending.target, updated) },
                             []
                         | _ -> next, []
