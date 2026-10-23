@@ -99,6 +99,8 @@ module internal ClientWorkspace =
                     if count = 0 then
                         reading <- false
                     elif output.Length + int64 count > 1_048_576L then
+                        // Git would otherwise block on the unread pipe and surface as a timeout.
+                        gitProcess.Kill(true)
                         raise (InvalidDataException "Git output exceeds 1 MiB.")
                     else
                         output.Write(buffer, 0, count)
