@@ -136,18 +136,19 @@ let private reverseReplyCase status malformed toolFailed =
         McpHttpClient.connectHttp (TimeSpan.FromSeconds 1.0) 4096 endpoint (fun () -> None)
 
     try
-        client.call "initialize" (dict [])
+        client.call "initialize" (dict []) Threading.CancellationToken.None
         |> fun task -> task.GetAwaiter().GetResult() |> ignore
 
         if malformed then
             Expect.throwsT<InvalidDataException>
                 (fun () ->
-                    client.call "tools/call" (dict [])
+                    client.call "tools/call" (dict []) Threading.CancellationToken.None
                     |> fun task -> task.GetAwaiter().GetResult() |> ignore)
                 "stream failure keeps its classification even if the reverse reply fails"
         else
             let actual =
-                client.call "tools/call" (dict []) |> fun task -> task.GetAwaiter().GetResult()
+                client.call "tools/call" (dict []) Threading.CancellationToken.None
+                |> fun task -> task.GetAwaiter().GetResult()
 
             Expect.equal
                 (actual.GetRawText())
@@ -155,12 +156,12 @@ let private reverseReplyCase status malformed toolFailed =
                 "confirmed result survives reverse response failure"
 
             if status = 404 || status = 202 then
-                client.call "tools/list" (dict [])
+                client.call "tools/list" (dict []) Threading.CancellationToken.None
                 |> fun task -> task.GetAwaiter().GetResult() |> ignore
             else
                 Expect.throwsT<ObjectDisposedException>
                     (fun () ->
-                        client.call "tools/list" (dict [])
+                        client.call "tools/list" (dict []) Threading.CancellationToken.None
                         |> fun task -> task.GetAwaiter().GetResult() |> ignore)
                     "failed transport is closed before the next call"
 
@@ -233,13 +234,14 @@ let tests =
                         McpHttpClient.connectHttp (TimeSpan.FromSeconds 4.0) 4096 endpoint (fun () -> Some bearer)
 
                     try
-                        client.call "initialize" (dict [])
+                        client.call "initialize" (dict []) Threading.CancellationToken.None
                         |> fun task -> task.GetAwaiter().GetResult() |> ignore
 
                         bearer <- "rotated"
 
                         let result =
-                            client.call "tools/call" (dict []) |> fun task -> task.GetAwaiter().GetResult()
+                            client.call "tools/call" (dict []) Threading.CancellationToken.None
+                            |> fun task -> task.GetAwaiter().GetResult()
 
                         Expect.equal (result.GetProperty("answer").GetInt32()) 2 "second response is matched"
                         server.GetAwaiter().GetResult()
