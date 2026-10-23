@@ -148,6 +148,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some first
+                                      session = None
                                       text = "page failed" }
                             ))
                             queued
@@ -160,6 +161,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some second
+                                      session = None
                                       text = "jump failed" }
                             ))
                             following

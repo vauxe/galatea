@@ -104,7 +104,7 @@ let private bind _ (tool: ToolRequest) =
     else
         Error "No configured tools"
 
-let private settings model reply clock =
+let private settings model clock =
     { context = ContextPolicy.defaults
       contentLimits = limits
       model = fun _ -> { adapter = "model"; turn = model }
@@ -113,7 +113,6 @@ let private settings model reply clock =
       toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
       presentation = fun _ -> None
-      reply = reply
       notify = ignore
       clock = clock
       attemptTimeout = TimeSpan.FromSeconds 3.
@@ -146,7 +145,7 @@ let private stage (store: Store) session declarations output =
     let _, model =
         store.ClaimTurn(request store session declarations, "model", Instant 2L) |> ok
 
-    let _, calls = store.CommitTurn(limits, model.id, output, bind, Instant 3L) |> ok
+    let _, calls, _ = store.CommitTurn(limits, model.id, output, bind, Instant 3L) |> ok
     model, calls
 
 let private finish (store: Store) (call: Call) =
@@ -242,7 +241,7 @@ let tests =
                                             "goal presentation supplies the objective independently of the continuation"
 
                                         Task.FromResult(CallOutcome.Returned(decide (decision "complete"))))
-                                    (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
+
                                     (fun () -> Instant 5L)
                             )
 
@@ -403,7 +402,7 @@ let tests =
                                 store,
                                 settings
                                     (fun _ _ _ -> failtest "Blocked work cannot dispatch")
-                                    (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
+
                                     (fun () -> Instant 8L)
                             )
 
@@ -470,7 +469,7 @@ let tests =
                                 store,
                                 settings
                                     (fun _ _ _ -> failtest "Cleared goal cannot dispatch another model request")
-                                    (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
+
                                     (fun () -> Instant 5L)
                             )
 
@@ -528,7 +527,7 @@ let tests =
                                             response [] StopReason.Natural
 
                                     Task.FromResult(CallOutcome.Returned output))
-                                (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
+
                                 (fun () -> Instant 5L)
 
                         let execution = Execution(store, { config with tools = [ job ] })
@@ -607,7 +606,7 @@ let tests =
                                     (fun _ _ _ ->
                                         turns <- turns + 1
                                         Task.FromResult(CallOutcome.Returned(response [] StopReason.Natural)))
-                                    (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
+
                                     (fun () -> Instant 5L)
                             )
 
@@ -641,7 +640,7 @@ let tests =
                                 (fun _ _ _ ->
                                     turns <- turns + 1
                                     Task.FromResult(CallOutcome.Returned(decide (decision "wait"))))
-                                (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
+
                                 (fun () -> Instant 5L)
 
                         let session =
@@ -699,7 +698,7 @@ let tests =
                                 store,
                                 settings
                                     (fun _ _ _ -> Task.FromResult(CallOutcome.Returned(decide (decision "wait"))))
-                                    (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
+
                                     (fun () -> Instant 5L)
                             )
 
@@ -723,7 +722,7 @@ let tests =
                                     (fun _ _ _ ->
                                         turns <- turns + 1
                                         Task.FromResult(CallOutcome.Returned(decide (decision "fail"))))
-                                    (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
+
                                     (fun () -> Instant 5L)
                             )
 
@@ -771,7 +770,7 @@ let tests =
                                     (fun _ _ _ ->
                                         turns <- turns + 1
                                         Task.FromResult(CallOutcome.Returned(decide (decision "complete"))))
-                                    (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
+
                                     (fun () -> Instant 5L)
                             )
 
@@ -856,7 +855,7 @@ let tests =
                                 )
                             with
                             | Error _ -> ()
-                            | Ok(_, calls) ->
+                            | Ok(_, calls, _) ->
                                 for call in
                                     calls
                                     |> List.filter (fun call ->
@@ -1004,7 +1003,7 @@ let tests =
                                             "cleared goal no longer publishes decision tool"
 
                                         Task.FromResult(CallOutcome.Returned(response [] StopReason.Natural)))
-                                    (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
+
                                     (fun () -> Instant 6L)
                             )
 
@@ -1017,36 +1016,45 @@ let tests =
                             "clear persists"
 
                         Expect.equal turns 1 "clear control reaches one ordinary request without replaying the goal")
-                testCase "deadline and close deliver goal outcomes while dispatch is stopped"
+                testCase "deadline and close expose goal outcomes without delivery work"
                 <| fun () ->
                     for close in [ false; true ] do
                         temporary (fun root ->
-                            use store = Store.openDirectory root |> ok
-                            let session = prepare store root (Some(Instant 10L))
-                            control store session "stop" (if close then SessionControl.Close else SessionControl.Pause)
-                            let notices = ResizeArray<Goal>()
+                            let session, expected =
+                                use store = Store.openDirectory root |> ok
+                                let session = prepare store root (Some(Instant 10L))
 
-                            let execution =
-                                Execution(
-                                    store,
-                                    settings
-                                        (fun _ _ _ -> failtest "No model dispatch after stop")
-                                        (fun call _ _ _ ->
-                                            match call.target with
-                                            | CallTarget.Reply(_, Some goal) -> notices.Add goal
-                                            | _ -> failtest "Only terminal notice expected"
+                                control
+                                    store
+                                    session
+                                    "stop"
+                                    (if close then SessionControl.Close else SessionControl.Pause)
 
-                                            Task.FromResult(CallOutcome.Returned None))
-                                        (fun () -> Instant 11L)
-                                )
+                                let observed = ResizeArray<Goal>()
 
-                            run execution session
-                            run execution session
-                            Expect.equal notices.Count 1 "one durable notice despite stopped dispatch"
+                                let config =
+                                    { settings (fun _ _ _ -> failtest "No model dispatch after stop") (fun () ->
+                                          Instant 11L) with
+                                        notify =
+                                            function
+                                            | RuntimeEvent.SessionChanged id ->
+                                                store.Goal id |> ok |> Option.iter observed.Add
+                                            | _ -> () }
+
+                                let execution = Execution(store, config)
+                                run execution session
+                                run execution session
+                                let expected = if close then GoalState.Cancelled else GoalState.Failed
+                                Expect.isNonEmpty observed "Session changes publish the committed goal"
+                                Expect.all observed (fun goal -> goal.state = expected) "no false success"
+                                Expect.isEmpty (store.Calls() |> ok) "goal notices create no Calls"
+                                Expect.isEmpty (store.Attempts() |> ok) "goal notices create no Attempts"
+                                Expect.isFalse execution.IsBusy "terminal state leaves no pending delivery"
+                                session, expected
+
+                            use reopened = Store.openDirectory root |> ok
 
                             Expect.equal
-                                notices[0].state
-                                (if close then GoalState.Cancelled else GoalState.Failed)
-                                "no false success"
-
-                            Expect.isFalse execution.IsBusy "delivered outcome leaves no pending work") ] ]
+                                (reopened.Goal session |> ok |> Option.get).state
+                                expected
+                                "reconnection reads the saved outcome") ] ]

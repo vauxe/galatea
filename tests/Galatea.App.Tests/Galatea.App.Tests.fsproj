@@ -9,7 +9,9 @@
     <Compile Include="..\TerminalSupport\VirtualTerminal.fs"><Link>VirtualTerminal.fs</Link></Compile>
     <Compile Include="..\TerminalSupport\TestTerminalDevice.fs"><Link>TestTerminalDevice.fs</Link></Compile>
     <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
+    <Compile Include="TestPaths.fs" />
     <Compile Include="BackendFixture.fs" />
+    <Compile Include="WorkspaceResponseFixtures.fs" />
     <Compile Include="NativeTests.fs" />
     <Compile Include="AgentDirectoryTests.fs" />
     <Compile Include="ProjectConfigurationTests.fs" />
@@ -43,6 +45,7 @@
     <Compile Include="HostProcessTests.fs" />
     <Compile Include="AttachmentTests.fs" />
     <Compile Include="ClientWorkspaceTests.fs" />
+    <Compile Include="ClientWorkspaceReadTests.fs" />
     <Compile Include="ClientSettingsTests.fs" />
     <Compile Include="ClientCapabilitiesTests.fs" />
     <Compile Include="ClientPreferencesTests.fs" />
@@ -71,6 +74,7 @@
     <Compile Include="ClientUxCompletionTests.fs" />
     <Compile Include="ClientFeedbackTests.fs" />
     <Compile Include="ClientChromeTests.fs" />
+    <Compile Include="ClientBottomPaneTests.fs" />
     <Compile Include="ClientControlPanelTests.fs" />
     <Compile Include="ClientBrowserStateTests.fs" />
     <Compile Include="Program.fs" />

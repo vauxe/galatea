@@ -24,7 +24,9 @@ Runtime does not edit recorded items.
 Stored requests reference shared immutable context.
 Prefixes and tool declarations are stored once per distinct value.
 Conversation and native-envelope lists share unchanged prefixes through linked entries.
-Reads reconstruct the exact request, including item order and native data.
+The store reads referenced entries and their ancestors in one query per request.
+It verifies content digests before reconstructing the exact item order and native data.
+Attempt encoding and decoding explicitly save and load context; JSON converters perform no database operations.
 History search and byte offsets apply to the reconstructed record.
 Retention removes shared entries after their final retained request is removed.
 
@@ -87,8 +89,11 @@ Required context includes the prefix, retained history, tool declarations, and n
 Results and presentations are non-message Inputs.
 If required context fits with reserved output, Runtime selects ordinary messages that also fit.
 It leaves the other fitting messages queued for later turns.
-If one message cannot fit with required context, Runtime refuses it with a problem for its source.
+If one message cannot fit with required context, Runtime retires it and records a control Input in its Session.
+Clients receive that refusal with its retained Input identity and position.
+The refusal remains visible in history but does not enter later model requests.
 If required context cannot fit, Runtime pauses dispatch without dropping context or splitting a native tool round.
+Context preparation failures and pauses publish their committed control Input to the owning Session.
 
 Runtime identifies the records covered by each summary.
 The compaction instruction asks the model to identify known omissions.
@@ -332,7 +337,10 @@ After consumption, earlier goal revisions and steering messages follow ordinary 
 
 Identities, positions, principals, lifecycle, outcomes, and digests remain durable.
 `recall` marks removed detail as `unavailable`.
-After the database pass, Runtime removes unreferenced content objects and their digest files.
-It also removes orphan digest files and recognized staging files.
 The host runs retention after recording abandoned Attempts at startup.
 It runs retention again after execution shutdown.
+At these checkpoints, Runtime also removes unreferenced content objects, orphan digest files, and recognized staging files.
+
+During operation, the scheduler continues bounded payload passes and reports a budget blocked by protected records.
+Online passes preserve content files because clients can capture attachments before admitting a message.
+See [history limits](layout-and-config.md#limits) for batch sizes and retry timing.

@@ -8,7 +8,7 @@ Git history records earlier changes.
 
 | area | current implementation | contract |
 |---|---|---|
-| execution | Session, Input, Call, and Attempt records; concurrent tools; cancellation, recovery, and separate reply delivery | [Architecture](../ARCHITECTURE.md) |
+| execution | Session, Input, Call, and Attempt records; concurrent tools; cancellation, recovery, committed root replies, and durable child delivery | [Architecture](../ARCHITECTURE.md) |
 | persistence | SQLite admission and result transactions, retained requests and content, bounded history, and paused backup restore | [Storage and backup](layout-and-config.md#store-and-backup) |
 | scheduling | One owner coordinates recovery, dispatch, result commits, and shutdown; independent Sessions prepare instruction and notes files asynchronously | [Calls](../ARCHITECTURE.md#calls) |
 | resource control | Root budgets shared with children, unknown-usage reservations, model and tool capacity, deadlines, retry limits, and bounded goal continuation allowances | [Budgets and limits](../ARCHITECTURE.md#budgets-and-limits) |
@@ -23,32 +23,45 @@ The store saves typed check results separately from ordinary content.
 Runtime compares the actual SQL schema before writing application data and decodes persisted records with the current types when reading them.
 It does not migrate or reset incompatible data.
 Store metadata, backup manifests, shell records, and local search cursors have no separately maintained format numbers.
-Adapter identities retain declaration and configuration checks without manually numbered prefixes.
+Adapter identities retain tool-name, input-schema, and configuration checks without manually numbered prefixes.
+Tool descriptions remain in request context but do not affect execution fingerprints.
 Goal revisions, editor revisions, content digests, and external protocol versions still enforce their existing contracts.
 
 Model requests share immutable prefixes, tool declarations, conversation entries, and native envelopes.
-Reconstruction preserves exact requests for recovery, history queries, and recall byte ranges.
+Reconstruction batches each request's context ancestry into one query and verifies each stored digest.
+Explicit store codecs replace the transaction-aware JSON converter.
+Recovery, history queries, and recall byte ranges retain the same reconstructed request.
 Retention counts shared payloads and removes entries after their last retained owner.
 
 The host scheduler waits for committed changes, worker completion, or the nearest scheduled transition.
 Timer and command results keep their successful outcome when their content exceeds presentation limits.
 Ledger failures inside adapters and client admission propagate to host shutdown.
+Command checks and durable shell observations preserve this failure boundary instead of reporting ledger failures as uncertain command outcomes.
 HTTP request failures signal the host before transport cleanup, so active requests cannot delay scheduler cancellation.
 Expected transaction rejections use a dedicated exception. Unexpected logic exceptions remain fatal store failures.
 App no longer has access to Runtime transaction internals.
 Check verdicts and versions remain typed through execution, persistence, recovery, and client presentation.
 Operator recovery carries structured check evidence through the client protocol. Displayed receipts are not parsed back into execution evidence.
 
+Ordinary root text publishes directly from a committed model result, without a reply Call or Attempt.
+Oversized-input refusals publish committed control records with their Session, Input identity, and position, without reply Calls.
+Clients merge these notices with history and restore them after reconnection.
+Child delivery retains its durable execution path, including waiting notices.
+Root goal state uses Session snapshots without delivery Calls, Attempts, or a reply callback.
+Context pauses publish committed control records. Other runtime diagnostics preserve their Session identity through client feedback.
 The scheduler retains returned results after commit failures, without repeating adapter I/O.
 Queries include newly admitted database work and do not require scheduler ownership.
 Scheduling and the context display reuse the estimate calculated during request preparation.
 It does not read instruction files or estimate newly pending input for each query.
 
 Ended Sessions release context protection during retention; pending effects and delivery dependencies remain protected.
+The running scheduler continues bounded payload cleanup and reports budgets blocked by protected history, including on client connection.
+Online cleanup preserves unadmitted client captures; content collection remains a startup and shutdown operation.
 Deadline checks share one calculation across claiming, execution, delegation, and review.
 Timer due times and goal deadlines share strict UTC parsing.
 Tool discovery and automatic publication share count and byte limits.
 Range reads reuse one verified content object up to 64 MiB per Store, with file-metadata checks and copied output ranges.
+Protocol validates retained byte slices once; client state checks request ownership, and views use typed slices.
 Text search stops at the hit limit. File previews align UTF-8 boundaries and report the actual range for capture.
 MCP availability uses Session identity and permits only root Sessions.
 
@@ -87,7 +100,7 @@ Parent, child, Call, and Runtime sources retain their original attribution.
 Clients supply explicit directories for new Sessions and preserve request content for redelivery.
 The TUI receives a Protocol interface; App owns discovery, startup, HTTP, and script input.
 Protocol supplies typed request operations and shared request construction.
-Rename, goal, and fixed history reads use typed payloads. Other operation payloads remain JSON values.
+Control requests, rename, and fixed history reads use typed payloads. Other operation payloads remain JSON values.
 Fixed operation types reach backend handlers directly. HTTP request handling and initial event snapshots use separate callbacks.
 One request boundary converts handler failures into correlated problem responses.
 Client history reads share Session validation, content authorization, and record decoding.
@@ -124,12 +137,32 @@ Transport latency and resource use have no recorded benchmark.
 Effects control connections, processes, clipboard operations, and preference writes.
 Terminal input and backend notifications enter one serialized host update path.
 Rendering does not change the client snapshot.
+
+Conversation merging, request ownership, and retained-read transitions have separate modules operating on the shared `ClientSnapshot`.
+Displayed notices derive directly from feedback. Output previews and copying share strict command-output boundaries.
+
 Composer edits, history navigation, submission, and reference-search decisions run through the pure transition.
 Reference-search timers report captured editor revisions; stale results cannot start requests.
 Search reveal, return, reference entry, and dismissal are state actions. The host cannot replace the complete interaction state.
-Git diff identity and accumulated bytes share one panel value.
+Each panel or reader owns its Git diff identity and accumulated bytes.
+List responses use their saved request cursors to update accumulated rows once.
+Return navigation does not replay a page. Covered panels retain their response ownership.
+Workspace page and capture validation precedes state changes, including saved navigation state.
 Semantic focus selection uses the shared navigation policy.
+Panel and Settings return state uses one navigation stack, including covered-panel response ownership.
+Control actions construct typed requests directly; the redundant control-operation enum and internal JSON decoding path have been removed.
 [Galatea.Terminal](../src/Galatea.Terminal/README.md) supplies terminal primitives. The project does not depend on Hex1b.
+
+`ClientComposer` shares composer layout and eligibility between transitions and rendering.
+`ClientBottomPane` owns contextual hints and bottom-pane composition without host resources.
+Draft hints use effective send bindings. Work-area panels no longer replace composer hints when the editor owns focus.
+Compact layout removes decoration before required controls and uses a control-dependent minimum height.
+
+Automated cases cover prompt-width wrapping, focused hints, disconnected drafts, binding overrides, and row allocation.
+Host journeys cover Left, Tab, and Up reassignment, Shell sharing buttons, reference-button focus, and Escape return.
+Keyboard journeys also activate Reconnect and Status without losing their focused controls or drafts.
+Hidden-history reconciliation retains its deferred projection regression.
+Real-window ergonomics and input-method acceptance remain outstanding.
 
 The client retains drafts for each Session and supports admission recovery, conversation search, and file and diff browsers.
 It also includes capability inspection, goal and budget controls, Settings, native clipboard helpers, and selectable transcript text.
@@ -192,11 +225,41 @@ They do not establish current end-to-end latency. Responsiveness across differen
 
 ## Verification
 
-Lint, build, unit, integration, and e2e checks passed on 2026-10-07 on the working tree based on `b2fe488`.
-**944 cases passed: Core 17, Runtime 196, App 628, and Terminal 103.**
-The complete `check` target passed.
-After the final client recovery adjustment, App unit and e2e tests passed again after rebuilding.
-Formatting and Tui analyzer checks also passed for that adjustment.
+Cross-platform CI fixture corrections use fully qualified paths for client workspace responses and Git effects.
+Authority-scoped temporary workspaces resolve existing directory links before creation.
+Windows discovery fixtures explicitly assign directory ownership to the current user.
+Production path, link, and ownership checks remain enforced.
+The two macOS failures pass locally with a linked temporary directory on Linux.
+CI passed lint and all three platform unit jobs on 2026-10-23 at `7fb88b7`.
+The Linux integration suite failed because the keyboard journey expected an unabbreviated title in the compact footer.
+The same assertion could pass before the Sessions picker finished redrawing.
+The journey now checks the compact Session ID and verifies the full title and ID in Status.
+The corrected journey passed in a Linux container with .NET SDK `10.0.402` on 2026-10-23.
+The App unit suite passed on macOS with 465 passing cases and two skipped cases.
+The App test project built without warnings, and Fantomas accepted the modified test file.
+
+Build, formatting, analyzers, unit, integration, and e2e checks passed on Linux on 2026-10-23 on the working tree based on `5151e02`.
+Verification used .NET SDK `10.0.402` and runtime `10.0.13`.
+**1002 cases passed: Core 18, Runtime 200, App 681, and Terminal 103.**
+One Windows-only test was skipped on Linux.
+Locked restore and dependency audits passed. NuGet dependencies remain unchanged.
+The `check` target passed, including the graph build, Fantomas check, and the `unit` and `full` targets.
+New regressions cover fatal command-result retention failures and strict retained-slice decoding, including preservation of previews after malformed copy responses.
+Scheduler tests cover multiple retention batches, protected-budget notices, periodic retries, and preservation of unadmitted client captures.
+Budget regressions cover changed usage, recovery notifications, and current state after reconnect.
+Client regressions preserve dismissal during a continuing condition and remove resolved conditions from Warnings.
+Client tests cover malformed output coordinates, unchanged source text, and shared output selection for display and copying.
+Workspace regressions cover malformed text responses, UTF-8 boundaries, diff continuations, changed versions, and independent picker and reader content.
+They also cover saved-panel failures and capture provenance from nested context menus.
+List regressions cover pagination across Back, covered responses, duplicate receipts, stale cursors, changed Git versions, and normalized directory paths.
+They also cover closed-picker responses and independent directory requests from covered Files panels, including requests for the same path.
+Navigation regressions retire directory reads after returning to the conversation, switching Sessions, or abandoning covered panels.
+They preserve covered-picker insertion ownership and reject superseded directory responses.
+Binding regressions retire workspace requests and clear active and saved views, including when the user changes back to the original directory.
+Response tests reject incomplete capture metadata and preserve valid whitespace filenames.
+Retained-content tests reject missing, invalid, and empty media types.
+Backend workspace tests validate real responses against the shared decoders and validators.
+
 The format-number cleanup retains backup integrity, shell recovery, search pagination, and declaration-derived contract checks.
 New regressions separate typed check evidence from display text and reject check outputs from ordinary tools.
 They cover structured operator evidence, receipt presentation limits, fatal internal exceptions, and unchanged incompatible stores after refusal.
@@ -207,6 +270,15 @@ Search return and reference-entry tests use the shared transition without host c
 Client regressions cover deterministic submission, draft preservation for disconnected or ended Sessions, stale reference-search delays, and 64-bit history offsets.
 
 New regressions cover shared context recovery, search, range reads, retention, scheduler wakeups, adapter store failures, and result presentation limits.
+Root-reply regressions cover publication after commit, cancellation, bounded text parts, numeric ordering, duplicate events, and durable model identity.
+Context-refusal regressions cover publication after commit, Session ownership, duplicate events, history merging, and reconnection.
+Session-diagnostic regressions preserve independent failures across wire delivery and publish context pauses from retained records.
+Goal regressions restore terminal state through Session snapshots while paused, closed, or reconnected, without root delivery work.
+Reply dispatch rejects Calls without a child assignment before creating an Attempt.
+Typed binding regressions distinguish omitted fields, selected values, and explicit clearing through wire round trips.
+Context reconstruction rejects corrupt and missing shared entries.
+Navigation regressions restore deeply covered browsers after closing Settings with utility panels still open.
+Tool identity tests separate description edits from name and schema changes.
 One Windows-specific discovery test was skipped on Linux.
 New regressions cover strict UTC parsing, timer format refusal, and tool publication count and UTF-8 byte boundaries.
 This run covers shared-workspace delegation and rejection of the removed `isolated` preset option.

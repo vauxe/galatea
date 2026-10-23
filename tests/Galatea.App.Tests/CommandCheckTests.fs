@@ -112,7 +112,9 @@ let private admit (store: Store) work (tool: ToolAdapter) =
           stopReason = StopReason.ToolUse
           usage = ModelUsage.unknown }
 
-    let _, calls = store.CommitTurn(limits, turn.id, response, tool.bind, now ()) |> ok
+    let _, calls, _ =
+        store.CommitTurn(limits, turn.id, response, tool.bind, now ()) |> ok
+
     calls |> List.exactlyOne
 
 let private context (call: Call) (attempt: Attempt) =
@@ -158,7 +160,37 @@ let tests =
                         "cannot mix command and tool check" ]
           testList
               "integration"
-              [ testCase "command receipts retain logs and ambiguous or contradictory output stays unknown"
+              [ testCase "command result retention propagates a fatal ledger failure after execution"
+                <| fun () ->
+                    temporary (fun root ->
+                        let work = Path.Combine(root, "work")
+                        Directory.CreateDirectory work |> ignore
+                        use store = Store.openDirectory (Path.Combine(root, "store")) |> ok
+                        let tool = adapter store work "printf executed > marker; printf receipt"
+                        let call = admit store work tool
+                        let _, attempt = store.ClaimCall(limits, call.id, now ()) |> ok
+
+                        store.WithConnection(fun connection ->
+                            use command = connection.CreateCommand()
+
+                            command.CommandText <-
+                                "CREATE TRIGGER reject_content BEFORE INSERT ON content_objects BEGIN SELECT RAISE(ABORT, 'injected content failure'); END;"
+
+                            command.ExecuteNonQuery() |> ignore)
+
+                        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                        Expect.throwsT<StoreFailure>
+                            (fun () ->
+                                tool.execute (context call attempt) (request call) timeout.Token
+                                |> fun pending -> pending.GetAwaiter().GetResult() |> ignore)
+                            "a completed command cannot hide ledger failure as an unknown external effect"
+
+                        Expect.equal
+                            (File.ReadAllText(Path.Combine(work, "marker")))
+                            "executed"
+                            "command executed before the ledger fault")
+                testCase "command receipts retain logs and ambiguous or contradictory output stays unknown"
                 <| fun () ->
                     for suffix, expected in
                         [ "", CheckVerdict.Pass

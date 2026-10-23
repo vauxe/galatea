@@ -30,7 +30,179 @@ let tests =
         "client reader state"
         [ testList
               "unit"
-              [ testCase "append ancestry distinguishes shared revisions from equal text replacements"
+              [ testCase "output display and copy reject malformed boundaries without losing the source"
+                <| fun () ->
+                    let original = toolItem "output" "context" 1L "complete" "prefix:out"
+                    let initial = ClientState.create "/project" "main"
+
+                    for offset, length, expected in
+                        [ "7", "3", Some "out"
+                          "0", "0", Some ""
+                          "null", "null", None
+                          "\"7\"", "3", None
+                          "7", "false", None
+                          "7", "0.5", None
+                          "-1", "3", None
+                          "7", "4", None
+                          "9223372036854775808", "3", None ] do
+                        use metadata =
+                            JsonDocument.Parse(sprintf "{\"output_offset\":%s,\"output_length\":%s}" offset length)
+
+                        let item =
+                            { original with
+                                metadata = Some(metadata.RootElement.Clone()) }
+
+                        let state =
+                            { initial with
+                                conversations =
+                                    initial.conversations.Add(
+                                        "main",
+                                        { initial.conversations["main"] with
+                                            items = Map.ofList [ item.id, item ] }
+                                    ) }
+
+                        let next, effects =
+                            ClientState.update (ClientEvent.Act(ClientAction.CopyItem(item.id, "output"))) state
+
+                        Expect.equal next.conversations["main"].items[item.id] item "source stays intact"
+
+                        Expect.equal
+                            (ClientItem.displayText "Unavailable" item)
+                            (Option.defaultValue "Unavailable" expected)
+                            "display follows the same boundary contract"
+
+                        match expected with
+                        | Some text -> Expect.equal effects [ ClientEffect.Copy text ] "copy uses the exact output span"
+                        | None ->
+                            Expect.isEmpty effects "malformed coordinates cannot produce a clipboard effect"
+                            Expect.isSome next.notice "copy failure is explicit"
+                testCase "retained slices reject missing fields, wrong types, duplicates and inconsistent bytes"
+                <| fun () ->
+                    let record =
+                        """{"entry":"entry","field":"text","range_start":0,"range_end":3,"total_bytes":3,"complete":true,"text":"abc"}"""
+
+                    let content =
+                        """{"digest":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","media_type":"text/plain; charset=utf-8","range_start":0,"range_end":3,"byte_length":3,"complete":true,"base64":"YWJj","text":"abc"}"""
+
+                    let mutations json required decode =
+                        let parse text =
+                            use document = JsonDocument.Parse(text: string)
+                            decode document.RootElement
+
+                        Expect.isOk (parse json) "valid response"
+
+                        for name in required do
+                            let node = (System.Text.Json.Nodes.JsonNode.Parse(json) |> nonNull).AsObject()
+                            node.Remove name |> ignore
+                            Expect.isError (parse (node.ToJsonString())) ("missing " + name)
+
+                            for invalid in [ "null"; "[]"; "{}" ] do
+                                let node = (System.Text.Json.Nodes.JsonNode.Parse(json) |> nonNull).AsObject()
+                                node[name] <- System.Text.Json.Nodes.JsonNode.Parse invalid
+                                Expect.isError (parse (node.ToJsonString())) ("invalid " + name)
+
+                        Expect.isError
+                            (parse (json.Replace("\"range_start\":0", "\"range_start\":0,\"range_start\":0")))
+                            "duplicate field"
+
+                        Expect.isError
+                            (parse (json.Replace("\"range_start\":0", "\"range_start\":-1")))
+                            "negative range"
+
+                        Expect.isError (parse (json.Replace("\"range_end\":3", "\"range_end\":2"))) "inconsistent range"
+
+                        Expect.isError
+                            (parse (json.Replace("\"complete\":true", "\"complete\":false")))
+                            "inconsistent completion"
+
+                    mutations
+                        record
+                        [ "entry"
+                          "field"
+                          "range_start"
+                          "range_end"
+                          "total_bytes"
+                          "complete"
+                          "text" ]
+                        (RecordTextSlice.tryDecode >> Result.map ignore)
+
+                    mutations
+                        content
+                        [ "digest"
+                          "media_type"
+                          "range_start"
+                          "range_end"
+                          "byte_length"
+                          "complete"
+                          "base64" ]
+                        (ContentSlice.tryDecode >> Result.map ignore)
+
+                    use validContent = JsonDocument.Parse content
+
+                    Expect.equal
+                        (ContentSlice.tryDecode validContent.RootElement |> Result.map _.media_type)
+                        (Ok "text/plain; charset=utf-8")
+                        "preserve the retained content media type"
+
+                    for invalid in [ "\"\""; "\" \""; "false"; "42" ] do
+                        use malformed =
+                            JsonDocument.Parse(content.Replace("\"text/plain; charset=utf-8\"", invalid))
+
+                        Expect.isError (ContentSlice.tryDecode malformed.RootElement) "invalid content media type"
+
+                    use empty =
+                        JsonDocument.Parse
+                            """{"entry":"entry","field":"text","range_start":0,"range_end":0,"total_bytes":0,"complete":true,"text":""}"""
+
+                    Expect.isOk (RecordTextSlice.tryDecode empty.RootElement) "explicit empty text is valid"
+                    use inconsistent = JsonDocument.Parse(content.Replace("YWJj", "YWJk"))
+                    Expect.isError (ContentSlice.tryDecode inconsistent.RootElement) "preview must match exact bytes"
+                testCase "malformed text completion preserves the source and retires copy intent"
+                <| fun () ->
+                    let item =
+                        { toolItem "entry" "assistant" 1L "complete" "visible preview" with
+                            availability = Some "chunked" }
+
+                    let initial = ClientState.create "/project" "main"
+
+                    let state =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    { initial.conversations["main"] with
+                                        session = Some "session"
+                                        items = Map.ofList [ item.id, item ] }
+                                ) }
+
+                    let loading, effects =
+                        ClientState.update (ClientEvent.Act(ClientAction.CopyItem(item.id, "text"))) state
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send request -> Some(Request.id request)
+                            | _ -> None)
+
+                    let malformed =
+                        JsonSerializer.SerializeToElement
+                            {| entry = item.id
+                               field = "text"
+                               complete = true |}
+
+                    let rejected, effects =
+                        ClientState.update (ClientEvent.Received(Notification.Query("recall", id, malformed))) loading
+
+                    Expect.equal
+                        rejected.conversations["main"].items[item.id]
+                        item
+                        "source and completeness are unchanged"
+
+                    Expect.isNone rejected.pendingCopy "malformed completion cannot leave a copy action armed"
+                    Expect.isEmpty effects "nothing is copied"
+                    Expect.isFalse (rejected.pending.ContainsKey id) "failed request is retired"
+                    Expect.isNonEmpty (ClientState.noticeDetails rejected) "failure remains visible"
+                testCase "append ancestry distinguishes shared revisions from equal text replacements"
                 <| fun _ ->
                     let first = ClientText.append "first" (ClientText.ofString "")
                     let second = first |> ClientText.append "中" |> ClientText.append "last"
@@ -76,7 +248,7 @@ let tests =
                     let firstBytes = int64 (System.Text.Encoding.UTF8.GetByteCount firstText)
                     let total = firstBytes + int64 secondText.Length
 
-                    let answer start finish complete text (state: ClientState) =
+                    let answer start finish complete text (state: ClientSnapshot) =
                         let request =
                             state.pending
                             |> Map.toSeq
@@ -124,12 +296,24 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create "/project" "draft"
 
-                    let replace text (state: ClientState) =
+                    let replace text (state: ClientSnapshot) =
                         let reader =
                             { kind = "files"
                               path = "sample.txt"
                               request = None
-                              data = Some(JsonSerializer.SerializeToElement {| path = "sample.txt"; text = text |})
+                              data =
+                                Some(
+                                    ClientPanelData.WorkspaceText
+                                        { path = "sample.txt"
+                                          version = text
+                                          text = Some text
+                                          rangeStart = 0L
+                                          rangeEnd = int64 (System.Text.Encoding.UTF8.GetByteCount(text: string))
+                                          totalBytes = int64 (System.Text.Encoding.UTF8.GetByteCount text)
+                                          mediaType = Some "text/plain"
+                                          comparison = None
+                                          lineStart = None }
+                                )
                               notice = None }
 
                         { state with
@@ -406,7 +590,7 @@ let tests =
                     let chunk = String.replicate 64 "x"
                     let initial = ClientState.create "/project" "main"
 
-                    let addChunk (state: ClientState) =
+                    let addChunk (state: ClientSnapshot) =
                         ClientState.update
                             (ClientEvent.Received(Notification.Delta("main", "turn", "attempt", false, chunk)))
                             state
@@ -441,7 +625,7 @@ let tests =
                     let id = "stream:turn:attempt"
                     let initial = ClientState.create "/project" "main"
 
-                    let addChunk (state: ClientState) =
+                    let addChunk (state: ClientSnapshot) =
                         ClientState.update
                             (ClientEvent.Received(Notification.Delta("main", "turn", "attempt", false, chunk)))
                             state
@@ -700,7 +884,7 @@ let tests =
 
                         let initial = ClientState.create "/project" "main"
 
-                        let replace (item: ClientItem) (state: ClientState) =
+                        let replace (item: ClientItem) (state: ClientSnapshot) =
                             { state with
                                 conversations =
                                     state.conversations.Add(
@@ -727,6 +911,7 @@ let tests =
                                         id,
                                         JsonSerializer.SerializeToElement
                                             {| digest = digest
+                                               media_type = "text/plain"
                                                range_start = 0L
                                                range_end = 3L
                                                byte_length = 3L
@@ -764,7 +949,7 @@ let tests =
                         Expect.equal (ClientJson.number "offset" body) 0L "replacement starts at zero"
                         let loaded = reply newId newDigest readingNew
                         let slice = loaded.conversations["main"].items[oldItem.id].contentSlices[0]
-                        Expect.equal (ClientJson.text "digest" slice) newDigest "current content is retained"
+                        Expect.equal slice.digest newDigest "current content is retained"
 
                         if newRecord <> "attempt:old" then
                             let concurrent, effects = load updated
@@ -773,9 +958,7 @@ let tests =
                             let afterLate = reply oldId oldDigest loaded
 
                             Expect.equal
-                                (ClientJson.text
-                                    "digest"
-                                    afterLate.conversations["main"].items[oldItem.id].contentSlices[0])
+                                afterLate.conversations["main"].items[oldItem.id].contentSlices[0].digest
                                 newDigest
                                 "late old response preserves the completed new read"
                 testCase "failed output copy retires its intent before a later text view"
@@ -816,6 +999,7 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some(request effects)
+                                      session = None
                                       text = "Read failed." }
                             ))
                             copying

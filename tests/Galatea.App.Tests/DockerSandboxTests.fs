@@ -12,8 +12,7 @@ let private requireOk label =
     | Error error -> failtestf "%s failed: %A" label error
 
 let private environment () =
-    let root =
-        Path.Combine(Path.GetTempPath(), "galatea-docker-sandbox-test-" + Guid.NewGuid().ToString("N"))
+    let root = TestPaths.temporaryPath "galatea-docker-sandbox-test-"
 
     let agent = Path.Combine(root, "agent")
     let workspace = Path.Combine(root, "workspace")

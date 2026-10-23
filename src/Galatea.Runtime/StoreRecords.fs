@@ -3,7 +3,6 @@ namespace Galatea.Runtime
 open System
 open System.Text.Json
 open System.Text.Json.Nodes
-open System.Text.Json.Serialization
 open Microsoft.Data.Sqlite
 open Galatea.Core
 
@@ -91,87 +90,101 @@ module internal StoreRecords =
 
         id
 
-    let private readContext transaction id =
-        query transaction "SELECT parent, payload FROM request_context WHERE id = @id;" [ "@id", box id ] (fun reader ->
-            let parent = if reader.IsDBNull 0 then None else Some(reader.GetString 0)
-            let bytes = reader.GetFieldValue<byte[]> 1
+    let private contextFields = [ "prefix"; "tools"; "conversation"; "envelopes" ]
 
-            let digest =
-                Serialization.encode (parent, bytes)
-                |> ContentDigest.compute
-                |> ContentDigest.toText
+    let private saveRequest transaction (node: JsonObject) =
+        for field in [ "prefix"; "tools" ] do
+            node[field] <- JsonValue.Create(saveContext transaction None (node[field] |> nonNull))
 
-            if digest <> id then
-                raise (JsonException "Stored request context digest does not match.")
+        for field in [ "conversation"; "envelopes" ] do
+            let mutable tail = None
 
-            parent, JsonNode.Parse(Utf8.decode bytes) |> nonNull)
-        |> List.tryHead
-        |> Option.defaultWith (fun () -> raise (JsonException "Stored request context is missing."))
+            for item in (node[field] |> nonNull).AsArray() do
+                tail <- Some(saveContext transaction tail (item |> nonNull))
 
-    let private requestConverter transaction =
-        { new JsonConverter<TurnRequest>() with
-            override _.Write(writer, value, _) =
-                let node =
-                    JsonNode.Parse(Utf8.decode (Serialization.encode value))
-                    |> nonNull
-                    |> _.AsObject()
+            node[field] <- tail |> Option.map JsonValue.Create |> Option.toObj
 
-                for field in [ "prefix"; "tools" ] do
-                    node[field] <- JsonValue.Create(saveContext transaction None (node[field] |> nonNull))
+    let private restoreRequest transaction (node: JsonObject) =
+        let roots =
+            contextFields
+            |> List.choose (fun field ->
+                node[field]
+                |> Option.ofObj
+                |> Option.map (fun value -> value.GetValue<string>()))
 
-                for field in [ "conversation"; "envelopes" ] do
-                    let mutable tail = None
+        // Fetch the shared ancestry once, rather than issuing a query per item.
+        let nodes =
+            query
+                transaction
+                """WITH RECURSIVE needed(id) AS (
+                       SELECT value FROM json_each(@roots)
+                       UNION
+                       SELECT c.parent FROM request_context c JOIN needed n ON c.id = n.id WHERE c.parent IS NOT NULL
+                   )
+                   SELECT c.id, c.parent, c.payload FROM request_context c JOIN needed n ON c.id = n.id;"""
+                [ "@roots", box (Utf8.decode (Serialization.encode roots)) ]
+                (fun reader ->
+                    let id = reader.GetString 0
+                    let parent = if reader.IsDBNull 1 then None else Some(reader.GetString 1)
+                    let bytes = reader.GetFieldValue<byte[]> 2
 
-                    for item in (node[field] |> nonNull).AsArray() do
-                        tail <- Some(saveContext transaction tail (item |> nonNull))
+                    let digest =
+                        Serialization.encode (parent, bytes)
+                        |> ContentDigest.compute
+                        |> ContentDigest.toText
 
-                    node[field] <- tail |> Option.map JsonValue.Create |> Option.toObj
+                    if digest <> id then
+                        raise (JsonException "Stored request context digest does not match.")
 
-                node.WriteTo writer
+                    id, (parent, bytes))
+            |> Map.ofList
 
-            override _.Read(reader: byref<Utf8JsonReader>, _, _) =
-                let node = JsonNode.Parse(&reader) |> nonNull |> _.AsObject()
+        let read id =
+            match nodes.TryFind id with
+            | Some(parent, bytes) -> parent, JsonNode.Parse(Utf8.decode bytes) |> nonNull
+            | None -> raise (JsonException "Stored request context is missing.")
 
-                for field in [ "prefix"; "tools" ] do
-                    let id = (node[field] |> nonNull).GetValue<string>()
-                    node[field] <- readContext transaction id |> snd
+        for field in [ "prefix"; "tools" ] do
+            node[field] <- read ((node[field] |> nonNull).GetValue<string>()) |> snd
 
-                for field in [ "conversation"; "envelopes" ] do
-                    let mutable tail =
-                        node[field]
-                        |> Option.ofObj
-                        |> Option.map (fun value -> value.GetValue<string>())
+        for field in [ "conversation"; "envelopes" ] do
+            let mutable tail =
+                node[field]
+                |> Option.ofObj
+                |> Option.map (fun value -> value.GetValue<string>())
 
-                    let mutable items = []
+            let mutable items = []
 
-                    while tail.IsSome do
-                        let parent, item = readContext transaction tail.Value
-                        items <- item :: items
-                        tail <- parent
+            while tail.IsSome do
+                let parent, item = read tail.Value
+                items <- item :: items
+                tail <- parent
 
-                    let array = JsonArray()
+            let array = JsonArray()
 
-                    for item in items do
-                        array.Add item
+            for item in items do
+                array.Add item
 
-                    node[field] <- array
-
-                Serialization.decode<TurnRequest> (Utf8.encode (node.ToJsonString())) }
+            node[field] <- array
 
     let encodeAttempt transaction (attempt: Attempt) =
-        JsonSerializer.SerializeToUtf8Bytes(attempt, Serialization.withConverter (requestConverter transaction))
-        |> box
+        let node = JsonNode.Parse(Utf8.decode (Serialization.encode attempt)) |> nonNull
+
+        node["request"]
+        |> Option.ofObj
+        |> Option.iter (fun request -> saveRequest transaction (request.AsObject()))
+
+        Utf8.encode (node.ToJsonString()) |> box
 
     let decodeAttempt transaction (bytes: byte[]) =
         try
-            match
-                JsonSerializer.Deserialize<Attempt>(
-                    ReadOnlySpan<byte> bytes,
-                    Serialization.withConverter (requestConverter transaction)
-                )
-            with
-            | null -> raise (JsonException "Null stored Attempt.")
-            | value -> value
+            let node = JsonNode.Parse(Utf8.decode bytes) |> nonNull
+
+            node["request"]
+            |> Option.ofObj
+            |> Option.iter (fun request -> restoreRequest transaction (request.AsObject()))
+
+            Serialization.decode<Attempt> (Utf8.encode (node.ToJsonString()))
         with
         | :? InvalidOperationException as failure -> raise (JsonException("Invalid stored Attempt.", failure))
         | :? DispatchException as failure -> raise (JsonException("Invalid stored Attempt.", failure))

@@ -129,7 +129,7 @@ let private checkCalls (store: Store) root names =
           stopReason = StopReason.ToolUse
           usage = ModelUsage.unknown }
 
-    let _, calls =
+    let _, calls, _ =
         store.CommitTurn(limits, attempt.id, response, checkBinding, Instant 2L) |> ok
 
     session, calls
@@ -299,7 +299,7 @@ let tests =
                                     inputTokens = Some 5L
                                     outputTokens = Some 6L } }
 
-                        let completed, actions =
+                        let completed, actions, replies =
                             store.CommitTurn(
                                 limits,
                                 attempt.id,
@@ -310,6 +310,7 @@ let tests =
                             |> ok
 
                         Expect.isEmpty actions "a late old response cannot create task actions"
+                        Expect.isEmpty replies "old goal text is not published"
                         Expect.equal completed.usage.outputTokens (Some 6L) "known usage is retained"
 
                         store.CompleteCall(
@@ -524,7 +525,6 @@ let tests =
                                   toolPublication = ToolPublicationPolicy.empty
                                   prefix = fun _ -> body "instructions"
                                   presentation = fun _ -> None
-                                  reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
                                   notify = ignore
                                   clock = fun () -> Instant 7L
                                   attemptTimeout = TimeSpan.FromSeconds 3.
@@ -725,7 +725,7 @@ let tests =
                               stopReason = StopReason.ToolUse
                               usage = ModelUsage.unknown }
 
-                        let _, children =
+                        let _, children, _ =
                             store.CommitTurn(
                                 limits,
                                 attempt.id,
@@ -997,7 +997,8 @@ let tests =
                                   stopReason = StopReason.ToolUse
                                   usage = ModelUsage.unknown }
 
-                            let _, calls = store.CommitTurn(limits, model.id, response, bind, Instant 7L) |> ok
+                            let _, calls, _ =
+                                store.CommitTurn(limits, model.id, response, bind, Instant 7L) |> ok
 
                             if case = "unseen" then
                                 settle checks[1] CheckVerdict.Pass

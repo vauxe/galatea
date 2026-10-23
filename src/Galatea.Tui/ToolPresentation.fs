@@ -103,9 +103,9 @@ module ToolPresentation =
                     match loaded with
                     | Some slice when
                         media.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
-                        && (ClientJson.field "text" slice |> Option.isSome)
+                        && slice.text.IsSome
                         ->
-                        ClientJson.text "text" slice
+                        slice.text.Value
                     | Some _ -> "Preview unavailable for this media type"
                     | None when (part.preview |> Option.defaultValue "") <> "" ->
                         (part.preview |> Option.defaultValue "")
@@ -644,9 +644,9 @@ module ToolPresentation =
                         sections.Add(
                             sprintf
                                 "Loaded bytes %d–%d of %d."
-                                (ClientJson.number "range_start" slice)
-                                (ClientJson.number "range_end" slice)
-                                (ClientJson.number "byte_length" slice)
+                                (slice.range_start)
+                                (slice.range_end)
+                                (slice.byte_length)
                         ))
 
         problem

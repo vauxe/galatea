@@ -43,24 +43,11 @@ type SettingsOperation =
     | SetDefaults
     | Capabilities
 
-[<RequireQualifiedAccess>]
-type ControlOperation =
-    | Pause
-    | Resume
-    | Cancel
-    | Close
-    | Compact
-    | Goal
-    | Budget
-    | Bind
-    | Resolve
-
 /// The decoded operation is shared by clients and backend handlers.
 [<RequireQualifiedAccess>]
 type RequestOperation =
     | Workspace of WorkspaceOperation
     | Settings of SettingsOperation
-    | Control of ControlOperation
     | Recall
 
 module RequestOperation =
@@ -76,15 +63,6 @@ module RequestOperation =
         | RequestOperation.Settings SettingsOperation.Get -> "settings", Some "operation", "get"
         | RequestOperation.Settings SettingsOperation.SetDefaults -> "settings", Some "operation", "set_defaults"
         | RequestOperation.Settings SettingsOperation.Capabilities -> "settings", Some "operation", "capabilities"
-        | RequestOperation.Control ControlOperation.Pause -> "control", Some "control", "pause"
-        | RequestOperation.Control ControlOperation.Resume -> "control", Some "control", "resume"
-        | RequestOperation.Control ControlOperation.Cancel -> "control", Some "control", "cancel"
-        | RequestOperation.Control ControlOperation.Close -> "control", Some "control", "close"
-        | RequestOperation.Control ControlOperation.Compact -> "control", Some "control", "compact"
-        | RequestOperation.Control ControlOperation.Goal -> "control", Some "control", "goal"
-        | RequestOperation.Control ControlOperation.Budget -> "control", Some "control", "budget"
-        | RequestOperation.Control ControlOperation.Bind -> "control", Some "control", "bind"
-        | RequestOperation.Control ControlOperation.Resolve -> "control", Some "control", "resolve"
         | RequestOperation.Recall -> "recall", None, "recall"
 
     let parse kind name =
@@ -99,15 +77,6 @@ module RequestOperation =
         | "settings", "get" -> RequestOperation.Settings SettingsOperation.Get
         | "settings", "set_defaults" -> RequestOperation.Settings SettingsOperation.SetDefaults
         | "settings", "capabilities" -> RequestOperation.Settings SettingsOperation.Capabilities
-        | "control", "pause" -> RequestOperation.Control ControlOperation.Pause
-        | "control", "resume" -> RequestOperation.Control ControlOperation.Resume
-        | "control", "cancel" -> RequestOperation.Control ControlOperation.Cancel
-        | "control", "close" -> RequestOperation.Control ControlOperation.Close
-        | "control", "compact" -> RequestOperation.Control ControlOperation.Compact
-        | "control", "goal" -> RequestOperation.Control ControlOperation.Goal
-        | "control", "budget" -> RequestOperation.Control ControlOperation.Budget
-        | "control", "bind" -> RequestOperation.Control ControlOperation.Bind
-        | "control", "resolve" -> RequestOperation.Control ControlOperation.Resolve
         | "recall", _ -> RequestOperation.Recall
         | _ -> invalidOp "Unknown request operation."
 
@@ -164,7 +133,6 @@ module Request =
         let payload = JsonSerializer.SerializeToElement root
 
         match request with
-        | RequestOperation.Control _ -> Request.Control(id, ControlRequest.ofJson (operationName request) payload)
         | RequestOperation.Recall ->
             match HistoryRead.tryDecode payload with
             | Some read -> Request.ReadHistory(id, read)
@@ -174,8 +142,7 @@ module Request =
     let responseKind =
         function
         | Request.Control _
-        | Request.Message _
-        | Request.Execute(_, RequestOperation.Control _, _) -> "accepted"
+        | Request.Message _ -> "accepted"
         | Request.Execute(_, operation, _) -> let kind, _, _ = RequestOperation.wire operation in kind
         | Request.ReadHistory _ -> "recall"
         | Request.Sessions _ -> "sessions"
@@ -235,13 +202,17 @@ type CallSnapshot =
       problem: string option
       retry_at: string option }
 
-type ProtocolProblem = { id: string option; text: string }
+type ProtocolProblem =
+    { id: string option
+      session: string option
+      text: string }
 
 [<RequireQualifiedAccess>]
 type Notification =
     | Accepted of id: string * session: string * input: string * sequence: int64
     | Session of SessionSnapshot
     | Call of CallSnapshot
+    | Control of session: string * input: string * sequence: int64 * text: string
     | Reply of
         session: string *
         call: string *
@@ -249,9 +220,9 @@ type Notification =
         text: string *
         turn: string option *
         attempt: string option
-    | Goal of session: string * sequence: int64 * snapshot: GoalSnapshot
     | Delta of session: string * turn: string * attempt: string * reasoning: bool * text: string
     | Problem of ProtocolProblem
+    | HistoryLimit of retainedBytes: int64 option
     | Query of kind: string * id: string * items: JsonElement
 
 module Response =
@@ -415,20 +386,18 @@ module Protocol =
                           capture = capture }
                 )
             | "sessions" -> Ok(Request.Sessions(id, SessionsQuery.ofJson root))
-            | "control"
+            | "control" -> Ok(Request.Control(id, ControlRequest.ofJson (requiredString root "control") root))
             | "workspace"
             | "settings"
             | "recall" as kind ->
                 let name =
                     match kind with
-                    | "control" -> requiredString root "control"
                     | "recall" -> "recall"
                     | _ -> requiredString root "operation"
 
                 let operation = RequestOperation.parse kind name
 
                 match operation with
-                | RequestOperation.Control _ -> Ok(Request.Control(id, ControlRequest.ofJson name root))
                 | RequestOperation.Recall ->
                     match HistoryRead.tryDecode root with
                     | Some read -> Ok(Request.ReadHistory(id, read))
@@ -453,18 +422,22 @@ module Protocol =
         | :? JsonException as failure ->
             Error
                 { id = requestId
+                  session = None
                   text = failure.Message }
         | :? InvalidOperationException as failure ->
             Error
                 { id = requestId
+                  session = None
                   text = failure.Message }
         | :? Collections.Generic.KeyNotFoundException ->
             Error
                 { id = requestId
+                  session = None
                   text = "A required property is missing." }
         | :? EncoderFallbackException ->
             Error
                 { id = requestId
+                  session = None
                   text = "Input is not valid UTF-8 text." }
 
     let encode notification =
@@ -490,6 +463,12 @@ module Protocol =
 
             for field in (JsonSerializer.SerializeToElement snapshot).EnumerateObject() do
                 root.Add(field.Name, JsonNode.Parse(field.Value.GetRawText()))
+        | Notification.Control(session, input, sequence, body) ->
+            text "kind" "control"
+            text "session" session
+            text "input" input
+            number "sequence" sequence
+            text "text" body
         | Notification.Reply(session, call, sequence, body, turn, attempt) ->
             text "kind" "reply"
             text "session" session
@@ -498,19 +477,6 @@ module Protocol =
             text "text" body
             optional "turn" turn
             optional "attempt" attempt
-        | Notification.Goal(session, sequence, goal) ->
-            text "kind" "goal"
-            text "session" session
-            number "sequence" sequence
-            number "revision" goal.revision
-            text "state" goal.state
-            text "objective" goal.objective
-            text "reason" goal.reason
-            optional "deadline" goal.deadline
-            root.Add("requirements", JsonSerializer.SerializeToNode goal.requirements)
-            root.Add("versions", JsonSerializer.SerializeToNode goal.versions)
-            root.Add("evidence", JsonSerializer.SerializeToNode goal.evidence)
-            root.Add("waiting_for", JsonSerializer.SerializeToNode goal.waiting_for)
         | Notification.Delta(session, turn, attempt, reasoning, body) ->
             text "kind" "delta"
             text "session" session
@@ -525,7 +491,14 @@ module Protocol =
         | Notification.Problem problem ->
             text "kind" "problem"
             optional "id" problem.id
+            optional "session" problem.session
             text "text" problem.text
+        | Notification.HistoryLimit retainedBytes ->
+            text "kind" "history_limit"
+
+            match retainedBytes with
+            | Some count -> number "retained_bytes" count
+            | None -> root.Add("retained_bytes", null)
 
         root.ToJsonString()
 

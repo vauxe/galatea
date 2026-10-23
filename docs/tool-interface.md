@@ -40,12 +40,16 @@ Ordinary tool Calls do not reserve model tokens. Model Attempts reserve tokens
 under the [budget rules](../ARCHITECTURE.md#budgets-and-limits).
 Session pauses and resource limits can prevent tool dispatch.
 
-A **contract key** is a stable identifier for a tool declaration.
-App tools and Runtime's `goal_decide` derive it from the name, description, and input schema digest.
+A **contract key** identifies a tool name and its input schema.
+App tools and Runtime's `goal_decide` derive it from those fields.
+Description edits change the model request, but do not invalidate recorded execution bindings.
 An adapter **fingerprint** identifies its execution contract and configuration.
 Adapters derive fingerprints from their declaration, authority, and relevant configuration, without manually numbered prefixes.
 Runtime uses a fixed identity for its internal reply delivery.
 Recovery requires the recorded fingerprint.
+Reply Calls deliver child output to a parent Session. Dispatch requires a child assignment.
+Retry preserves the recorded fingerprint; it does not rebind a Call to another adapter.
+Saved tool selections also use contract keys.
 
 An **exclusion key** identifies a resource that requires serial execution.
 
@@ -141,6 +145,7 @@ and cancellation token. It reports one outcome:
 Adapters validate arguments before execution and return complete results afterward.
 Runtime applies content limits to result presentation.
 Ledger failures stop dispatch.
+Adapters propagate `StoreFailure`; they must not convert it into an external outcome.
 
 `ToolOutput.Content` carries optional ordinary content. `ToolOutput.Check` carries a `CheckReport` with its requirement, version, verdict, and details.
 Runtime saves the check fields independently of displayed text and applies presentation retention to the details.
@@ -161,7 +166,7 @@ problem to the model as a result. The model can then correct the request.
 indeterminate outcome, `AtMostOnce` requires a reconciliation function.
 Without that function, the Call becomes blocked. Reconciliation observes the
 original action's external result without repeating the action.
-Runtime treats adapter exceptions and expired waits as indeterminate outcomes.
+Except for ledger failures, Runtime treats adapter exceptions and expired waits as indeterminate outcomes.
 Runtime accepts a late return only while that exact Attempt remains running.
 
 An exclusion key serializes Calls that share a stateful resource.
@@ -223,7 +228,8 @@ Ordinary Sessions receive `status` and `recall`. Sessions with content reference
 also receive `open` for those references. Local paths still require file
 permissions. Other tools follow the binding and configuration.
 Reviewers receive the subset that their brief grants.
-Assistant text becomes a reply Call without a tool request.
+Root assistant text publishes from the committed model result.
+Child assistant text admits a delivery Call without a tool request.
 
 ## Tool discovery
 
@@ -248,22 +254,24 @@ Publication never grants tool permission.
 
 ## Replies
 
-Assistant text becomes a reply Call for progress, questions, results, or
-failure reports. Root replies go to their origin channel.
-Child replies go to their parent. Goal outcomes record completion, failure,
-or cancellation. A reply alone does not establish goal success.
-Ordinary conversations need no goal.
+Root assistant text remains in the committed model Attempt.
+Runtime publishes its ordered text parts after the transaction succeeds.
+Ordinary text needs no separate Call, Attempt, replay policy, or delivery callback.
+Cancelled turns retain their observed output but publish no reply.
+After reconnecting, clients recover text from model history; live notifications are not a durable delivery queue.
 
-External replies use at-most-once delivery. Runtime records the Attempt before
-it writes the reply. It then retains the receipt or unknown outcome.
-Runtime does not automatically resend unknown deliveries.
+Oversized-input refusals publish their retained control Input without a reply Call.
+
+Child replies admit delivery Calls to their parent.
 Local parent-child delivery commits the Input and receipt together.
 Recovery uses this record to prevent duplicates.
+Goal outcomes record completion, failure, or cancellation.
+A reply alone does not establish goal success. Ordinary conversations need no goal.
 
-The [client protocol](client.md#outbound-objects) exposes replies and goal outcomes.
-One transaction records a root goal outcome and its reply Call to the origin.
-The reply callback receives the structured goal state.
-Delivery failure does not undo the goal outcome.
+The [client protocol](client.md#outbound-objects) exposes replies and recorded goal state.
+Session snapshots carry goal state after commit and on reconnection.
+Root goal updates require no delivery Call, Attempt, or callback.
+Child waiting notices retain transactional delivery to their parent.
 
 ## Goal decisions
 
@@ -286,7 +294,6 @@ and `fail`. Each action has these additional fields:
 The `reason` explains the decision or needed input.
 The tool rejects duplicate fields and fields outside the selected action's
 contract. It cannot change objectives or requirements.
-The former `progress`, `relevant`, and `next` fields are invalid.
 There is no `continue` action. After an active goal stops without a decision,
 Runtime can admit a bounded continuation under [Goals](../ARCHITECTURE.md#goals).
 

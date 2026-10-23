@@ -709,10 +709,7 @@ let tests =
 
                             presentation.Push("\u001b")
 
-                            presentation
-                                .WaitForAbsent("Tab complete · Enter run", cancellation.Token)
-                                .GetAwaiter()
-                                .GetResult()
+                            presentation.WaitForAbsent("Tab complete", cancellation.Token).GetAwaiter().GetResult()
 
                             Expect.equal
                                 presentation.FocusedEditor
@@ -778,7 +775,7 @@ let tests =
                             Expect.equal peer.PendingRequests 0 "pasting a command does not send a workspace request"
 
                             Expect.isFalse
-                                (presentation.ScreenContains "Tab complete · Enter run")
+                                (presentation.ScreenContains "Tab complete")
                                 "paste leaves suggestions dismissed"
 
                             presentation.Push("\r")
@@ -1246,7 +1243,7 @@ let tests =
                                 "landing uses the composer editor"
 
                             Expect.equal
-                                (checkEmptyConversation 80 24 (Some "/ commands"))
+                                (checkEmptyConversation 80 24 (Some "Enter Send"))
                                 landingFrameY
                                 "typing keeps landing placement"
 
@@ -2003,10 +2000,7 @@ let tests =
 
                                 completed.Value
 
-                            presentation
-                                .WaitFor("Tab complete · Enter run", cancellation.Token)
-                                .GetAwaiter()
-                                .GetResult()
+                            presentation.WaitFor("Tab complete", cancellation.Token).GetAwaiter().GetResult()
 
                             waitComposerEditor ("/", 1) "slash is editor text"
                             presentation.Push("\t")
@@ -2017,10 +2011,7 @@ let tests =
                             waitDraft ""
                             presentation.Push("/")
 
-                            presentation
-                                .WaitFor("Tab complete · Enter run", cancellation.Token)
-                                .GetAwaiter()
-                                .GetResult()
+                            presentation.WaitFor("Tab complete", cancellation.Token).GetAwaiter().GetResult()
 
                             presentation.Push("\u001b[B")
                             presentation.Push("\t")
@@ -2029,10 +2020,7 @@ let tests =
                             Expect.notEqual secondCompletion firstCompletion "Down selects a different completion"
                             presentation.Push("\u001b")
 
-                            presentation
-                                .WaitForAbsent("Tab complete · Enter run", cancellation.Token)
-                                .GetAwaiter()
-                                .GetResult()
+                            presentation.WaitForAbsent("Tab complete", cancellation.Token).GetAwaiter().GetResult()
 
                             waitComposerEditor
                                 (secondCompletion, secondCompletion.Length)
@@ -2041,7 +2029,7 @@ let tests =
                             Task.Delay(80, cancellation.Token).GetAwaiter().GetResult()
 
                             Expect.isFalse
-                                (presentation.ScreenContains "Tab complete · Enter run")
+                                (presentation.ScreenContains "Tab complete")
                                 "unchanged command does not reopen completion"
 
                             presentation.Push("z")
@@ -2391,7 +2379,7 @@ let tests =
                                 writer
                                 "workspace"
                                 (Request.id files)
-                                """{"path":".","items":[],"cursor":null}"""
+                                ((WorkspaceResponseFixtures.emptyDirectory (Path.GetTempPath())).GetRawText())
                                 cancellation.Token
 
                             presentation.WaitFor("Options", cancellation.Token).GetAwaiter().GetResult()
@@ -2435,9 +2423,18 @@ let tests =
 
                             let searchBody =
                                 JsonSerializer.Serialize
-                                    {| hits =
+                                    {| complete = true
+                                       skipped_excluded = 0
+                                       skipped_links = 0
+                                       skipped_binary = 0
+                                       skipped_oversized = 0
+                                       hits =
                                         [| {| path = file
-                                              preview = "reference text" |} |]
+                                              preview = "reference text"
+                                              kind = "File"
+                                              line = (None: int option)
+                                              column = (None: int option)
+                                              preview_truncated = false |} |]
                                        continuation = "" |}
 
                             sendQuery writer "workspace" (Request.id search) searchBody cancellation.Token
@@ -2463,12 +2460,7 @@ let tests =
                             | _ -> failtest "Expected capture."
 
                             let captureBody =
-                                JsonSerializer.Serialize
-                                    {| token = "capture-1"
-                                       path = file
-                                       media_type = "text/plain"
-                                       byte_length = 14
-                                       preview = "reference text" |}
+                                (WorkspaceResponseFixtures.captureFile "capture-1" file "reference text").GetRawText()
 
                             sendQuery writer "workspace" (Request.id captured) captureBody cancellation.Token
                             presentation.WaitFor("References (1)", cancellation.Token).GetAwaiter().GetResult()
@@ -2617,10 +2609,16 @@ let tests =
                             let changesBody =
                                 JsonSerializer.Serialize
                                     {| repository = Path.GetTempPath()
+                                       complete = true
+                                       source_version = "status-v1"
+                                       total_entries = 1
                                        entries =
                                         [| {| path = file
-                                              index = ""
-                                              worktree = "M" |} |]
+                                              index = " "
+                                              worktree = "M"
+                                              untracked = false
+                                              conflicted = false
+                                              renamed_from = (None: string option) |} |]
                                        cursor = "" |}
 
                             sendQuery writer "workspace" (Request.id changes) changesBody cancellation.Token
@@ -2733,12 +2731,7 @@ let tests =
                                      | _ -> false)
 
                             let secondCaptureBody =
-                                JsonSerializer.Serialize
-                                    {| token = "capture-2"
-                                       path = file
-                                       media_type = "text/plain"
-                                       byte_length = 14
-                                       preview = "reference text" |}
+                                (WorkspaceResponseFixtures.captureFile "capture-2" file "reference text").GetRawText()
 
                             sendQuery writer "workspace" (Request.id secondCapture) secondCaptureBody cancellation.Token
                             presentation.WaitFor("References (1)", cancellation.Token).GetAwaiter().GetResult()
@@ -2905,11 +2898,26 @@ let tests =
                                 """{"entries":[],"cursor":null}"""
                                 cancellation.Token
 
-                            presentation.WaitFor("Child analysis", cancellation.Token).GetAwaiter().GetResult()
+                            // Wait for the conversation frame, not the title still visible in the Sessions picker.
+                            // The compact footer can abbreviate the title, but retains the Session ID.
+                            presentation.WaitFor("#chil", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
 
                             Expect.isFalse
                                 (presentation.ScreenContains "Describe what you want to do.")
                                 "an existing empty Session does not display new-conversation guidance"
+
+                            presentation.Push("/status\r")
+
+                            presentation
+                                .WaitFor("Conversation: Child analysis", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            presentation.WaitFor("Session: child-id", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push("\u001b")
+                            presentation.WaitForAbsent("Copy full status", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
 
                             let call =
                                 { session = "child-id"

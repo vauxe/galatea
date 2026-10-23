@@ -131,8 +131,9 @@ receive input -> call model -> commit response -> execute actions
    Connected clients show streamed text as it arrives. Runtime saves that text
    only in step 3.
 3. **Commit the turn:** One transaction stores the neutral items and native
-   envelope. It admits complete tool calls as Calls and records text as reply
-   Calls. It also marks the handled Inputs and charges usage to the budget.
+   envelope. It admits complete tool calls as Calls. Root text remains in the
+   model result and publishes after commit. Child text admits a delivery Call.
+   The transaction also marks handled Inputs and charges usage to the budget.
    Malformed or truncated items become problems for the next model request.
 4. **Execute Calls:** Runtime records a running Attempt before each Call performs
    I/O. It records the outcome afterward. Model-issued tool calls produce result
@@ -236,7 +237,8 @@ continuation count. Runtime applies these rules:
   A retry that composes a fresh request records that request's position.
   New guidance, newer model requests, or superseding check observations can
   invalidate decisions. Unrelated settled results do not invalidate them.
-- A decision, its native receipt, and any goal notice commit together.
+- A decision, its native receipt, and any child waiting notice commit together.
+  Clients observe committed goal state through Session snapshots.
   Runtime records each automatic continuation once for its source turn.
   Recovery does not reapply completed decisions or duplicate continuations.
 - Automatic continuations and invalid decisions from current requests consume
@@ -367,9 +369,9 @@ They are exempt from pending-Input capacity. Continuations follow the
 
 ## Calls
 
-Model turns, compaction, tools, and replies share one Call lifecycle.
-Runtime requests model work. The model requests tools and replies.
-Runtime can also request checks, review children, and goal notices.
+Model turns, compaction, tools, and child reply deliveries share one Call lifecycle.
+Runtime requests model work. The model requests tools and produces text.
+Runtime can also request checks, review children, and child waiting notices.
 The [adapter contract](docs/tool-interface.md) defines each result.
 
 Runtime derives Call state from Attempts and controls:

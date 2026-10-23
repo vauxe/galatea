@@ -103,9 +103,11 @@ module ToolAdapter =
 type RuntimeEvent =
     | SessionChanged of SessionId
     | CallChanged of Call * Attempt option * CallState
-    | GoalChanged of SessionId * int64 * Goal
+    | Reply of Call * Attempt * AgentContent list
+    | Control of Input
     | Delta of TextDelta
     | Problem of SessionId * string
+    | HistoryLimit of RetentionReport option
 
 type ExecutionSettings =
     { context: ContextPolicy
@@ -116,7 +118,6 @@ type ExecutionSettings =
       toolPublication: ToolPublicationPolicy
       prefix: Session -> AgentContent
       presentation: Session -> AgentContent option
-      reply: Call -> Attempt -> AgentContent -> CancellationToken -> Task<CallOutcome<AgentContent option>>
       notify: RuntimeEvent -> unit
       clock: unit -> Instant
       attemptTimeout: TimeSpan
@@ -202,7 +203,8 @@ type private AttemptResult =
 
 type private CommittedResult =
     { attempt: Attempt
-      admitted: Call list }
+      admitted: Call list
+      replies: AgentContent list }
 
 type private RunningAttempt =
     { call: Call
@@ -211,7 +213,7 @@ type private RunningAttempt =
       work: Task<AttemptResult>
       mutable committed: CommittedResult option }
 
-type Execution(store: Store, settings: ExecutionSettings) =
+type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) =
     let require =
         function
         | Ok value -> value
@@ -225,6 +227,8 @@ type Execution(store: Store, settings: ExecutionSettings) =
     let physical = ConcurrentDictionary<CallId, Call * Task>()
     let dispatchProblems = Dictionary<SessionId, string>()
     let pulse = new SemaphoreSlim(0, 1)
+    let mutable retentionAt = settings.clock ()
+    let mutable historyLimit: RetentionReport option = None
 
     let ownScheduler () =
         if Interlocked.CompareExchange(&schedulerOwner, 1, 0) <> 0 then
@@ -269,6 +273,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
     do
         store.Configure settings.limits
+
+        if historyBytes |> Option.exists (fun maximum -> maximum < 0L) then
+            invalidArg "historyBytes" "The history payload budget must be nonnegative."
 
         if tools.Count <> adapters.Length then
             invalidArg "settings" "Duplicate tool names."
@@ -386,11 +393,6 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
         executeWithDeadline context cancellation (fun token ->
             match call.target with
-            | CallTarget.Reply(body, _) ->
-                task {
-                    let! outcome = settings.reply call attempt body token
-                    return CallOutcome.map ToolOutput.Content outcome
-                }
             | CallTarget.Tool(tool, _) ->
                 match Map.tryFind tool.name tools with
                 | Some adapter when ToolAdapter.matches call tool adapter ->
@@ -416,8 +418,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
                         adapter.execute context tool token
                 | _ ->
                     Task.FromResult(CallOutcome.Refused(problem "Tool binding no longer matches the admitted Call."))
-            | CallTarget.Model ->
-                Task.FromResult(CallOutcome.Refused(problem "Model Calls are dispatched through the model adapter.")))
+            | _ -> invalidOp "Only tool Calls use external tool execution.")
 
     let executeModel (call: Call) (attempt: Attempt) request cancellation =
         task {
@@ -609,8 +610,7 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
                 let! outcome, physicalWork = executeModel call attempt request cancellation
                 return ModelResult(outcome, physicalWork)
-            | CallTarget.Reply(body, _) when (store.Session call.session |> require |> Option.bind _.assignment).IsSome ->
-                return ChildReplyResult body
+            | CallTarget.Reply(body, _) -> return ChildReplyResult body
             | _ ->
                 let! outcome, physicalWork = executeTool call attempt cancellation
                 return ToolResult(outcome, physicalWork)
@@ -629,9 +629,8 @@ type Execution(store: Store, settings: ExecutionSettings) =
             then
                 pending.cancellation.Cancel()
 
-        match store.ExpireGoal(session, settings.contentLimits, at) |> require with
-        | Some call -> notify (RuntimeEvent.CallChanged(call, None, CallState.Admitted))
-        | None -> ()
+        if store.ExpireGoal(session, settings.contentLimits, at) |> require then
+            notify (RuntimeEvent.SessionChanged session)
 
     let commitResult (pending: RunningAttempt) result =
         let call, attempt = pending.call, pending.attempt
@@ -656,14 +655,16 @@ type Execution(store: Store, settings: ExecutionSettings) =
                         at
                     )
                     |> require
-                  admitted = [] }
+                  admitted = []
+                  replies = [] }
             | ModelPurpose.Respond, CallOutcome.Returned response ->
-                let completed, admitted =
+                let completed, admitted, replies =
                     store.CommitTurn(settings.contentLimits, attempt.id, response, toolBinding, at)
                     |> require
 
                 { attempt = completed
-                  admitted = admitted }
+                  admitted = admitted
+                  replies = replies }
             | _ ->
                 let recorded =
                     match outcome with
@@ -674,7 +675,8 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     | CallOutcome.Returned _ -> invalidOp "Unexpected model outcome."
 
                 { attempt = store.FailTurn(attempt.id, recorded, at) |> require
-                  admitted = [] }
+                  admitted = []
+                  replies = [] }
         | ChildReplyResult body ->
             let completed =
                 match store.CompleteChildReply(settings.contentLimits, attempt.id, body, at) with
@@ -691,7 +693,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     |> require
                     |> fst
 
-            { attempt = completed; admitted = [] }
+            { attempt = completed
+              admitted = []
+              replies = [] }
         | ToolResult(outcome, _) ->
             let completed, _ =
                 store.WithContentLock(fun () ->
@@ -704,7 +708,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
                     )
                     |> require)
 
-            { attempt = completed; admitted = [] }
+            { attempt = completed
+              admitted = []
+              replies = [] }
 
     let finishResult (pending: RunningAttempt) (committed: CommittedResult) =
         let call = pending.call
@@ -716,6 +722,8 @@ type Execution(store: Store, settings: ExecutionSettings) =
             [ yield RuntimeEvent.CallChanged(call, Some committed.attempt, currentState)
               for admitted in committed.admitted do
                   yield RuntimeEvent.CallChanged(admitted, None, CallState.Admitted)
+              if not committed.replies.IsEmpty then
+                  yield RuntimeEvent.Reply(call, committed.attempt, committed.replies)
 
               match pending.attempt.request with
               | Some { purpose = ModelPurpose.Compact _ } when currentState = CallState.Blocked ->
@@ -729,18 +737,12 @@ type Execution(store: Store, settings: ExecutionSettings) =
               match call.target with
               | CallTarget.Tool(tool, _) when tool.name = GoalTool.toolName ->
                   match store.Goal call.session |> require with
-                  | Some goal when
-                      Goals.isOpen goal
-                      || (store.Session call.session |> require |> Option.bind _.assignment).IsSome
-                      ->
-                      yield RuntimeEvent.GoalChanged(call.session, committed.attempt.position, goal)
-
-                      if goal.continuations >= settings.limits.maxGoalContinuations then
-                          yield
-                              RuntimeEvent.Problem(
-                                  call.session,
-                                  "Goal continuation allowance exhausted. Use resume to authorize another bounded run."
-                              )
+                  | Some goal when Goals.isOpen goal && goal.continuations >= settings.limits.maxGoalContinuations ->
+                      yield
+                          RuntimeEvent.Problem(
+                              call.session,
+                              "Goal continuation allowance exhausted. Use resume to authorize another bounded run."
+                          )
                   | _ -> ()
               | _ -> () ]
 
@@ -811,7 +813,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
             // The Call records admission settings; a retry may select another model.
             |> Option.exists (fun request ->
                 call.adapterFingerprint = (modelFor { request with binding = call.binding }).adapter)
-        | CallTarget.Reply _ -> call.adapterFingerprint = "reply"
+        | CallTarget.Reply _ ->
+            call.adapterFingerprint = "reply"
+            && (store.Session call.session |> require |> Option.bind _.assignment).IsSome
         | CallTarget.Tool(tool, _) -> tools |> Map.tryFind tool.name |> Option.exists (ToolAdapter.matches call tool)
 
     let physicallyEligible (call: Call) =
@@ -978,6 +982,29 @@ type Execution(store: Store, settings: ExecutionSettings) =
 
                 physical.TryRemove pair.Key |> ignore
 
+        match historyBytes with
+        | Some maximum when settings.clock () >= retentionAt ->
+            // Client captures can be retained before admission. Online maintenance
+            // only prunes ledger payloads; startup/shutdown own content collection.
+            let report = store.CleanHistory(maximum, 128, cleanContent = false) |> require
+            let stalled = not report.budgetMet && report.removedRecords = 0
+
+            let previous = Volatile.Read(&historyLimit)
+
+            let current =
+                if report.budgetMet then None
+                elif stalled then Some report
+                else previous
+
+            Volatile.Write(&historyLimit, current)
+
+            if current <> previous then
+                notify (RuntimeEvent.HistoryLimit current)
+
+            let (Instant now) = settings.clock ()
+            retentionAt <- Instant(now + (if report.budgetMet || stalled then 60_000L else 0L))
+        | _ -> ()
+
     member private _.StepSession(sessionId, cancellation: CancellationToken) =
         cancellation.ThrowIfCancellationRequested()
 
@@ -1071,8 +1098,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
                             | failure ->
                                 store.PauseContext(settings.contentLimits, sessionId, failure.Message)
                                 |> require
+                                |> RuntimeEvent.Control
+                                |> notify
 
-                                reportDispatch sessionId (DispatchError.Rejected failure.Message)
                                 None
 
                         match prepared with
@@ -1187,10 +1215,9 @@ type Execution(store: Store, settings: ExecutionSettings) =
                                                 for input in refused do
                                                     store.RefuseContextInput(settings.contentLimits, input.id)
                                                     |> require
-                                                    |> Option.iter (fun detail ->
-                                                        notify (RuntimeEvent.Problem(sessionId, detail)))
-                                                // Schedule the durable refusal replies even if every input
-                                                // was rejected and no model request remains.
+                                                    |> Option.iter (RuntimeEvent.Control >> notify)
+
+                                                // Retiring refused inputs also advances the pending queue.
                                                 if not refused.IsEmpty then
                                                     started <- true
 
@@ -1215,8 +1242,8 @@ type Execution(store: Store, settings: ExecutionSettings) =
                         | Error reason ->
                             store.PauseContext(settings.contentLimits, sessionId, DispatchError.message reason)
                             |> require
-
-                            reportDispatch sessionId reason
+                            |> RuntimeEvent.Control
+                            |> notify
                         | Ok None -> ()
                         | Ok(Some(request, cancelPosition)) ->
                             let claimed =
@@ -1336,8 +1363,16 @@ type Execution(store: Store, settings: ExecutionSettings) =
                         let delay =
                             store.NextWake(scanStarted, settings.resultWindow)
                             |> require
+                            |> fun scheduled ->
+                                match historyBytes, scheduled with
+                                | None, _ -> scheduled
+                                | Some _, None -> Some retentionAt
+                                | Some _, Some due -> Some(min due retentionAt)
                             |> Option.map (fun (Instant due) -> int (min (int64 Int32.MaxValue) (max 0L (due - now))))
                             |> Option.defaultValue Timeout.Infinite
+
+                        if delay = 0 && historyBytes.IsSome then
+                            do! Task.Yield()
 
                         let! _ = pulse.WaitAsync(delay, cancellation)
                         ()
@@ -1380,6 +1415,8 @@ type Execution(store: Store, settings: ExecutionSettings) =
             | :? StoreFailure -> reraise ()
             | _ -> None
         | _ -> None
+
+    member _.HistoryLimit = Volatile.Read(&historyLimit)
 
     member _.IsBusy = hasWork false
 

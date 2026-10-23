@@ -92,7 +92,6 @@ let private settings notifications =
       toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
       presentation = fun _ -> None
-      reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
       notify = ignore
       clock = fun () -> Instant 10L
       attemptTimeout = TimeSpan.FromSeconds 3.
@@ -245,7 +244,7 @@ let tests =
                               stopReason = StopReason.ToolUse
                               usage = ModelUsage.unknown }
 
-                        let _, calls =
+                        let _, calls, _ =
                             store.CommitTurn(
                                 limits,
                                 model.id,

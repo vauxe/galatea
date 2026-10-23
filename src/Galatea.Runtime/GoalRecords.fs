@@ -51,19 +51,16 @@ module internal GoalRecords =
     let notice transaction limits session parent (goal: Goal) =
         let current = effectiveSessionIn transaction session |> Option.get
 
-        if current.assignment.IsSome && goal.state <> GoalState.Waiting then
+        if current.assignment.IsNone || goal.state <> GoalState.Waiting then
             None
         else
             let call =
                 { id =
-                    (if goal.state = GoalState.Waiting then
-                         CallId.derive
-                             [ "goal-wait"
-                               goal.lastDecision
-                               |> Option.map AttemptId.toText
-                               |> Option.defaultWith (fun () -> invalidOp "Waiting requires a recorded decision.") ]
-                     else
-                         CallId.derive [ "goal-outcome"; InputId.toText goal.source ])
+                    CallId.derive
+                        [ "goal-wait"
+                          goal.lastDecision
+                          |> Option.map AttemptId.toText
+                          |> Option.defaultWith (fun () -> invalidOp "Waiting requires a recorded decision.") ]
                     |> Database.require
                   session = session
                   position = nextPosition transaction
@@ -71,11 +68,7 @@ module internal GoalRecords =
                   target = CallTarget.Reply(content limits (ExactText.value goal.reason), Some goal)
                   binding = current.binding
                   adapterFingerprint = "reply"
-                  replayPolicy =
-                    if current.assignment.IsSome then
-                        ReplayPolicy.Repeatable
-                    else
-                        ReplayPolicy.AtMostOnce
+                  replayPolicy = ReplayPolicy.Repeatable
                   exclusionKey = Some("reply:" + SessionId.toText session) }
 
             appendCall transaction call
@@ -93,7 +86,6 @@ module internal GoalRecords =
                     reason = ExactText.tryCreate limits.maxInlineUtf8Bytes reason |> Database.require }
 
             save transaction session ended
-            notice transaction limits session None ended |> ignore
         | _ -> ()
 
     let set transaction limits (source: Input) definition =

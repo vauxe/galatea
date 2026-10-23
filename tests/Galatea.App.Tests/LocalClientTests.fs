@@ -87,6 +87,7 @@ let tests =
               peer.Notify(
                   Notification.Problem
                       { id = Some(Request.id first)
+                        session = None
                         text = "capacity full" },
                   stop.Token
               )
@@ -170,7 +171,13 @@ let tests =
                       let running = LocalClient.relay "/selected" connection source output stop.Token
                       peer.ReadRequest stop.Token |> wait |> ignore
 
-                      peer.Notify(Notification.Problem { id = None; text = "status" }, stop.Token)
+                      peer.Notify(
+                          Notification.Problem
+                              { id = None
+                                session = None
+                                text = "status" },
+                          stop.Token
+                      )
                       |> waitUnit
 
                       let reported =

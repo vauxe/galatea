@@ -50,7 +50,12 @@ let tests =
 
                     let failed, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Problem { id = Some id; text = "refused" }))
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some id
+                                      session = None
+                                      text = "refused" }
+                            ))
                             waiting
 
                     Expect.isFalse (failed.pending.ContainsKey id) "matching problem completes the request"

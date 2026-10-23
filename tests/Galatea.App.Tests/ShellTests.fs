@@ -181,7 +181,7 @@ let private startWorker fixture command =
     |> ShellSnapshot.session
 
 let private childOwner fixture =
-    let _, calls =
+    let _, calls, _ =
         fixture.store.CommitTurn(
             limits,
             fixture.turn.id,
@@ -768,7 +768,6 @@ let tests =
                                   toolPublication = BuiltinTools.publication
                                   prefix = (fun _ -> body "test")
                                   presentation = fun _ -> None
-                                  reply = (fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None))
                                   notify = ignore
                                   clock = now
                                   attemptTimeout = TimeSpan.FromSeconds 10.0
@@ -943,7 +942,7 @@ let tests =
 
                             let _, attempt = store.ClaimTurn(turn, "fixture", now ()) |> ok
 
-                            let _, calls =
+                            let _, calls, _ =
                                 store.CommitTurn(
                                     limits,
                                     attempt.id,
@@ -1058,7 +1057,6 @@ let tests =
                                   toolPublication = BuiltinTools.publication
                                   prefix = fun _ -> body "test"
                                   presentation = fun _ -> None
-                                  reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
                                   notify = ignore
                                   clock = now
                                   attemptTimeout = TimeSpan.FromSeconds 10.

@@ -44,7 +44,7 @@ Protocol owns the shared `SessionsQuery`, `HistoryItem`, and `HistoryPart` wire
 contracts. App converts retained records into these types. Tui converts them
 into presentation state. Operation-specific workspace payloads and history
 metadata remain JSON values.
-Protocol decodes operation identities into shared types. Rename, goal, and fixed history-read requests also carry typed arguments.
+Protocol decodes operation identities into shared types. Control, rename, and fixed history-read requests also carry typed arguments.
 Other arguments remain JSON values validated by the owning handler.
 `HistoryRead` carries conversation queries, content byte ranges, or record text ranges.
 Its decoder validates range bounds and preserves 64-bit offsets before backend dispatch.
@@ -303,16 +303,33 @@ content or non-text media fails explicitly.
 For a referenced part, use `recall` view `content_bytes` with the exact
 `session_id` and its `digest`. Optional fields are `offset` and `maximum_bytes`,
 which accepts at most 16,384. The host checks that this Session has access to
-the retained digest before reading it. The result contains `media_type`,
+the retained digest before reading it. The result contains `digest`, `media_type`,
 `byte_length`, byte range, `complete`, and exact `base64`. If the isolated byte
 range is valid UTF-8, the result also contains `text`.
 
 Continue from `range_end`. If text characters cross chunk boundaries, decode the
 accumulated bytes.
 
+Retained text and content responses require all identity, range, length, completeness, and payload fields defined above.
+Clients reject duplicate fields, incorrect types, inconsistent ranges, and payload lengths that disagree with their ranges.
+When content includes `text`, its UTF-8 bytes must match `base64`.
+A malformed response preserves the existing preview and cannot complete a copy operation.
+
 `workspace` operations are `list`, `search`, `preview`, `git_status`,
 `git_diff`, `mkdir`, and `capture`. A draft uses an explicit absolute `workdir`;
 an existing Session uses `session_id`.
+Clients validate required response fields, types, and duplicate properties before updating workspace state.
+
+`list` returns `path`, `items`, `repository`, `cursor`, and `complete`.
+Each item includes `name`, `path`, `directory`, `link`, and optional Git status under `git`.
+The returned path must match the requested directory.
+Directory continuations must match the cursor of the accepted page.
+For directory and Git pages, `complete` means that no cursor remains.
+Incomplete pages must contain entries.
+
+`search` returns `hits`, `continuation`, `complete`, and counts for excluded entries, links, binary files, and oversized files.
+Each hit includes `path`, `kind`, optional `line`, `column`, and `preview`, plus `preview_truncated`.
+Search `complete` means that no content was skipped. It does not indicate pagination exhaustion.
 
 `preview` accepts an optional 1-based `line` instead of byte `offset`. If it
 resolves the line, its response includes `line_start`. A bounded direct scan
@@ -325,6 +342,13 @@ Continue from `range_end`. Capture the returned range with its `source_version`.
 If the range cannot hold a complete character, the preview fails.
 Invalid UTF-8 within the range or at EOF remains unavailable as text.
 
+Preview responses require `path`, `source_version`, `media_type`, `file_byte_length`, `range_start`, `range_end`, `complete`, and `text`.
+Only unavailable text uses `null`; an empty text range uses an empty string.
+Clients validate required fields, types, duplicate properties, byte lengths, and completeness before accepting previews or diffs.
+They also check the requested file, byte limit, offset or line, and diff comparison.
+Diff continuations must match the displayed source version, total length, and next offset.
+Invalid responses fail their requests and preserve previously loaded content.
+
 File capture accepts a `path`, optional `offset`, `maximum_bytes`, and
 `expected_version`. Text capture accepts exact `text` and `source`. The source
 requires `kind` (`message`, `log`, `diff`, or `text`) and `id`. It can also
@@ -335,6 +359,11 @@ Capture returns a retained digest, byte length, source metadata and version,
 plus a host-issued `token`. Capture responses also include a bounded `preview`,
 `preview_truncated`, and `preview_unavailable` from the retained bytes. Opening
 a captured reference does not read its source path again.
+
+Clients require a token, digest, media type, byte length, preview availability, source metadata, and source verification status.
+File responses must match the requested path, offset, byte limit, and expected version.
+Text responses must match the supplied source and text byte count.
+Invalid capture responses fail without adding a reference or changing the draft.
 
 For user-provided text, `source_verified` is false. This capture remains
 available when local file tools are disabled.
@@ -348,6 +377,8 @@ Settings operations remain under the user's control.
 It returns structured `entries`, `total_entries`, `source_version`, `cursor`,
 and `complete`. Each page stays within its serialized size bound. If the status
 snapshot changes, an old cursor fails explicitly.
+Before appending, clients require the same repository, source version, total count, and requested cursor as the accepted page.
+Continuations cannot repeat accepted entries. The final accumulated count must equal `total_entries`.
 
 `git_diff` requires a file `path` and accepts `staged`, byte `offset`,
 `maximum_bytes` (up to 262,144), and `expected_version`. It returns
@@ -445,20 +476,37 @@ that a message has reached the model or that execution has finished.
 
 ## Outbound objects
 
-Every outbound object carries `kind` and, where it concerns a Session,
-`session`. An object that reports a record carries `sequence`, the record's
-`position`.
+Every outbound object carries `kind`. Session events carry `session`; correlated failures use their request's owner.
+An object that reports a record carries `sequence`, the record's `position`.
 
 | kind | when | fields |
 |---|---|---|
 | `accepted` | a message or control Input commits, or the same request is redelivered | `id`, `input`, `sequence` |
-| `reply` | a model reply Call is delivered | `call`, `sequence`, `text`; originating `turn` and `attempt` for model text |
-| `goal` | a goal changes state | `sequence`, `revision`, `state`, `objective`, `requirements`, `reason`, `versions`, `evidence`, `waiting_for`, optional `deadline` |
+| `control` | a context pause or oversized-input refusal commits | `input`, `sequence`, `text` |
+| `reply` | root model text commits | `call`, `sequence`, `text`; originating `turn` and `attempt` |
 | `call` | a Call changes state | `call`, `target`, `state`, `sequence`, `attempt` when reporting an Attempt, state-specific details below |
 | `session` | a Session's state or display name changes, and once on connect for every Session that has not ended | `instance`, `revision`, `state`, `selector`, `title`, `preview`, `parent`, `goal`, `binding`, `budget_owner`, `budget_limit`, `balance`, `tokens_charged`, `blocked_calls`, `running_calls`, `context` |
 | `delta` | the running turn streams text or a reasoning summary | `turn`, `attempt`, `content_kind` of `text` or `reasoning`, `text`; no `sequence` |
-| `problem` | an inbound object is rejected or a client-visible failure occurs | `text`, optional `id` |
+| `problem` | an inbound object is rejected or a client-visible failure occurs | `text`, optional `id`, and `session` for Session-scoped runtime failures |
+| `history_limit` | protected history blocks cleanup, its retained byte count changes, cleanup recovers, or a client connects | `retained_bytes`, an integer or null |
 | `sessions`, `recall`, `workspace`, `settings`, `renamed` | a request is answered | `id` and the requested result under `items` |
+
+`control` projects a retained context notice into its owning Session.
+Its `input` identifies the stored Input. Clients merge it with history under `input:<input>`.
+History restores runtime context notices after reconnection. Ordinary command Inputs remain outside the conversation display.
+
+An uncorrelated `problem` with `session` belongs to that Session, even when another conversation is selected.
+Clients retain independent conditions for different Sessions. A `problem` without `id` or `session` describes a backend-wide condition.
+Correlated failures retain their original request owner.
+
+The Session snapshot is the sole goal-state notification, including waiting, completion, failure, cancellation, and reconnection.
+Clients use its `goal` field; no separate `goal` event is emitted.
+Clients and backends use the same protocol. Compatibility with earlier protocol formats is not supported.
+
+`history_limit` reports the current store-wide cleanup condition without a request identity.
+A nonnegative `retained_bytes` value reports the protected payload size when cleanup cannot meet its budget.
+Null clears that condition, including after reconnection.
+Clients update one condition and preserve its dismissal while the condition remains active.
 
 For `call`, `sequence` identifies the Attempt or control that changed its state.
 Running adds an `arguments` preview. Settling adds a `result` preview or
@@ -492,7 +540,7 @@ Descendant snapshots report the same root owner, limit, aggregate charge and
 balance, not independent child allocations. Missing budget metadata is
 unavailable rather than inferred from charges and balance.
 
-`reply` carries model text. `goal` carries recorded goal state. A client can
+`reply` carries model text. A Session snapshot's `goal` carries recorded goal state. A client can
 present them together, but must not infer goal success from text alone.
 
 A `delta` is presentation, not a record. It carries the text of a running turn
@@ -509,9 +557,9 @@ changing their relative order. When first opening retained history, show an
 Attempt's reasoning summary before its answer at the same record position. This
 retained grouping does not reconstruct the arrival timing of individual deltas.
 
-Live fragments have no retained position. Reply receipts order and deduplicate
-delivery parts using their own Call positions.
-Those positions do not belong to the model Attempt.
+Live fragments have no retained position. Root replies publish bounded text parts in model order.
+Each `call` field identifies a presentation part; `turn` identifies the durable model Call.
+Parts share the completed Attempt position in `sequence`. Their fixed-width ordinal suffix preserves ordering when positions match.
 Retained history replaces the matching provisional entry regardless of the delivery position.
 It preserves exact content already read from that same record.
 

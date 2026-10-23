@@ -95,6 +95,7 @@ module ClientProtocol =
             | "accepted" -> Notification.Accepted(text "id", session (), text "input", sequence ())
             | "session" -> Notification.Session(root.Deserialize<SessionSnapshot>() |> Option.ofObj |> Option.get)
             | "call" -> Notification.Call(root.Deserialize<CallSnapshot>() |> Option.ofObj |> Option.get)
+            | "control" -> Notification.Control(session (), text "input", sequence (), text "text")
             | "reply" ->
                 Notification.Reply(
                     session (),
@@ -103,12 +104,6 @@ module ClientProtocol =
                     text "text",
                     optional "turn",
                     optional "attempt"
-                )
-            | "goal" ->
-                Notification.Goal(
-                    session (),
-                    sequence (),
-                    root.Deserialize<GoalSnapshot>() |> Option.ofObj |> Option.get
                 )
             | "delta" ->
                 let kind = text "content_kind"
@@ -120,7 +115,20 @@ module ClientProtocol =
             | "problem" ->
                 Notification.Problem
                     { id = optional "id"
+                      session = optional "session"
                       text = text "text" }
+            | "history_limit" ->
+                let value = root.GetProperty "retained_bytes"
+
+                if value.ValueKind = JsonValueKind.Null then
+                    Notification.HistoryLimit None
+                else
+                    let count = value.GetInt64()
+
+                    if count < 0L then
+                        invalidOp "retained_bytes must be nonnegative."
+
+                    Notification.HistoryLimit(Some count)
             | "sessions"
             | "recall"
             | "workspace"

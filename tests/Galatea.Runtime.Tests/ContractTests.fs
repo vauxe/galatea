@@ -60,7 +60,6 @@ let private settings adapter tools =
       toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "Stable instruction."
       presentation = fun _ -> None
-      reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
       notify = ignore
       clock = now
       attemptTimeout = TimeSpan.FromSeconds 5.
@@ -214,7 +213,7 @@ let tests =
 
                             let _, parentAttempt = claimOwnerTurn store admitted.session [ declaration ]
 
-                            let _, calls =
+                            let _, calls, _ =
                                 store.CommitTurn(
                                     limits,
                                     parentAttempt.id,
@@ -1218,7 +1217,7 @@ let tests =
 
                         let _, first = store.ClaimTurn(request (), "fixture", now ()) |> ok
 
-                        let _, calls =
+                        let _, calls, _ =
                             store.CommitTurn(limits, first.id, response [ native "check" ], bind, now ())
                             |> ok
 
@@ -1273,7 +1272,7 @@ let tests =
                                                evidence = [ CallId.toText check.id ] |}
                                     ) }
 
-                        let _, decisions =
+                        let _, decisions, _ =
                             store.CommitTurn(limits, retry.id, response [ decision ], bind, now ()) |> ok
 
                         let decision = List.exactlyOne decisions

@@ -115,7 +115,7 @@ module ToolDeclaration =
           description = description
           inputSchema = inputSchema
           contractKey =
-            Canonical.encodeFields [ name; description; ExactText.value inputSchema ]
+            Canonical.encodeFields [ name; ExactText.value inputSchema ]
             |> Utf8.encode
             |> ContentDigest.compute
             |> ContentDigest.toText }

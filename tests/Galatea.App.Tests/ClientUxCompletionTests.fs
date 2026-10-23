@@ -218,9 +218,41 @@ let tests =
                             "hint omits unavailable backend action"
 
                         Expect.stringContains presentation.Screen "Draft kept locally" "hint explains retained work"
+                        presentation.TabToMetric("footer.reconnect", cancellation)
+                        presentation.Push("\r")
+                        presentation.WaitFor("No reconnect was scripted.", cancellation) |> waitUnit
+                        clickText presentation "Details"
+                        presentation.WaitFor("Hide notice", cancellation) |> waitUnit
+                        clickText presentation "Hide notice"
+                        clickText presentation "Back"
+                        presentation.WaitForAbsent("Copy full notice", cancellation) |> waitUnit
+                        presentation.TabToMetric("composer", cancellation)
+                        Expect.equal presentation.FocusedEditor (Some("offline draft", 13)) "recovery keeps the draft"
                         presentation.Push("\r")
                         presentation.WaitFor("reconnect before sending", cancellation) |> waitUnit
                         Expect.equal presentation.FocusedEditor (Some("offline draft", 13)) "refusal preserves editor")
+                testCase "blocked draft keeps its Status action through keyboard focus and activation"
+                <| fun _ ->
+                    withClient (fun presentation _ writer _ _ cancellation ->
+                        presentation.Push("/warnings\r")
+                        presentation.WaitFor("Hide notice", cancellation) |> waitUnit
+                        clickText presentation "Hide notice"
+                        presentation.Push("\u001b")
+                        presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
+                        send writer (sessionNotice "ended" "main" (Some "Finished work") "ended" 0) cancellation
+                        presentation.Push("retained draft")
+                        presentation.WaitFor("Cannot send:", cancellation) |> waitUnit
+                        presentation.TabToMetric("footer.status", cancellation)
+                        presentation.Push("\r")
+                        presentation.WaitFor("Copy full status", cancellation) |> waitUnit
+                        presentation.Push("\u001b")
+                        presentation.WaitForAbsent("Copy full status", cancellation) |> waitUnit
+                        presentation.TabToMetric("composer", cancellation)
+
+                        Expect.equal
+                            presentation.FocusedEditor
+                            (Some("retained draft", 14))
+                            "inspecting the blocker preserves the unsent draft")
                 testCase "narrow footer keeps attention actionable and explains active submission"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ _ cancellation ->
@@ -579,7 +611,12 @@ let tests =
 
                         match nextUserRequest reader writer cancellation with
                         | WorkspaceRequest(id, _) ->
-                            respond writer "workspace" id "{\"entries\":[],\"cursor\":null}" cancellation
+                            respond
+                                writer
+                                "workspace"
+                                id
+                                ((WorkspaceResponseFixtures.emptyDirectory (Path.GetTempPath())).GetRawText())
+                                cancellation
                         | request -> failtestf "Expected file browser query, got %A" request
 
                         presentation.WaitFor("Status", cancellation) |> waitUnit
@@ -616,7 +653,12 @@ let tests =
 
                         match nextUserRequest reader writer cancellation with
                         | WorkspaceRequest(id, _) ->
-                            respond writer "workspace" id "{\"entries\":[],\"cursor\":null}" cancellation
+                            respond
+                                writer
+                                "workspace"
+                                id
+                                ((WorkspaceResponseFixtures.emptyDirectory (Path.GetTempPath())).GetRawText())
+                                cancellation
                         | request -> failtestf "Expected file browser query, got %A" request
 
                         presentation.WaitFor("Status", cancellation) |> waitUnit
@@ -649,7 +691,13 @@ let tests =
                             + String.replicate 110 "detail "
                             + "\nLast line is kept exactly: END-OF-NOTICE."
 
-                        send writer (Notification.Problem { id = None; text = original }) cancellation
+                        send
+                            writer
+                            (Notification.Problem
+                                { id = None
+                                  session = None
+                                  text = original })
+                            cancellation
 
                         presentation.WaitFor("First line explains the problem.", cancellation)
                         |> waitUnit
@@ -778,7 +826,7 @@ let tests =
                                 writer
                                 "workspace"
                                 id
-                                """{"repository":"/tmp","entries":[{"path":"edited.fs","index":"","worktree":"M"}],"cursor":""}"""
+                                """{"repository":"/tmp","entries":[{"path":"edited.fs","index":" ","worktree":"M","untracked":false,"conflicted":false,"renamed_from":null}],"cursor":null,"complete":true,"source_version":"v1","total_entries":1}"""
                                 cancellation
                         | request -> failtestf "Expected a workspace Git status query, got %A" request
 

@@ -114,7 +114,7 @@ Core assigns the following meanings:
 
 | output | Core meaning |
 |---|---|
-| assistant text | Core requests a reply Call. |
+| assistant text | Runtime publishes committed root text or admits child delivery. |
 | complete tool call | Core applies [per-call admission](tool-interface.md#per-call-admission). |
 | protocol items | Runtime retains opaque continuity data for adapter replay. |
 | stop reason and usage | Runtime records the turn outcome and budget charge. |

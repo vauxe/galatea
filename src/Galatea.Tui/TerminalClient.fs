@@ -26,7 +26,7 @@ module TerminalClient =
     let private configureEditing = TerminalKeys.configureEditing
 
 
-    let private runClient
+    let internal runWithPreferences
         (device: ITerminalDevice)
         (attach: UiApp -> unit)
         (copyText: string -> Result<unit, string>)
@@ -132,15 +132,7 @@ module TerminalClient =
                 act ClientAction.ClosePanel
                 focus "composer"
 
-            let executionActive () =
-                let conversation = ClientState.conversation state
-
-                if conversation.shellMode then
-                    conversation.shellRunning.IsSome || conversation.shellPending
-                else
-                    ClientState.hasPendingCancel state.selected state
-                    || ClientState.selectedSession state
-                       |> Option.exists (fun s -> s.running_calls > 0)
+            let executionActive () = ClientComposer.executionActive state
 
             let dismissPanel () =
                 match state.panel with
@@ -395,6 +387,7 @@ module TerminalClient =
                             ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some(Request.id request)
+                                      session = None
                                       text = "Client send queue is full or closed; request was not sent." }
                             )
                         )
@@ -570,63 +563,22 @@ module TerminalClient =
                         act (ClientAction.SetCompletion(editorKey, change (completion ())))
 
 
-                    let completionVisible () =
-                        (state.panel
-                         |> Option.forall (fun panel ->
-                             TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name))
-                        && not (ClientState.conversation state).shellMode
-                        && (completion ()).Visible
-                        && (focusOrigin state).region = "composer"
+                    let completionVisible () = ClientComposer.completionVisible state
 
                     let openCommands () =
                         setEditor ((editor.SetCursor 0).Insert "/")
                         focus "composer"
 
-                    let canOpenSessionsFromComposer () =
-                        let current = currentEditor ()
-                        let view = ClientState.conversation state
-
-                        current.Length = 0
-                        && not current.HasSelection
-                        && view.references.IsEmpty
-                        && not view.shellMode
-                        && not (completionVisible ())
-                        && state.panel.IsNone
-
-
-                    let welcoming =
-                        conversation.session.IsNone
-                        && conversation.items.IsEmpty
-                        && not conversation.shellMode
+                    let canOpenSessionsFromComposer () = ClientComposer.canOpenSessions state
+                    let welcoming = ClientComposer.welcoming snapshot
 
                     let readerKey = if welcoming then "welcome" else snapshot.selected
                     let reader = readerFor readerKey
                     let activeRegion = (focusOrigin snapshot).region
                     let setReader = setReader readerKey
-                    let jump = not welcoming && (reader.HasNewContent || not reader.Follow)
+                    let jump = ClientComposer.jumpVisible snapshot
 
-                    // Measure text separately from the stable composer/footer spacing.
-                    let draftRows =
-                        (EditorLayout.rows editor.Text (max 1 (columns - 2)) true).Length |> min 6
-
-                    let contextualHints =
-                        snapshot.notice.IsSome
-                        || not snapshot.connected
-                        || completionVisible ()
-                        || snapshot.panel.IsSome
-                        || snapshot.workView = ClientWorkView.Settings
-                        || conversation.shellMode
-                        || executionActive ()
-
-                    let layout =
-                        TerminalLayout.calculate
-                            columns
-                            lines
-                            draftRows
-                            contextualHints
-                            (not conversation.references.IsEmpty)
-                            conversation.shellMode
-                            jump
+                    let layout = ClientComposer.layout columns lines snapshot
 
                     let composerTop =
                         layout.workRows
@@ -713,6 +665,8 @@ module TerminalClient =
                             returnToSearch ()
                         elif (ClientState.conversation state).shellMode then
                             exitShell ()
+                        else
+                            focus "composer"
 
                     let conversationWidget =
                         ConversationView.element
@@ -804,18 +758,7 @@ module TerminalClient =
                             )
 
                     let referenceCandidates () =
-                        let model = ClientState.panelModel state
-
-                        state.panel
-                        |> Option.filter (fun panel ->
-                            panel.name = "reference"
-                            && panel.request.IsNone
-                            && (model.fileSearchResult
-                                |> Option.exists (fun (query, _) -> query = model.referenceQuery)))
-                        |> Option.bind _.data
-                        |> Option.map (ClientJson.array "hits")
-                        |> Option.defaultValue []
-                        |> List.distinctBy (ClientJson.text "path")
+                        ClientComposer.referenceCandidates state
 
                     let referenceSelected () =
                         let candidates = referenceCandidates ()
@@ -942,37 +885,39 @@ module TerminalClient =
                                             original |> Option.iter (fun action -> action ())
                                 )
 
-                        let left = bindings.TryFind(KeyPress.Of Key.Left)
+                        if not (ClientPreferences.usesChord state.interaction.preferences "Left") then
+                            let left = bindings.TryFind(KeyPress.Of Key.Left)
 
-                        bindings.Bind(
-                            KeyPress.Of Key.Left,
-                            fun () ->
-                                if canOpenSessionsFromComposer () then
-                                    act (ClientAction.OpenPanel "sessions")
-                                else
-                                    left |> Option.iter (fun action -> action ())
-                        )
+                            bindings.Bind(
+                                KeyPress.Of Key.Left,
+                                fun () ->
+                                    if canOpenSessionsFromComposer () then
+                                        act (ClientAction.OpenPanel "sessions")
+                                    else
+                                        left |> Option.iter (fun action -> action ())
+                            )
 
-                        let tab = bindings.TryFind(KeyPress.Of Key.Tab)
+                        if ClientComposer.tabCompletes state then
+                            let tab = bindings.TryFind(KeyPress.Of Key.Tab)
 
-                        bindings.Bind(
-                            KeyPress.Of Key.Tab,
-                            fun () ->
-                                if state.panel |> Option.exists (fun panel -> panel.name = "reference") then
-                                    acceptReference ()
-                                elif completionVisible () then
-                                    (completion ()).Selected
-                                    |> Option.iter (fun choice ->
-                                        let ending = editor.Cursor
+                            bindings.Bind(
+                                KeyPress.Of Key.Tab,
+                                fun () ->
+                                    if state.panel |> Option.exists (fun panel -> panel.name = "reference") then
+                                        acceptReference ()
+                                    elif completionVisible () then
+                                        (completion ()).Selected
+                                        |> Option.iter (fun choice ->
+                                            let ending = editor.Cursor
 
-                                        setEditor (
-                                            ((editor.SetCursor 0).SetCursor(ending, true))
-                                                .Insert("/" + choice.command)
-                                        ))
+                                            setEditor (
+                                                ((editor.SetCursor 0).SetCursor(ending, true))
+                                                    .Insert("/" + choice.command)
+                                            ))
 
-                                else
-                                    tab |> Option.iter (fun action -> action ())
-                        )
+                                    else
+                                        tab |> Option.iter (fun action -> action ())
+                            )
 
                         // Selecting draft text with the pointer copies it on release or double-click.
                         let drag = bindings.Drag
@@ -1054,13 +999,13 @@ module TerminalClient =
                               Prompt = if conversation.shellMode then "! " else "> "
                               PromptStyle =
                                 TerminalTheme.foreground (
-                                    if activeRegion = "composer" && snapshot.panel.IsNone then
+                                    if ClientComposer.focused snapshot then
                                         palette.Accent
                                     else
                                         palette.Foreground
                                 )
                                 |> Style.withAttributes (
-                                    if activeRegion = "composer" && snapshot.panel.IsNone then
+                                    if ClientComposer.focused snapshot then
                                         TextAttributes.Bold
                                     else
                                         TextAttributes.None
@@ -1233,7 +1178,21 @@ module TerminalClient =
                                       if panel.request.IsSome then
                                           "Searching references…"
                                       else
-                                          "References · Enter / Tab to attach · Esc to close"
+                                          let action = if candidates.IsEmpty then " search" else " attach"
+
+                                          let accept =
+                                              ClientPreferences.bindingsFor
+                                                  snapshot.interaction.preferences
+                                                  "composer.send"
+                                              |> String.concat "/"
+
+                                          let back =
+                                              ClientPreferences.bindingsFor
+                                                  snapshot.interaction.preferences
+                                                  "panel.dismiss"
+                                              |> String.concat "/"
+
+                                          "References · " + accept + action + " · " + back + " close"
                                   )
                                   if candidates.IsEmpty && panel.request.IsNone then
                                       Ui.text "No matching references"
@@ -1383,268 +1342,31 @@ module TerminalClient =
                                     | _ -> readerView
                             | _ -> conversationView
 
-                    let mainActivityVisible =
-                        snapshot.workView = ClientWorkView.Conversation
-                        && snapshot.panel.IsNone
-                        && reader.Follow
-                        && (not conversation.readerVisible
-                            || layout.reader <> ReaderLayout.Single
-                            || snapshot.interaction.lastReadingRegion.TryFind snapshot.selected = Some "conversation")
+                    let screen =
+                        ClientBottomPane.render
+                            palette
+                            columns
+                            layout
+                            snapshot
+                            reader
+                            (completion ())
+                            content
+                            editorWidget
+                            { dispatch = act
+                              reconnect =
+                                (fun () ->
+                                    if reconnect.CurrentCount = 0 then
+                                        reconnect.Release() |> ignore)
+                              exitShell = exitShell
+                              jumpToLatest =
+                                (fun () ->
+                                    setReader (reader.JumpToLatest())
+                                    act ClientAction.ShowConversation
+                                    focus "conversation") }
 
-                    let attentionLabel = "!" + string snapshot.attention.Count
-
-                    let contextSpans =
-                        if snapshot.attention.IsEmpty then
-                            ClientChrome.statusSpansWithActivity
-                                palette
-                                (max 1 (columns - 2))
-                                mainActivityVisible
-                                snapshot
-                        else
-                            ClientChrome.statusSpansWithActivity
-                                palette
-                                (max 1 (columns - 2 - attentionLabel.Length - 2))
-                                mainActivityVisible
-                                { snapshot with attention = Set.empty }
-
-                    let binding action =
-                        ClientPreferences.bindingsFor snapshot.interaction.preferences action
-                        |> List.tryHead
-
-                    let hint action label =
-                        binding action |> Option.map (fun key -> key + " " + label)
-
-                    let supportingText, supportingAction =
-                        let sessionsHint () =
-                            if canOpenSessionsFromComposer () then
-                                Some(
-                                    if snapshot.interaction.preferences.simpleSymbols then
-                                        "Left Sessions"
-                                    else
-                                        "← Sessions"
-                                )
-                            else
-                                None
-
-                        let discoveryHints () =
-                            [ sessionsHint ()
-                              if
-                                  editor.Length = 0
-                                  && (ClientState.inputHistory false state).Length > 0
-                                  && not (ClientPreferences.usesChord snapshot.interaction.preferences "Up")
-                              then
-                                  Some(
-                                      if snapshot.interaction.preferences.simpleSymbols then
-                                          "Up History"
-                                      else
-                                          "↑ History"
-                                  )
-                              Some "/ commands" ]
-
-                        match snapshot.notice with
-                        | Some notice -> safe notice, Some("Details", openNotice)
-                        | None ->
-                            let parts =
-                                if completionVisible () then
-                                    [ if
-                                          (completion ()).Selected
-                                          |> Option.exists (fun choice -> choice.disabledReason.IsNone)
-                                      then
-                                          Some "Tab complete"
-                                          hint "composer.send" "run"
-                                      else
-                                          hint "panel.dismiss" "back" ]
-                                elif snapshot.panel.IsSome then
-                                    [ hint "panel.accept" "choose"; hint "panel.dismiss" "back" ]
-                                elif activeRegion = "composer" then
-                                    [ if conversation.shellMode then
-                                          if executionActive () then
-                                              hint "composer.interrupt" "Interrupt shell"
-                                          else
-                                              hint "composer.send" "Run"
-                                              hint "panel.dismiss" "Message"
-                                      elif not snapshot.connected then
-                                          Some "Draft kept locally"
-                                      elif executionActive () then
-                                          hint "composer.interrupt" "Interrupt"
-
-                                          if
-                                              (editor.Length > 0 || not conversation.references.IsEmpty)
-                                              && (CommandAvailability.messageReason snapshot).IsNone
-                                          then
-                                              hint
-                                                  "composer.send"
-                                                  (if columns < 60 then
-                                                       "Send later"
-                                                   else
-                                                       "Send to next request")
-                                          else
-                                              sessionsHint ()
-                                      else
-                                          yield! discoveryHints () ]
-                                else
-                                    [ hint "panel.dismiss" "Back" ]
-
-                            let reconnectAction =
-                                if
-                                    not snapshot.connected
-                                    && activeRegion = "composer"
-                                    && not conversation.shellMode
-                                    && snapshot.panel.IsNone
-                                then
-                                    Some(
-                                        "Reconnect",
-                                        fun () ->
-                                            if reconnect.CurrentCount = 0 then
-                                                reconnect.Release() |> ignore
-                                    )
-                                else
-                                    None
-
-                            let hintColumns =
-                                columns - 2 - (if reconnectAction.IsSome then "Reconnect".Length + 3 else 0)
-
-                            let fitted =
-                                parts
-                                |> List.choose id
-                                |> List.fold
-                                    (fun current part ->
-                                        let next = if current = "" then part else current + " · " + part
-
-                                        if TextWidth.measure next <= max 1 hintColumns then
-                                            next
-                                        else
-                                            current)
-                                    ""
-
-                            fitted, reconnectAction
-
-                    let composerContent =
-                        if layout.composerGapRows > 0 && palette.Surface = Color.Default then
-                            let rule () =
-                                let symbol =
-                                    if snapshot.interaction.preferences.simpleSymbols then
-                                        "-"
-                                    else
-                                        "─"
-
-                                Ui.spans
-                                    Clip
-                                    [ [ Ui.span
-                                            (String.replicate columns symbol)
-                                            (TerminalTheme.foreground palette.Outline
-                                             |> Style.withAttributes TextAttributes.Dim) ] ]
-                                |> Ui.fixedHeight 1
-
-                            Ui.vertical [ rule (); editorWidget |> Ui.fixedHeight layout.composerRows; rule () ]
-                        else
-                            Ui.pad 0 0 layout.composerGapRows layout.composerGapRows editorWidget
-
-                    let rows =
-                        [ Ui.vertical [ content ] |> Ui.fillHeight
-                          if jump then
-                              Ui.horizontal
-                                  [ Ui.empty |> Ui.fillWidth
-                                    Ui.styledButton
-                                        (TerminalTheme.foreground palette.Accent
-                                         |> Style.withAttributes TextAttributes.Bold)
-                                        "Jump to latest"
-                                        (fun () ->
-                                            setReader (reader.JumpToLatest())
-                                            act ClientAction.ShowConversation
-                                            focus "conversation")
-                                    |> Ui.key "conversation.latest"
-                                    |> Ui.bind (TerminalKeys.configureControl snapshot.interaction.preferences)
-                                    Ui.empty |> Ui.fillWidth ]
-                              |> Ui.region "conversation"
-                              |> Ui.fixedHeight 1
-                          if not conversation.references.IsEmpty then
-                              button
-                                  "composer.references"
-                                  (sprintf "References (%d)" conversation.references.Length)
-                                  (fun () -> act (ClientAction.OpenPanel "references"))
-                              |> Ui.region "composer"
-                              |> Ui.fixedHeight 1
-                          if conversation.shellMode then
-                              let compactShell = columns < 60
-
-                              let sharingLabel =
-                                  if compactShell then
-                                      if conversation.shareShell then "Shared" else "Local"
-                                  elif conversation.shareShell then
-                                      "Share with agent"
-                                  else
-                                      "Local only"
-
-                              let messageLabel =
-                                  if compactShell then
-                                      "Message"
-                                  else
-                                      "Message"
-                                      + (ClientPreferences.bindingsFor snapshot.interaction.preferences "panel.dismiss"
-                                         |> List.tryHead
-                                         |> Option.map (sprintf " (%s)")
-                                         |> Option.defaultValue "")
-
-                              let shellContextWidth =
-                                  max 1 (columns - sharingLabel.Length - messageLabel.Length - 4)
-
-                              Ui.horizontal
-                                  [ Ui.text (
-                                        ClientChrome.abbreviateWithSymbols
-                                            snapshot.interaction.preferences.simpleSymbols
-                                            shellContextWidth
-                                            ((if compactShell then "Shell " else "Shell · local · ")
-                                             + safe conversation.workdir)
-                                    )
-                                    |> Ui.fillWidth
-                                    button "composer.sharing" sharingLabel (fun () ->
-                                        act (ClientAction.SetShellSharing(not conversation.shareShell)))
-                                    button "composer.message-mode" messageLabel exitShell ]
-                              |> Ui.region "composer"
-                              |> Ui.fixedHeight 1
-                          composerContent
-                          |> TerminalTheme.composer palette
-                          |> Ui.region "composer"
-                          |> Ui.fixedHeight (layout.composerRows + 2 * layout.composerGapRows)
-                          Ui.pad
-                              1
-                              1
-                              0
-                              0
-                              (Ui.horizontal
-                                  [ Ui.spans Clip [ contextSpans ] |> Ui.fillWidth
-                                    if not snapshot.attention.IsEmpty then
-                                        Ui.styledButton
-                                            (TerminalTheme.foreground palette.Attention)
-                                            attentionLabel
-                                            (fun () -> act ClientAction.OpenAttention)
-                                        |> Ui.key "status.attention"
-                                        |> Ui.bind (TerminalKeys.configureControl snapshot.interaction.preferences) ])
-                          |> Ui.key "status"
-                          |> Ui.fixedHeight 1
-                          if layout.supportingRows > 0 then
-                              (match supportingAction with
-                               | Some(label, action) ->
-                                   Ui.horizontal
-                                       [ button ("footer." + label.ToLowerInvariant()) label action
-                                         Ui.text " " |> Ui.fixedWidth 1
-                                         Ui.spans
-                                             Ellipsis
-                                             [ [ Ui.span supportingText (TerminalTheme.foreground palette.Muted) ] ]
-                                         |> Ui.fillWidth ]
-                               | None ->
-                                   Ui.spans
-                                       Ellipsis
-                                       [ [ Ui.span supportingText (TerminalTheme.foreground palette.Muted) ] ])
-                              |> Ui.pad 1 1 0 0
-                              |> Ui.key "footer.supporting"
-                              |> Ui.fixedHeight 1
-                          if layout.bottomPaddingRows > 0 then
-                              Ui.text "" |> Ui.key "footer.padding" |> Ui.fixedHeight layout.bottomPaddingRows ]
-
-                    let screen = Ui.vertical rows |> Ui.fill
-                    let tooSmall = columns < (if conversation.shellMode then 28 else 20) || lines < 6
+                    let tooSmall =
+                        columns < (if conversation.shellMode then 28 else 20)
+                        || lines < layout.minimumRows
 
                     let commandOverlay () =
                         let count = (completion ()).Matches.Length
@@ -1683,18 +1405,7 @@ module TerminalClient =
 
                                 let text =
                                     if hint then
-                                        let send =
-                                            ClientPreferences.bindingsFor state.interaction.preferences "composer.send"
-                                            |> String.concat "/"
-
-                                        let dismiss =
-                                            ClientPreferences.bindingsFor state.interaction.preferences "panel.dismiss"
-                                            |> String.concat "/"
-
-                                        if snapshot.interaction.preferences.simpleSymbols then
-                                            sprintf "Up/Down select; Tab complete; %s run; %s dismiss" send dismiss
-                                        else
-                                            sprintf "↑↓ select · Tab complete · %s run · %s dismiss" send dismiss
+                                        ClientBottomPane.completionHint painter.Width (completion ()) snapshot
                                     elif count = 0 then
                                         "No matching commands"
                                     elif index < count then
@@ -1981,13 +1692,13 @@ module TerminalClient =
 
     /// Uses the same view and event loop with an injected terminal device.
     let runWith (device: ITerminalDevice) attach copyText workdir selector connection cancellation =
-        runClient device attach copyText None workdir selector connection cancellation
+        runWithPreferences device attach copyText None workdir selector connection cancellation
 
     let run preferencesPath workdir selector connection cancellation =
         match TerminalDevice.console () with
         | Error problem -> Task.FromException(InvalidOperationException problem)
         | Ok device ->
-            runClient
+            runWithPreferences
                 device
                 ignore
                 ClientPreferences.copyText

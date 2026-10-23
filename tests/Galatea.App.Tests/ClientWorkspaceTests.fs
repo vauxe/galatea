@@ -56,6 +56,29 @@ let private invoke store authority root reads writes raw =
             writes
             operation
             (Request.payload (RequestOperation.Workspace operation) body)
+        |> Result.map (fun response ->
+            if operation = WorkspaceOperation.Preview || operation = WorkspaceOperation.GitDiff then
+                Expect.isOk
+                    (WorkspaceText.tryDecode operation response)
+                    "backend emits a valid workspace text response"
+            else
+                let complete =
+                    if operation = WorkspaceOperation.Capture then
+                        let node =
+                            System.Text.Json.Nodes.JsonNode.Parse(response.GetRawText())
+                            |> Option.ofObj
+                            |> Option.get
+
+                        node["token"] <- System.Text.Json.Nodes.JsonValue.Create "host-issued-token"
+                        JsonSerializer.SerializeToElement node
+                    else
+                        response
+
+                Expect.isOk
+                    (WorkspaceResponse.tryValidate operation complete)
+                    "backend emits a valid workspace response"
+
+            response)
     | _ -> failtest "Expected a workspace operation."
 
 let private git root args =

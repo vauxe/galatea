@@ -28,27 +28,8 @@ module ClientPresentation =
             |> Seq.toArray
             |> String
 
-    let private shellOutput (item: ClientItem) =
-        match item.metadata with
-        | Some metadata when
-            item.kind = "context"
-            && (ClientJson.field "output_offset" metadata |> Option.isSome)
-            && (ClientJson.field "output_length" metadata |> Option.isSome)
-            ->
-            let offset = ClientJson.number "output_offset" metadata
-            let length = ClientJson.number "output_length" metadata
-            let value = item.fullText.TryFind "text" |> Option.defaultValue item.text
-
-            if
-                offset >= 0L
-                && length >= 0L
-                && offset <= int64 value.Length
-                && length <= int64 value.Length - offset
-            then
-                value.Substring(int offset, int length)
-            else
-                "Output preview unavailable · View output."
-        | _ -> item.fullText.TryFind "text" |> Option.defaultValue item.text
+    let private shellOutput =
+        ClientItem.displayText "Output preview unavailable · View output."
 
     let private shellWarnings (item: ClientItem) =
         item.metadata
@@ -227,11 +208,7 @@ module ClientPresentation =
         match item.kind with
         | "tool" -> TranscriptKind.Tool
         | "shell" -> TranscriptKind.Shell
-        | "context" when
-            item.metadata
-            |> Option.exists (fun metadata -> ClientJson.field "output_offset" metadata |> Option.isSome)
-            ->
-            TranscriptKind.Shell
+        | "context" when ClientItem.isShell item -> TranscriptKind.Shell
         | "reasoning" -> TranscriptKind.Reasoning
         | "notice" -> TranscriptKind.Notice
         | "user" -> TranscriptKind.UserMessage
@@ -338,37 +315,9 @@ module ClientPresentation =
             |> Option.exists (fun value -> source.offset >= 0 && source.offset <= value)
 
     /// Reconcile source changes when events are applied; rendering only projects this value.
-    let private reconcile previous (preferences: ClientPreferences) columns lines (state: ClientState) =
+    let private reconcile previous (preferences: ClientPreferences) columns lines (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
-        let key = state.selected + (if conversation.shellMode then ":shell" else ":message")
-
-        let editor =
-            state.interaction.editors.TryFind key
-            |> Option.defaultWith (fun () -> TextEditor())
-
-        let draftRows =
-            (EditorLayout.rows editor.Text (max 1 (columns - 4)) true).Length |> min 6
-
-        let selectedReader =
-            state.interaction.readers.TryFind state.selected
-            |> Option.defaultWith (fun () -> TranscriptState())
-
-        let welcoming =
-            conversation.session.IsNone
-            && conversation.items.IsEmpty
-            && not conversation.shellMode
-
-        let jump = not welcoming && not selectedReader.Follow
-
-        let layout =
-            TerminalLayout.calculate
-                columns
-                lines
-                draftRows
-                state.notice.IsSome
-                (not conversation.references.IsEmpty)
-                conversation.shellMode
-                jump
+        let layout = ClientComposer.layout columns lines state
 
         let hidden =
             state.workView = ClientWorkView.Settings
@@ -382,7 +331,7 @@ module ClientPresentation =
 
         let sameContent =
             previous
-            |> Option.exists (fun (old: ClientState) ->
+            |> Option.exists (fun (old: ClientSnapshot) ->
                 obj.ReferenceEquals(old.conversations, state.conversations)
                 && obj.ReferenceEquals(old.calls, state.calls)
                 && old.interaction.preferences.simpleSymbols = preferences.simpleSymbols)
@@ -454,7 +403,7 @@ module ClientPresentation =
 
                     let unchanged =
                         previous
-                        |> Option.exists (fun (old: ClientState) ->
+                        |> Option.exists (fun (old: ClientSnapshot) ->
                             old.interaction.preferences.simpleSymbols = preferences.simpleSymbols
                             && not (affectedByCalls conversation.items)
                             && (old.conversations.TryFind target
@@ -629,14 +578,14 @@ module ClientPresentation =
         else
             TerminalPanelState.reconcileReaders next
 
-    let reconcileInteraction (preferences: ClientPreferences) columns lines (state: ClientState) =
+    let reconcileInteraction (preferences: ClientPreferences) columns lines (state: ClientSnapshot) =
         reconcile None preferences columns lines state
 
     let reconcileChanged previous columns lines state =
         reconcile (Some previous) state.interaction.preferences columns lines state
 
     /// Actual arranged canvas bounds are a preparation input, never reading state.
-    let internal prepareReaderLayouts (bounds: string -> Rect option) (state: ClientState) =
+    let internal prepareReaderLayouts (bounds: string -> Rect option) (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
 
         let welcoming =

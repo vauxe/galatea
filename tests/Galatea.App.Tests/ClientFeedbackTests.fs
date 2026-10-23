@@ -1,6 +1,7 @@
 module Galatea.App.ClientFeedbackTests
 
 open Expecto
+open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.Tui
 
@@ -30,26 +31,145 @@ let private query text state =
 
 let private capture id state =
     let request =
-        Request.create id (RequestOperation.Workspace WorkspaceOperation.Capture) []
+        Request.create id (RequestOperation.Workspace WorkspaceOperation.Capture) [ "path", ClientJson.value "file" ]
 
     act (ClientAction.SendRequest("capture", request)) state
 
 let private captured id token state =
-    event (Notification.Query("workspace", id, ClientJson.objectValue [ "token", ClientJson.value token ])) state
+    let payload =
+        match state.pending[id].request with
+        | Request.Execute(_, _, request) ->
+            match ClientJson.field "text" request with
+            | Some _ ->
+                WorkspaceResponseFixtures.captureText
+                    token
+                    (ClientJson.text "text" request)
+                    (request.GetProperty "source")
+            | None ->
+                let path =
+                    System.IO.Path.GetFullPath(ClientJson.text "path" request, (absolutePath "/project"))
+
+                WorkspaceResponseFixtures.captureFile token path "content"
+        | _ -> failtest "Expected capture request."
+
+    event (Notification.Query("workspace", id, payload)) state
 
 let tests =
     testList
         "client feedback"
         [ testList
               "unit"
-              [ testCase "capture validation failure retains its target through progress and resolves on retry"
+              [ testCase "session diagnostics retain independent owners across wire delivery"
+                <| fun () ->
+                    let initial = ClientState.create (absolutePath "/project") "B"
+                    let view = ClientState.conversation initial
+
+                    let ready =
+                        { initial with
+                            conversations =
+                                initial.conversations
+                                    .Add("draft-a", { view with session = Some "a" })
+                                    .Add("B", { view with session = Some "b" }) }
+
+                    let receive session text state =
+                        let wire =
+                            Protocol.encode (
+                                Notification.Problem
+                                    { id = None
+                                      session = session
+                                      text = text }
+                            )
+
+                        match ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes wire with
+                        | Ok notification -> event notification state
+                        | Error detail -> failtest detail
+
+                    let warned =
+                        ready
+                        |> receive (Some "a") "A cannot prepare its context"
+                        |> receive (Some "b") "B exhausted its continuation allowance"
+                        |> receive None "A backend-wide failure"
+
+                    Expect.equal warned.selected "B" "diagnostics do not navigate"
+                    Expect.equal warned.feedback.conditions.Count 3 "independent failures do not overwrite each other"
+
+                    Expect.equal
+                        warned.feedback.conditions["server:a"].target
+                        (Some "draft-a")
+                        "Session identity resolves its local view"
+
+                    Expect.equal
+                        warned.feedback.conditions["server:b"].target
+                        (Some "B")
+                        "the second Session retains its own failure"
+
+                    Expect.isNone warned.feedback.conditions["server"].target "global failures remain global"
+
+                    Expect.equal
+                        warned.feedback.conditions["server:a"].text
+                        "A cannot prepare its context"
+                        "later failures preserve the first diagnostic"
+
+                testCase "history budget condition updates while hidden and clears on recovery"
+                <| fun () ->
+                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let warned = event (Notification.HistoryLimit(Some 120L)) initial
+                    Expect.stringContains warned.notice.Value "120 bytes" "budget condition is visible"
+                    let hidden = act ClientAction.DismissNotice warned
+                    let updated = event (Notification.HistoryLimit(Some 240L)) hidden
+                    Expect.isNone updated.notice "updates preserve explicit dismissal"
+                    Expect.stringContains (ClientState.noticeDetails updated) "240 bytes" "Warnings shows current size"
+                    Expect.equal updated.feedback.conditions.Count 1 "one condition survives repeated reports"
+                    let recovered = event (Notification.HistoryLimit None) updated
+                    Expect.isEmpty recovered.feedback.conditions "recovery removes condition from Warnings"
+                    let recurring = event (Notification.HistoryLimit(Some 360L)) recovered
+                    Expect.stringContains recurring.notice.Value "360 bytes" "a later incident is announced"
+
+                testCase "reconnect snapshot clears resolved history budget without hiding other failures"
+                <| fun () ->
+                    let warned =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> event (Notification.HistoryLimit(Some 120L))
+
+                    let disconnected =
+                        ClientState.update (ClientEvent.Disconnected "offline") warned |> fst
+
+                    let reconnected = ClientState.update ClientEvent.Reconnected disconnected |> fst
+
+                    let failed =
+                        event
+                            (Notification.Problem
+                                { id = None
+                                  session = None
+                                  text = "Independent failure" })
+                            reconnected
+
+                    let synced = event (Notification.HistoryLimit None) failed
+
+                    Expect.isFalse
+                        (synced.feedback.conditions.ContainsKey "history_limit")
+                        "snapshot resolves missed recovery"
+
+                    Expect.stringContains
+                        (ClientState.noticeDetails synced)
+                        "Independent failure"
+                        "other conditions remain"
+
+                testCase "capture validation failure retains its target through progress and resolves on retry"
                 <| fun _ ->
-                    let requested = ClientState.create "/project" "main" |> capture "capture-first"
+                    let requested =
+                        ClientState.create (absolutePath "/project") "main" |> capture "capture-first"
+
                     let elsewhere = requested |> act (ClientAction.NewSession "other")
                     let failed = elsewhere |> captured "capture-first" ""
                     let condition = failed.feedback.conditions |> Map.toList |> List.exactlyOne |> snd
                     Expect.equal condition.target (Some "main") "failure belongs to the requesting Session"
-                    Expect.stringContains condition.text "no capture token" "validation failure remains inspectable"
+
+                    Expect.stringContains
+                        condition.text
+                        "Malformed workspace response"
+                        "validation failure remains inspectable"
+
                     let progressed = failed |> act (ClientAction.Progress "Loading another view")
                     Expect.equal progressed.notice failed.notice "routine progress cannot erase validation failure"
 
@@ -63,7 +183,9 @@ let tests =
                 testCase "obsolete invalid capture response cannot replace a newer validation failure"
                 <| fun _ ->
                     let requested =
-                        ClientState.create "/project" "main" |> capture "old" |> capture "current"
+                        ClientState.create (absolutePath "/project") "main"
+                        |> capture "old"
+                        |> capture "current"
 
                     let failed = requested |> captured "current" ""
                     let late = failed |> captured "old" ""
@@ -85,18 +207,24 @@ let tests =
                             Request.create
                                 id
                                 (RequestOperation.Workspace WorkspaceOperation.Capture)
-                                [ "path", ClientJson.value path; "expected_version", ClientJson.value id ]
+                                [ "path", ClientJson.value path
+                                  "expected_version", ClientJson.value (WorkspaceResponseFixtures.digest "content") ]
 
                         act (ClientAction.SendRequest("capture", request)) state
 
                     let requested =
-                        ClientState.create "/project" "main"
+                        ClientState.create (absolutePath "/project") "main"
                         |> captureFile "a" "a.txt"
                         |> captureFile "b" "b.txt"
 
                     let failed =
                         requested
-                        |> event (Notification.Problem { id = Some "a"; text = "A failed" })
+                        |> event (
+                            Notification.Problem
+                                { id = Some "a"
+                                  session = None
+                                  text = "A failed" }
+                        )
                         |> captured "b" ""
 
                     Expect.equal failed.feedback.conditions.Count 2 "each source keeps its own failure"
@@ -105,7 +233,7 @@ let tests =
                         failed |> captureFile "a-retry" "a.txt" |> captured "a-retry" "token-a"
 
                     Expect.equal retried.feedback.conditions.Count 1 "retry resolves only A"
-                    Expect.stringContains retried.notice.Value "no capture token" "B remains unresolved"
+                    Expect.stringContains retried.notice.Value "Malformed workspace response" "B remains unresolved"
 
                     let captureText id version reversed state =
                         let fields =
@@ -134,12 +262,15 @@ let tests =
                         1
                         "changed text and source version retain retry ownership"
 
-                    Expect.stringContains textRetried.notice.Value "no capture token" "B remains after C retry"
+                    Expect.stringContains
+                        textRetried.notice.Value
+                        "Malformed workspace response"
+                        "B remains after C retry"
 
                 testCase "successful rename clears its validation without clearing unrelated feedback"
                 <| fun _ ->
                     let initial =
-                        ClientState.create "/project" "main"
+                        ClientState.create (absolutePath "/project") "main"
                         |> act (ClientAction.Notice "unrelated issue")
 
                     let invalid = initial |> act (ClientAction.RenameSession "title")
@@ -177,7 +308,7 @@ let tests =
 
                 testCase "copy completion cannot erase disconnect and dismissed details stay inspectable"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
 
                     let offline =
                         ClientState.update (ClientEvent.Disconnected "wire lost") initial |> fst
@@ -196,7 +327,7 @@ let tests =
 
                 testCase "obsolete query failures and successes cannot replace a newer failure"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
                     let first, firstId = query "alpha" initial
                     let second, secondId = query "beta" first
 
@@ -204,6 +335,7 @@ let tests =
                         event
                             (Notification.Problem
                                 { id = Some secondId
+                                  session = None
                                   text = "beta refused" })
                             second
 
@@ -211,6 +343,7 @@ let tests =
                         event
                             (Notification.Problem
                                 { id = Some firstId
+                                  session = None
                                   text = "alpha refused" })
                             failed
 
@@ -223,7 +356,20 @@ let tests =
                     Expect.equal stillFailed.notice (Some "beta refused") "old success cannot resolve newer condition"
 
                     let resolved =
-                        event (Notification.Query("workspace", thirdId, ClientJson.objectValue [])) stillFailed
+                        event
+                            (Notification.Query(
+                                "workspace",
+                                thirdId,
+                                System.Text.Json.JsonSerializer.SerializeToElement
+                                    {| hits = [||]
+                                       continuation = (None: string option)
+                                       complete = true
+                                       skipped_excluded = 0
+                                       skipped_links = 0
+                                       skipped_binary = 0
+                                       skipped_oversized = 0 |}
+                            ))
+                            stillFailed
 
                     Expect.isEmpty resolved.feedback.conditions "successful current retry resolves owned condition"
 
@@ -234,7 +380,7 @@ let tests =
                 testCase "feedback prioritizes selected Session while retaining other conditions"
                 <| fun _ ->
                     let first =
-                        ClientState.create "/project" "first"
+                        ClientState.create (absolutePath "/project") "first"
                         |> act (ClientAction.Notice "first blocked")
 
                     let second =
@@ -257,7 +403,7 @@ let tests =
                 testCase "current action failure precedes old selected-Session feedback"
                 <| fun _ ->
                     let initial =
-                        ClientState.create "/project" "main"
+                        ClientState.create (absolutePath "/project") "main"
                         |> act (ClientAction.Notice "old local issue")
 
                     let requested, id = query "alpha" initial
@@ -266,6 +412,7 @@ let tests =
                         event
                             (Notification.Problem
                                 { id = Some id
+                                  session = None
                                   text = "current query refused" })
                             requested
 
@@ -278,7 +425,8 @@ let tests =
 
                 testCase "disconnect retires tracking for queries removed from pending state"
                 <| fun _ ->
-                    let requested, _ = query "alpha" (ClientState.create "/project" "main")
+                    let requested, _ =
+                        query "alpha" (ClientState.create (absolutePath "/project") "main")
 
                     Expect.isTrue
                         (requested.pending |> Map.exists (fun _ request -> request.current))
@@ -295,21 +443,21 @@ let tests =
                         ClientFeedback.empty
                         |> ClientFeedback.report "source" "op1" (Some "main") "blocked"
 
-                    let first, _ = ClientFeedback.select "main" first
+                    let first = ClientFeedback.select "main" first
                     let dismissed = ClientFeedback.dismiss first
 
                     let repeat =
                         ClientFeedback.report "source" "op1" (Some "main") "still blocked" dismissed
 
-                    let _, notice = ClientFeedback.select "main" repeat
-                    Expect.isNone notice "same condition remains dismissed"
+                    let selected = ClientFeedback.select "main" repeat
+                    Expect.isNone selected.notice "same condition remains dismissed"
                     let next = ClientFeedback.report "source" "op2" (Some "main") "blocked again" repeat
-                    let _, notice = ClientFeedback.select "main" next
-                    Expect.equal notice (Some "blocked again") "new operation may announce a failure"
+                    let selected = ClientFeedback.select "main" next
+                    Expect.equal selected.notice (Some "blocked again") "new operation may announce a failure"
 
                 testCase "preference results correlate to latest save without rolling back local appearance"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
+                    let initial = ClientState.create (absolutePath "/project") "main"
 
                     let dark =
                         { ClientPreferences.defaults with

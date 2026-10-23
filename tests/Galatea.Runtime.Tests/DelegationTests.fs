@@ -122,7 +122,7 @@ let private prepareWithGoal (store: Store) root count goal =
                     providerCallId = string index
                     arguments = exact "{}" } ]
 
-    let _, calls =
+    let _, calls, _ =
         store.CommitTurn(
             limits,
             attempt.id,
@@ -338,7 +338,7 @@ let tests =
                             let bind _ _ =
                                 Ok(GoalTool.fingerprint, ReplayPolicy.Repeatable, None)
 
-                            let _, calls =
+                            let _, calls, _ =
                                 store.CommitTurn(
                                     limits,
                                     model.id,
@@ -1191,7 +1191,7 @@ let tests =
                         let _, turn = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
                         let text = body "A child result."
 
-                        let _, replies =
+                        let _, replies, _ =
                             store.CommitTurn(
                                 limits,
                                 turn.id,
@@ -1590,7 +1590,7 @@ let tests =
                                 "the inherited or assignment deadline rejects a new child turn"
 
                             if expire then
-                                store.ExpireGoal(parent, limits, Instant 50L) |> ok |> Option.get |> ignore
+                                store.ExpireGoal(parent, limits, Instant 50L) |> ok |> ignore
 
                                 Expect.isTrue
                                     (store.Controls child |> ok).ended

@@ -11,6 +11,7 @@ type TerminalLayout =
       composerGapRows: int
       supportingRows: int
       bottomPaddingRows: int
+      minimumRows: int
       workRows: int
       reader: ReaderLayout
       pickerWidth: int
@@ -47,22 +48,23 @@ module TerminalLayout =
     /// Reserve actual chrome before choosing a readable arrangement. Layout is
     /// derived from terminal cells; it never owns document or navigation state.
     let calculate columns rows draftRows supporting reference shell jump =
-        // Symmetric input padding separates the editor from surrounding content.
-        let composerGapRows = if rows >= 12 then 1 else 0
-        let bottomPaddingRows = if rows >= 12 then 1 else 0
+        let supportingRows = if rows >= 12 || supporting then 1 else 0
 
-        let fixedRows =
+        let essentialRows =
             1
-            + 2 * composerGapRows
-            + bottomPaddingRows
+            + supportingRows
             + (if reference then 1 else 0)
             + (if shell then 1 else 0)
             + (if jump then 1 else 0)
 
-        // Keep input and status anchored when a notice or action hint changes.
-        // Tiny windows reclaim the row unless it carries contextual information.
-        let supportingRows = if rows >= 12 || supporting then 1 else 0
-        let available = max 1 (rows - fixedRows - supportingRows)
+        // Reclaim decoration before reducing the four-row reading area.
+        let spare = rows - essentialRows - 5
+        let composerGapRows = if rows >= 12 && spare >= 2 then 1 else 0
+        let bottomPaddingRows = if rows >= 12 && spare >= 3 then 1 else 0
+
+        let available =
+            max 0 (rows - essentialRows - 2 * composerGapRows - bottomPaddingRows)
+
         let composerRows = max 1 (min (min 6 draftRows) (available - 4))
         let workRows = max 0 (available - composerRows)
         // The reader's heading and controls occupy three rows in either layout.
@@ -80,6 +82,7 @@ module TerminalLayout =
           composerGapRows = composerGapRows
           supportingRows = supportingRows
           bottomPaddingRows = bottomPaddingRows
+          minimumRows = max 6 (essentialRows + 2)
           workRows = workRows
           reader = reader
           pickerWidth = max 1 (min 72 columns)

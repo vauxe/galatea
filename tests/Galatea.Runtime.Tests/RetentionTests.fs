@@ -2,6 +2,8 @@ module Galatea.Runtime.RetentionTests
 
 open System
 open System.IO
+open System.Threading
+open System.Threading.Tasks
 open Expecto
 open Galatea.Core
 open Galatea.Runtime
@@ -85,7 +87,7 @@ let private turn (store: Store) binding session tools items =
     let call, attempt =
         store.ClaimTurn(request store binding session tools, "model", Instant 1L) |> ok
 
-    let _, children =
+    let _, children, _ =
         store.CommitTurn(
             limits,
             attempt.id,
@@ -136,12 +138,136 @@ let private recall (store: Store) session id =
     |> _.entries
     |> List.head
 
+let private execution store clock notify =
+    Execution(
+        store,
+        { context = ContextPolicy.defaults
+          contentLimits = limits
+          model = fun _ -> failwith "Paused and ended Sessions must not call a model."
+          compactionModel = None
+          tools = []
+          toolPublication = ToolPublicationPolicy.empty
+          prefix = fun _ -> body "instructions"
+          presentation = fun _ -> None
+          notify = notify
+          clock = clock
+          attemptTimeout = TimeSpan.FromSeconds 1.
+          inlineResultBytes = 1024L
+          resultWindow = TimeSpan.Zero
+          limits = ExecutionLimits.defaults },
+        historyBytes = 0L
+    )
+
 let tests =
     testList
         "retention"
         [ testList
               "integration"
-              [ testCase "cleanup stops after freeing the last owner of shared context"
+              [ testCase "running scheduler drains multiple cleanup batches and preserves unadmitted captures"
+                <| fun () ->
+                    temporary (fun _ store _ admit ->
+                        store.Configure
+                            { ExecutionLimits.defaults with
+                                maxPendingInputs = 512 }
+
+                        let first = admit "first" (body "old history")
+
+                        for index in 1..300 do
+                            admit (string index) (body "old history") |> ignore
+
+                        store.ApplyControl(limits, first.session, "close", source, SessionControl.Close, Instant 0L)
+                        |> ok
+                        |> ignore
+
+                        let capture =
+                            store.RetainContent(1024L, "text/plain", None, Utf8.encode "unsent attachment")
+                            |> ok
+
+                        let remaining () =
+                            store.WithConnection(fun connection ->
+                                use command = connection.CreateCommand()
+                                command.CommandText <- "SELECT COUNT(*) FROM inputs WHERE payload IS NOT NULL;"
+                                command.ExecuteScalar() |> unbox<int64>)
+
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                        let execution = execution store (fun () -> Instant 0L) ignore
+                        let running = execution.Run stop.Token
+
+                        try
+                            while remaining () > 0L && not running.IsCompleted && not stop.IsCancellationRequested do
+                                Thread.Sleep 10
+
+                            Expect.equal
+                                (remaining ())
+                                0L
+                                "all eligible batches finish without another input or restart"
+
+                            Expect.isFalse running.IsCompleted "idle scheduler stays available"
+
+                            Expect.equal
+                                (store.ReadContent(capture, 0L, 1024, 1024) |> ok |> Utf8.decode)
+                                "unsent attachment"
+                                "online cleanup does not collect unadmitted captures"
+                        finally
+                            stop.Cancel()
+                            running.GetAwaiter().GetResult())
+                testCase "protected history reports changed budgets and recovery after the retry interval"
+                <| fun () ->
+                    temporary (fun _ store _ admit ->
+                        let first = admit "first" (body "protected input")
+
+                        store.ApplyControl(limits, first.session, "pause", source, SessionControl.Pause, Instant 0L)
+                        |> ok
+                        |> ignore
+
+                        let mutable now = Instant 0L
+                        let reports = ResizeArray<RetentionReport option>()
+
+                        let execution =
+                            execution store (fun () -> now) (function
+                                | RuntimeEvent.HistoryLimit report -> reports.Add report
+                                | _ -> ())
+
+                        let step () =
+                            execution.Step(first.session, CancellationToken.None).GetAwaiter().GetResult()
+                            |> ignore
+
+                        step ()
+                        Expect.equal reports.Count 1 "protected bytes are reported"
+                        Expect.isFalse reports[0].Value.budgetMet "warning retains measured budget state"
+
+                        Expect.equal execution.HistoryLimit reports[0] "late clients can read the current warning"
+
+                        now <- Instant 60_000L
+                        step ()
+                        Expect.equal reports.Count 1 "unchanged pressure does not repeat warnings"
+
+                        admit "another" (body "additional protected history") |> ignore
+                        now <- Instant 120_000L
+                        step ()
+                        Expect.equal reports.Count 2 "changed protected bytes update the current condition"
+
+                        Expect.isGreaterThan
+                            reports[1].Value.retainedBytes
+                            reports[0].Value.retainedBytes
+                            "the updated condition carries the current byte count"
+
+                        store.ApplyControl(limits, first.session, "close", source, SessionControl.Close, now)
+                        |> ok
+                        |> ignore
+
+                        now <- Instant 180_000L
+                        step ()
+                        let retained = recall store first.session (InputId.toText first.input)
+                        Expect.isFalse retained.available "later cleanup notices newly eligible history"
+                        Expect.isNone execution.HistoryLimit "meeting the budget clears the current warning"
+                        Expect.equal reports.Count 3 "recovery is published to existing clients"
+                        Expect.isNone reports[2] "the recovery event clears the condition"
+
+                        now <- Instant 240_000L
+                        step ()
+                        Expect.equal reports.Count 3 "unchanged recovery does not repeat events")
+                testCase "cleanup stops after freeing the last owner of shared context"
                 <| fun () ->
                     for shared in [ false; true ] do
                         temporary (fun _ store binding _ ->
@@ -168,7 +294,7 @@ let tests =
 
                                       let _, attempt = store.ClaimTurn(requested, "model", Instant 1L) |> ok
 
-                                      let completed, _ =
+                                      let completed, _, _ =
                                           store.CommitTurn(
                                               limits,
                                               attempt.id,
@@ -217,6 +343,25 @@ let tests =
                                 cleaned.retainedBytes
                                 measured.retainedBytes
                                 "the report includes shared storage exactly once")
+                testCase "shared request reconstruction refuses corrupt or missing context"
+                <| fun () ->
+                    for sql in
+                        [ "UPDATE request_context SET payload = CAST('null' AS BLOB);"
+                          "UPDATE attempts SET payload = CAST(json_set(CAST(payload AS TEXT), '$.request.prefix', 'missing') AS BLOB);" ] do
+                        temporary (fun _ store binding admit ->
+                            let receipt = admit "first" (body "message")
+
+                            store.ClaimTurn(request store binding receipt.session [], "model", Instant 1L)
+                            |> ok
+                            |> ignore
+
+                            store.Transact(fun transaction -> StoreRecords.execute transaction sql [])
+                            |> ok
+                            |> ignore
+
+                            Expect.throwsT<StoreFailure>
+                                (fun () -> store.Attempts() |> ignore)
+                                "invalid context cannot become a reconstructed model request")
                 testCase "shared request context survives reopen, search and retention"
                 <| fun () ->
                     temporary (fun root store binding admit ->
@@ -232,7 +377,7 @@ let tests =
 
                             let _, attempt = store.ClaimTurn(requested, "model", Instant 1L) |> ok
 
-                            let completed, _ =
+                            let completed, _, _ =
                                 store.CommitTurn(
                                     limits,
                                     attempt.id,

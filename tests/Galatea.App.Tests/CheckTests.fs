@@ -169,7 +169,9 @@ let tests =
                               stopReason = StopReason.ToolUse
                               usage = ModelUsage.unknown }
 
-                        let _, calls = store.CommitTurn(limits, model.id, response, bind, Instant 2L) |> ok
+                        let _, calls, _ =
+                            store.CommitTurn(limits, model.id, response, bind, Instant 2L) |> ok
+
                         let call = List.exactlyOne calls
                         store.ClaimCall(limits, call.id, Instant 3L) |> ok |> ignore
                         store.AbandonRunning(limits, Instant 4L) |> ok |> ignore
@@ -490,7 +492,6 @@ let tests =
                                   toolPublication = BuiltinTools.publication
                                   prefix = fun _ -> body "instructions"
                                   presentation = fun _ -> None
-                                  reply = fun _ _ _ _ -> Task.FromResult(CallOutcome.Returned None)
                                   notify = ignore
                                   clock = fun () -> Instant 1000L
                                   attemptTimeout = TimeSpan.FromSeconds 3.

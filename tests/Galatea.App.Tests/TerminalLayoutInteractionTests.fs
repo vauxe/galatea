@@ -136,7 +136,256 @@ let tests =
                     | other -> failtestf "Expected side-by-side reader, got %A" other ]
           testList
               "integration"
-              [ testCase "Workspace reader, picker, and draft survive layout changes"
+              [ testCase "custom navigation shortcuts reach the application from the composer"
+                <| fun _ ->
+                    for chord, input in [ "Left", "\u001b[D"; "Tab", "\t"; "Up", "\u001b[A" ] do
+                        let path =
+                            Path.Combine(
+                                Path.GetTempPath(),
+                                "galatea-bindings-" + Guid.NewGuid().ToString("N") + ".json"
+                            )
+
+                        let defaults = ClientPreferences.defaults
+
+                        let preferences =
+                            { defaults with
+                                bindings =
+                                    defaults.bindings
+                                        .Add("panel.next-control", [ "Right" ])
+                                        .Add("application.help", [ chord ]) }
+
+                        ClientPreferences.save path preferences |> Result.defaultWith failtest
+                        use peer = new ClientConnectionFixture()
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                        let presentation = TestPresentation(width = 80, height = 24)
+
+                        let running =
+                            TerminalClient.runWithPreferences
+                                presentation.Device
+                                presentation.Attach
+                                (fun _ -> Ok())
+                                (Some path)
+                                (Path.GetTempPath())
+                                "main"
+                                peer.Connection
+                                cancellation.Token
+
+                        try
+                            waitFor presentation "Message Galatea" cancellation.Token
+                            presentation.Push input
+
+                            waitUntil
+                                presentation
+                                (chord + " opens Help")
+                                (fun () -> presentation.FocusedRegion = Some "panel")
+                                cancellation.Token
+
+                            Expect.equal presentation.FocusedEditor None "global shortcut does not edit the draft"
+                            presentation.Push "\u001b"
+
+                            waitUntil
+                                presentation
+                                "return to composer"
+                                (fun () -> presentation.FocusedRegion = Some "composer")
+                                cancellation.Token
+
+                            presentation.Push "/"
+
+                            waitUntil
+                                presentation
+                                "command completion visible"
+                                (fun () -> presentation.Bounds "command-completion" |> Option.isSome)
+                                cancellation.Token
+
+                            if chord = "Up" then
+                                waitFor presentation "↓ select" cancellation.Token
+                                Expect.isFalse (presentation.ScreenContains "↑↓ select") "Up belongs to Help"
+
+                            if chord = "Tab" then
+                                Expect.isFalse (presentation.ScreenContains "Tab complete") "Tab belongs to Help"
+
+                            presentation.Push input
+
+                            waitUntil
+                                presentation
+                                "shortcut works over completion"
+                                (fun () -> presentation.FocusedRegion = Some "panel")
+                                cancellation.Token
+
+                            presentation.Push "\u001b"
+
+                            waitUntil
+                                presentation
+                                "Help returns to the draft"
+                                (fun () ->
+                                    presentation.FocusedRegion = Some "composer"
+                                    && presentation.Bounds "panel:scroll" |> Option.isNone)
+                                cancellation.Token
+
+                            presentation.Push "\u0015draft"
+                            waitFor presentation "draft" cancellation.Token
+                            presentation.Push input
+
+                            waitUntil
+                                presentation
+                                (chord + " remains available with a draft")
+                                (fun () -> presentation.FocusedRegion = Some "panel")
+                                cancellation.Token
+                        finally
+                            cancellation.Cancel()
+
+                            try
+                                awaitUnit running
+                            with :? OperationCanceledException ->
+                                ()
+
+                            File.Delete path
+                testCase "Shell buttons advertise their activation without running the draft"
+                <| fun _ ->
+                    use peer = new ClientConnectionFixture()
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                    let presentation = TestPresentation(width = 40, height = 12)
+
+                    let running =
+                        TerminalClient.runWith
+                            presentation.Device
+                            presentation.Attach
+                            (fun _ -> Ok())
+                            (Path.GetTempPath())
+                            "main"
+                            peer.Connection
+                            cancellation.Token
+
+                    try
+                        waitFor presentation "Message Galatea" cancellation.Token
+                        presentation.Push "!printf hello"
+                        waitFor presentation "Enter Run" cancellation.Token
+                        presentation.TabToMetric("composer.sharing", cancellation.Token)
+                        waitFor presentation "Enter Keep local" cancellation.Token
+                        Expect.isFalse (presentation.ScreenContains "Enter Run") "activation hint follows the button"
+                        presentation.Push "\r"
+                        waitFor presentation "Enter Share with agent" cancellation.Token
+                        presentation.TabToMetric("composer", cancellation.Token)
+
+                        Expect.equal
+                            presentation.FocusedEditor
+                            (Some("printf hello", 12))
+                            "activation leaves command unsent"
+
+                        presentation.TabToMetric("conversation", cancellation.Token)
+                        presentation.Push "\u001b"
+
+                        waitUntil
+                            presentation
+                            "Escape returns to input"
+                            (fun () -> presentation.FocusedRegion = Some "composer")
+                            cancellation.Token
+                    finally
+                        cancellation.Cancel()
+
+                        try
+                            awaitUnit running
+                        with :? OperationCanceledException ->
+                            ()
+                testCase "composer footer follows focus and survives compact resize"
+                <| fun _ ->
+                    use peer = new ClientConnectionFixture()
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+                    let presentation = TestPresentation(width = 40, height = 12)
+
+                    let running =
+                        TerminalClient.runWith
+                            presentation.Device
+                            presentation.Attach
+                            (fun _ -> Ok())
+                            (Path.GetTempPath())
+                            "main"
+                            peer.Connection
+                            cancellation.Token
+
+                    try
+                        waitFor presentation "Message Galatea" cancellation.Token
+                        presentation.Push(String.replicate 37 "x")
+                        waitFor presentation "Enter Send" cancellation.Token
+
+                        waitUntil
+                            presentation
+                            "one text row and visible cursor"
+                            (fun () ->
+                                presentation.Bounds "composer"
+                                |> Option.exists (fun bounds -> bounds.Height = 1)
+                                && presentation.TerminalCursor.IsSome)
+                            cancellation.Token
+
+                        presentation.Push "x"
+
+                        waitUntil
+                            presentation
+                            "wrapped insertion point"
+                            (fun () ->
+                                presentation.Bounds "composer"
+                                |> Option.exists (fun bounds -> bounds.Height = 2))
+                            cancellation.Token
+
+                        presentation.Push "\u0001/help"
+                        waitFor presentation "/help —" cancellation.Token
+                        // The completion owns Enter while the draft suffix stays intact.
+                        presentation.Push "\r"
+
+                        waitUntil
+                            presentation
+                            "Help focus"
+                            (fun () -> presentation.FocusedRegion = Some "panel")
+                            cancellation.Token
+
+                        presentation.TabToMetric("composer", cancellation.Token)
+                        waitFor presentation "Enter Send" cancellation.Token
+                        Expect.isFalse (presentation.ScreenContains "Enter choose") "the composer owns Enter over Help"
+                        presentation.Push "\u001b"
+
+                        waitUntil
+                            presentation
+                            "Help dismissed"
+                            (fun () ->
+                                presentation.FocusedRegion = Some "composer"
+                                && presentation.Bounds "panel:scroll" |> Option.isNone)
+                            cancellation.Token
+
+                        presentation.TabToMetric("conversation", cancellation.Token)
+                        presentation.Push "\u001b"
+
+                        waitUntil
+                            presentation
+                            "reading Escape restores composer"
+                            (fun () -> presentation.FocusedRegion = Some "composer")
+                            cancellation.Token
+
+                        for columns, rows in [ 40, 8; 80, 24; 40, 12 ] do
+                            presentation.Resize(columns, rows)
+
+                            waitUntil
+                                presentation
+                                "composer and context remain visible"
+                                (fun () ->
+                                    presentation.Bounds "composer"
+                                    |> Option.exists (fun bounds -> bounds.Height >= 1 && bounds.Bottom <= rows)
+                                    && presentation.Bounds "status"
+                                       |> Option.exists (fun bounds -> bounds.Bottom <= rows)
+                                    && presentation.TerminalCursor.IsSome)
+                                cancellation.Token
+
+                            Expect.equal
+                                (presentation.FocusedEditor |> Option.map fst)
+                                (Some(String.replicate 38 "x"))
+                                "navigation and resizing preserve the unsent draft"
+                    finally
+                        cancellation.Cancel()
+
+                        try
+                            awaitUnit running
+                        with :? OperationCanceledException ->
+                            ()
+                testCase "Workspace reader, picker, and draft survive layout changes"
                 <| fun _ ->
                     if not (OperatingSystem.IsWindows()) then
                         let workdir = Path.GetTempPath()
@@ -246,16 +495,22 @@ let tests =
                                        yield
                                            {| path = Path.Combine(workdir, name)
                                               name = name
-                                              directory = false |}
+                                              directory = false
+                                              link = false
+                                              git = (None: obj option) |}
 
                                    yield
                                        {| path = file
                                           name = "layout-note.fs"
-                                          directory = false |} |]
+                                          directory = false
+                                          link = false
+                                          git = (None: obj option) |} |]
 
                             let listBody =
                                 JsonSerializer.Serialize
                                     {| path = workdir
+                                       complete = true
+                                       repository = (None: string option)
                                        items = listedFiles
                                        cursor = "" |}
 
@@ -374,9 +629,18 @@ let tests =
 
                             let searchBody =
                                 JsonSerializer.Serialize
-                                    {| hits =
+                                    {| complete = true
+                                       skipped_excluded = 0
+                                       skipped_links = 0
+                                       skipped_binary = 0
+                                       skipped_oversized = 0
+                                       hits =
                                         [| {| path = Path.Combine(workdir, "search-hit.fs")
-                                              preview = "search-only-marker" |} |]
+                                              preview = "search-only-marker"
+                                              kind = "File"
+                                              line = (None: int option)
+                                              column = (None: int option)
+                                              preview_truncated = false |} |]
                                        continuation = "" |}
 
                             respond writer "workspace" (Request.id searched) searchBody cancellation.Token
@@ -405,11 +669,12 @@ let tests =
                                     {| path = file
                                        text = "module LayoutMarker"
                                        media_type = "text/plain"
-                                       source_version = "version-1"
+                                       source_version = WorkspaceResponseFixtures.digest "module LayoutMarker"
                                        range_start = 0
                                        range_end = 19
                                        file_byte_length = 19
-                                       line_start = 1 |}
+                                       complete = true
+                                       line_start = (None: int option) |}
 
                             respond writer "workspace" (Request.id preview) previewBody cancellation.Token
                             waitFor presentation "LayoutMarker" cancellation.Token
@@ -513,12 +778,18 @@ let tests =
                             let capture = next reader writer presentation cancellation.Token "capture"
 
                             let captureBody =
-                                JsonSerializer.Serialize
-                                    {| token = "layout-ref"
-                                       path = file
-                                       preview = "CapturedMarker"
-                                       media_type = "text/plain"
-                                       byte_length = 14 |}
+                                match capture with
+                                | WorkspaceRequest(_, body) ->
+                                    Expect.equal (ClientJson.text "path" body) file "capture uses the displayed file"
+
+                                    Expect.equal
+                                        (ClientJson.text "expected_version" body)
+                                        (WorkspaceResponseFixtures.digest "module LayoutMarker")
+                                        "capture binds the preview version"
+
+                                    (WorkspaceResponseFixtures.captureFile "layout-ref" file "module LayoutMarker")
+                                        .GetRawText()
+                                | _ -> failtest "Expected file capture."
 
                             respond writer "workspace" (Request.id capture) captureBody cancellation.Token
                             waitFor presentation "References (1)" cancellation.Token
@@ -529,10 +800,29 @@ let tests =
                                 (presentation.ScreenContains "draft survives")
                                 "explicit capture keeps draft text"
 
-                            clickText presentation "References (1)"
+                            presentation.TabToMetric("composer", cancellation.Token)
+                            presentation.Push "\u001b[H/"
+                            waitFor presentation "Tab complete" cancellation.Token
+                            presentation.Push "\u001b[Z"
+
+                            waitUntil
+                                presentation
+                                "reference button owns focus"
+                                (fun () ->
+                                    presentation.FocusedNode
+                                    |> Option.exists (fun node -> node.MetricName = "composer.references"))
+                                cancellation.Token
+
+                            waitUntil
+                                presentation
+                                "completion closes outside the editor"
+                                (fun () -> presentation.Bounds "command-completion" |> Option.isNone)
+                                cancellation.Token
+
+                            presentation.Push "\r"
                             waitFor presentation "retained reference(s)" cancellation.Token
-                            clickText presentation "14 bytes"
-                            waitFor presentation "CapturedMarker" cancellation.Token
+                            clickText presentation "19 bytes"
+                            waitFor presentation "LayoutMarker" cancellation.Token
                             await (presentation.WaitForFocusedRegion("reader", cancellation.Token))
 
                             Expect.isTrue
@@ -540,7 +830,15 @@ let tests =
                                 "retained content is distinguished from a current file"
 
                             presentation.Push("\u001b")
-                            waitAbsent presentation "CapturedMarker" cancellation.Token
+                            waitAbsent presentation "LayoutMarker" cancellation.Token
+                            presentation.TabToMetric("composer", cancellation.Token)
+                            presentation.Push "\u001b[H\u001b[3~"
+
+                            waitUntil
+                                presentation
+                                "reference inspection preserves the original draft"
+                                (fun () -> presentation.FocusedEditor = Some("draft survives", 0))
+                                cancellation.Token
 
                             openCompletion ()
                             presentation.Push("Settings")

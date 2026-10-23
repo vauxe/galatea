@@ -213,6 +213,7 @@ let tests =
                         result
                         (Notification.Problem
                             { id = Some "request"
+                              session = None
                               text = "invalid request" })
                         "ordinary refusals keep their request identity"
 
@@ -317,6 +318,174 @@ let tests =
                             "invalid offsets fail at the protocol boundary"
 
                     Expect.isError (Protocol.decode 4096 (wire.Replace("4096}", "16385}"))) "oversized read rejected"
+
+                testCase "context refusals stay in their Session across delivery and history reload"
+                <| fun () ->
+                    let session = SessionId.derive [ "refusal" ] |> ok
+                    let sessionId = SessionId.toText session
+
+                    let notice: Input =
+                        { id = InputId.derive [ "refusal" ] |> ok
+                          session = session
+                          position = 7L
+                          source =
+                            { principal = "operator"
+                              channel = "local"
+                              origin = InputOrigin.Runtime "context" }
+                          kind = InputKind.Control
+                          content =
+                            Content.resultText "Input large was refused because it cannot fit the context window." }
+
+                    let notification = ClientPresentation.control notice
+
+                    let wire =
+                        Protocol.encode notification
+                        |> ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes
+                        |> ok
+
+                    Expect.equal wire notification "wire retains Session and durable input identity"
+
+                    let receive event state =
+                        ClientState.update (ClientEvent.Received event) state |> fst
+
+                    let initial =
+                        { ClientState.create "/project" "other" with
+                            connected = true }
+
+                    let ready =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    sessionId,
+                                    { ClientState.conversation initial with
+                                        session = Some sessionId }
+                                ) }
+
+                    let delivered =
+                        ready
+                        |> receive wire
+                        |> receive wire
+                        |> receive (
+                            Notification.Problem
+                                { id = None
+                                  session = None
+                                  text = "An unrelated failure" }
+                        )
+
+                    let entry =
+                        delivered.conversations[sessionId].items |> Map.toList |> List.exactlyOne |> snd
+
+                    Expect.equal delivered.selected "other" "background notice does not change navigation"
+
+                    Expect.isEmpty
+                        delivered.conversations["other"].items
+                        "notice does not leak into the selected conversation"
+
+                    Expect.equal entry.kind "control" "administrative text is not an assistant reply"
+                    Expect.equal entry.record (Some(InputId.toText notice.id)) "actions address the retained input"
+                    Expect.equal entry.recordPosition (Some notice.position) "live ordering uses the retained position"
+
+                    Expect.equal
+                        entry.text
+                        (Content.preview notice.content)
+                        "unrelated errors do not replace the notice"
+
+                    let retained =
+                        ClientPresentation.conversation
+                            session
+                            { kind = "input"
+                              id = InputId.toText notice.id
+                              position = notice.position
+                              recordedAt = 1L
+                              call = None
+                              payload = ConversationPayload.Input notice }
+
+                    let command =
+                        { retained with
+                            id = "input:pause"
+                            record = "pause"
+                            source = Some "principal"
+                            text = Some "pause" }
+
+                    let page =
+                        JsonSerializer.SerializeToElement
+                            {| entries = [ retained; command ]
+                               cursor = (None: string option) |}
+
+                    // Exercise both a live client and a fresh client that missed the event.
+                    for state in [ delivered; ready ] do
+                        let loading, effects =
+                            ClientState.update
+                                (ClientEvent.Act(ClientAction.LoadHistory(None, None)))
+                                { state with selected = sessionId }
+
+                        let request =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send request -> Some request
+                                | _ -> None)
+
+                        let loaded =
+                            loading
+                            |> receive (Notification.Query("recall", Request.id request, page))
+                            |> receive wire
+
+                        let entry =
+                            loaded.conversations[sessionId].items |> Map.toList |> List.exactlyOne |> snd
+
+                        Expect.equal entry.id retained.id "live and retained notices share one display identity"
+                        Expect.equal entry.availability (Some "exact") "late events cannot downgrade retained content"
+
+                        Expect.equal
+                            entry.text
+                            (Content.preview notice.content)
+                            "reconnection restores the refusal without replay"
+
+                testCase "committed root text preserves bounded parts ordering and duplicate identity"
+                <| fun () ->
+                    let session = SessionId.derive [ "reply" ] |> ok
+                    let turn = CallId.derive [ "reply" ] |> ok
+
+                    let attempt: Attempt =
+                        { id = AttemptId.derive [ "reply" ] |> ok
+                          call = turn
+                          number = 1L
+                          position = 7L
+                          kind = AttemptKind.Execute
+                          startedAt = Instant 0L
+                          completedAt = Some(Instant 1L)
+                          request = None
+                          outcome = None
+                          usage = ModelUsage.unknown }
+
+                    let texts = [ for index in 0..11 -> string index + String.replicate 60000 "\"" ]
+
+                    let notifications =
+                        texts
+                        |> List.map Content.resultText
+                        |> Galatea.App.ClientPresentation.replies session attempt
+
+                    for notification in notifications do
+                        Expect.isLessThan
+                            (Protocol.encode notification |> Encoding.UTF8.GetByteCount)
+                            ClientLimits.maxObjectUtf8Bytes
+                            "each part fits the wire limit"
+
+                    let state =
+                        (ClientState.create "/project" (SessionId.toText session),
+                         List.rev notifications @ notifications)
+                        ||> List.fold (fun state notification ->
+                            ClientState.update (ClientEvent.Received notification) state |> fst)
+
+                    let entry =
+                        (ClientState.conversation state).items |> Map.toList |> List.exactlyOne |> snd
+
+                    Expect.equal
+                        (ClientText.materialize entry.textContent)
+                        (String.concat "" texts)
+                        "part order is numeric and duplicate delivery does not append text"
+
+                    Expect.equal entry.call (Some(CallId.toText turn)) "client actions address the durable model Call"
 
                 testCase "retained tool text resolves both detailed and conversation identities"
                 <| fun () ->
@@ -554,6 +723,7 @@ let tests =
                     transport.Publish(
                         Notification.Problem
                             { id = None
+                              session = None
                               text = "final drainage notice" }
                     )
 
@@ -585,6 +755,31 @@ let tests =
                             1_048_576
                             """{"kind":"message","id":"two","session":"root","session_id":"child","text":"x"}""")
                         "mutually exclusive targets are enforced"
+
+                testCase "history budget state crosses the codec without request correlation"
+                <| fun () ->
+                    for retained in [ None; Some 0L; Some Int64.MaxValue ] do
+                        let notification = Notification.HistoryLimit retained
+                        let encoded = Protocol.encode notification
+                        let decoded = ClientProtocol.decode 4096 encoded |> ok
+                        Expect.equal decoded notification "current and cleared budget state survive"
+                        Expect.isNone (Response.key decoded) "budget state cannot complete a request"
+
+                        use document = JsonDocument.Parse encoded
+
+                        Expect.equal
+                            (document.RootElement.GetProperty("retained_bytes").ValueKind = JsonValueKind.Null)
+                            retained.IsNone
+                            "cleared state has an explicit null value"
+
+                    for field in
+                        [ ""
+                          ",\"retained_bytes\":-1"
+                          ",\"retained_bytes\":\"12\""
+                          ",\"retained_bytes\":1.5" ] do
+                        Expect.isError
+                            (ClientProtocol.decode 4096 ("{\"kind\":\"history_limit\"" + field + "}"))
+                            "malformed budget state is rejected"
 
                 testCase "every query notification kind crosses the client codec"
                 <| fun () ->
@@ -656,6 +851,7 @@ let tests =
                     let notification =
                         Notification.Problem
                             { id = None
+                              session = None
                               text = String.replicate 700 "x" }
 
                     writer.Send notification
@@ -809,6 +1005,13 @@ let tests =
                                 let receivedA =
                                     receive readerA (fun items -> saw "accepted" items && saw "reply" items)
 
+                                Expect.equal
+                                    ((receivedA |> List.find (fun item -> kind item = "history_limit"))
+                                        .GetProperty("retained_bytes")
+                                        .ValueKind)
+                                    JsonValueKind.Null
+                                    "initial connection explicitly clears any history budget condition"
+
                                 let accepted = receivedA |> List.find (fun item -> kind item = "accepted")
                                 send second """{"kind":"sessions","id":"query-b"}"""
 
@@ -865,7 +1068,16 @@ let tests =
                             Expect.isFalse server.IsCompleted "disconnecting all clients does not stop serve"
                             use reopened = connect path
                             let reader = LineReader(reopened, 16_777_216)
-                            let initial = receive reader (saw "session")
+
+                            let initial =
+                                receive reader (fun items -> saw "session" items && saw "history_limit" items)
+
+                            Expect.equal
+                                ((initial |> List.find (fun item -> kind item = "history_limit"))
+                                    .GetProperty("retained_bytes")
+                                    .ValueKind)
+                                JsonValueKind.Null
+                                "reconnect explicitly synchronizes the cleared history budget condition"
 
                             Expect.equal
                                 ((initial |> List.find (fun item -> kind item = "session"))
