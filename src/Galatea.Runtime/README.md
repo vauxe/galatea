@@ -79,7 +79,7 @@ Context helpers use the same records.
 | [GoalTool.fs](GoalTool.fs) | Declares the native goal-decision tool and strictly decodes its arguments. |
 | [GoalStore.fs](GoalStore.fs) | Validates and commits native goal decisions. Wakes waiting goals, schedules bounded continuations, and enforces deadlines. |
 | [CheckResults.fs](CheckResults.fs) | Renders check receipts. Parses reviewer verdicts. |
-| [CheckWork.fs](CheckWork.fs) | Admits and deduplicates required check Calls for ordinary child reports. |
+| [CheckWork.fs](CheckWork.fs) | Binds required checks and admits their Calls for goal verification and ordinary child reports. |
 | [DelegationStore.fs](DelegationStore.fs) | Starts and steers child Sessions. Revises briefs and delivers progress and final reports. |
 | [DeferredStore.fs](DeferredStore.fs) | Schedules, cancels, and delivers timers. Queries deferred results. |
 | [RetentionStore.fs](RetentionStore.fs) | Removes eligible history payloads and unreferenced content. Preserves active work and recovery data. |

@@ -219,79 +219,81 @@ module internal McpJsonRpcClient =
                 if id <= 0 then
                     raise (close (InvalidOperationException "mcp request id space was exhausted"))
 
+                // Serialize before publishing a waiter. Cancellation or serialization failure cannot leave an
+                // unsent request in the pending table or send a cancellation for a request the server never saw.
+                let message =
+                    JsonSerializer.Serialize
+                        {| jsonrpc = "2.0"
+                           id = id
+                           method = method
+                           ``params`` = params' |}
+
+                cancellation.ThrowIfCancellationRequested()
+
                 let tcs =
                     TaskCompletionSource<JsonElement> TaskCreationOptions.RunContinuationsAsynchronously
 
-                pending.[id] <- tcs
-                // The deadline or caller cancellation ends only this call. Following the MCP base protocol, the client
-                // stops waiting and sends `notifications/cancelled`; a late response has an unknown id and is ignored.
-                // Disposed when the call resolves, so a normal response cancels the timer.
-                use cts = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                pending[id] <- tcs
 
-                use _evict =
-                    cts.Token.Register(fun () ->
-                        // Response dispatch and the deadline compete for ownership of this exact waiter.
-                        match pending.TryRemove id with
-                        | true, waiter ->
-                            let reason: exn =
-                                if cancellation.IsCancellationRequested then
-                                    OperationCanceledException(
-                                        sprintf "mcp call '%s' was cancelled" method,
-                                        cancellation
-                                    )
-                                else
-                                    TimeoutException(
-                                        sprintf "mcp call '%s' timed out after %gs" method callTimeout.TotalSeconds
-                                    )
-
-                            if method <> "initialize" && Volatile.Read(&closeReason).IsNone then
-                                (notify
-                                    "notifications/cancelled"
-                                    {| requestId = id
-                                       reason = reason.Message |})
-                                    .ContinueWith(
-                                        (fun (failed: Task) -> failed.Exception |> ignore),
-                                        TaskContinuationOptions.OnlyOnFaulted
-                                    )
-                                |> ignore
-
-                            waiter.TrySetException reason |> ignore
-                        | false, _ -> ())
-                // re-check AFTER inserting: if the reader closed the transport in the window between our check and
-                // the insert, fail this call now (failAllPending may have already passed our id) rather than awaiting
-                // a response that will never come.
+                // Recheck after insertion: transport cleanup may have passed this ID before it was published.
                 match Volatile.Read(&closeReason) with
                 | Some stopped ->
                     pending.TryRemove id |> ignore
-                    tcs.TrySetException(close stopped) |> ignore
+                    return raise (close stopped)
                 | None ->
-                    // The stdio write and response are independent: await the response waiter while a send failure is
-                    // wired back to the same call. This preserves correlation without serializing independent calls.
+                    // Start the write before registering cancellation. Once dispatch starts, a cancellation must
+                    // follow the completed write, but the caller need not wait for either write to finish.
                     let sendTask =
-                        t.send (
-                            JsonSerializer.Serialize
-                                {| jsonrpc = "2.0"
-                                   id = id
-                                   method = method
-                                   ``params`` = params' |}
-                        )
+                        try
+                            t.send message
+                        with error ->
+                            Task.FromException<unit> error
 
-                    sendTask.ContinueWith(
-                        (fun (st: Task) ->
-                            let reason =
-                                st.Exception
-                                |> Option.ofObj
-                                |> Option.map _.GetBaseException()
-                                |> Option.defaultWith (fun () -> Exception "mcp send failed")
-
-                            close reason |> ignore),
-                        TaskContinuationOptions.OnlyOnFaulted
-                    )
+                    task {
+                        try
+                            do! sendTask
+                        with error ->
+                            close error |> ignore
+                    }
                     |> ignore
 
-                    cts.CancelAfter callTimeout
+                    use cts = CancellationTokenSource.CreateLinkedTokenSource cancellation
 
-                return! tcs.Task
+                    use _evict =
+                        cts.Token.Register(fun () ->
+                            match pending.TryRemove id with
+                            | true, waiter ->
+                                let reason: exn =
+                                    if cancellation.IsCancellationRequested then
+                                        OperationCanceledException(
+                                            sprintf "mcp call '%s' was cancelled" method,
+                                            cancellation
+                                        )
+                                    else
+                                        TimeoutException(
+                                            sprintf "mcp call '%s' timed out after %gs" method callTimeout.TotalSeconds
+                                        )
+
+                                if method <> "initialize" then
+                                    task {
+                                        try
+                                            do! sendTask
+
+                                            do!
+                                                notify
+                                                    "notifications/cancelled"
+                                                    {| requestId = id
+                                                       reason = reason.Message |}
+                                        with _ ->
+                                            () // Send failures already close the transport; cancellation is best effort.
+                                    }
+                                    |> ignore
+
+                                waiter.TrySetException reason |> ignore
+                            | false, _ -> ())
+
+                    cts.CancelAfter callTimeout
+                    return! tcs.Task
             }
 
         { call = call

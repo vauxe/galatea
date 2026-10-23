@@ -397,10 +397,12 @@ module CallStore =
                     | true, CallOutcome.Returned _ ->
                         Some(
                             try
-                                if goalBinding.IsNone then
-                                    Dispatch.reject "Goal decisions require current tool bindings."
+                                let bind =
+                                    goalBinding
+                                    |> Option.defaultWith (fun () ->
+                                        Dispatch.reject "Goal decisions require current tool bindings.")
 
-                                Ok(GoalTransitions.prepare transaction contentLimits call now)
+                                Ok(GoalTransitions.prepare transaction contentLimits call attempt bind now)
                             with :? DispatchException as failure ->
                                 Error failure.Message
                         )
@@ -409,7 +411,7 @@ module CallStore =
                 let outcome =
                     match prepared with
                     | Some(Error reason) -> CallOutcome.Refused(Problem.create (content contentLimits reason))
-                    | Some(Ok(goal, decision)) ->
+                    | Some(Ok(goal, decision, _)) ->
                         let action =
                             match decision.action with
                             | GoalAction.Wait _ -> "wait"
@@ -462,7 +464,7 @@ module CallStore =
 
                 match prepared with
                 | Some(Ok decision) ->
-                    GoalTransitions.apply transaction contentLimits call completed decision goalBinding.Value now
+                    GoalTransitions.apply transaction contentLimits call completed decision now
                     |> ignore
                 | Some(Error _) -> GoalTransitions.rejected transaction call now
                 | None -> ()

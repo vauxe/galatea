@@ -93,7 +93,7 @@ module internal BackendRequests =
             | Some session -> session.binding.workingDirectory
             | None ->
                 requestedWorkdir
-                |> Option.defaultWith (fun () -> invalidOp "New Sessions Failures.require an explicit workdir.")
+                |> Option.defaultWith (fun () -> invalidOp "New Sessions require an explicit workdir.")
 
         let workspaceScope =
             if backend.config.localEnabled then
