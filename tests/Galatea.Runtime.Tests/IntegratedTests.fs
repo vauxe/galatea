@@ -328,9 +328,6 @@ let tests =
                         store.ConfigureChecks(set [ "total" ])
                         let totalPath = Path.Combine(root, "total.txt")
 
-                        let version () =
-                            ContentDigest.compute (File.ReadAllBytes totalPath)
-
                         let merge =
                             { declaration = declaration "merge"
                               isAvailable = fun session -> ToolAdapter.writable session.binding
@@ -372,7 +369,6 @@ let tests =
                                 fun _ _ _ ->
                                     let report =
                                         { requirement = "total"
-                                          version = Some(version ())
                                           verdict =
                                             if File.ReadAllText totalPath = "42" then
                                                 CheckVerdict.Pass
@@ -406,40 +402,13 @@ let tests =
                                             if not (File.Exists totalPath) then
                                                 [ native "merge" "merge" ]
                                             else
-                                                match store.GoalDecisionContext(parent, check.bind) |> ok with
-                                                | [] ->
-                                                    [ ModelItem.ToolCall
-                                                          { name = "check"
-                                                            providerCallId = "check-total"
-                                                            arguments = exact """{"name":"total"}""" } ]
-                                                | evidence ->
-                                                    let evidence = List.exactlyOne evidence
-
-                                                    Expect.equal
-                                                        evidence.verdict
-                                                        CheckVerdict.Pass
-                                                        "the model reads passing evidence"
-
-                                                    Expect.equal
-                                                        evidence.version
-                                                        (Some(version ()))
-                                                        "the check covers the artifact being completed"
-
-                                                    [ ModelItem.ToolCall
-                                                          { name = "goal_decide"
-                                                            providerCallId = "complete"
-                                                            arguments =
-                                                              exact (
-                                                                  JsonSerializer.Serialize
-                                                                      {| action = "complete"
-                                                                         reason =
-                                                                          "The final artifact passed its required check."
-                                                                         versions =
-                                                                          Map.ofList
-                                                                              [ "total",
-                                                                                ContentDigest.toText (version ()) ]
-                                                                         evidence = [ CallId.toText evidence.call ] |}
-                                                              ) } ]
+                                                // Runtime runs the required check on the final artifact.
+                                                [ ModelItem.ToolCall
+                                                      { name = "goal_decide"
+                                                        providerCallId = "complete"
+                                                        arguments =
+                                                          exact
+                                                              """{"action":"complete","reason":"The final artifact is ready."}""" } ]
 
                                     Task.FromResult(CallOutcome.Returned(response items)) }
 

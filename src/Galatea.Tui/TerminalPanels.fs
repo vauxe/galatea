@@ -2981,12 +2981,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                 if check then
                     rows.Add(entry "Check name" (draftFor "Check name") (setDraft "Check name"))
-                    rows.Add(entry "Input digest" (draftFor "Input digest") (setDraft "Input digest"))
-
-                    rows.Add(
-                        text
-                            "Use the configured check name and the digest of the checked input. Passing results require a digest."
-                    )
+                    rows.Add(text "Use the configured check name.")
 
                 let resolve result =
                     dispatch (ClientAction.ResolveCall(selectedCall, result))
@@ -2995,9 +2990,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     resolve (
                         Resolution.Check
                             { requirement = checkField "Check name"
-                              version =
-                                checkField "Input digest"
-                                |> fun value -> if String.IsNullOrWhiteSpace value then None else Some value
                               verdict = verdict
                               details = evidence () }
                     )
@@ -3035,7 +3027,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                              else
                                  String.concat "; " goal.requirements)
                           "Deadline: " + (goal.deadline |> Option.defaultValue "None")
-                          "Evidence: "
+                          "Verification checks: "
                           + (if goal.evidence.IsEmpty then
                                  "None"
                              else
@@ -3051,7 +3043,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
             goal
             |> Option.iter (fun currentGoal ->
                 if not currentGoal.evidence.IsEmpty then
-                    rows.Add(text "Evidence sources")
+                    rows.Add(text "Verification checks")
 
                     for source in currentGoal.evidence do
                         rows.Add(

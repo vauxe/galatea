@@ -326,7 +326,7 @@ The pass protects the following records and dependencies:
 - Runtime protects unfinished child Sessions and their ancestry.
 - Runtime protects each open goal and the Input authorizing its current revision.
 - Runtime protects that goal's latest committed model request and last recorded decision.
-- Runtime protects the latest check observations for each requirement, content version, and adapter.
+- Runtime protects the latest check observation for each requirement and adapter.
   This protection covers open goals and unfinished children.
 - Unended Sessions retain pending Inputs.
   Runtime also protects pending Inputs' source Calls and Inputs consumed by or derived from protected Calls.

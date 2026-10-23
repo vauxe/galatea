@@ -80,8 +80,7 @@ let private response items stopReason : TurnResponse =
 let private decision action =
     match action with
     | "wait" -> """{"action":"wait","reason":"The user must supply a file.","calls":[]}"""
-    | "complete" ->
-        """{"action":"complete","reason":"The task is done, without configured verification.","versions":{},"evidence":[]}"""
+    | "complete" -> """{"action":"complete","reason":"The task is done, without configured verification."}"""
     | "fail" -> """{"action":"fail","reason":"The required resource is unavailable."}"""
     | _ -> failtestf "Unknown fixture goal action: %s" action
 
@@ -421,14 +420,16 @@ let tests =
                           """{"action":"wait","reason":"Need input","calls":[],"next":"Input"}"""
                           """{"action":"wait","reason":"Need input","calls":[],"progress":[]}"""
                           """{"action":"wait","reason":"Need input","calls":[],"relevant":[]}"""
-                          """{"action":"complete","reason":"Done","versions":{},"evidence":[],"progress":[]}"""
+                          """{"action":"complete","reason":"Done","evidence":[]}"""
                           """{"action":"fail","reason":"Unavailable","calls":[]}""" ] do
                         Expect.isError
                             (GoalTool.decodeArguments limits (text raw))
                             "obsolete or action-inapplicable fields"
 
                     for action in [ "wait"; "complete"; "fail" ] do
-                        Expect.isOk (GoalTool.decodeArguments limits (text (decision action))) "v2 action is accepted"
+                        Expect.isOk
+                            (GoalTool.decodeArguments limits (text (decision action)))
+                            "each current action is accepted"
                 testCase "clearing a goal retires its automatic continuation without further dispatch"
                 <| fun () ->
                     temporary (fun root ->

@@ -31,10 +31,6 @@ let private definition objective =
 let private checkBinding =
     ToolAdapter.binding "check-v1" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
 
-let private completion version calls =
-    { action = GoalAction.Complete(Map.ofList [ "tests", version ], calls)
-      reason = text "The required check passed." }
-
 let private goalForChecks (store: Store) session instant =
     store.ApplyControl(
         limits,
@@ -358,212 +354,199 @@ let tests =
                             replacement.id
                             model.id
                             "new goal continuation gives the replacement request a new identity")
-                testCase "runtime checks share execution and evidence without inventing native tool messages"
+                testCase "completion runs every required check on the current state before the goal ends"
+                <| fun () ->
+                    for verdict in [ CheckVerdict.Pass; CheckVerdict.Fail ] do
+                        temporary (fun root ->
+                            use store = Store.openDirectory root |> ok
+                            let session = prepare store root
+
+                            store.ApplyControl(
+                                limits,
+                                session,
+                                "grant",
+                                owner,
+                                SessionControl.Bind
+                                    { BindingChange.empty with
+                                        tools = Some(set [ "check" ]) },
+                                Instant 1L
+                            )
+                            |> ok
+                            |> ignore
+
+                            store.ApplyControl(
+                                limits,
+                                session,
+                                "goal",
+                                owner,
+                                SessionControl.Goal(0L, Some(definition "Work")),
+                                Instant 2L
+                            )
+                            |> ok
+                            |> ignore
+
+                            let reference =
+                                store.RetainContent(4096L, "text/plain", None, Utf8.encode "check log") |> ok
+
+                            let mutable checks = 0
+
+                            let adapter =
+                                { declaration =
+                                    { name = "check"
+                                      description = "test checker"
+                                      contractKey = "check"
+                                      inputSchema = text "{}" }
+                                  isAvailable = fun _ -> true
+                                  bind = checkBinding
+                                  reconcile = None
+                                  execute =
+                                    fun _ _ _ ->
+                                        checks <- checks + 1
+
+                                        Task.FromResult(
+                                            CallOutcome.Returned(
+                                                ToolOutput.Check
+                                                    { requirement = "tests"
+                                                      verdict = verdict
+                                                      details =
+                                                        AgentContent.tryCreate
+                                                            limits
+                                                            [ ContentPart.Reference reference ]
+                                                        |> ok }
+                                            )
+                                        ) }
+
+                            let mutable turns = 0
+
+                            let decide () =
+                                Task.FromResult(
+                                    CallOutcome.Returned
+                                        { items =
+                                            [ ModelItem.ToolCall
+                                                  { name = "goal_decide"
+                                                    providerCallId = "decision-" + string turns
+                                                    arguments =
+                                                      text """{"action":"complete","reason":"The work is done."}""" } ]
+                                          envelope = None
+                                          visibleReasoning = None
+                                          stopReason = StopReason.ToolUse
+                                          usage = ModelUsage.unknown }
+                                )
+
+                            let execution =
+                                Execution(
+                                    store,
+                                    { context = ContextPolicy.defaults
+                                      contentLimits = limits
+                                      model =
+                                        fun _ ->
+                                            { adapter = "model"
+                                              turn =
+                                                fun _ _ _ ->
+                                                    turns <- turns + 1
+                                                    decide () }
+                                      compactionModel = None
+                                      tools = [ adapter ]
+                                      toolPublication = ToolPublicationPolicy.empty
+                                      prefix = fun _ -> body "instructions"
+                                      presentation = fun _ -> None
+                                      notify = ignore
+                                      clock = fun () -> Instant 7L
+                                      attemptTimeout = TimeSpan.FromSeconds 3.
+                                      inlineResultBytes = 4096L
+                                      resultWindow = TimeSpan.Zero
+                                      limits = ExecutionLimits.defaults }
+                                )
+
+                            execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+                            let goal = store.Goal session |> ok |> Option.get
+                            let latest = store.LatestChecks session |> ok |> List.exactlyOne
+
+                            Expect.equal goal.evidence [ latest.call ] "the goal names the check Call that verified it"
+
+                            let conversation, _ = store.Conversation(session, limits) |> ok
+
+                            Expect.isTrue
+                                (Context.closed (
+                                    Transcript.appendInputs conversation (store.PendingInputs session |> ok)
+                                ))
+                                "no unmatched native result"
+
+                            Expect.isFalse
+                                (conversation
+                                 |> List.exists (function
+                                     | TranscriptItem.ToolCall call -> call.name = "check"
+                                     | _ -> false))
+                                "Runtime checks have no fabricated native call"
+
+                            Expect.isTrue
+                                (store.CanReadContent(session, ExactContentRef.digest reference) |> ok)
+                                "the Session can inspect its check log"
+
+                            if verdict = CheckVerdict.Pass then
+                                Expect.equal turns 1 "a verified completion needs no extra model turn"
+                                Expect.equal checks 1 "Runtime ran the required check once"
+                                Expect.equal goal.state GoalState.Completed "passing checks complete the goal"
+                                Expect.isFalse (store.HasUsefulInput session |> ok) "completion leaves no work"
+                            else
+                                Expect.notEqual
+                                    goal.state
+                                    GoalState.Completed
+                                    "a failed check never completes the goal"
+
+                                Expect.isTrue
+                                    (conversation
+                                     |> List.exists (function
+                                         | TranscriptItem.Input(_, content) ->
+                                             (Content.preview content).Contains "Completion was not verified"
+                                         | _ -> false))
+                                    "the model learns which check failed"
+
+                                Expect.equal
+                                    turns
+                                    ExecutionLimits.defaults.maxGoalContinuations
+                                    "repeated unverified completions use the bounded continuation allowance"
+
+                                Expect.isTrue
+                                    (store.Controls session |> ok).paused
+                                    "the exhausted allowance pauses work")
+                testCase "a new model turn supersedes an unfinished verification"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
                         let session = prepare store root
+                        let goal = goalForChecks store session (Instant 1L)
 
-                        let binding =
-                            { (store.Session session |> ok |> Option.get).binding with
-                                tools = set [ "check" ] }
+                        let verifying =
+                            { goal with
+                                state = GoalState.Verifying }
 
-                        store.ApplyControl(
-                            limits,
-                            session,
-                            "grant",
-                            owner,
-                            SessionControl.Bind
-                                { BindingChange.empty with
-                                    tools = Some binding.tools },
-                            Instant 1L
-                        )
+                        store.Transact(fun transaction -> GoalRecords.save transaction session verifying)
                         |> ok
-                        |> ignore
 
-                        store.ApplyControl(
-                            limits,
-                            session,
-                            "goal",
-                            owner,
-                            SessionControl.Goal(0L, Some(definition "Work")),
+                        let current = store.Session session |> ok |> Option.get
+                        let inputs = store.PendingInputs session |> ok
+
+                        store.ClaimTurn(
+                            { session = session
+                              purpose = ModelPurpose.Respond
+                              binding = current.binding
+                              prefix = body "instructions"
+                              prefixDigest = "prefix"
+                              tools = []
+                              conversation = Transcript.appendInputs [] inputs
+                              envelopes = []
+                              inputs = inputs |> List.map _.id },
+                            "model",
                             Instant 2L
                         )
                         |> ok
                         |> ignore
 
-                        let inputs = store.PendingInputs session |> ok
-
-                        let request: TurnRequest =
-                            { session = session
-                              purpose = ModelPurpose.Respond
-                              binding = binding
-                              prefix = body "instructions"
-                              prefixDigest = "instructions"
-                              tools = []
-                              conversation = Transcript.appendInputs [] inputs
-                              envelopes = []
-                              inputs = inputs |> List.map _.id }
-
-                        let parent, attempt = store.ClaimTurn(request, "model", Instant 3L) |> ok
-
-                        let response =
-                            { items = []
-                              envelope = None
-                              visibleReasoning = None
-                              stopReason = StopReason.Natural
-                              usage = ModelUsage.unknown }
-
-                        store.CommitTurn(
-                            limits,
-                            attempt.id,
-                            response,
-                            (fun _ _ -> failtest "No native tools requested"),
-                            Instant 4L
-                        )
-                        |> ok
-                        |> ignore
-
-                        let version = ContentDigest.compute (Utf8.encode "artifact")
-
-                        let reference =
-                            store.RetainContent(4096L, "text/plain", None, Utf8.encode "check log") |> ok
-
-                        let report =
-                            { requirement = "tests"
-                              version = Some version
-                              verdict = CheckVerdict.Pass
-                              details = AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok }
-
-                        let adapter =
-                            { declaration =
-                                { name = "check"
-                                  description = "test checker"
-                                  contractKey = "check"
-                                  inputSchema = text "{}" }
-                              isAvailable = fun _ -> true
-                              bind = ToolAdapter.binding "check-v1" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
-                              reconcile = None
-                              execute = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(ToolOutput.Check report)) }
-
-                        let admitCheck () =
-                            store.Transact(fun transaction ->
-                                CheckWork.admit
-                                    transaction
-                                    session
-                                    parent
-                                    [ "fixture-internal-check"; AttemptId.toText attempt.id ]
-                                    (set [ "tests" ])
-                                    true
-                                    adapter.bind)
-                            |> ok
-                            |> List.exactlyOne
-                            |> fst
-
-                        let check = admitCheck ()
-                        Expect.equal (admitCheck ()).id check.id "same internal identity does not duplicate checks"
-
-                        let _, checking = store.ClaimCall(limits, check.id, Instant 5L) |> ok
-
-                        store.CompleteCall(
-                            limits,
-                            checking.id,
-                            CallOutcome.Returned(ToolOutput.Check report),
-                            Instant 6L
-                        )
-                        |> ok
-                        |> ignore
-
-                        Expect.isFalse
-                            (store.HasUsefulInput session |> ok)
-                            "internal check does not fabricate a message"
-
-                        store.PrepareGoalWork(session, limits) |> ok |> ignore
-                        let mutable turns = 0
-
-                        let execution =
-                            Execution(
-                                store,
-                                { context = ContextPolicy.defaults
-                                  contentLimits = limits
-                                  model =
-                                    fun _ ->
-                                        { adapter = "model"
-                                          turn =
-                                            fun _ request _ ->
-                                                turns <- turns + 1
-
-                                                Expect.equal
-                                                    request.purpose
-                                                    ModelPurpose.Respond
-                                                    "main model selects completion"
-
-                                                let decision =
-                                                    System.Text.Json.JsonSerializer.Serialize
-                                                        {| action = "complete"
-                                                           reason = "The required check passed."
-                                                           versions =
-                                                            Map.ofList [ "tests", ContentDigest.toText version ]
-                                                           evidence = [ CallId.toText check.id ] |}
-
-                                                Task.FromResult(
-                                                    CallOutcome.Returned
-                                                        { items =
-                                                            [ ModelItem.ToolCall
-                                                                  { name = "goal_decide"
-                                                                    providerCallId = "decision"
-                                                                    arguments = text decision } ]
-                                                          envelope = None
-                                                          visibleReasoning = None
-                                                          stopReason = StopReason.ToolUse
-                                                          usage = ModelUsage.unknown }
-                                                ) }
-                                  compactionModel = None
-                                  tools = [ adapter ]
-                                  toolPublication = ToolPublicationPolicy.empty
-                                  prefix = fun _ -> body "instructions"
-                                  presentation = fun _ -> None
-                                  notify = ignore
-                                  clock = fun () -> Instant 7L
-                                  attemptTimeout = TimeSpan.FromSeconds 3.
-                                  inlineResultBytes = 4096L
-                                  resultWindow = TimeSpan.Zero
-                                  limits = ExecutionLimits.defaults }
-                            )
-
-                        execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
-                        Expect.equal turns 1 "no separate model assessment"
-
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
-                            GoalState.Completed
-                            "native completion uses recorded checks"
-
-                        let evidence =
-                            store.GoalDecisionContext(session, adapter.bind) |> ok |> List.exactlyOne
-
-                        Expect.equal evidence.call check.id "internal check has an ordinary durable receipt"
-
-                        Expect.isFalse
-                            (store.HasUsefulInput session |> ok)
-                            "policy consumes the result without an extra normal turn"
-
-                        Expect.isTrue
-                            (store.CanReadContent(session, ExactContentRef.digest reference) |> ok)
-                            "the Session can inspect its own internal check log"
-
-                        let conversation, _ = store.Conversation(session, limits) |> ok
-
-                        Expect.isTrue
-                            (Context.closed (Transcript.appendInputs conversation (store.PendingInputs session |> ok)))
-                            "no unmatched native result"
-
-                        Expect.isFalse
-                            (conversation
-                             |> List.exists (function
-                                 | TranscriptItem.ToolCall call -> call.name = "check"
-                                 | _ -> false))
-                            "internal check has no fabricated native call")
+                            GoalState.Active
+                            "new work makes the earlier verification obsolete")
                 testCase "goal creation revision and redelivery commit one ready continuation"
                 <| fun () ->
                     temporary (fun root ->
@@ -860,177 +843,6 @@ let tests =
                             "resume does not recreate cancelled goals"
 
                         Expect.isEmpty (ready store session) "old goal stays stopped")
-                testCase "native completion requires visible current evidence for the exact reported version"
-                <| fun () ->
-                    for case in
-                        [ "matching"
-                          "wrong-version"
-                          "superseded"
-                          "unseen"
-                          "changed-adapter"
-                          "old-version"
-                          "old-version-superseded"
-                          "old-version-unknown"
-                          "old-version-changed-after-request" ] do
-                        temporary (fun root ->
-                            use store = Store.openDirectory root |> ok
-                            let outsideDisplay = case.StartsWith "old-version"
-
-                            let names =
-                                if outsideDisplay then
-                                    List.replicate 131 "check"
-                                elif case = "superseded" || case = "unseen" then
-                                    [ "check"; "check" ]
-                                else
-                                    [ "check" ]
-
-                            let session, checks = checkCalls store root names
-                            let version = ContentDigest.compute (Utf8.encode "original artifact")
-                            let changedVersion = ContentDigest.compute (Utf8.encode "revised artifact")
-
-                            let report version verdict =
-                                { requirement = "tests"
-                                  version = version
-                                  verdict = verdict
-                                  details = body "recorded check" }
-
-                            let settleVersion (check: Call) version verdict =
-                                let _, attempt = store.ClaimCall(limits, check.id, Instant 3L) |> ok
-
-                                store.CompleteCall(
-                                    limits,
-                                    attempt.id,
-                                    CallOutcome.Returned(ToolOutput.Check(report version verdict)),
-                                    Instant 4L
-                                )
-                                |> ok
-                                |> ignore
-
-                            let settle check verdict =
-                                settleVersion check (Some version) verdict
-
-                            settle checks.Head CheckVerdict.Pass
-
-                            if case = "superseded" then
-                                settle checks[1] CheckVerdict.Fail
-
-                            if outsideDisplay then
-                                for index in 1..129 do
-                                    let otherVersion = ContentDigest.compute (Utf8.encode (string index))
-                                    settleVersion checks[index] (Some otherVersion) CheckVerdict.Pass
-
-                                let displayed = store.GoalDecisionContext(session, checkBinding) |> ok
-
-                                Expect.isFalse
-                                    (displayed |> List.exists (fun item -> item.call = checks.Head.id))
-                                    "the cited version is outside the bounded status list"
-
-                                match case with
-                                | "old-version-superseded" -> settle checks[130] CheckVerdict.Fail
-                                | "old-version-unknown" -> settleVersion checks[130] None CheckVerdict.Unknown
-                                | "old-version-changed-after-request" -> ()
-                                | _ -> settleVersion checks[130] (Some changedVersion) CheckVerdict.Pass
-
-                            let authorization =
-                                store.ApplyControl(
-                                    limits,
-                                    session,
-                                    "goal",
-                                    owner,
-                                    SessionControl.Goal(0L, Some(definition "Finish the report")),
-                                    Instant 5L
-                                )
-                                |> ok
-
-                            let history, envelopes = store.Conversation(session, limits) |> ok
-                            let inputs = store.PendingInputs session |> ok
-
-                            let request: TurnRequest =
-                                { session = session
-                                  purpose = ModelPurpose.Respond
-                                  binding = (store.Session session |> ok |> Option.get).binding
-                                  prefix = body "instructions"
-                                  prefixDigest = "prefix"
-                                  tools = [ GoalTool.declaration ]
-                                  conversation = Transcript.appendInputs history inputs
-                                  envelopes = envelopes
-                                  inputs = inputs |> List.map _.id }
-
-                            let selected = if case = "unseen" then checks[1].id else checks.Head.id
-
-                            let decision =
-                                System.Text.Json.JsonSerializer.Serialize
-                                    {| action = "complete"
-                                       reason = "The artifact is checked."
-                                       versions =
-                                        Map.ofList
-                                            [ "tests",
-                                              ContentDigest.toText (
-                                                  if case = "wrong-version" then changedVersion else version
-                                              ) ]
-                                       evidence = [ CallId.toText selected ] |}
-
-                            let bind _ (tool: ToolRequest) =
-                                if tool.name = "goal_decide" then
-                                    Ok(GoalTool.fingerprint, ReplayPolicy.Repeatable, None)
-                                elif tool.name = "check" then
-                                    Ok(
-                                        (if case = "changed-adapter" then "check-v2" else "check-v1"),
-                                        ReplayPolicy.Repeatable,
-                                        None
-                                    )
-                                else
-                                    Error "Unknown tool"
-
-                            let _, model = store.ClaimTurn(request, "model", Instant 6L) |> ok
-
-                            let response: TurnResponse =
-                                { items =
-                                    [ ModelItem.ToolCall
-                                          { name = "goal_decide"
-                                            providerCallId = "decision"
-                                            arguments = text decision } ]
-                                  envelope = None
-                                  visibleReasoning = None
-                                  stopReason = StopReason.ToolUse
-                                  usage = ModelUsage.unknown }
-
-                            let _, calls, _ =
-                                store.CommitTurn(limits, model.id, response, bind, Instant 7L) |> ok
-
-                            if case = "unseen" then
-                                settle checks[1] CheckVerdict.Pass
-
-                            if case = "old-version-changed-after-request" then
-                                settle checks[130] CheckVerdict.Fail
-
-                            let _, attempt =
-                                store.ClaimCall(limits, (List.exactlyOne calls).id, Instant 8L) |> ok
-
-                            let completed, _ =
-                                store.CompleteCall(
-                                    limits,
-                                    attempt.id,
-                                    CallOutcome.Returned(ToolOutput.Content None),
-                                    Instant 9L,
-                                    goalBinding = bind
-                                )
-                                |> ok
-
-                            let goal = store.Goal session |> ok |> Option.get
-                            Expect.equal goal.source authorization.input "decision preserves authorizing source"
-
-                            if case = "matching" || case = "old-version" then
-                                Expect.equal goal.state GoalState.Completed "exact visible evidence permits completion"
-                                Expect.equal goal.evidence [ selected ] "completion records the cited checker"
-                                Expect.equal goal.lastDecision (Some attempt.id) "records the native decision Attempt"
-                            else
-                                match completed.outcome with
-                                | Some(CallOutcome.Refused _) -> ()
-                                | outcome -> failtestf "%s: invalid evidence was accepted: %A" case outcome
-
-                                Expect.equal goal.state GoalState.Active "invalid evidence cannot complete the goal"
-                                Expect.isNone goal.lastDecision "a refusal is not a decision")
                 testCase "failed refused and unknown checker executions supersede an earlier pass"
                 <| fun () ->
                     for outcome in
@@ -1040,12 +852,10 @@ let tests =
                         temporary (fun root ->
                             use store = Store.openDirectory root |> ok
                             let session, calls = checkCalls store root [ "check"; "check" ]
-                            let version = ContentDigest.compute (Utf8.encode "artifact")
                             let _, first = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
 
                             let report =
                                 { requirement = "tests"
-                                  version = Some version
                                   verdict = CheckVerdict.Pass
                                   details = body "passed" }
 
@@ -1061,34 +871,16 @@ let tests =
                             let _, second = store.ClaimCall(limits, calls[1].id, Instant 5L) |> ok
                             store.CompleteCall(limits, second.id, outcome, Instant 6L) |> ok |> ignore
 
-                            let evidence = store.GoalDecisionContext(session, checkBinding) |> ok
-                            let latest = evidence |> List.maxBy _.position
+                            let latest = store.LatestChecks session |> ok |> List.exactlyOne
 
-                            Expect.equal latest.call calls[1].id "latest execution owns the evidence"
-
-                            Expect.equal latest.verdict CheckVerdict.Unknown "old pass cannot hide failed observation"
-
-                            Expect.isNone latest.version "no version is invented"
-
-                            Expect.isTrue
-                                (evidence
-                                 |> List.exists (fun item ->
-                                     item.call = calls[0].id && item.verdict = CheckVerdict.Pass))
-                                "the earlier pass remains available for completion validation"
-
-                            let goal = goalForChecks store session (Instant 7L)
-
-                            Expect.isError
-                                (Goals.validateDecision goal evidence Set.empty (completion version [ calls[0].id ]))
-                                "the newer versionless unknown prevents completion with the earlier pass")
+                            Expect.equal latest.call calls[1].id "latest execution owns the result"
+                            Expect.equal latest.verdict CheckVerdict.Unknown "old pass cannot hide failed observation")
                 testCase "restart and sourced resolution update check evidence through the same attempt boundary"
                 <| fun () ->
                     temporary (fun root ->
-                        let version = ContentDigest.compute (Utf8.encode "artifact")
 
                         let report =
                             { requirement = "tests"
-                              version = Some version
                               verdict = CheckVerdict.Pass
                               details = body "Observed passing tests." }
 
@@ -1112,8 +904,7 @@ let tests =
                         use store = Store.openDirectory root |> ok
                         store.AbandonRunning(limits, Instant 6L) |> ok |> ignore
 
-                        let interrupted =
-                            store.GoalDecisionContext(session, checkBinding) |> ok |> List.maxBy _.position
+                        let interrupted = store.LatestChecks session |> ok |> List.exactlyOne
 
                         Expect.equal interrupted.call pending "interruption belongs to the latest checker"
 
@@ -1135,24 +926,20 @@ let tests =
                         |> ok
                         |> ignore
 
-                        let resolved =
-                            store.GoalDecisionContext(session, checkBinding) |> ok |> List.exactlyOne
+                        let resolved = store.LatestChecks session |> ok |> List.exactlyOne
 
                         Expect.equal resolved.verdict CheckVerdict.Pass "sourced receipt resolves the actual check"
                         Expect.isGreaterThan resolved.position interrupted.position "confirmation is new evidence")
-                testCase "check receipts commit with their result and keep the latest verdict for exact input"
+                testCase "check receipts commit with their result and keep the latest verdict"
                 <| fun () ->
                     temporary (fun root ->
-                        let version = ContentDigest.compute (Utf8.encode "artifact")
 
                         let session, lastCall =
                             use store = Store.openDirectory root |> ok
                             let session, calls = checkCalls store root [ "check"; "check"; "echo"; "check" ]
-                            let goal = goalForChecks store session (Instant 3L)
 
                             let receipt verdict =
                                 { requirement = "tests"
-                                  version = Some version
                                   verdict = verdict
                                   details = body "Observed result." }
 
@@ -1185,29 +972,8 @@ let tests =
                                 |> ok
                                 |> ignore
 
-                                if index = 0 then
-                                    let evidence = store.GoalDecisionContext(session, checkBinding) |> ok
-
-                                    Expect.isOk
-                                        (Goals.validateDecision
-                                            goal
-                                            evidence
-                                            Set.empty
-                                            (completion version [ calls[0].id ]))
-                                        "the passing check applies to its exact version"
-
-                                    let changedVersion = ContentDigest.compute (Utf8.encode "new artifact")
-
-                                    Expect.isError
-                                        (Goals.validateDecision
-                                            goal
-                                            evidence
-                                            Set.empty
-                                            (completion changedVersion [ calls[0].id ]))
-                                        "a passing check cannot complete a different artifact version"
-
-                            let evidence = store.GoalDecisionContext(session, checkBinding) |> ok
-                            Expect.equal evidence.Length 1 "one latest verdict per requirement and input version"
+                            let evidence = store.LatestChecks session |> ok
+                            Expect.equal evidence.Length 1 "one latest verdict per requirement"
 
                             Expect.equal
                                 evidence.Head.call
@@ -1219,49 +985,33 @@ let tests =
                                 CheckVerdict.Unknown
                                 "new uncertainty supersedes an old pass"
 
-                            Expect.isEmpty
-                                (store.GoalDecisionContext(
-                                    session,
-                                    ToolAdapter.binding "changed-contract" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
-                                 )
-                                 |> ok)
-                                "changed adapters cannot reuse evidence"
-
-                            Expect.isError
-                                (Goals.validateDecision goal evidence Set.empty (completion version [ calls[1].id ]))
-                                "the latest unknown cannot satisfy the required check"
-
                             let _, unknown = store.ClaimCall(limits, calls[3].id, Instant 10L) |> ok
 
-                            let noVersion =
+                            let undetermined =
                                 { requirement = "tests"
-                                  version = None
                                   verdict = CheckVerdict.Unknown
-                                  details = body "Input version could not be established." }
+                                  details = body "The result could not be established." }
 
                             store.CompleteCall(
                                 limits,
                                 unknown.id,
-                                CallOutcome.Returned(ToolOutput.Check noVersion),
+                                CallOutcome.Returned(ToolOutput.Check undetermined),
                                 Instant 11L
                             )
                             |> ok
                             |> ignore
 
-                            Expect.isNone
-                                (store.GoalDecisionContext(session, checkBinding) |> ok |> List.maxBy _.position)
-                                    .version
-                                "unknown can record that no version was established"
+                            Expect.equal
+                                (store.LatestChecks session |> ok |> List.exactlyOne).call
+                                calls[3].id
+                                "the newest receipt is the latest verdict"
 
                             session, calls[3].id
 
                         use restored = Store.openDirectory root |> ok
 
                         Expect.equal
-                            (restored.GoalDecisionContext(session, checkBinding)
-                             |> ok
-                             |> List.maxBy _.position)
-                                .call
+                            (restored.LatestChecks session |> ok |> List.exactlyOne).call
                             lastCall
                             "check receipt survives restart")
                 testCase "check evidence comes from the typed result rather than its display text"
@@ -1270,11 +1020,9 @@ let tests =
                         use store = Store.openDirectory root |> ok
                         let session, calls = checkCalls store root [ "check" ]
                         let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
-                        let version = ContentDigest.compute (Utf8.encode "artifact")
 
                         let passing =
                             { requirement = "tests"
-                              version = Some version
                               verdict = CheckVerdict.Pass
                               details = body "passed" }
 
@@ -1303,25 +1051,19 @@ let tests =
                         |> ok
                         |> ignore
 
-                        let evidence = store.GoalDecisionContext(session, checkBinding) |> ok
-
                         Expect.equal
-                            evidence.Head.verdict
+                            (store.LatestChecks session |> ok |> List.exactlyOne).verdict
                             CheckVerdict.Fail
-                            "typed observation wins over a pass in the details"
-
-                        Expect.equal evidence.Head.version (Some version) "the observed version remains attached")
+                            "typed observation wins over a pass in the details")
                 testCase "a mismatched check report rolls back both receipt and native result"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
                         let session, calls = checkCalls store root [ "check" ]
                         let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
-                        let version = ContentDigest.compute (Utf8.encode "artifact")
 
                         let report: CheckReport =
                             { requirement = "wrong"
-                              version = Some version
                               verdict = CheckVerdict.Pass
                               details = body "Result" }
 
@@ -1335,7 +1077,7 @@ let tests =
                             "mismatched evidence refused"
 
                         Expect.equal (store.CallState calls.Head.id |> ok) "running" "no partial execution receipt"
-                        Expect.isEmpty (store.GoalDecisionContext(session, checkBinding) |> ok) "no partial evidence"
+                        Expect.isEmpty (store.LatestChecks session |> ok) "no partial evidence"
 
                         Expect.isFalse
                             (store.PendingInputs session
@@ -1355,7 +1097,4 @@ let tests =
                         |> ok
                         |> ignore
 
-                        Expect.equal
-                            (store.GoalDecisionContext(session, checkBinding) |> ok).Length
-                            1
-                            "valid verdict commits once") ] ]
+                        Expect.equal (store.LatestChecks session |> ok).Length 1 "valid verdict commits once") ] ]

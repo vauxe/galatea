@@ -312,12 +312,12 @@ let tests =
                                 | other -> failtestf "%s preset was accepted: %A" name other
 
                                 Expect.isNone child "refusal creates no child")
-                testCase "native required reviews release capacity and return evidence to the main model"
+                testCase "completion runs required reviews as deferred checks and releases capacity"
                 <| fun () ->
                     temporary (fun root ->
                         File.WriteAllText(Path.Combine(root, "subject.txt"), "ORIGINAL")
                         use store = Store.openDirectory (Path.Combine(root, "data")) |> ok
-                        let checker, tools = activate store root [ "correctness"; "quality" ]
+                        let _, tools = activate store root [ "correctness"; "quality" ]
                         let session = admit store root
 
                         store.ApplyControl(
@@ -339,7 +339,6 @@ let tests =
 
                         let mutable ordinary = 0
                         let mutable completed = 0
-                        let mutable checksRequested = false
                         let mutable reviewed = 0
                         let opened = Collections.Generic.HashSet<SessionId>()
 
@@ -389,97 +388,26 @@ let tests =
                                               ) ]
                                     | None ->
                                         ordinary <- ordinary + 1
+                                        completed <- completed + 1
 
                                         Expect.equal
                                             request.purpose
                                             ModelPurpose.Respond
-                                            "main model reads review evidence"
+                                            "main model requests completion"
 
-                                        if not checksRequested then
-                                            checksRequested <- true
-
-                                            [ for name in [ "correctness"; "quality" ] do
-                                                  yield
-                                                      ModelItem.ToolCall
-                                                          { name = "check"
-                                                            providerCallId = name
-                                                            arguments =
-                                                              text (
-                                                                  System.Text.Json.JsonSerializer.Serialize
-                                                                      {| name = name |}
-                                                              ) } ]
-                                        else
-                                            let evidence =
-                                                store.Transact(fun transaction ->
-                                                    GoalSnapshots.evidence transaction session checker.bind)
-                                                |> ok
-
-                                            let decision =
-                                                if
-                                                    evidence.Length = 2
-                                                    && (evidence
-                                                        |> List.forall (fun item -> item.verdict = CheckVerdict.Pass))
-                                                then
-                                                    completed <- completed + 1
-
-                                                    Expect.stringContains
-                                                        (sprintf "%A" request.conversation)
-                                                        "pass"
-                                                        "review receipts reach the main model"
-
-                                                    System.Text.Json.JsonSerializer.Serialize
-                                                        {| action = "complete"
-                                                           reason = "Both snapshots passed."
-                                                           versions =
-                                                            evidence
-                                                            |> List.map (fun item ->
-                                                                item.requirement,
-                                                                ContentDigest.toText item.version.Value)
-                                                            |> Map.ofList
-                                                           evidence =
-                                                            evidence |> List.map (fun item -> CallId.toText item.call) |}
-                                                else
-                                                    let pending =
-                                                        store.Calls()
-                                                        |> ok
-                                                        |> List.choose (fun (call, state) ->
-                                                            match call.target with
-                                                            | CallTarget.Tool(tool, _) when
-                                                                call.session = session && tool.name = "check"
-                                                                ->
-                                                                let deferred =
-                                                                    store.DeferredResults session
-                                                                    |> ok
-                                                                    |> List.exists (fun item ->
-                                                                        item.call = CallId.toText call.id)
-
-                                                                if state <> "settled" || deferred then
-                                                                    Some(CallId.toText call.id)
-                                                                else
-                                                                    None
-                                                            | _ -> None)
-
-                                                    Expect.isNonEmpty pending "incomplete reviews remain pending"
-
-                                                    System.Text.Json.JsonSerializer.Serialize
-                                                        {| action = "wait"
-                                                           reason = "Review children are still working."
-                                                           calls = pending |}
-
-                                            [ ModelItem.ToolCall
-                                                  { name = "goal_decide"
-                                                    providerCallId = "review-decision"
-                                                    arguments = text decision } ]
+                                        // Runtime runs both required reviews; the model cites nothing.
+                                        [ ModelItem.ToolCall
+                                              { name = "goal_decide"
+                                                providerCallId = "review-decision"
+                                                arguments =
+                                                  text
+                                                      """{"action":"complete","reason":"The output is ready for review."}""" } ]
 
                                 return CallOutcome.Returned(response items)
                             }
 
                         run store tools turn (fun () ->
-                            Expect.isGreaterThanOrEqual
-                                ordinary
-                                2
-                                "main model requests checks and reads their results"
-
+                            Expect.equal ordinary 1 "one completion request needs no further main-model turn"
                             Expect.equal reviewed 4 "both review children read evidence before returning"
                             Expect.equal completed 1 "one native completion decision"
 
@@ -492,14 +420,14 @@ let tests =
                                        | CallTarget.Tool(tool, _) -> tool.name = "check"
                                        | _ -> false)
 
-                            Expect.equal checks.Length 2 "each required review is requested once"
+                            Expect.equal checks.Length 2 "Runtime requests each required review once"
 
-                            let evidence = store.GoalDecisionContext(session, checker.bind) |> ok
+                            let evidence = store.LatestChecks session |> ok
 
                             Expect.equal
                                 (evidence |> List.map _.requirement |> Set.ofList)
                                 (set [ "correctness"; "quality" ])
-                                "the production context includes every required review"
+                                "every required review has a result"
 
                             Expect.equal
                                 (evidence |> List.map _.call |> Set.ofList)
@@ -507,14 +435,13 @@ let tests =
                                 "both deferred observations belong to their original checker Calls"
 
                             Expect.isTrue
-                                (evidence
-                                 |> List.forall (fun item -> item.verdict = CheckVerdict.Pass && item.version.IsSome))
-                                "all required reviews have passing evidence for captured versions"
+                                (evidence |> List.forall (fun item -> item.verdict = CheckVerdict.Pass))
+                                "all required reviews pass"
 
                             Expect.equal
                                 (store.Goal session |> ok |> Option.get).state
                                 GoalState.Completed
-                                "deferred evidence completes the goal"
+                                "deferred review results complete the goal"
 
                             Expect.isEmpty (store.DeferredResults session |> ok) "all review reports delivered"))
                 testCase
@@ -698,7 +625,7 @@ let tests =
                             File.WriteAllText(subject, "ORIGINAL")
                             let directory = Path.Combine(root, "data")
 
-                            let session, call, child, version =
+                            let session, call, child =
                                 use store = Store.openDirectory directory |> ok
                                 let checker, _ = activate store root [ "quality" ]
                                 let session = admit store root
@@ -762,11 +689,10 @@ let tests =
 
                                 Expect.equal first repeated "same Call reuses its child and captured bytes"
                                 store.CompleteCall(limits, attempt.id, first, now ()) |> ok |> ignore
-                                let assignment = (store.Session child |> ok |> Option.get).assignment.Value
-                                session, call, child, assignment.review.Value.version
+                                session, call, child
 
                             use store = Store.openDirectory directory |> ok
-                            let checker, tools = activate store root [ "quality" ]
+                            let _, tools = activate store root [ "quality" ]
                             let mutable reviewerTurns = 0
                             let mutable completionTurns = 0
 
@@ -796,15 +722,9 @@ let tests =
                                 Expect.equal reviewerTurns 1 "one review child"
                                 Expect.equal completionTurns 1 "native deferred completion wakes the producer once"
 
-                                let evidence =
-                                    store.GoalDecisionContext(session, checker.bind) |> ok |> List.exactlyOne
+                                let evidence = store.LatestChecks session |> ok |> List.exactlyOne
 
                                 Expect.equal evidence.verdict expected "final verdict supersedes the initial unknown"
                                 Expect.equal evidence.call call.id "deferred observation belongs to the original Call"
-
-                                Expect.equal
-                                    evidence.version
-                                    (Some version)
-                                    "the review retains its captured subject version"
 
                                 Expect.isEmpty (store.DeferredResults session |> ok) "report no longer owed")) ] ]

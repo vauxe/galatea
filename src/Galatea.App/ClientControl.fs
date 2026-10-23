@@ -37,7 +37,6 @@ module internal ClientControl =
                         BlockedCallResolution.Returned(
                             ToolOutput.Check
                                 { requirement = check.requirement
-                                  version = check.version |> Option.map (ContentDigest.tryParse >> require)
                                   verdict = CheckResults.parseVerdict check.verdict
                                   details = body check.details }
                         )

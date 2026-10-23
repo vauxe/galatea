@@ -260,7 +260,6 @@ let tests =
                                 Resolution.Failed "observed"
                                 Resolution.Check
                                     { requirement = "tests"
-                                      version = Some(String.replicate 64 "a")
                                       verdict = "pass"
                                       details = "Observed passing tests." } ] do
                               ControlRequest.Resolve("call", result) ]
@@ -279,11 +278,6 @@ let tests =
 
                         Expect.isError (Protocol.decode 4096 wire) "fixed fields are validated at the protocol boundary"
 
-                    Expect.isError
-                        (Protocol.decode
-                            4096
-                            """{"kind":"control","id":"bad","control":"resolve","call":"call","resolution":"returned","text":"pass","check":{"requirement":"tests","verdict":"pass"}}""")
-                        "a pass cannot omit the checked input"
 
                 testCase "history read contracts retain large offsets and reject malformed ranges"
                 <| fun () ->

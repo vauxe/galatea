@@ -11,10 +11,10 @@ module internal GoalTool =
     let declaration =
         ToolDeclaration.create
             toolName
-            "Wait, complete, or fail the authorized goal. Call this as the only tool in its response. Otherwise continue working with ordinary tools. For wait, reason explains the needed input or work and calls lists pending Call IDs; use an empty list when waiting for new input. Complete requires passing configured checks for exact versions. Never change the objective or required checks. Call check to obtain evidence or status to inspect it and unfinished Calls."
+            "Wait, complete, or fail the authorized goal. Call this as the only tool in its response. Otherwise continue working with ordinary tools. For wait, reason explains the needed input or work and calls lists pending Call IDs; use an empty list when waiting for new input. Complete when the work is done: Runtime then runs every required check on the current state and completes the goal only if all pass. Never change the objective or required checks. Call check for feedback while working, or status to inspect checks and unfinished Calls."
             (ExactText.tryCreate
                 65_536L
-                """{"type":"object","properties":{"action":{"type":"string","enum":["wait","complete","fail"]},"reason":{"type":"string"},"calls":{"type":"array","items":{"type":"string"}},"versions":{"type":"object","additionalProperties":{"type":"string"}},"evidence":{"type":"array","items":{"type":"string"}}},"required":["action","reason"],"additionalProperties":false}"""
+                """{"type":"object","properties":{"action":{"type":"string","enum":["wait","complete","fail"]},"reason":{"type":"string"},"calls":{"type":"array","items":{"type":"string"}}},"required":["action","reason"],"additionalProperties":false}"""
              |> Result.defaultWith (fun error -> invalidOp (string error)))
 
     let fingerprint = declaration.contractKey
@@ -64,7 +64,7 @@ module internal GoalTool =
             let extra =
                 match action with
                 | "wait" -> [ "calls" ]
-                | "complete" -> [ "versions"; "evidence" ]
+                | "complete" -> []
                 | "fail" -> []
                 | _ -> invalidOp "Unknown goal action."
 
@@ -88,13 +88,7 @@ module internal GoalTool =
             let selected =
                 match action with
                 | "wait" -> GoalAction.Wait(calls "calls")
-                | "complete" ->
-                    let versions =
-                        root.GetProperty("versions").EnumerateObject()
-                        |> Seq.map (fun field -> field.Name, string field.Value |> ContentDigest.tryParse |> require)
-                        |> Map.ofSeq
-
-                    GoalAction.Complete(versions, calls "evidence")
+                | "complete" -> GoalAction.Complete
                 | _ -> GoalAction.Fail
 
             Ok

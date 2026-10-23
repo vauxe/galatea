@@ -389,17 +389,13 @@ Command checks require `shell` access to the whole sandbox workspace.
 
 Place this object inside `tools`.
 The model calls `check` with `{"name":"tests"}`.
+Completing a goal runs every required check again on the current state.
 
-The checker returns a JSON object with `verdict` and `version`.
+The checker returns a JSON object with `verdict`.
 `verdict` is `pass`, `fail`, or `unknown`.
-`version` is the SHA-256 digest of the checked input.
 It can put the object in MCP `structuredContent` or a text part.
 Galatea accepts equivalent receipts in both representations.
 Galatea retains other output as evidence.
-
-The checker establishes the input version.
-Galatea does not infer that version from an exit code or the current workspace.
-A missing version cannot pass.
 Missing, malformed, or conflicting receipts produce `unknown`.
 Check execution and uncertainty follow the underlying tool's recorded retry and reconciliation conditions.
 
@@ -414,7 +410,6 @@ A command entry uses `command` and optional `workdir` instead of `tool` and `arg
 The command prints its receipt as one JSON line among its output.
 Galatea retains the full bounded log.
 Conflicting receipts, malformed JSON lines, incomplete capture, and a passing receipt with a nonzero exit code cannot pass.
-The command must identify the input version it actually checked.
 A zero exit code by itself is insufficient.
 
 A workspace-local checker such as `./verify` can be edited by a producer with workspace write access.
@@ -440,7 +435,7 @@ A review entry supplies a rubric and files, with an optional model preset:
 
 Galatea captures complete files within the parent's admitted and current read scope.
 Galatea saves their exact bytes.
-The manifest of paths and digests identifies the checked version.
+The manifest of paths and digests identifies the reviewed snapshot.
 The existing content limits apply.
 Galatea refuses files above the 256 KiB complete-file read limit.
 
@@ -459,7 +454,7 @@ A review preset cannot add file access or change the working directory.
 
 The initial result is pending and unknown.
 The child later returns a JSON verdict and reason through its ordinary report.
-Runtime attaches the saved version and records the final evidence on the original check Call.
+Runtime records the final verdict on the original check Call.
 Invalid or unfinished reviews stay unknown.
 Waiting releases execution capacity, and restarting resumes the same child and snapshot.
 Review judgments remain fallible.

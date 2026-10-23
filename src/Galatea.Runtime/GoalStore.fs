@@ -5,6 +5,12 @@ open System.Text.Json
 open Galatea.Core
 open StoreRecords
 
+type CheckObservation =
+    { call: CallId
+      requirement: string
+      verdict: CheckVerdict
+      position: int64 }
+
 module internal GoalSnapshots =
     let resultContent transaction position =
         query
@@ -53,67 +59,42 @@ module internal GoalSnapshots =
             [ "@session", box (SessionId.toText session) ]
             (fun reader -> CallId.tryParse (reader.GetString 0) |> Database.require)
 
-    let evidenceAt transaction session bind before (selection: (Map<string, ContentDigest> * CallId list) option) =
-        let versions, selected =
-            match selection with
-            | None -> box DBNull.Value, box DBNull.Value
-            | Some(versions, calls) ->
-                box (JsonSerializer.Serialize(versions |> Map.map (fun _ version -> ContentDigest.toText version))),
-                box (JsonSerializer.Serialize(calls |> List.map CallId.toText))
+    /// The Call that verifies one required check for a completion decision.
+    let verificationCall (decision: AttemptId) name =
+        CallId.derive [ "goal-complete"; AttemptId.toText decision; name ]
+        |> Database.require
 
+    /// The latest verdict for a check Call, including a review's deferred result.
+    let verdict transaction (call: CallId) =
         query
             transaction
-            """
-            WITH latest AS (
-                SELECT r.call_id, r.position, r.requirement, r.version, r.verdict, c.payload,
-                    row_number() OVER (PARTITION BY r.requirement, r.version, r.adapter ORDER BY r.position DESC) AS recent,
-                    row_number() OVER (PARTITION BY r.requirement ORDER BY r.position DESC) AS required_recent,
-                    row_number() OVER (ORDER BY r.position DESC) AS global_recent
-                FROM check_observations r JOIN calls c ON c.id = r.call_id
-                WHERE c.session_id = @session AND c.payload IS NOT NULL
-                AND r.position <= @before
-                AND NOT EXISTS (SELECT 1 FROM check_observations newer WHERE newer.call_id = r.call_id AND newer.position > r.position AND newer.position <= @before)
-            ) SELECT call_id, position, requirement, version, verdict, payload FROM latest
-            WHERE recent = 1 AND (
-                (@versions IS NULL AND (required_recent = 1 OR version IS NULL OR global_recent <= 128))
-                OR (@versions IS NOT NULL AND (
-                    call_id IN (SELECT value FROM json_each(@selected))
-                    OR EXISTS (
-                        SELECT 1 FROM json_each(@versions) v
-                        WHERE v.key = requirement AND (version IS NULL OR v.value = version)
-                    )
-                ))
-            ) ORDER BY position DESC;
-            """
-            [ "@session", box (SessionId.toText session)
-              "@before", box before
-              "@versions", versions
-              "@selected", selected ]
-            (fun reader ->
-                let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 5)
+            "SELECT verdict FROM check_observations WHERE call_id = @call ORDER BY position DESC LIMIT 1;"
+            [ "@call", box (CallId.toText call) ]
+            (fun reader -> CheckResults.parseVerdict (reader.GetString 0))
+        |> List.tryHead
 
-                let evidence: CheckEvidence =
-                    { call = call.id
-                      position = reader.GetInt64 1
-                      requirement = reader.GetString 2
-                      version =
-                        if reader.IsDBNull 3 then
-                            None
-                        else
-                            Some(ContentDigest.tryParse (reader.GetString 3) |> Database.require)
-                      verdict = CheckResults.parseVerdict (reader.GetString 4) }
+    let verificationSettled transaction (goal: Goal) =
+        goal.evidence
+        |> List.forall (fun id ->
+            scalar
+                transaction
+                "SELECT (SELECT COUNT(*) FROM calls WHERE id = @call AND state IN ('admitted', 'running')) + (SELECT COUNT(*) FROM deferred_results WHERE call_id = @call AND state = 'pending');"
+                [ "@call", box (CallId.toText id) ]
+            |> unbox<int64> = 0L)
 
-                call, evidence)
-        |> List.choose (fun (call, evidence) ->
-            match call.target with
-            | CallTarget.Tool(tool, _) when
-                bind call.id tool = Ok(call.adapterFingerprint, call.replayPolicy, call.exclusionKey)
-                ->
-                Some evidence
-            | _ -> None)
-
-    let evidence transaction session bind =
-        evidenceAt transaction session bind Int64.MaxValue None
+    /// The latest observation for each requirement in a Session.
+    let latestChecks transaction session =
+        query transaction """
+            SELECT r.call_id, r.requirement, r.verdict, r.position FROM check_observations r JOIN calls c ON c.id = r.call_id
+            WHERE c.session_id = @session AND r.position = (
+                SELECT MAX(o.position) FROM check_observations o JOIN calls oc ON oc.id = o.call_id
+                WHERE oc.session_id = @session AND o.requirement = r.requirement)
+            ORDER BY r.requirement;
+            """ [ "@session", box (SessionId.toText session) ] (fun reader ->
+            { call = CallId.tryParse (reader.GetString 0) |> Database.require
+              requirement = reader.GetString 1
+              verdict = CheckResults.parseVerdict (reader.GetString 2)
+              position = reader.GetInt64 3 })
 
     let stoppingAttempt transaction session (goal: Goal) =
         query
@@ -257,7 +238,7 @@ module internal GoalTransitions =
 
         goal
 
-    let prepare transaction limits (call: Call) bind now =
+    let prepare transaction limits (call: Call) now =
         let tool, parent, requestPosition, response = source transaction call
         let goal = currentGoal transaction call parent requestPosition now
 
@@ -276,15 +257,6 @@ module internal GoalTransitions =
 
         let decision = GoalTool.decodeArguments limits tool.arguments |> Dispatch.require
 
-        let seen, evidence =
-            match decision.action with
-            | GoalAction.Complete(versions, calls) ->
-                let selection = Some(versions, calls)
-
-                GoalSnapshots.evidenceAt transaction call.session bind requestPosition selection,
-                GoalSnapshots.evidenceAt transaction call.session bind Int64.MaxValue selection
-            | _ -> [], []
-
         let pending =
             GoalSnapshots.pending transaction call.session
             |> List.filter ((<>) call.id)
@@ -299,36 +271,26 @@ module internal GoalTransitions =
 
             if not (Set.isSubset (Set.ofList calls) seenPending) then
                 Dispatch.reject "Waiting Calls must have been visible in the parent request."
-        | _ -> ()
+        | GoalAction.Complete ->
+            if
+                pending
+                |> Set.exists (fun id -> let other, _ = callIn transaction id in other.position > requestPosition)
+            then
+                Dispatch.reject "New unfinished work must be inspected before completion."
 
-        Goals.validateDecision goal evidence pending decision |> Dispatch.require
+            let binding = (effectiveSessionIn transaction call.session |> Option.get).binding
 
-        let selected =
-            match decision.action with
-            | GoalAction.Complete(_, selected) -> selected
-            | _ -> []
+            if
+                not goal.definition.requiredChecks.IsEmpty
+                && not (Set.contains "check" binding.tools)
+            then
+                Dispatch.reject "Required checks need the check tool, which this Session does not grant."
+        | GoalAction.Fail -> ()
 
-        if
-            selected
-            |> List.exists (fun id ->
-                let before = seen |> List.tryFind (fun item -> item.call = id)
-
-                before.IsNone
-                || before <> (evidence |> List.tryFind (fun item -> item.call = id)))
-        then
-            Dispatch.reject "Completion evidence changed or was not visible to the model."
-
-        match decision.action with
-        | GoalAction.Complete _ when
-            pending
-            |> Set.exists (fun id -> let other, _ = callIn transaction id in other.position > requestPosition)
-            ->
-            Dispatch.reject "New unfinished work must be inspected before completion."
-        | _ -> ()
-
+        Goals.validateDecision goal pending decision |> Dispatch.require
         goal, decision
 
-    let apply transaction limits (call: Call) (completed: Attempt) (goal: Goal, decision: GoalDecision) now =
+    let apply transaction limits (call: Call) (completed: Attempt) (goal: Goal, decision: GoalDecision) bind now =
         GoalRecords.retireContinuation transaction call.session
 
         let goal =
@@ -343,11 +305,25 @@ module internal GoalTransitions =
                 { goal with
                     state = GoalState.Waiting
                     waitingFor = calls }
-            | GoalAction.Complete(versions, evidence) ->
+            | GoalAction.Complete when goal.definition.requiredChecks.IsEmpty ->
                 { goal with
                     state = GoalState.Completed
-                    versions = versions
-                    evidence = evidence }
+                    evidence = [] }
+            | GoalAction.Complete ->
+                // Runtime runs every required check on the current state; the model cites nothing.
+                let checks =
+                    CheckWork.admit
+                        transaction
+                        call.session
+                        call
+                        [ "goal-complete"; AttemptId.toText completed.id ]
+                        goal.definition.requiredChecks
+                        true
+                        bind
+
+                { goal with
+                    state = GoalState.Verifying
+                    evidence = checks |> List.map (fst >> _.id) }
             | GoalAction.Fail ->
                 cancelCalls transaction limits call.session now (Some goal.revision)
                 { goal with state = GoalState.Failed }
@@ -359,6 +335,73 @@ module internal GoalTransitions =
             |> ignore
 
         ended
+
+    let settleVerification transaction limits session (goal: Goal) =
+        let decision =
+            goal.lastDecision
+            |> Option.defaultWith (fun () -> invalidOp "Verification requires a recorded decision.")
+
+        let verdicts =
+            goal.definition.requiredChecks
+            |> Set.toList
+            |> List.map (fun name ->
+                let call = GoalSnapshots.verificationCall decision name
+
+                name,
+                call,
+                GoalSnapshots.verdict transaction call
+                |> Option.defaultValue CheckVerdict.Unknown)
+
+        if
+            Goals.verified
+                goal.definition.requiredChecks
+                (verdicts |> List.map (fun (name, _, verdict) -> name, verdict) |> Map.ofList)
+        then
+            GoalRecords.save
+                transaction
+                session
+                { goal with
+                    state = GoalState.Completed }
+        else
+            let summary =
+                verdicts
+                |> List.map (fun (name, call, verdict) ->
+                    $"%s{name}: %s{CheckResults.verdict verdict} (%s{CallId.toText call})")
+                |> String.concat "; "
+
+            let goal =
+                { goal with
+                    state = GoalState.Active
+                    reason =
+                        ExactText.tryCreate limits.maxInlineUtf8Bytes ("Completion was not verified: " + summary)
+                        |> Database.require
+                    continuations = goal.continuations + 1 }
+
+            GoalRecords.retireContinuation transaction session
+
+            let input =
+                derivedInput
+                    transaction
+                    session
+                    (attemptIn transaction decision).call
+                    "goal-verify"
+                    InputKind.Continuation
+                    (content
+                        limits
+                        ("Completion was not verified. Required checks: "
+                         + summary
+                         + ". Inspect them with status or recall, then continue the goal."))
+
+            GoalRecords.save transaction session goal
+
+            execute
+                transaction
+                "UPDATE goals SET continuation_id = @input WHERE session_id = @session;"
+                [ "@input", box (InputId.toText input.id)
+                  "@session", box (SessionId.toText session) ]
+            |> ignore
+
+            pauseIfNeeded transaction session goal
 
     let rejected transaction (call: Call) now =
         let current =
@@ -381,8 +424,19 @@ module internal GoalTransitions =
 [<AutoOpen>]
 module GoalStore =
     type Store with
-        member this.GoalDecisionContext(session, bind) =
-            this.Transact(fun transaction -> GoalSnapshots.evidence transaction session bind)
+        member this.LatestChecks(session) =
+            this.Transact(fun transaction -> GoalSnapshots.latestChecks transaction session)
+
+        /// Completes or reopens every goal whose verification checks have all settled.
+        member this.SettleGoalVerifications(limits) =
+            this.Transact(fun transaction ->
+                query transaction "SELECT session_id, payload FROM goals WHERE state = 'verifying';" [] (fun reader ->
+                    SessionId.tryParse (reader.GetString 0) |> Database.require,
+                    Serialization.decode<Goal> (reader.GetFieldValue<byte[]> 1))
+                |> List.filter (fun (_, goal) -> GoalSnapshots.verificationSettled transaction goal)
+                |> List.map (fun (session, goal) ->
+                    GoalTransitions.settleVerification transaction limits session goal
+                    session))
 
         member this.ExpireGoal(session, limits, (Instant now as instant)) =
             this.Transact(fun transaction ->

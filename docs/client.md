@@ -437,8 +437,8 @@ receipt without reapplying it over later changes.
 
 A `resolve` control names a blocked `call`, a `resolution`, and nonempty evidence in `text`.
 The resolution is `retry`, `returned`, or `failed`.
-For a returned check result, include a `check` object with `requirement`, `verdict`, and optional `version`.
-The verdict is `pass`, `fail`, or `unknown`. A passing verdict requires the checked input's SHA-256 digest in `version`.
+For a returned check result, include a `check` object with `requirement` and `verdict`.
+The verdict is `pass`, `fail`, or `unknown`.
 The `text` field carries the observed details. Runtime validates the requirement against the admitted Call and configured checks.
 Other resolutions reject `check` fields. Ordinary tool results omit `check`.
 

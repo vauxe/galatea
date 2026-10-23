@@ -392,7 +392,7 @@ let tests =
                         turn ()
 
                         nativeDecision
-                            """{"action":"complete","reason":"Finished, without configured verification.","versions":{},"evidence":[]}"""
+                            """{"action":"complete","reason":"Finished, without configured verification."}"""
 
                         Expect.equal
                             (store.AdvanceChildren(limits, Instant 9L, bind) |> ok)
@@ -638,11 +638,9 @@ let tests =
                         let details =
                             AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok
 
-                        let version = ContentDigest.compute (Utf8.encode "subject")
 
                         let result =
                             { requirement = "tests"
-                              version = Some version
                               verdict = CheckVerdict.Fail
                               details = details }
 
