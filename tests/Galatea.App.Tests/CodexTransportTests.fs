@@ -798,7 +798,7 @@ let tests =
                         let source = InputSource.User
 
                         let declaration =
-                            BuiltinTools.declaration
+                            ToolContracts.declaration
                                 "sum"
                                 "Add numbers"
                                 "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"},\"note\":{\"type\":\"string\"}},\"required\":[\"value\"]}"
@@ -967,7 +967,7 @@ let tests =
                               arguments = ExactText.tryCreate 128L "{\"value\":1}" |> ok }
 
                         let declaration =
-                            BuiltinTools.declaration
+                            ToolContracts.declaration
                                 "sum"
                                 "Add numbers"
                                 "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"}},\"required\":[\"value\"]}"

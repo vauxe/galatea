@@ -275,7 +275,7 @@ module internal AgentHost =
                                 mount.close () }
 
                 for options in config.mcp do
-                    let! result = McpTools.mount limits store (ClientBinding.workspaceWritable fileAccess) options
+                    let! result = McpTools.mount limits store (FileTools.workspaceWritable fileAccess) options
 
                     mounted.Add(Failures.require result)
 
@@ -302,7 +302,7 @@ module internal AgentHost =
                 let mutable catalog = []
 
                 let tools =
-                    BuiltinTools.create limits store (fun () -> catalog)
+                    StatusTool.create limits store (fun () -> catalog)
                     @ [ RecallTool.create limits store; TimerTool.create limits store ]
                     @ FileTools.create limits store fileAccess
                     @ (shell |> Option.map fst |> Option.toList)
@@ -332,7 +332,7 @@ module internal AgentHost =
                 let capabilities =
                     ClientCapabilities.catalog skills plugins (List.zip config.mcp (Seq.toList mounted))
 
-                let validateBinding = ClientBinding.validate config.model fileAccess tools
+                let validateBinding = BindingValidation.validate config.model fileAccess tools
 
                 let execution =
                     Execution(
@@ -348,7 +348,7 @@ module internal AgentHost =
                                   windowTokens = selected.contextWindow
                                   adapter = providers.Create limits resolveMedia selected })
                           tools = tools
-                          toolPublication = BuiltinTools.publication
+                          toolPublication = ToolContracts.publication
                           prefix = prefix
                           presentation = AgentContext.presentation limits store notes
                           notify = notify

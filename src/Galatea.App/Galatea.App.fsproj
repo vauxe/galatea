@@ -27,15 +27,15 @@
     <Compile Include="Model/CodexAuth.fs" />
     <Compile Include="Model/CodexTransport.fs" />
     <Compile Include="Model/ProviderFactory.fs" />
-    <Compile Include="McpProtocolContracts.fs" />
-    <Compile Include="McpMountContracts.fs" />
+    <Compile Include="McpContracts.fs" />
     <Compile Include="McpStdioTransport.fs" />
     <Compile Include="McpJsonRpcClient.fs" />
     <Compile Include="McpHandshake.fs" />
     <Compile Include="McpHttpClient.fs" />
     <Compile Include="McpDiscovery.fs" />
     <Compile Include="GoalPresentation.fs" />
-    <Compile Include="BuiltinTools.fs" />
+    <Compile Include="ToolContracts.fs" />
+    <Compile Include="StatusTool.fs" />
     <Compile Include="TimerTool.fs" />
     <Compile Include="DockerSandbox.fs" />
     <Compile Include="ShellContracts.fs" />
@@ -55,7 +55,7 @@
     <Compile Include="CheckTool.fs" />
     <Compile Include="RecallTool.fs" />
     <Compile Include="ToolDiscovery.fs" />
-    <Compile Include="ClientBinding.fs" />
+    <Compile Include="BindingValidation.fs" />
     <Compile Include="ClientControl.fs" />
     <Compile Include="ClientPresentation.fs" />
     <Compile Include="ClientRecall.fs" />

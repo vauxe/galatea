@@ -391,7 +391,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
                 store.Conversation(parent, limits) |> requireOk "conversation"
 
             let inputs = store.PendingInputs parent |> requireOk "inputs"
-            let declaration = BuiltinTools.declaration "delegate" "Delegate" "{}"
+            let declaration = ToolContracts.declaration "delegate" "Delegate" "{}"
 
             let _, attempt =
                 store.ClaimTurn(

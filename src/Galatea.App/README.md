@@ -34,9 +34,9 @@ It coordinates recovery, scheduling, client requests, and Runtime notifications.
 | [McpTools.fs](McpTools.fs), other `Mcp*.fs` files | Implement MCP transports, handshake, discovery, and tool adapters. |
 | [Skills.fs](Skills.fs), [AgentPlugins.fs](AgentPlugins.fs) | Load installed packages and Skills and read confined resources. |
 | [DelegateTool.fs](DelegateTool.fs), [CheckTool.fs](CheckTool.fs), [ReviewCheck.fs](ReviewCheck.fs) | Implement delegation, configured checks, and snapshot reviews. |
-| [BuiltinTools.fs](BuiltinTools.fs), [RecallTool.fs](RecallTool.fs), [TimerTool.fs](TimerTool.fs), [ToolDiscovery.fs](ToolDiscovery.fs) | Define tool declarations and publication policy. Provide status, recall, timers, and tool selection. |
+| [ToolContracts.fs](ToolContracts.fs), [StatusTool.fs](StatusTool.fs), [RecallTool.fs](RecallTool.fs), [TimerTool.fs](TimerTool.fs), [ToolDiscovery.fs](ToolDiscovery.fs) | Define tool declarations, fingerprints, and publication policy. Provide status, recall, timers, and tool selection. |
 | [ClientTransport.fs](ClientTransport.fs), [HttpInput.fs](HttpInput.fs), [Attachments.fs](Attachments.fs) | Decode HTTP requests, dispatch typed operations, subscribe to events, and admit attachments. |
-| [ClientBinding.fs](ClientBinding.fs), [ClientControl.fs](ClientControl.fs), [ClientCapabilities.fs](ClientCapabilities.fs) | Validate client bindings and controls and expose authorized capabilities. |
+| [BindingValidation.fs](BindingValidation.fs), [ClientControl.fs](ClientControl.fs), [ClientCapabilities.fs](ClientCapabilities.fs) | Validate Session bindings and client controls and expose authorized capabilities. |
 | [ClientWorkspace.fs](ClientWorkspace.fs), [ClientSettings.fs](ClientSettings.fs) | Authorize file and Git inspection. Capture references and update configuration. |
 | [ClientRecall.fs](ClientRecall.fs) | Read retained history and authorized content. Fit captured pages to the response limit. |
 | [ClientPresentation.fs](ClientPresentation.fs), [GoalPresentation.fs](GoalPresentation.fs), [AgentContext.fs](AgentContext.fs) | Project backend records for clients and assemble model instructions and notes. |

@@ -9,10 +9,10 @@ module internal ReviewCheck =
 
     let create limits (store: Store) (access: FileAuthority) (presets: Map<string, DelegationPreset>) =
         let declaration =
-            BuiltinTools.declaration "delegate" "Run a configured review of saved file contents." "{}"
+            ToolContracts.declaration "delegate" "Run a configured review of saved file contents." "{}"
 
         let fingerprint =
-            BuiltinTools.fingerprint [ "review"; Json.serialize presets; FileTools.identity access ]
+            ToolContracts.fingerprint [ "review"; Json.serialize presets; FileTools.identity access ]
 
         let execute (context: AttemptContext) (call: ToolRequest) _ =
             task {
