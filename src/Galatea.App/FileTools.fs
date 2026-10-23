@@ -132,7 +132,7 @@ module internal FileTools =
                 (if writing then
                      LocalFilePatch.resolveWritable
                  else
-                     LocalFiles.resolve)
+                     LocalFilePath.resolve)
                     limits
                     authority
                     (LocalAuthority.root authority)
@@ -260,7 +260,7 @@ module internal FileTools =
                         let authority, path = bound context false requested
 
                         let value =
-                            LocalFiles.openPath
+                            LocalFileOpen.openPath
                                 limits
                                 authority
                                 (LocalAuthority.root authority)
@@ -312,7 +312,7 @@ module internal FileTools =
                         invalidOp "page_size is outside the search limit."
 
                     let page =
-                        LocalFiles.search
+                        LocalFileSearch.search
                             limits
                             authority
                             (LocalAuthority.root authority)

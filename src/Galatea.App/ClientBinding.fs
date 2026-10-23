@@ -19,7 +19,7 @@ module internal ClientBinding =
             else
                 FileTools.authorityFor (Option.toList workspace) dynamicExcluded binding path
                 |> Option.exists (fun authority ->
-                    LocalFiles.resolve FileTools.limits authority (LocalAuthority.root authority) path
+                    LocalFilePath.resolve FileTools.limits authority (LocalAuthority.root authority) path
                     |> Result.isOk))
 
     let validate
@@ -67,7 +67,7 @@ module internal ClientBinding =
                     FileTools.authorityFor allowed dynamicExcluded binding requested
                     |> Option.defaultWith (fun () -> invalidOp "Path is outside configured file authority.")
 
-                LocalFiles.resolve FileTools.limits authority (LocalAuthority.root authority) requested
+                LocalFilePath.resolve FileTools.limits authority (LocalAuthority.root authority) requested
                 |> require
 
             let working = Path.GetFullPath binding.workingDirectory

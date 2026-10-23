@@ -18,7 +18,7 @@ type ShellFailure =
 module Shell =
 
     type private Request =
-        | Run of command: string * workingDirectory: string option * waitMilliseconds: int * terminal: bool
+        | Run of command: string * workingDirectory: string option * waitMilliseconds: int
         | Interact of session: string * input: byte[] option * eof: bool * waitMilliseconds: int
         | Terminate of session: string * waitMilliseconds: int
 
@@ -76,21 +76,18 @@ module Shell =
         | true, value -> parse name value |> Result.map Some
 
     let private parseRun (root: JsonElement) =
-        match unknown (set [ "operation"; "command"; "cwd"; "wait_ms"; "terminal" ]) root with
+        match unknown (set [ "operation"; "command"; "cwd"; "wait_ms" ]) root with
         | Some field -> Error(sprintf "shell run does not accept field '%s'" field)
         | None ->
             match
                 required "command" root |> Result.bind (nonBlank "command"),
                 optional "cwd" stringValue root,
-                optional "wait_ms" integer32 root,
-                optional "terminal" boolean root
+                optional "wait_ms" integer32 root
             with
-            | Ok command, Ok directory, Ok wait, Ok terminal ->
-                Ok(Run(command, directory, Option.defaultValue 0 wait, Option.defaultValue false terminal))
-            | Error failure, _, _, _
-            | _, Error failure, _, _
-            | _, _, Error failure, _
-            | _, _, _, Error failure -> Error failure
+            | Ok command, Ok directory, Ok wait -> Ok(Run(command, directory, Option.defaultValue 0 wait))
+            | Error failure, _, _
+            | _, Error failure, _
+            | _, _, Error failure -> Error failure
 
     let private parseInteract (root: JsonElement) =
         match unknown (set [ "operation"; "session"; "input"; "eof"; "wait_ms" ]) root with
@@ -211,7 +208,7 @@ module Shell =
                     |> Result.mapError (sprintf "%A"))
 
     let private workingDirectory localLimits authority (context: AttemptContext) requested =
-        LocalFiles.resolve
+        LocalFilePath.resolve
             localLimits
             (ShellAuthority.local authority)
             context.binding.workingDirectory
@@ -245,7 +242,7 @@ module Shell =
             task {
                 let! result =
                     match input with
-                    | Run(command, requested, wait, false) ->
+                    | Run(command, requested, wait) ->
                         match workingDirectory localLimits authority context requested with
                         | Ok directory -> backend.StartAsync(action, directory, command, wait, cancellation)
                         | Error failure ->
@@ -253,10 +250,6 @@ module Shell =
                     | Interact(session, bytes, eof, wait) ->
                         backend.InteractAsync(action, session, bytes, eof, wait, cancellation)
                     | Terminate(session, wait) -> backend.TerminateAsync(action, session, wait, cancellation)
-                    | Run(_, _, _, true) ->
-                        System.Threading.Tasks.Task.FromResult(
-                            Error(ShellBackendFailure.Refused "terminal mode is unavailable in the pipe adapter")
-                        )
 
                 return complete result
             }
@@ -265,7 +258,7 @@ module Shell =
             task {
                 let! result =
                     match input with
-                    | Run(_, _, wait, false) ->
+                    | Run(_, _, wait) ->
                         let session = ShellWorker.deriveSession action
 
                         if backend.SessionExists session then
@@ -301,10 +294,6 @@ module Shell =
                             System.Threading.Tasks.Task.FromResult(
                                 Error(ShellBackendFailure.Indeterminate "the shell session record is unavailable")
                             )
-                    | Run(_, _, _, true) ->
-                        System.Threading.Tasks.Task.FromResult(
-                            Error(ShellBackendFailure.Refused "terminal mode is unavailable in the pipe adapter")
-                        )
 
                 return complete result
             }
@@ -314,8 +303,8 @@ module Shell =
                 "shell"
                 ("Run, interact with, or terminate a durable command session through "
                  + ShellAuthority.description authority
-                 + ". Commands use pipes; terminal mode is unavailable. A running session remains addressable across turns and host restart.")
-                """{"type":"object","properties":{"operation":{"type":"string","enum":["run","interact","terminate"]},"command":{"type":"string"},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000},"terminal":{"type":"boolean"},"session":{"type":"string"},"input":{"type":"string"},"eof":{"type":"boolean"}},"required":["operation"],"additionalProperties":false}"""
+                 + ". Commands use pipes, not a terminal. A running session remains addressable across turns and host restart.")
+                """{"type":"object","properties":{"operation":{"type":"string","enum":["run","interact","terminate"]},"command":{"type":"string"},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000},"session":{"type":"string"},"input":{"type":"string"},"eof":{"type":"boolean"}},"required":["operation"],"additionalProperties":false}"""
 
         let fullScope (binding: SessionBinding) =
             let root = LocalAuthority.root (ShellAuthority.local authority)

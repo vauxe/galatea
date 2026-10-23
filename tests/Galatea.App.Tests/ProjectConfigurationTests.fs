@@ -133,7 +133,7 @@ let tests =
                   let path = writeProject root "{}"
                   let authority = LocalAuthority.tryCreate root [] |> ok
 
-                  LocalFiles.openPath
+                  LocalFileOpen.openPath
                       FileTools.limits
                       authority
                       root
@@ -146,7 +146,7 @@ let tests =
                   let patch =
                       { changes = [ LocalPatchChange.Delete(path, ContentDigest.compute (Utf8.encode "{}")) ] }
 
-                  match LocalFiles.applyPatch FileTools.limits authority root patch with
+                  match LocalFilePatch.applyPatch FileTools.limits authority root patch with
                   | LocalPatchOutcome.Refused error ->
                       Expect.equal error.reason LocalFileFailure.Excluded "protected directory"
                   | result -> failtestf "Project configuration patch was not refused: %A" result
@@ -160,7 +160,7 @@ let tests =
                   let authority = LocalAuthority.tryCreate notes [] |> ok
 
                   match
-                      LocalFiles.applyPatch
+                      LocalFilePatch.applyPatch
                           FileTools.limits
                           authority
                           notes

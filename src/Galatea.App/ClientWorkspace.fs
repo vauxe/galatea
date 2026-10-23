@@ -52,7 +52,7 @@ module internal ClientWorkspace =
         | Error error -> invalidOp (sprintf "%A" error)
 
     let private resolve authority workdir scopes path =
-        let full = LocalFiles.resolve FileTools.limits authority workdir path |> require
+        let full = LocalFilePath.resolve FileTools.limits authority workdir path |> require
 
         if scopes |> List.exists (fun scope -> LocalFilePath.within scope full) then
             full
@@ -603,7 +603,7 @@ module internal ClientWorkspace =
                 invalidOp "Capture exceeds the content byte limit."
 
             let opened =
-                LocalFiles.openPath
+                LocalFileOpen.openPath
                     FileTools.limits
                     authority
                     workdir
@@ -871,7 +871,7 @@ module internal ClientWorkspace =
                         |> Option.bind (fun value -> value.GetString() |> Option.ofObj)
 
                     let page =
-                        LocalFiles.search
+                        LocalFileSearch.search
                             FileTools.limits
                             authority
                             workdir
@@ -915,7 +915,7 @@ module internal ClientWorkspace =
                         | None -> int64 (integer "offset" 0 request), None
 
                     let opened =
-                        LocalFiles.previewPath
+                        LocalFileOpen.previewPath
                             FileTools.limits
                             authority
                             workdir

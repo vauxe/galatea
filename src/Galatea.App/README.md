@@ -28,7 +28,7 @@ It coordinates recovery, scheduling, client requests, and Runtime notifications.
 | [AgentHost.fs](AgentHost.fs) | Assemble backend services and manage host lifetime. |
 | [Config.fs](Config.fs), [AgentDirectory.fs](AgentDirectory.fs), [Maintenance.fs](Maintenance.fs) | Load configuration, initialize application data, and perform backup and restore. |
 | [Model/ProviderTypes.fs](Model/ProviderTypes.fs), [Model/ProviderFactory.fs](Model/ProviderFactory.fs), other `Model/` files | Classify and create providers. Handle codecs, streams, media, authentication, and transports. |
-| [FileTools.fs](FileTools.fs), [LocalFiles.fs](LocalFiles.fs), `LocalFile*.fs` | Enforce file scopes and apply version-checked patches. |
+| [FileTools.fs](FileTools.fs), `LocalFile*.fs` | Enforce file scopes and apply version-checked patches. |
 | [Shell.fs](Shell.fs), other `Shell*.fs` files, [DockerSandbox.fs](DockerSandbox.fs) | Run the shell adapter and durable worker. Check authority and connect to Docker Sandbox. |
 | [McpTools.fs](McpTools.fs), other `Mcp*.fs` files | Implement MCP transports, handshake, discovery, and tool adapters. |
 | [Skills.fs](Skills.fs), [AgentPlugins.fs](AgentPlugins.fs) | Load installed packages and Skills and read confined resources. |

@@ -144,7 +144,7 @@ module internal ShellCommandCheck =
                                         )
                                 else
                                     let directory =
-                                        LocalFiles.resolve
+                                        LocalFilePath.resolve
                                             localLimits
                                             (ShellAuthority.local authority)
                                             context.binding.workingDirectory
