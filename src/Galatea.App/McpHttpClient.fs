@@ -54,8 +54,9 @@ module internal McpHttpClient =
             )
 
         let lifetime = new CancellationTokenSource()
-        // Owner-initiated calls stay ordered so session assignment cannot race. A response to a server request bypasses
-        // this gate so it can be posted while the originating SSE call is still active.
+        // Session setup is exclusive so assignment cannot race: `initialize`, and re-initialization after a 404.
+        // Ordinary calls release the gate before their request, so one slow tool does not block the mount.
+        // A response to a server request bypasses this gate so it can be posted while its SSE call is active.
         let gate = new SemaphoreSlim(1, 1)
         let mutable nextId = 0
         let mutable sessionId: string option = None
@@ -358,9 +359,16 @@ module internal McpHttpClient =
                                 sessionId <- None
                                 raise error
 
+                    if method <> "initialize" then
+                        gate.Release() |> ignore
+                        acquired <- false
+
                     let! result = sendRequest expectedId (method = "initialize") message deadline.Token
-                    gate.Release() |> ignore
-                    acquired <- false
+
+                    if acquired then
+                        gate.Release() |> ignore
+                        acquired <- false
+
                     return result
                 with error ->
                     if acquired then
