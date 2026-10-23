@@ -70,8 +70,6 @@ module ClientPresentation =
               turn = None
               attempt = None
               source = None
-              principal = None
-              channel = None
               parts = contentParts
               part_count = contentParts.Length
               arguments = None
@@ -98,19 +96,8 @@ module ClientPresentation =
                 | InputKind.Control -> "control", None
                 | _ -> "input", None
 
-            let source =
-                match input.source.origin with
-                | InputOrigin.Principal -> "principal"
-                | InputOrigin.Session id -> "session:" + SessionId.toText id
-                | InputOrigin.Call id -> "call:" + CallId.toText id
-                | InputOrigin.Runtime value -> "runtime:" + value
-
             let label =
-                if
-                    kind = "user"
-                    && input.source.principal = "operator"
-                    && input.source.channel = "local"
-                then
+                if kind = "user" && input.source = InputSource.User then
                     "You"
                 elif kind = "user" then
                     "User"
@@ -119,9 +106,7 @@ module ClientPresentation =
 
             { baseItem kind label (Some input.content) with
                 id = "input:" + record.id
-                source = Some source
-                principal = Some input.source.principal
-                channel = Some input.source.channel
+                source = Some(InputSource.key input.source)
                 metadata = metadata }
         | ConversationPayload.Call(call, state) ->
             let kind, label, body, arguments =

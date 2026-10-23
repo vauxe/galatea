@@ -453,10 +453,7 @@ module Backup =
                                 |> require
                               session = session.id
                               position = position
-                              source =
-                                { principal = session.principal
-                                  channel = session.channel
-                                  origin = InputOrigin.Runtime "restore" }
+                              source = InputSource.Runtime "restore"
                               kind = InputKind.Control
                               content =
                                 content

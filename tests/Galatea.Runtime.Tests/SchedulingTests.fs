@@ -22,10 +22,7 @@ let private contentLimits =
 let private body value = Content.text contentLimits value |> ok
 let private exact value = ExactText.tryCreate 4096L value |> ok
 
-let private source =
-    { principal = "operator"
-      channel = "local"
-      origin = InputOrigin.Principal }
+let private source = InputSource.User
 
 let private now () =
     Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
@@ -49,7 +46,6 @@ let private message directory id text =
     { requestId = id
       selector = "main"
       requestedWorkdir = None
-      source = source
       binding = binding directory
       content = body text }
 
@@ -2382,7 +2378,7 @@ let tests =
                         let taskItems =
                             first.conversation
                             |> List.filter (function
-                                | TranscriptItem.Input({ origin = InputOrigin.Runtime "context" }, _) -> false
+                                | TranscriptItem.Input(InputSource.Runtime "context", _) -> false
                                 | _ -> true)
 
                         match taskItems with
@@ -2516,9 +2512,7 @@ let tests =
                             "blocked"
                             "at-most-once work is not blindly repeated"
 
-                        let outsider =
-                            { source with
-                                principal = "another user" }
+                        let outsider = InputSource.Session(SessionId.ofSelector "another" |> ok)
 
                         Expect.isError
                             (store.Resolve(

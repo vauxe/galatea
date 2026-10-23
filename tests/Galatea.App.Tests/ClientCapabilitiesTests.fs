@@ -21,10 +21,7 @@ let private limits =
       maxReferencedBytes = 4096L
       maxPreviewUtf8Bytes = 256L }
 
-let private source =
-    { principal = "operator"
-      channel = "local"
-      origin = InputOrigin.Principal }
+let private source = InputSource.User
 
 let private fixture action =
     let directory =
@@ -48,7 +45,6 @@ let private fixture action =
                 { requestId = "initial"
                   selector = "main"
                   requestedWorkdir = None
-                  source = source
                   binding = binding
                   content = Content.text limits "hello" |> ok },
                 contextOnly = "fixture"
@@ -98,7 +94,7 @@ let tests =
                     try
                         Directory.CreateDirectory directory |> ignore
                         let data = Path.Combine(directory, "data")
-                        let session = SessionId.derive [ "operator"; "local"; "inspect-only" ] |> ok
+                        let session = SessionId.ofSelector "inspect-only" |> ok
 
                         let message =
                             JsonSerializer.Serialize

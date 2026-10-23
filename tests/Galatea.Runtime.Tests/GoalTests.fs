@@ -21,10 +21,7 @@ let private limits =
 let private text value = ExactText.tryCreate 4096L value |> ok
 let private body value = Content.text limits value |> ok
 
-let private owner =
-    { principal = "owner"
-      channel = "test"
-      origin = InputOrigin.Principal }
+let private owner = InputSource.User
 
 let private definition objective =
     { objective = text objective
@@ -69,7 +66,6 @@ let private prepare (store: Store) root =
         limits,
         { requestId = "message"
           selector = "main"
-          source = owner
           requestedWorkdir = None
           binding =
             { model = "test"
@@ -779,7 +775,7 @@ let tests =
                                 limits,
                                 session,
                                 "foreign",
-                                { owner with principal = "another" },
+                                InputSource.Session(SessionId.ofSelector "another" |> ok),
                                 SessionControl.Goal(0L, Some(definition "Work")),
                                 Instant 2L
                             ))

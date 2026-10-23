@@ -25,10 +25,7 @@ let private body value = Content.text limits value |> ok
 let private now () =
     Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
 
-let private owner =
-    { principal = "owner"
-      channel = "test"
-      origin = InputOrigin.Principal }
+let private owner = InputSource.User
 
 let private temporary action =
     let root =
@@ -61,7 +58,6 @@ let private admit (store: Store) root =
         limits,
         { requestId = "message"
           selector = "main"
-          source = owner
           requestedWorkdir = None
           binding =
             { model = "test"
@@ -540,7 +536,6 @@ let tests =
                                 limits,
                                 { requestId = Guid.NewGuid().ToString("N")
                                   selector = "main"
-                                  source = owner
                                   requestedWorkdir = None
                                   binding = (store.Session parent |> ok |> Option.get).binding
                                   content = body "Continue coordinating the delegated work." }

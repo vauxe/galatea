@@ -19,10 +19,7 @@ let private limits =
       maxReferencedBytes = 4096L
       maxPreviewUtf8Bytes = 256L }
 
-let private source =
-    { principal = "owner"
-      channel = "test"
-      origin = InputOrigin.Principal }
+let private source = InputSource.User
 
 let private body value = Content.text limits value |> ok
 
@@ -31,7 +28,6 @@ let private admitText (store: Store) directory selector requestId text contextOn
         { requestId = requestId
           selector = selector
           requestedWorkdir = None
-          source = source
           binding =
             { model = "test"
               dialect = "test"
@@ -62,15 +58,14 @@ let private temporary action =
             Directory.Delete(directory, true)
 
 let private list (store: Store) cursor pageSize =
-    store.ListSessions("owner", "test", false, true, None, None, None, cursor, pageSize)
-    |> ok
+    store.ListSessions(true, None, None, None, cursor, pageSize) |> ok
 
 let tests =
     testList
         "session list"
         [ testList
               "integration"
-              [ testCase "exact retained Session read preserves ended metadata and principal visibility"
+              [ testCase "exact retained Session read preserves ended metadata"
                 <| fun () ->
                     temporary (fun store admit directory ->
                         let receipt = admit "archived" "seed" (Some "shell")
@@ -90,22 +85,11 @@ let tests =
                         |> ok
                         |> ignore
 
-                        let read principal operator includeEnded =
-                            store.ListSessions(
-                                principal,
-                                "test",
-                                operator,
-                                includeEnded,
-                                None,
-                                None,
-                                None,
-                                None,
-                                30,
-                                sessionId = receipt.session
-                            )
+                        let read includeEnded =
+                            store.ListSessions(includeEnded, None, None, None, None, 30, sessionId = receipt.session)
                             |> ok
 
-                        let retained = read "owner" false true
+                        let retained = read true
                         Expect.equal retained.sessions.Length 1 "exact query returns the ended Session"
                         Expect.isNone retained.continuation "exact query has no next page"
                         Expect.equal retained.sessions.Head.state "ended" "state remains ended"
@@ -116,9 +100,7 @@ let tests =
                             "binding is retained"
 
                         Expect.equal (store.Controls receipt.session |> ok).budget (Some 1200L) "budget is retained"
-                        Expect.isEmpty (read "owner" false false).sessions "ordinary open list omits ended"
-                        Expect.isEmpty (read "stranger" false true).sessions "other principal cannot read metadata"
-                        Expect.equal (read "stranger" true true).sessions.Length 1 "operator can read metadata")
+                        Expect.isEmpty (read false).sessions "ordinary open list omits ended")
                 testCase "manual title persists across reopen and keeps history unchanged"
                 <| fun () ->
                     temporary (fun store admit directory ->
@@ -256,8 +238,7 @@ let tests =
                         let newer = admitText store directory "newer" "two" "Check tests" None
 
                         let query term =
-                            store.ListSessions("owner", "test", false, true, Some term, None, None, None, 10)
-                            |> ok
+                            store.ListSessions(true, Some term, None, None, None, 10) |> ok
 
                         Expect.equal (query "Coffee").sessions.Head.session.id older.session "preview matches"
                         store.SetSessionTitle(newer.session, "Release checklist") |> ok |> ignore
@@ -267,7 +248,7 @@ let tests =
                         store.SetSessionTitle(older.session, "Coffee notes") |> ok |> ignore
 
                         Expect.isError
-                            (store.ListSessions("owner", "test", false, true, None, None, None, first.continuation, 1))
+                            (store.ListSessions(true, None, None, None, first.continuation, 1))
                             "rename invalidates cursor")
                 testCase "attention, active work, and recency determine page order"
                 <| fun () ->
@@ -350,17 +331,7 @@ let tests =
                         Expect.isNone next.continuation "frozen list ends"
 
                         Expect.isError
-                            (store.ListSessions(
-                                "owner",
-                                "test",
-                                false,
-                                true,
-                                Some "changed",
-                                None,
-                                None,
-                                first.continuation,
-                                1
-                            ))
+                            (store.ListSessions(true, Some "changed", None, None, first.continuation, 1))
                             "changed search cannot reuse cursor")
                 testCase "attention filtering runs before paging and binds the cursor"
                 <| fun () ->
@@ -382,18 +353,7 @@ let tests =
                             |> ignore
 
                         let query cursor only =
-                            store.ListSessions(
-                                "owner",
-                                "test",
-                                false,
-                                true,
-                                None,
-                                None,
-                                None,
-                                cursor,
-                                1,
-                                attentionOnly = only
-                            )
+                            store.ListSessions(true, None, None, None, cursor, 1, attentionOnly = only)
 
                         let first = query None true |> ok
                         Expect.equal first.sessions.Length 1 "one matching row per page"
@@ -421,7 +381,6 @@ let tests =
                         |> ok
                         |> ignore
 
-                        let changed =
-                            store.ListSessions("owner", "test", false, true, None, None, None, first.continuation, 1)
+                        let changed = store.ListSessions(true, None, None, None, first.continuation, 1)
 
                         Expect.isError changed "priority change requires a refreshed list") ] ]

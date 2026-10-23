@@ -37,10 +37,7 @@ let private response items =
       stopReason = StopReason.Natural
       usage = ModelUsage.unknown }
 
-let private owner =
-    { principal = "owner"
-      channel = "test"
-      origin = InputOrigin.Principal }
+let private owner = InputSource.User
 
 let private delegateDeclaration =
     { name = "delegate"
@@ -109,7 +106,6 @@ let private withWorkerOptions maximumOutput terminationIsConclusive test =
                 { requestId = "start"
                   selector = "main"
                   requestedWorkdir = None
-                  source = owner
                   binding = binding
                   content = body "Run a command." }
             )
@@ -724,10 +720,6 @@ let tests =
                                 { requestId = requestId
                                   selector = "main"
                                   requestedWorkdir = None
-                                  source =
-                                    { principal = "owner"
-                                      channel = "test"
-                                      origin = InputOrigin.Principal }
                                   binding = binding
                                   content = body "continue" }
                             )
@@ -918,10 +910,6 @@ let tests =
                                     { requestId = "start"
                                       selector = "main"
                                       requestedWorkdir = None
-                                      source =
-                                        { principal = "owner"
-                                          channel = "test"
-                                          origin = InputOrigin.Principal }
                                       binding = binding
                                       content = body "Run once." }
                                 )
@@ -994,9 +982,7 @@ let tests =
                                 limits,
                                 call.session,
                                 "narrow-before-reconcile",
-                                { principal = "owner"
-                                  channel = "test"
-                                  origin = InputOrigin.Principal },
+                                (InputSource.User),
                                 SessionControl.Bind
                                     { BindingChange.empty with
                                         writeScope = Some [] },

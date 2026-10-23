@@ -135,8 +135,6 @@ type HistoryItem =
       turn: string option
       attempt: string option
       source: string option
-      principal: string option
-      channel: string option
       parts: HistoryPart list
       part_count: int
       arguments: string option

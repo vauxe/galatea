@@ -23,10 +23,7 @@ let private body value = Content.text limits value |> ok
 let private text value =
     ExactText.tryCreate limits.maxInlineUtf8Bytes value |> ok
 
-let private source =
-    { principal = "owner"
-      channel = "test"
-      origin = InputOrigin.Principal }
+let private source = InputSource.User
 
 let private temporary action =
     let root =
@@ -54,7 +51,6 @@ let private prepare (store: Store) root deadline =
             limits,
             { requestId = "start"
               selector = "main"
-              source = source
               requestedWorkdir = None
               binding =
                 { model = "test"
@@ -234,7 +230,7 @@ let tests =
                                         Expect.isTrue
                                             (request.conversation
                                              |> List.exists (function
-                                                 | TranscriptItem.Input({ channel = "context" }, value) ->
+                                                 | TranscriptItem.Input(InputSource.Runtime "context", value) ->
                                                      (Content.preview value)
                                                          .Contains("Finish the task", StringComparison.Ordinal)
                                                  | _ -> false))
@@ -669,18 +665,7 @@ let tests =
                         Expect.isFalse execution.HasPendingWork "waiting for user does not keep the host"
 
                         let attention =
-                            restored.ListSessions(
-                                "owner",
-                                "test",
-                                false,
-                                false,
-                                None,
-                                None,
-                                None,
-                                None,
-                                1,
-                                attentionOnly = true
-                            )
+                            restored.ListSessions(false, None, None, None, None, 1, attentionOnly = true)
                             |> ok
 
                         Expect.equal attention.sessions.Head.session.id session "waiting receives attention"
@@ -903,7 +888,6 @@ let tests =
                                     limits,
                                     { requestId = "guidance"
                                       selector = "main"
-                                      source = source
                                       requestedWorkdir = None
                                       binding = (store.Session session |> ok |> Option.get).binding
                                       content = body "Use a different artifact." }

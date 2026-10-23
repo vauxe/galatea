@@ -193,18 +193,14 @@ module SessionStore =
         =
         let session =
             target
-            |> Option.defaultWith (fun () ->
-                SessionId.derive [ admission.source.principal; admission.source.channel; admission.selector ]
-                |> Database.require)
+            |> Option.defaultWith (fun () -> SessionId.ofSelector admission.selector |> Database.require)
 
         let input =
-            InputId.derive [ admission.source.principal; admission.source.channel; admission.requestId ]
-            |> Database.require
+            InputSource.request InputSource.User admission.requestId |> Database.require
 
         let meaning =
             Canonical.encodeFields
-                [ Serialization.encode admission.source |> Convert.ToBase64String
-                  admission.selector
+                [ admission.selector
                   Canonical.encodeOptionalString admission.requestedWorkdir
                   Serialization.encode admission.content |> Convert.ToBase64String
                   Canonical.encodeFields attachments
@@ -238,7 +234,7 @@ module SessionStore =
                 then
                     Dispatch.reject "Request identity and Session selector are required."
 
-                Admission.message limits admission.source (AgentContent.parts admission.content)
+                Admission.message limits InputSource.User (AgentContent.parts admission.content)
                 |> Dispatch.require
                 |> ignore
 
@@ -263,11 +259,6 @@ module SessionStore =
                         Dispatch.reject "Pending Input capacity is full."
 
                     match sessionIn transaction sessionId with
-                    | Some session when
-                        session.principal <> admission.source.principal
-                        || session.channel <> admission.source.channel
-                        ->
-                        Dispatch.reject "Session is unavailable."
                     | Some _ when (controlsIn transaction sessionId).ended -> Dispatch.reject "Session has ended."
                     | Some _ when admission.requestedWorkdir.IsSome ->
                         Dispatch.reject "workdir is accepted only when creating a Session."
@@ -296,8 +287,6 @@ module SessionStore =
 
                         let session =
                             { id = sessionId
-                              principal = admission.source.principal
-                              channel = admission.source.channel
                               selector = admission.selector
                               title = None
                               preview =
@@ -310,10 +299,8 @@ module SessionStore =
 
                         execute
                             transaction
-                            "INSERT INTO sessions(id, root_id, principal, channel, selector, controls, payload) VALUES (@id, @id, @principal, @channel, @selector, @controls, @payload);"
+                            "INSERT INTO sessions(id, root_id, selector, controls, payload) VALUES (@id, @id, @selector, @controls, @payload);"
                             [ "@id", box (SessionId.toText sessionId)
-                              "@principal", box session.principal
-                              "@channel", box session.channel
                               "@selector", box session.selector
                               "@controls", Database.blob ControlState.initial
                               "@payload", Database.blob session ]
@@ -323,7 +310,7 @@ module SessionStore =
                         { id = inputId
                           session = sessionId
                           position = nextPosition transaction
-                          source = admission.source
+                          source = InputSource.User
                           kind =
                             contextOnly
                             |> Option.map InputKind.ContextOnly
@@ -455,11 +442,6 @@ module SessionStore =
         member this.Goal(id) =
             this.Transact(fun transaction -> GoalRecords.read transaction id)
 
-        member this.SessionSources() =
-            this.Transact(fun transaction ->
-                query transaction "SELECT DISTINCT principal, channel FROM sessions;" [] (fun reader ->
-                    reader.GetString 0, reader.GetString 1))
-
         member this.Sessions() =
             this.Transact(fun transaction ->
                 query transaction "SELECT id FROM sessions WHERE ended = 0 ORDER BY id;" [] (fun reader ->
@@ -517,9 +499,6 @@ module SessionStore =
 
         member this.ListSessions
             (
-                principal: string,
-                channel: string,
-                isOperator: bool,
                 includeEnded: bool,
                 search: string option,
                 directoryFilter: string option,
@@ -553,17 +532,7 @@ module SessionStore =
                 let attentionOnly = defaultArg attentionOnly false
 
                 let filter =
-                    Serialization.encode (
-                        principal,
-                        channel,
-                        isOperator,
-                        includeEnded,
-                        attentionOnly,
-                        search,
-                        directoryFilter,
-                        stateFilter,
-                        sessionId
-                    )
+                    Serialization.encode (includeEnded, attentionOnly, search, directoryFilter, stateFilter, sessionId)
                     |> ContentDigest.compute
                     |> ContentDigest.toText
 
@@ -617,7 +586,6 @@ module SessionStore =
                           )
                         FROM sessions s WHERE s.rowid <= @sessions
                           AND (@session IS NULL OR s.id = @session)
-                          AND (@operator = 1 OR (s.principal = @principal AND s.channel = @channel))
                           AND (@ended = 1 OR s.ended = 0);
                         """
                         [ "@history", box cursor.historySnapshot
@@ -626,9 +594,6 @@ module SessionStore =
                           (sessionId
                            |> Option.map (SessionId.toText >> box)
                            |> Option.defaultValue (box DBNull.Value))
-                          "@operator", box (if isOperator then 1 else 0)
-                          "@principal", box principal
-                          "@channel", box channel
                           "@ended", box (if includeEnded then 1 else 0) ]
                         (fun reader ->
                             reader.GetInt64 0,
@@ -736,10 +701,7 @@ module SessionStore =
                         |> Database.require
                       session = session
                       position = position
-                      source =
-                        { principal = "runtime"
-                          channel = "context"
-                          origin = InputOrigin.Runtime "context" }
+                      source = InputSource.Runtime "context"
                       kind = InputKind.Control
                       content = body }
 
@@ -781,9 +743,7 @@ module SessionStore =
                                 InputId.derive [ "context-refusal"; InputId.toText input.id ]
                                 |> Database.require
                             position = nextPosition transaction
-                            source =
-                                { input.source with
-                                    origin = InputOrigin.Runtime "context" }
+                            source = InputSource.Runtime "context"
                             kind = InputKind.Control
                             content = body }
 
@@ -829,7 +789,6 @@ module SessionStore =
                 source: InputSource,
                 control,
                 now,
-                ?isOperator: bool,
                 ?validateBinding: SessionBinding -> Result<SessionBinding, string>
             ) =
             this.Transact(fun transaction ->
@@ -839,28 +798,21 @@ module SessionStore =
 
                 Admission.source source |> Dispatch.require |> ignore
 
-                let parentControl =
-                    match session.assignment, source.origin, control with
-                    | Some assignment,
-                      InputOrigin.Session parent,
-                      (SessionControl.Pause | SessionControl.Resume | SessionControl.Cancel | SessionControl.Compact) when
+                // The user and Runtime control every Session. A parent controls only its child's lifecycle.
+                let authorized =
+                    match source, session.assignment, control with
+                    | InputSource.User, _, _
+                    | InputSource.Runtime _, _, _ -> true
+                    | InputSource.Session parent,
+                      Some assignment,
+                      (SessionControl.Pause | SessionControl.Resume | SessionControl.Cancel | SessionControl.Compact) ->
                         assignment.parent = parent
-                        && source.principal = SessionId.toText parent
-                        && source.channel = session.channel
-                        ->
-                        true
                     | _ -> false
 
-                if
-                    not (defaultArg isOperator false)
-                    && not parentControl
-                    && (source.channel <> session.channel || source.principal <> session.principal)
-                then
+                if not authorized then
                     Dispatch.reject "Control source does not own this Session."
 
-                let id =
-                    InputId.derive [ source.principal; source.channel; requestId ]
-                    |> Database.require
+                let id = InputSource.request source requestId |> Database.require
 
                 let meaning =
                     Serialization.encode (sessionId, source, control)

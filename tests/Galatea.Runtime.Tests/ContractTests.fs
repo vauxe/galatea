@@ -24,10 +24,7 @@ let private exact text = ExactText.tryCreate 65536L text |> ok
 let private now () =
     Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
 
-let private owner =
-    { principal = "owner"
-      channel = "test"
-      origin = InputOrigin.Principal }
+let private owner = InputSource.User
 
 let private response items =
     { items = items
@@ -83,7 +80,6 @@ let private admit (store: Store) root id names =
         limits,
         { requestId = id
           selector = "main"
-          source = owner
           requestedWorkdir = None
           binding =
             { model = "fixture"
@@ -388,7 +384,6 @@ let tests =
                                 limits,
                                 { requestId = "preparing"
                                   selector = "preparing"
-                                  source = owner
                                   requestedWorkdir = None
                                   binding = binding
                                   content = body "Prepare another request." }
@@ -588,7 +583,7 @@ let tests =
                                         for item in request.conversation do
                                             match item with
                                             | TranscriptItem.ToolResult(_, value)
-                                            | TranscriptItem.Input({ origin = InputOrigin.Call _ }, value) ->
+                                            | TranscriptItem.Input(InputSource.Call _, value) ->
                                                 AgentContent.references value |> List.iter references.Add
 
                                                 Expect.isLessThan
@@ -779,7 +774,7 @@ let tests =
                             |> ok
                             |> fst
                             |> List.filter (function
-                                | TranscriptItem.Input({ channel = "context" }, value) ->
+                                | TranscriptItem.Input(InputSource.Runtime "context", value) ->
                                     Content.preview value = "Current notes."
                                 | _ -> false)
 

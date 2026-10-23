@@ -145,7 +145,7 @@ module internal ClientRecall =
         | HistoryReadView.Conversation query ->
             conversation store session query.query query.around query.record query.cursor query.pageSize
 
-    let handle (store: Store) source (request: JsonElement) =
+    let handle (store: Store) (request: JsonElement) =
         let selector = ProviderJson.stringField request "session"
-        let session = ClientControl.resolveSession store source selector
+        let session = ClientControl.resolveSession store selector
         RecallTool.query store session.id request |> require

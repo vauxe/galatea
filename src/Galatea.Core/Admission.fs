@@ -16,10 +16,9 @@ module Admission =
         && value |> Seq.forall (fun c -> not (Char.IsControl c))
 
     let source (value: InputSource) =
-        if validName value.principal && validName value.channel then
-            Ok value
-        else
-            Error "A bounded principal and channel are required."
+        match value with
+        | InputSource.Runtime name when not (validName name) -> Error "A Runtime source requires a bounded name."
+        | _ -> Ok value
 
     let message limits sourceValue (parts: ContentPart list) =
         source sourceValue

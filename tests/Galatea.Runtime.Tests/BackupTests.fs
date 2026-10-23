@@ -50,10 +50,6 @@ let private temporary action =
                 { requestId = "first"
                   selector = "main"
                   requestedWorkdir = None
-                  source =
-                    { principal = "owner"
-                      channel = "test"
-                      origin = InputOrigin.Principal }
                   binding = binding
                   content =
                     AgentContent.tryCreate
@@ -203,9 +199,7 @@ let tests =
                             limits,
                             receipt.session,
                             "grant-work",
-                            { principal = "owner"
-                              channel = "test"
-                              origin = InputOrigin.Principal },
+                            (InputSource.User),
                             SessionControl.Bind
                                 { BindingChange.empty with
                                     tools = Some(set [ "work" ]) },

@@ -103,7 +103,7 @@ module internal ProviderMedia =
 
     let value dialect resolve source body =
         if hasMedia body then
-            blocks dialect resolve (source |> Option.map sourceHeader) body
+            blocks dialect resolve (source |> Option.map InputSource.header) body
             |> List.map (fun value -> value :> System.Text.Json.Nodes.JsonNode)
             |> array
             :> System.Text.Json.Nodes.JsonNode

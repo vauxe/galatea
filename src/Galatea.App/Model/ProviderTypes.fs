@@ -220,17 +220,8 @@ module internal ProviderJson =
 
         if count = 0 then None else Some(value.Substring(0, count))
 
-    let sourceHeader (source: InputSource) =
-        let attribution =
-            JsonSerializer.Serialize
-                {| principal = source.principal
-                   channel = source.channel
-                   origin = sprintf "%A" source.origin |}
-
-        "Source: " + attribution
-
     let sourceText source body =
-        sourceHeader source + "\n" + Content.preview body
+        InputSource.header source + "\n" + Content.preview body
 
     // Strict mode may only constrain generation when it preserves the declared contract.
     // In particular, do not invent null semantics for optional fields on external tools.

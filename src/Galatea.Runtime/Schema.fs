@@ -15,14 +15,11 @@ module internal Schema =
               id TEXT PRIMARY KEY NOT NULL,
               root_id TEXT NOT NULL REFERENCES sessions(id),
               assignment_call TEXT UNIQUE REFERENCES calls(id),
-              principal TEXT NOT NULL,
-              channel TEXT NOT NULL,
-              selector TEXT NOT NULL,
+              selector TEXT NOT NULL UNIQUE,
               controls BLOB NOT NULL,
               presentation_epoch TEXT,
               ended INTEGER NOT NULL DEFAULT 0 CHECK (ended IN (0, 1)),
-              payload BLOB NOT NULL,
-              UNIQUE (principal, channel, selector)
+              payload BLOB NOT NULL
           ) STRICT;
           """
           """

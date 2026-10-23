@@ -37,8 +37,6 @@ let private publicationBoundaries () =
     let offered declarations =
         let session =
             { id = SessionId.derive [ "publication-limits" ] |> ok
-              principal = "owner"
-              channel = "test"
               selector = "main"
               title = None
               preview = None
@@ -121,8 +119,6 @@ let tests =
                     let offered hasGoal selection binding =
                         let session =
                             { id = SessionId.derive [ "publication" ] |> ok
-                              principal = "owner"
-                              channel = "test"
                               selector = "main"
                               title = None
                               preview = None
@@ -199,10 +195,7 @@ let tests =
                                 catalog <- tools @ [ discovery ] @ BuiltinTools.create limits store (fun () -> catalog)
                                 let tools = catalog
 
-                                let owner =
-                                    { principal = "owner"
-                                      channel = "test"
-                                      origin = InputOrigin.Principal }
+                                let owner = InputSource.User
 
                                 let binding =
                                     { model = "fixture"
@@ -219,7 +212,6 @@ let tests =
                                         { requestId = "start"
                                           selector = "main"
                                           requestedWorkdir = None
-                                          source = owner
                                           binding = binding
                                           content = body "select one" }
                                     )

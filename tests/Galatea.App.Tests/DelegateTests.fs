@@ -55,10 +55,6 @@ let tests =
                                 { requestId = "task"
                                   selector = "main"
                                   requestedWorkdir = None
-                                  source =
-                                    { principal = "owner"
-                                      channel = "test"
-                                      origin = InputOrigin.Principal }
                                   binding =
                                     { model = "test"
                                       dialect = "test"
@@ -141,7 +137,7 @@ let tests =
                                                 | None ->
                                                     for item in request.conversation do
                                                         match item with
-                                                        | TranscriptItem.Input({ origin = InputOrigin.Session child }, _) ->
+                                                        | TranscriptItem.Input(InputSource.Session child, _) ->
                                                             progress.Add child
                                                         | _ -> ()
 

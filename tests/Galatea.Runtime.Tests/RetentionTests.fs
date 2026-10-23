@@ -21,10 +21,7 @@ let private limits =
 
 let private body text = Content.text limits text |> ok
 
-let private source =
-    { principal = "owner"
-      channel = "test"
-      origin = InputOrigin.Principal }
+let private source = InputSource.User
 
 let private temporary action =
     let root =
@@ -47,7 +44,6 @@ let private temporary action =
                 limits,
                 { requestId = id
                   selector = "main"
-                  source = source
                   binding = binding
                   requestedWorkdir = None
                   content = content }
@@ -125,7 +121,7 @@ let private recall (store: Store) session id =
         { scope = "history"
           query = None
           kind = None
-          principal = None
+          source = None
           identity = Some id
           fromTime = None
           untilTime = None },
@@ -278,7 +274,6 @@ let tests =
                                               limits,
                                               { requestId = string index
                                                 selector = string index
-                                                source = source
                                                 binding = binding
                                                 requestedWorkdir = None
                                                 content = body "work" }
@@ -416,7 +411,7 @@ let tests =
                             { scope = "history"
                               query = Some "shared instructions"
                               kind = Some "attempt"
-                              principal = None
+                              source = None
                               identity = Some(AttemptId.toText expected.id)
                               fromTime = None
                               untilTime = None }
@@ -596,7 +591,7 @@ let tests =
                         store.CleanHistory(0L, 1024) |> ok |> ignore
                         let old = recall store first.session (InputId.toText first.input)
                         Expect.isFalse old.available "removed detail is explicitly unavailable"
-                        Expect.equal old.principal "owner" "source survives cleanup"
+                        Expect.equal old.source "user" "source survives cleanup"
                         Expect.isGreaterThan old.byteLength 0L "original length survives"
 
                         Expect.equal

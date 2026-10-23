@@ -51,10 +51,7 @@ let private configuration kind =
 
 let private session = SessionId.derive [ "fixture" ] |> ok
 
-let private source =
-    { principal = "alice"
-      channel = "local"
-      origin = InputOrigin.Principal }
+let private source = InputSource.User
 
 let private declaration =
     BuiltinTools.declaration

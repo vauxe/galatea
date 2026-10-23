@@ -149,9 +149,4 @@ type internal ClientOutput
             stop.Dispose()
 
 module internal ClientTransports =
-    let operatorSource =
-        { principal = "operator"
-          channel = "local"
-          origin = InputOrigin.Principal }
-
     let outputBytes = 8L * 1024L * 1024L

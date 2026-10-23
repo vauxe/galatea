@@ -66,10 +66,7 @@ let private fixture action =
               readScope = [ root ]
               writeScope = [ root ] }
 
-        let source =
-            { principal = "owner"
-              channel = "test"
-              origin = InputOrigin.Principal }
+        let source = InputSource.User
 
         let admitted =
             store.AdmitMessage(
@@ -77,7 +74,6 @@ let private fixture action =
                 { requestId = "task"
                   selector = "main"
                   requestedWorkdir = None
-                  source = source
                   binding = binding
                   content = body "Check the artifact." }
             )
@@ -139,7 +135,7 @@ let tests =
               "integration"
               [ testCase "operator check recovery crosses the wire and admission boundary with typed evidence"
                 <| fun () ->
-                    fixture (fun store owner context ->
+                    fixture (fun store _ context ->
                         let inputs = store.PendingInputs context.session |> ok
 
                         let request: TurnRequest =
@@ -192,7 +188,7 @@ let tests =
                                 |> ClientProtocol.encode
 
                             match Protocol.decode 4096 wire |> ok with
-                            | Request.Control(id, request) -> ClientControl.admit limits store owner Ok id request
+                            | Request.Control(id, request) -> ClientControl.admit limits store Ok id request
                             | _ -> failtest "Expected a typed control"
 
                         Expect.isError (resolve "other") "mismatched evidence is refused"

@@ -263,7 +263,7 @@ Each entry has these fields:
 | identity and position | `id`, `session`, `sequence`, `record`, `recorded_at_ms` |
 | presentation and state | `kind`, `label`, `text`, `state`, `availability` |
 | execution identity | `call`, `turn`, `attempt` |
-| source identity | `source`, `principal`, `channel` |
+| source identity | `source`: `user`, `session:<id>`, `call:<id>`, or `runtime:<name>` |
 | content and details | `parts`, `part_count`, `arguments`, `metadata` |
 
 `record` is the exact stored identity. Parts expose exact inline text or a
@@ -455,13 +455,13 @@ Controls and `recall` may use a selector or a Session identity.
 A plain message can steer ongoing work without creating a goal or interrupting
 the current model request. Use `cancel` to stop work.
 
-A **selector** is a client-chosen string that names one root Session on this
-channel. The adapter records the mapping with the first Input.
+A **selector** is a client-chosen string that names one root Session.
+The adapter records the mapping with the first Input.
 A later message with the same selector joins the same Session. A client learns the
 Session identity from the first `session` object it receives for it.
 
 Every request has a client-generated `id`. For messages and controls, admission
-uses it as a stable Input identity within the principal and channel. Repeating
+uses it as a stable Input identity for the user. Repeating
 the same request returns its original `accepted` receipt without applying it
 again, including after reconnect or restart. The backend rejects reuse of that
 identity with a different target, kind, or content. When converting a plain-text
@@ -609,7 +609,7 @@ The key protects the local endpoint; it grants no additional tool or filesystem 
 Clients accept only the discovered local endpoint and never follow redirects.
 Access keys stay out of workspace files, configuration query results, logs, and model context.
 
-User inputs retain the fixed `operator` principal and `local` channel for durable identity and request deduplication.
+All client input has the `user` source, which supplies durable identity and request deduplication.
 Changing the access key does not change Session or request identities.
 Parent messages, child reports, Call results, and Runtime events retain their actual sources.
 A child report never becomes a user instruction merely because both belong to the same user.
