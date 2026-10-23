@@ -590,9 +590,9 @@ let tests =
                         do
                             use reopened = Store.openDirectory directory |> ok
 
-                            Expect.equal
-                                reopened.Directory
-                                directory
+                            // SQLite reports the physical path, which differs from a linked temp directory on macOS.
+                            Expect.isTrue
+                                (File.Exists(Path.Combine(reopened.Directory, "agent.sqlite")))
                                 "matching structure opens regardless of unused version metadata"
 
                         updateDatabase

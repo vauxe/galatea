@@ -2,6 +2,7 @@ module Galatea.TestSupport
 
 // Shared runner configuration, linked into every test project.
 
+open System
 open Expecto
 
 let validateKnownTestFilter (argv: string[]) : int option =
@@ -28,3 +29,10 @@ let validateKnownTestFilter (argv: string[]) : int option =
     | None -> None
 
 let expectoDefaults = [ Sequenced; No_Spinner; Colours 0 ]
+
+// The macOS per-user temp root is long and lies under the /var link. Production
+// refuses linked authority roots, and terminal fixtures expect a short workdir,
+// so test processes and their children use the physical /tmp, as on Linux CI.
+let usePhysicalTempRoot () =
+    if OperatingSystem.IsMacOS() then
+        Environment.SetEnvironmentVariable("TMPDIR", "/private/tmp/")
