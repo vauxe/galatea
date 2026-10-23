@@ -798,7 +798,7 @@ let tests =
                         match nextUserRequest reader writer cancellation with
                         | Request.Message message ->
                             Expect.equal message.text "next task" "the new conversation accepts input"
-                            Expect.notEqual message.session (Some "main") "input targets a fresh selector"
+                            Expect.notEqual (Message.selector message) (Some "main") "input targets a fresh selector"
                         | request -> failtestf "Expected a message in the new conversation, got %A" request)
                 testCase "status and warnings remain available after disconnection"
                 <| fun _ ->

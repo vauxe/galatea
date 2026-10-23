@@ -527,10 +527,13 @@ let tests =
 
                             match submitted with
                             | Request.Message value ->
-                                Expect.equal value.model (Some "selected-model") "the edited draft model is sent"
+                                Expect.equal
+                                    (Message.model value)
+                                    (Some "selected-model")
+                                    "the edited draft model is sent"
 
                                 Expect.isNone
-                                    value.reasoning_effort
+                                    (Message.reasoningEffort value)
                                     "the inherited project effort is not sent as an explicit draft choice"
                             | _ -> failtest "Expected the first message."
 
@@ -2479,15 +2482,18 @@ let tests =
                                 | _ -> failtest "Expected message."
 
                             Expect.equal message.text "summarize the note" "composer sends the draft"
-                            Expect.equal message.model (Some "review-model") "selected draft model is sent"
+                            Expect.equal (Message.model message) (Some "review-model") "selected draft model is sent"
                             Expect.equal message.captures [ "capture-1" ] "captured file is sent by token"
 
                             Expect.equal
-                                message.workdir
+                                (Message.workdir message)
                                 (Some directory)
                                 "draft directory is sent with the first message"
 
-                            Expect.notEqual message.session (Some "main") "New conversation uses a fresh selector"
+                            Expect.notEqual
+                                (Message.selector message)
+                                (Some "main")
+                                "New conversation uses a fresh selector"
 
                             send
                                 writer
@@ -2497,7 +2503,7 @@ let tests =
 
                             let session =
                                 { session = "session-id"
-                                  selector = message.session.Value
+                                  selector = (Message.selector message).Value
                                   title = None
                                   preview = ""
                                   parent = None
@@ -2850,7 +2856,7 @@ let tests =
                                 JsonSerializer.Serialize
                                     {| entries =
                                         [| {| session = "session-id"
-                                              selector = message.session.Value
+                                              selector = (Message.selector message).Value
                                               title = "Root analysis"
                                               preview = ""
                                               parent = ""

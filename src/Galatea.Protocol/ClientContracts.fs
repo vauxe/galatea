@@ -4,6 +4,48 @@ open System
 open System.Text.Json
 open System.Text.Json.Nodes
 
+/// Strict readers for client wire objects. A JSON null equals an absent field, and
+/// each error names the field it rejects.
+module WireJson =
+    let optionalText (root: JsonElement) (name: string) =
+        match root.TryGetProperty name with
+        | false, _ -> None
+        | true, value when value.ValueKind = JsonValueKind.Null -> None
+        | true, value when value.ValueKind = JsonValueKind.String -> value.GetString() |> Option.ofObj
+        | _ -> invalidOp (name + " must be text.")
+
+    let text root name =
+        optionalText root name
+        |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
+
+    let flag (root: JsonElement) (name: string) =
+        match root.TryGetProperty name with
+        | false, _ -> false
+        | true, value when value.ValueKind = JsonValueKind.True -> true
+        | true, value when value.ValueKind = JsonValueKind.False -> false
+        | _ -> invalidOp (name + " must be a boolean.")
+
+    let optionalInt64 (root: JsonElement) (name: string) =
+        match root.TryGetProperty name with
+        | false, _ -> None
+        | true, value ->
+            let mutable number = 0L
+
+            if value.ValueKind <> JsonValueKind.Number || not (value.TryGetInt64(&number)) then
+                invalidOp (name + " must be an integer.")
+
+            Some number
+
+    /// Rejects duplicate and unknown members of one object kind.
+    let fields (kind: string) (allowed: Set<string>) (root: JsonElement) =
+        let names = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
+
+        if (Set.ofList names).Count <> names.Length then
+            invalidOp ("Duplicate " + kind + " field.")
+
+        if names |> List.exists (fun name -> not (Set.contains name allowed)) then
+            invalidOp ("Unknown " + kind + " field.")
+
 /// Stable filters for an authorized, paged Session listing.
 type SessionsQuery =
     { session_id: string option
@@ -43,39 +85,17 @@ module SessionsQuery =
                   "cursor"
                   "page_size" ]
 
-        if
-            root.EnumerateObject()
-            |> Seq.exists (fun field -> not (allowed.Contains field.Name))
-        then
-            invalidOp "Unknown sessions field."
-
-        let text name =
-            match root.TryGetProperty(name: string) with
-            | false, _ -> None
-            | true, value when value.ValueKind = JsonValueKind.Null -> None
-            | true, value when value.ValueKind = JsonValueKind.String -> value.GetString() |> Option.ofObj
-            | _ -> invalidOp (name + " must be text.")
-
-        let flag name =
-            match root.TryGetProperty(name: string) with
-            | false, _ -> false
-            | true, value when value.ValueKind = JsonValueKind.True -> true
-            | true, value when value.ValueKind = JsonValueKind.False -> false
-            | _ -> invalidOp (name + " must be a boolean.")
+        WireJson.fields "sessions" allowed root
+        let text = WireJson.optionalText root
+        let flag = WireJson.flag root
 
         let pageSize =
-            match root.TryGetProperty "page_size" with
-            | false, _ -> None
-            | true, value ->
-                let mutable count = 0
-
-                if value.ValueKind <> JsonValueKind.Number || not (value.TryGetInt32(&count)) then
-                    invalidOp "page_size must be an integer."
-
-                if count < 1 || count > 100 then
+            WireJson.optionalInt64 root "page_size"
+            |> Option.map (fun count ->
+                if count < 1L || count > 100L then
                     invalidOp "page_size must be between 1 and 100."
 
-                Some count
+                int count)
 
         { session_id = text "session_id"
           query = text "query"
@@ -198,21 +218,8 @@ module GoalRequest =
                   "deadline"
                   "clear" ]
 
-        if
-            root.EnumerateObject()
-            |> Seq.exists (fun field -> not (allowed.Contains field.Name))
-        then
-            invalidOp "Unknown goal field."
-
-        let text name =
-            let value = root.GetProperty(name: string)
-
-            if value.ValueKind <> JsonValueKind.String then
-                invalidOp (name + " must be text.")
-
-            value.GetString()
-            |> Option.ofObj
-            |> Option.defaultWith (fun () -> invalidOp "Expected text.")
+        WireJson.fields "goal" allowed root
+        let text = WireJson.text root
 
         let revision = root.GetProperty("expected_revision")
         let mutable expected = 0L
@@ -263,11 +270,7 @@ module GoalRequest =
                 Some
                     { objective = text "objective"
                       requirements = requirements
-                      deadline =
-                        if fst (root.TryGetProperty "deadline") then
-                            Some(text "deadline")
-                        else
-                            None }
+                      deadline = WireJson.optionalText root "deadline" }
 
         { session = text "session"
           expected_revision = expected
@@ -314,26 +317,11 @@ type HistoryRead =
 
 module HistoryRead =
     let tryDecode (root: JsonElement) =
-        let text name =
-            match root.TryGetProperty(name: string) with
-            | false, _ -> None
-            | true, value when value.ValueKind = JsonValueKind.Null -> None
-            | true, value when value.ValueKind = JsonValueKind.String -> value.GetString() |> Option.ofObj
-            | _ -> invalidOp (name + " must be text.")
-
-        let required name =
-            text name |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
+        let text = WireJson.optionalText root
+        let required = WireJson.text root
 
         let number name fallback =
-            match root.TryGetProperty(name: string) with
-            | false, _ -> fallback
-            | true, value ->
-                let mutable number = 0L
-
-                if value.ValueKind <> JsonValueKind.Number || not (value.TryGetInt64(&number)) then
-                    invalidOp (name + " must be an integer.")
-
-                number
+            WireJson.optionalInt64 root name |> Option.defaultValue fallback
 
         let bounded name fallback maximum =
             let value = number name (int64 fallback)
@@ -378,7 +366,9 @@ module HistoryRead =
                           pageSize = bounded "page_size" 20 100 }
 
             Some { session = session; view = view }
-        | _ -> None
+        | Some other -> invalidOp ("Unknown history view: " + other)
+        // Without a view, the request is an ordinary recall query.
+        | None -> None
 
     let toJson id (request: HistoryRead) =
         let root = JsonObject()
@@ -455,30 +445,11 @@ type ControlRequest =
     | Resolve of call: string * result: Resolution
 
 module ControlRequest =
-    let private text (root: JsonElement) name =
-        let value = root.GetProperty(name: string)
+    let private text = WireJson.text
+    let private optional = WireJson.optionalText
 
-        if value.ValueKind <> JsonValueKind.String then
-            invalidOp (name + " must be text.")
-
-        value.GetString()
-        |> Option.ofObj
-        |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
-
-    let private optional (root: JsonElement) name =
-        match root.TryGetProperty(name: string) with
-        | false, _ -> None
-        | true, value when value.ValueKind = JsonValueKind.Null -> None
-        | _ -> Some(text root name)
-
-    let private fields allowed (root: JsonElement) =
-        let names = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
-
-        if Set.ofList names |> Set.count <> names.Length then
-            invalidOp "Duplicate control field."
-
-        if names |> List.exists (fun name -> not (List.contains name allowed)) then
-            invalidOp "Unknown control field."
+    let private fields (allowed: string list) =
+        WireJson.fields "control" (Set.ofList allowed)
 
     let ofJson operation (root: JsonElement) =
         if operation = "goal" then

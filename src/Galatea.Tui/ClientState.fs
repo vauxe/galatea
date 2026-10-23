@@ -753,27 +753,24 @@ module ClientState =
                 |> Map.exists (fun _ pending ->
                     pending.target = target
                     && match pending.request with
-                       | Request.Message message -> message.session_id.IsNone
+                       | Request.Message { target = MessageTarget.Selector _ } -> true
                        | _ -> false)
 
             let message =
                 { id = id
-                  session = if view.session.IsNone then Some target else None
-                  session_id = view.session
+                  target =
+                    match view.session with
+                    | Some session -> MessageTarget.Session session
+                    | None ->
+                        MessageTarget.Selector(
+                            target,
+                            Some view.workdir,
+                            view.modelChoice.explicitValue,
+                            view.effortChoice.explicitValue
+                        )
                   text = text
-                  workdir = if view.session.IsNone then Some view.workdir else None
                   attachments = []
                   captures = if contextOnly then [] else references |> List.map _.token
-                  model =
-                    if view.session.IsNone then
-                        view.modelChoice.explicitValue
-                    else
-                        None
-                  reasoning_effort =
-                    if view.session.IsNone then
-                        view.effortChoice.explicitValue
-                    else
-                        None
                   context_only = contextOnly
                   capture = capture }
 
@@ -2799,11 +2796,7 @@ module ClientState =
                                 (fun (current, effects) queued ->
                                     let request =
                                         { queued with
-                                            session = None
-                                            session_id = Some session
-                                            workdir = None
-                                            model = None
-                                            reasoning_effort = None }
+                                            target = MessageTarget.Session session }
 
                                     let updated, emitted =
                                         send pending.target "message" (Request.Message request) current
@@ -2883,7 +2876,7 @@ module ClientState =
                     match request.request with
                     | Request.Message message ->
                         let waiting =
-                            if message.session_id.IsNone then
+                            if message.target.IsSelector then
                                 next.queued.TryFind request.target |> Option.defaultValue []
                             else
                                 []

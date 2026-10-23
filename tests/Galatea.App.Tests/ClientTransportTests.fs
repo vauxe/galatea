@@ -281,6 +281,19 @@ let tests =
 
                         Expect.isError (Protocol.decode 4096 wire) "fixed fields are validated at the protocol boundary"
 
+                    for field in [ "\"workdir\":\"/w\""; "\"model\":\"m\""; "\"reasoning_effort\":\"high\"" ] do
+                        Expect.isError
+                            (Protocol.decode
+                                4096
+                                ("{\"kind\":\"message\",\"id\":\"m\",\"session_id\":\"s\",\"text\":\"x\","
+                                 + field
+                                 + "}"))
+                            "creation-only fields are refused for an existing Session"
+
+                    Expect.isError
+                        (Protocol.decode 4096 """{"kind":"recall","id":"r","session_id":"s","view":"conversations"}""")
+                        "an unknown history view is refused instead of becoming a recall query"
+
 
                 testCase "history read contracts retain large offsets and reject malformed ranges"
                 <| fun () ->
@@ -733,8 +746,8 @@ let tests =
 
                     match again with
                     | Request.Message message ->
-                        Expect.equal message.session None "no selector is inferred from a Session ID"
-                        Expect.equal message.session_id (Some "session-123") "explicit target survives"
+                        Expect.equal (Message.selector message) None "no selector is inferred from a Session ID"
+                        Expect.equal (Message.sessionId message) (Some "session-123") "explicit target survives"
                         Expect.isTrue message.context_only "context-only flag survives"
                         Expect.equal message.captures [ "token" ] "capture tokens survive"
                     | _ -> failtest "expected message"

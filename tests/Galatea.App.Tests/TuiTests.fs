@@ -283,7 +283,7 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create "/tmp/chosen" "main"
                     let first, effects = act (ClientAction.SendMessage("one", "first")) initial
-                    Expect.isNone (sentMessage effects).session_id "first admission creates the Session"
+                    Expect.isNone (Message.sessionId (sentMessage effects)) "first admission creates the Session"
 
                     Expect.equal
                         first.conversations["main"].items["pending:one"].state
@@ -299,8 +299,8 @@ let tests =
 
                     let sent = sentMessage effects
                     Expect.equal sent.id "two" "same message identity"
-                    Expect.equal sent.session_id (Some "s") "explicit Session identity after admission"
-                    Expect.isNone sent.workdir "creation-only workdir is omitted"
+                    Expect.equal (Message.sessionId sent) (Some "s") "explicit Session identity after admission"
+                    Expect.isNone (Message.workdir sent) "creation-only workdir is omitted"
                     Expect.isEmpty admitted.queued "queue drained once"
 
                     Expect.isFalse
@@ -415,7 +415,7 @@ let tests =
                     Expect.equal effects.Length 1 "send emits one effect"
 
                     let message = sentMessage effects
-                    Expect.equal message.session_id (Some "s") "new message targets the active Session"
+                    Expect.equal (Message.sessionId message) (Some "s") "new message targets the active Session"
                     Expect.equal message.text "next request" "message remains available to the next model request"
 
                     Expect.equal
@@ -974,8 +974,8 @@ let tests =
 
                     let _, effects = act (ClientAction.SendMessage("before-defaults", "hello")) loading
                     let before = sentMessage effects
-                    Expect.isNone before.model "first message need not wait for model defaults"
-                    Expect.isNone before.reasoning_effort "first message need not wait for effort defaults"
+                    Expect.isNone (Message.model before) "first message need not wait for model defaults"
+                    Expect.isNone (Message.reasoningEffort before) "first message need not wait for effort defaults"
 
                     let loaded, _ =
                         ClientState.update
@@ -994,8 +994,11 @@ let tests =
 
                     let _, effects = act (ClientAction.SendMessage("after-defaults", "hello")) loaded
                     let after = sentMessage effects
-                    Expect.isNone after.model "automatic model is resolved by the backend at admission"
-                    Expect.isNone after.reasoning_effort "automatic effort is resolved by the backend at admission"
+                    Expect.isNone (Message.model after) "automatic model is resolved by the backend at admission"
+
+                    Expect.isNone
+                        (Message.reasoningEffort after)
+                        "automatic effort is resolved by the backend at admission"
                 testCase "directory changes refresh automatic defaults and preserve explicit choices"
                 <| fun _ ->
                     let initial = ClientState.create "/first" "main"
@@ -1047,8 +1050,8 @@ let tests =
                     let explicit, _ = act (ClientAction.SetBinding(None, None, Some "max")) refreshed
                     let _, effects = act (ClientAction.SendMessage("explicit", "hello")) explicit
                     let message = sentMessage effects
-                    Expect.equal message.model (Some "personal-model") "first message carries explicit model"
-                    Expect.equal message.reasoning_effort (Some "max") "first message carries explicit effort"
+                    Expect.equal (Message.model message) (Some "personal-model") "first message carries explicit model"
+                    Expect.equal (Message.reasoningEffort message) (Some "max") "first message carries explicit effort"
 
                     let cleared, effects = act ClientAction.ClearEffort explicit
                     let id, _ = sentSettings effects
@@ -1066,7 +1069,10 @@ let tests =
                         "clearing restores project default"
 
                     let _, effects = act (ClientAction.SendMessage("reset", "hello")) reset
-                    Expect.isNone (sentMessage effects).reasoning_effort "cleared selection inherits at admission"
+
+                    Expect.isNone
+                        (Message.reasoningEffort (sentMessage effects))
+                        "cleared selection inherits at admission"
                 testCase "late defaults stay with their originating draft and latest directory query"
                 <| fun _ ->
                     let initial = ClientState.create "/first" "main"
@@ -2101,11 +2107,11 @@ let tests =
                             match message with
                             | Request.Message value ->
                                 Expect.equal
-                                    value.session_id
+                                    (Message.sessionId value)
                                     (Some admittedSession)
                                     "follow-up targets admitted Session"
 
-                                Expect.isNone value.workdir "follow-up omits creation-only directory"
+                                Expect.isNone (Message.workdir value) "follow-up omits creation-only directory"
                             | other -> failtestf "Expected a message, got %A" other
 
                             let second = exchange client 1024 (ClientProtocol.encode message) timeout.Token
@@ -2244,14 +2250,10 @@ let tests =
                             let request =
                                 Request.Message
                                     { id = "oversized"
-                                      session = Some "main"
-                                      session_id = None
+                                      target = MessageTarget.Selector("main", Some root, None, None)
                                       text = String('中', 180000)
-                                      workdir = Some root
                                       attachments = []
                                       captures = []
-                                      model = None
-                                      reasoning_effort = None
                                       context_only = false
                                       capture = None }
 

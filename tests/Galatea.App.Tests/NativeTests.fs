@@ -36,21 +36,21 @@ let private run (directory: string) text =
                 | Ok(Request.Message message) ->
                     Request.Message
                         { message with
-                            workdir = message.workdir |> Option.orElse (Some workdir) }
+                            target =
+                                match message.target with
+                                | MessageTarget.Selector(selector, None, model, effort) ->
+                                    MessageTarget.Selector(selector, Some workdir, model, effort)
+                                | target -> target }
                     |> ClientProtocol.encode
                 | Ok request -> request |> ClientProtocol.encode
                 | Error _ -> line
             else
                 Request.Message
                     { id = Guid.NewGuid().ToString("N")
-                      session = Some selector
-                      session_id = None
+                      target = MessageTarget.Selector(selector, Some workdir, None, None)
                       text = line
-                      workdir = Some workdir
                       attachments = []
                       captures = []
-                      model = None
-                      reasoning_effort = None
                       context_only = false
                       capture = None }
                 |> ClientProtocol.encode)
