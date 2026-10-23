@@ -82,8 +82,7 @@ module internal CheckTool =
                 | CheckConfiguration.Review(rubric, files, preset) ->
                     let adapter =
                         reviewCheck
-                        |> Option.defaultWith (fun () ->
-                            invalidOp "Review checks Failures.require local file authority.")
+                        |> Option.defaultWith (fun () -> invalidOp "Review checks require local file authority.")
 
                     let arguments =
                         System.Text.Json.JsonSerializer.Serialize
@@ -99,7 +98,7 @@ module internal CheckTool =
                     let adapter =
                         commandCheck
                         |> Option.defaultWith (fun () ->
-                            invalidOp "Command checks Failures.require a configured Docker Sandbox.")
+                            invalidOp "Command checks require a configured Docker Sandbox.")
 
                     let arguments = System.Text.Json.Nodes.JsonObject()
                     arguments.Add("command", System.Text.Json.Nodes.JsonValue.Create(ExactText.value command))

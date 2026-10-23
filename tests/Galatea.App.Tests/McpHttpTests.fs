@@ -111,7 +111,7 @@ let private reverseReplyCase status malformed toolFailed =
                 initialized.Response.ContentLength64 <- 0L
                 initialized.Response.Close()
 
-            if not malformed && (status = 404 || status = 202) then
+            if not malformed && status <> 500 then
                 let! later, request = incoming ()
 
                 Expect.equal
@@ -155,7 +155,7 @@ let private reverseReplyCase status malformed toolFailed =
                 (result.GetRawText())
                 "confirmed result survives reverse response failure"
 
-            if status = 404 || status = 202 then
+            if status <> 500 then
                 client.call "tools/list" (dict []) Threading.CancellationToken.None
                 |> fun task -> task.GetAwaiter().GetResult() |> ignore
             else
@@ -166,6 +166,229 @@ let private reverseReplyCase status malformed toolFailed =
                     "failed transport is closed before the next call"
 
         server.GetAwaiter().GetResult()
+    finally
+        client.dispose ()
+
+let private cancelWithPendingReverseRequest () =
+    use port = new TcpListener(IPAddress.Loopback, 0)
+    port.Start()
+    let number = (port.LocalEndpoint :?> IPEndPoint).Port
+    port.Stop()
+    use listener = new HttpListener()
+    let endpoint = $"http://127.0.0.1:{number}/"
+    listener.Prefixes.Add endpoint
+    listener.Start()
+    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+    use cancelled = new CancellationTokenSource()
+
+    let receive () =
+        let context =
+            listener.GetContextAsync().WaitAsync(deadline.Token).GetAwaiter().GetResult()
+
+        use reader = new StreamReader(context.Request.InputStream, Encoding.UTF8)
+        use document = JsonDocument.Parse(reader.ReadToEnd())
+        context, document.RootElement.Clone()
+
+    let write (context: HttpListenerContext) (text: string) =
+        let bytes = Encoding.UTF8.GetBytes text
+        context.Response.OutputStream.Write(bytes, 0, bytes.Length)
+        context.Response.OutputStream.Flush()
+
+    let reply (context: HttpListenerContext, request: JsonElement) =
+        context.Response.ContentType <- "application/json"
+        context.Response.Headers["Mcp-Session-Id"] <- "fixture"
+
+        write
+            context
+            (JsonSerializer.Serialize
+                {| jsonrpc = "2.0"
+                   id = request.GetProperty("id")
+                   result = {| answer = "ok" |} |})
+
+        context.Response.Close()
+
+    let result (call: Task<JsonElement>) =
+        call.WaitAsync(deadline.Token).GetAwaiter().GetResult()
+
+    let client =
+        McpHttpClient.connectHttp (TimeSpan.FromSeconds 8.) 4096 endpoint (fun () -> None)
+
+    try
+        let initial = client.call "initialize" (dict []) deadline.Token
+        reply (receive ())
+        result initial |> ignore
+        let first = client.call "tools/call" (dict []) cancelled.Token
+        let firstContext, firstRequest = receive ()
+        firstContext.Response.ContentType <- "text/event-stream"
+        firstContext.Response.SendChunked <- true
+        write firstContext "data: {\"jsonrpc\":\"2.0\",\"id\":\"ping\",\"method\":\"ping\"}\n\n"
+        let reverse, _ = receive ()
+        // Both the reverse POST and an unrelated tool call remain in flight when cancellation arrives.
+        let second = client.call "tools/call" (dict []) deadline.Token
+        let secondRequest = receive ()
+        cancelled.Cancel()
+
+        Expect.throwsT<OperationCanceledException>
+            (fun () -> result first |> ignore)
+            "the caller receives its cancellation"
+
+        Expect.isFalse (client.isClosed ()) "cancelling a reverse POST does not close the mount"
+        let notification, request = receive ()
+        Expect.equal (request.GetProperty("method").GetString()) "notifications/cancelled" "the server is told to stop"
+
+        Expect.equal
+            (request.GetProperty("params").GetProperty("requestId").GetInt32())
+            (firstRequest.GetProperty("id").GetInt32())
+            "only the cancelled request is named"
+
+        notification.Response.StatusCode <- 202
+        notification.Response.ContentLength64 <- 0L
+        notification.Response.Close()
+        reply secondRequest
+        Expect.equal ((result second).GetProperty("answer").GetString()) "ok" "the concurrent call still completes"
+        Expect.isFalse (client.isClosed ()) "the mount remains available"
+        reverse.Response.Abort()
+        firstContext.Response.Abort()
+    finally
+        client.dispose ()
+
+let private sessionRecoveryCase reuseId =
+    use port = new TcpListener(IPAddress.Loopback, 0)
+    port.Start()
+    let number = (port.LocalEndpoint :?> IPEndPoint).Port
+    port.Stop()
+    use listener = new HttpListener()
+    let endpoint = $"http://127.0.0.1:{number}/"
+    listener.Prefixes.Add endpoint
+    listener.Start()
+    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+    use cancelled = new CancellationTokenSource()
+
+    let client =
+        McpHttpClient.connectHttp (TimeSpan.FromSeconds 8.) 4096 endpoint (fun () -> None)
+
+    let currentId = if reuseId then "old" else "new"
+
+    let receive () =
+        let context =
+            listener.GetContextAsync().WaitAsync(deadline.Token).GetAwaiter().GetResult()
+
+        use reader = new StreamReader(context.Request.InputStream, Encoding.UTF8)
+        use document = JsonDocument.Parse(reader.ReadToEnd())
+        context, document.RootElement.Clone()
+
+    let write (context: HttpListenerContext) (text: string) =
+        let bytes = Encoding.UTF8.GetBytes text
+        context.Response.OutputStream.Write(bytes, 0, bytes.Length)
+        context.Response.OutputStream.Flush()
+
+    let reply (context: HttpListenerContext, request: JsonElement) session result =
+        context.Response.ContentType <- "application/json"
+        context.Response.Headers["Mcp-Session-Id"] <- session
+
+        write
+            context
+            (JsonSerializer.Serialize
+                {| jsonrpc = "2.0"
+                   id = request.GetProperty("id")
+                   result = result |})
+
+        context.Response.Close()
+
+    let empty (context: HttpListenerContext) status =
+        context.Response.StatusCode <- status
+        context.Response.ContentLength64 <- 0L
+        context.Response.Close()
+
+    let initialize incoming session =
+        reply
+            incoming
+            session
+            {| protocolVersion = "2025-11-25"
+               capabilities = {| tools = dict [] |}
+               serverInfo = {| name = "fixture"; version = "1" |} |}
+
+    let result (call: Task<JsonElement>) =
+        call.WaitAsync(deadline.Token).GetAwaiter().GetResult() |> ignore
+
+    let expired call =
+        Expect.throwsT<McpSessionExpiredException> (fun () -> result call) "the expired request is not retried"
+
+    try
+        let first = client.call "initialize" (dict []) deadline.Token
+        initialize (receive ()) "old"
+        result first
+
+        let start token =
+            let call = client.call "tools/call" (dict []) token
+            call, receive ()
+
+        let first, (firstContext, _) = start deadline.Token
+        let late404, (late404Context, _) = start deadline.Token
+        let lateSuccess, successRequest = start deadline.Token
+        let lateCancel, _ = start cancelled.Token
+        let reverse, (reverseContext, reverseRequest) = start deadline.Token
+        empty firstContext 404
+        expired first
+
+        let replacement = client.call "tools/call" (dict []) deadline.Token
+        initialize (receive ()) currentId
+        let initialized, notification = receive ()
+
+        Expect.equal
+            (notification.GetProperty("method").GetString())
+            "notifications/initialized"
+            "replacement handshake"
+
+        empty initialized 202
+        reply (receive ()) currentId {| answer = "replacement" |}
+        result replacement
+
+        // Old successful responses and reverse requests retain the original session binding.
+        reply successRequest "old" {| answer = "late success" |}
+        result lateSuccess
+        reverseContext.Response.ContentType <- "text/event-stream"
+        reverseContext.Response.Headers["Mcp-Session-Id"] <- "old"
+        reverseContext.Response.SendChunked <- true
+        write reverseContext "data: {\"jsonrpc\":\"2.0\",\"id\":\"ping\",\"method\":\"ping\"}\n\n"
+        let reverseReply, _ = receive ()
+        Expect.equal reverseReply.Request.Headers["Mcp-Session-Id"] "old" "reverse response uses the old session"
+        empty reverseReply 202
+
+        let terminal =
+            JsonSerializer.Serialize
+                {| jsonrpc = "2.0"
+                   id = reverseRequest.GetProperty("id")
+                   result = {| answer = "reverse" |} |}
+
+        write reverseContext ("data: " + terminal + "\n\n")
+        reverseContext.Response.Close()
+        result reverse
+
+        cancelled.Cancel()
+        Expect.throwsT<OperationCanceledException> (fun () -> result lateCancel) "the original call is cancelled"
+        let cancellation, notification = receive ()
+
+        Expect.equal
+            (notification.GetProperty("method").GetString())
+            "notifications/cancelled"
+            "cancellation is delivered"
+
+        Expect.equal cancellation.Request.Headers["Mcp-Session-Id"] "old" "cancellation uses the original session"
+        empty cancellation 404
+        empty late404Context 404
+        expired late404
+
+        let next, (context, request) = start deadline.Token
+
+        Expect.equal
+            (request.GetProperty("method").GetString())
+            "tools/call"
+            "late failures do not initialize another session"
+
+        Expect.equal context.Request.Headers["Mcp-Session-Id"] currentId "the replacement remains current"
+        reply (context, request) currentId {| answer = "still current" |}
+        result next
     finally
         client.dispose ()
 
@@ -315,6 +538,12 @@ let tests =
                         server.GetAwaiter().GetResult()
                     finally
                         client.dispose ()
+                testCase "late HTTP responses and cancellation stay with their original session"
+                <| fun () ->
+                    for reuseId in [ false; true ] do
+                        sessionRecoveryCase reuseId
+                testCase "HTTP cancellation with a pending reverse request preserves concurrent calls"
+                <| cancelWithPendingReverseRequest
                 testCase "a cancelled HTTP call tells the server to stop"
                 <| fun () ->
                     use port = new TcpListener(IPAddress.Loopback, 0)

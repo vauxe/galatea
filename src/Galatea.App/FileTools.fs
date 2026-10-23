@@ -373,7 +373,7 @@ module internal FileTools =
         let patchTool =
             adapter
                 "apply_patch"
-                "Create, update, or delete UTF-8 files. Update and delete Failures.require expected_digest of the entire file. Update replaces one unique old_text with new_text. All paths are validated before writing; multi-file changes may report a partial outcome. Parent directories must exist."
+                "Create, update, or delete UTF-8 files. Update and delete require expected_digest of the entire file. Update replaces one unique old_text with new_text. All paths are validated before writing; multi-file changes may report a partial outcome. Parent directories must exist."
                 """{"type":"object","properties":{"changes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["create","update","delete"]},"path":{"type":"string"},"content":{"type":"string"},"expected_digest":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["kind","path"],"additionalProperties":false}}},"required":["changes"],"additionalProperties":false}"""
                 ReplayPolicy.AtMostOnce
                 (fun context root beginEffect _ ->

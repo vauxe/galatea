@@ -147,7 +147,7 @@ Runtime applies content limits to result presentation.
 Ledger failures stop dispatch.
 Adapters propagate `StoreFailure`; they must not convert it into an external outcome.
 
-`ToolOutput.Content` carries optional ordinary content. `ToolOutput.Check` carries a `CheckReport` with its requirement, version, verdict, and details.
+`ToolOutput.Content` carries optional ordinary content. `ToolOutput.Check` carries a `CheckReport` with its requirement, verdict, and details.
 Runtime saves the check fields independently of displayed text and applies presentation retention to the details.
 Only a named check can return check evidence. Runtime validates its requirement against the admitted Call and configured checks.
 Model-facing receipts add the Runtime Call identity when rendered. Adapter execution evidence never derives from those receipts.
@@ -315,6 +315,9 @@ review reports, Runtime completes the goal if every verdict is `pass`.
 Otherwise it reopens the goal with a continuation that lists each verdict and Call.
 A Session without the `check` tool cannot complete a goal that has required checks.
 
+Runtime binds every required checker before it admits verification Calls.
+If a binding fails, Runtime rejects the decision without admitting any verification Calls.
+
 Check receipts identify their Runtime Call. `status` lists the latest result for
 each check name, which also survives compaction.
 A natural model stop does not schedule required checks.
@@ -478,6 +481,10 @@ Search observes the live filesystem without an immutable snapshot across pages.
 Reads and edits recheck the files they use.
 
 `apply_patch` accepts distinct create, update, and delete items.
+It refuses `.git` and `.galatea` at a file authority root or beneath it.
+These reserved directory names match without regard to letter case on every platform.
+Separately granted application notes remain writable.
+
 Updates and deletes require an expected whole-file digest.
 The model-facing update specifies one unique `old_text` match and its
 `new_text` replacement. The adapter converts the replacement into an
@@ -556,23 +563,34 @@ A separate reader drains stderr. When a failed transport closes,
 it releases pending calls and terminates the process tree.
 
 A call deadline or an Attempt cancellation ends only that call.
-The client then sends `notifications/cancelled` and ignores a late response.
+For a dispatched tool request, the client sends `notifications/cancelled` and ignores a late response.
 The connection stays open for other calls.
 After a transport closes, the next call starts a new connection and repeats the `initialize` handshake.
 The tool catalog discovered at startup does not change until restart.
+
+Stdio checks cancellation after serialization and before dispatch.
+Its cancellation notification follows the completed request write.
+The caller does not wait for pending writes to finish.
+A failed request write closes the transport, even if its caller has stopped waiting.
 
 Streamable HTTP sends one POST per JSON-RPC request.
 It accepts bounded JSON or SSE responses.
 It sends `MCP-Protocol-Version` and retains one validated `Mcp-Session-Id`.
 Session setup runs alone. Ordinary calls on an established session run concurrently.
+
+Each request retains its session for response validation, reverse responses, and cancellation notifications.
+Late responses can expire only that session. They cannot invalidate a replacement, even if the server reuses its ID.
+
 The `mcp[].auth` setting identifies an environment variable or token file.
 Its value becomes a bearer token. The client disables redirects and cookies.
 
 Supported reverse requests receive protocol responses.
 Unsupported reverse requests receive JSON-RPC errors.
 A received tool result remains authoritative if its reverse response fails.
-An expired HTTP session is reinitialized before a later request. Other reverse-response failures close the HTTP client.
-Stream failures cancel and join outstanding reverse responses before releasing the session gate.
+An expired HTTP session is reinitialized before a later request.
+Expected cancellation of a reverse response does not close the HTTP client. Other reverse-response failures close it.
+
+Stream failures cancel and join outstanding reverse responses before releasing the response.
 
 ## Packages
 

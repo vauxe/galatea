@@ -238,7 +238,7 @@ module internal GoalTransitions =
 
         goal
 
-    let prepare transaction limits (call: Call) now =
+    let prepare transaction limits (call: Call) (attempt: Attempt) bind now =
         let tool, parent, requestPosition, response = source transaction call
         let goal = currentGoal transaction call parent requestPosition now
 
@@ -288,9 +288,18 @@ module internal GoalTransitions =
         | GoalAction.Fail -> ()
 
         Goals.validateDecision goal pending decision |> Dispatch.require
-        goal, decision
 
-    let apply transaction limits (call: Call) (completed: Attempt) (goal: Goal, decision: GoalDecision) bind now =
+        let checks =
+            match decision.action with
+            | GoalAction.Complete ->
+                goal.definition.requiredChecks
+                |> Set.toList
+                |> List.map (fun name -> CheckWork.bind (GoalSnapshots.verificationCall attempt.id name) name bind)
+            | _ -> []
+
+        goal, decision, checks
+
+    let apply transaction limits (call: Call) (completed: Attempt) (goal: Goal, decision: GoalDecision, checks) now =
         GoalRecords.retireContinuation transaction call.session
 
         let goal =
@@ -311,15 +320,7 @@ module internal GoalTransitions =
                     evidence = [] }
             | GoalAction.Complete ->
                 // Runtime runs every required check on the current state; the model cites nothing.
-                let checks =
-                    CheckWork.admit
-                        transaction
-                        call.session
-                        call
-                        [ "goal-complete"; AttemptId.toText completed.id ]
-                        goal.definition.requiredChecks
-                        true
-                        bind
+                let checks = checks |> List.map (CheckWork.admitBound transaction call.session call)
 
                 { goal with
                     state = GoalState.Verifying

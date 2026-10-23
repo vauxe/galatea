@@ -510,6 +510,130 @@ let tests =
                                 Expect.isTrue
                                     (store.Controls session |> ok).paused
                                     "the exhausted allowance pauses work")
+                testCase "a missing completion checker refuses the decision without admitting partial checks"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = prepare store root
+                        store.ConfigureChecks(set [ "a"; "z" ])
+
+                        store.ApplyControl(
+                            limits,
+                            session,
+                            "grant",
+                            owner,
+                            SessionControl.Bind
+                                { BindingChange.empty with
+                                    tools = Some(set [ "check" ]) },
+                            Instant 1L
+                        )
+                        |> ok
+                        |> ignore
+
+                        store.ApplyControl(
+                            limits,
+                            session,
+                            "goal",
+                            owner,
+                            SessionControl.Goal(
+                                0L,
+                                Some
+                                    { definition "Finish" with
+                                        requiredChecks = set [ "a"; "z" ] }
+                            ),
+                            Instant 2L
+                        )
+                        |> ok
+                        |> ignore
+                        // The saved goal survives a restart with a reduced checker configuration.
+                        store.ConfigureChecks(set [ "a" ])
+                        let inputs = store.PendingInputs session |> ok
+
+                        let request: TurnRequest =
+                            { session = session
+                              purpose = ModelPurpose.Respond
+                              binding = (store.Session session |> ok |> Option.get).binding
+                              prefix = body "instructions"
+                              prefixDigest = "prefix"
+                              tools = [ GoalTool.declaration ]
+                              conversation = Transcript.appendInputs [] inputs
+                              envelopes = []
+                              inputs = inputs |> List.map _.id }
+
+                        let _, parent = store.ClaimTurn(request, "model", Instant 3L) |> ok
+
+                        let response: TurnResponse =
+                            { items =
+                                [ ModelItem.ToolCall
+                                      { name = "goal_decide"
+                                        providerCallId = "done"
+                                        arguments = text """{"action":"complete","reason":"Finished."}""" } ]
+                              envelope = None
+                              visibleReasoning = None
+                              stopReason = StopReason.ToolUse
+                              usage = ModelUsage.unknown }
+
+                        let _, calls, _ =
+                            store.CommitTurn(
+                                limits,
+                                parent.id,
+                                response,
+                                (fun _ _ -> Ok(GoalTool.fingerprint, ReplayPolicy.Repeatable, None)),
+                                Instant 4L
+                            )
+                            |> ok
+
+                        let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 5L) |> ok
+                        let before = store.Calls() |> ok |> List.map fst
+                        let bound = ResizeArray<string>()
+
+                        let bind id (request: ToolRequest) =
+                            bound.Add(ExactText.value request.arguments)
+
+                            if (ExactText.value request.arguments).Contains "\"z\"" then
+                                Error "Unknown configured check: z."
+                            else
+                                checkBinding id request
+
+                        let completed, receipt =
+                            store.CompleteCall(
+                                limits,
+                                attempt.id,
+                                CallOutcome.Returned(ToolOutput.Content None),
+                                Instant 6L,
+                                goalBinding = bind
+                            )
+                            |> ok
+
+                        match completed.outcome with
+                        | Some(CallOutcome.Refused problem) ->
+                            Expect.stringContains
+                                (Content.preview problem.detail)
+                                "Unknown configured check: z"
+                                "binding failure is returned to the model"
+                        | outcome -> failtestf "Expected a refused decision, got %A" outcome
+
+                        Expect.equal bound.Count 2 "the later binding fails after an earlier success"
+                        Expect.equal (store.Calls() |> ok |> List.map fst) before "no partial check admission"
+                        Expect.isSome receipt "the decision keeps its native result"
+                        Expect.isTrue (store.HasUsefulInput session |> ok) "the model can correct the decision"
+                        let goal = store.Goal session |> ok |> Option.get
+                        Expect.equal goal.state GoalState.Active "failed admission cannot start verification"
+                        Expect.equal goal.continuations 1 "the rejected decision consumes its allowance"
+                        // The next ordinary model turn can still be claimed.
+                        let history, envelopes = store.Conversation(session, limits) |> ok
+                        let pending = store.PendingInputs session |> ok
+
+                        store.ClaimTurn(
+                            { request with
+                                conversation = Transcript.appendInputs history pending
+                                envelopes = envelopes
+                                inputs = pending |> List.map _.id },
+                            "model",
+                            Instant 7L
+                        )
+                        |> ok
+                        |> ignore)
                 testCase "a new model turn supersedes an unfinished verification"
                 <| fun () ->
                     temporary (fun root ->

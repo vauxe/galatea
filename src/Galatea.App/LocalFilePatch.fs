@@ -18,16 +18,20 @@ module internal LocalFilePatch =
     let resolveWritable limits authority workingDirectory requested =
         resolve limits authority workingDirectory requested
         |> Result.bind (fun path ->
+            // Reserve these names on every filesystem. Separately granted application notes remain writable.
+            let isProtected name =
+                protectedNames
+                |> List.exists (fun reserved -> String.Equals(name, reserved, StringComparison.OrdinalIgnoreCase))
+
             let root = LocalAuthority.root authority
             let rootName = Path.GetFileName root |> Option.ofObj |> Option.defaultValue ""
+            let relative = Path.GetRelativePath(root, path)
 
-            let segments =
-                Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-
-            let isProtected name =
-                protectedNames |> List.exists (samePath name)
-
-            if isProtected rootName || segments |> Array.exists isProtected then
+            if
+                isProtected rootName
+                || relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                   |> Array.exists isProtected
+            then
                 error (Some path) LocalFileFailure.Excluded
             else
                 Ok path)

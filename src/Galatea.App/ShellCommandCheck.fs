@@ -138,7 +138,7 @@ module internal ShellCommandCheck =
                                     return
                                         Error(
                                             ShellBackendFailure.Refused
-                                                "Command checks Failures.require shell authority over the entire sandbox workspace."
+                                                "Command checks require shell authority over the entire sandbox workspace."
                                         )
                                 else
                                     let directory =
