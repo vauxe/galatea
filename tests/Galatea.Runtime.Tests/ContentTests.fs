@@ -107,7 +107,49 @@ let tests =
         "content"
         [ testList
               "unit"
-              [ testCase "context estimates count original UTF-8 rather than storage escapes"
+              [ testCase "turn plans never send a request that cannot fit and never drop forced compaction"
+                <| fun () ->
+                    let policy =
+                        { ContextPolicy.defaults with
+                            windowTokens = 1000L
+                            thresholdTokens = 600L }
+
+                    let maxOutput = 200L
+
+                    // Every boundary of the threshold and the window, with each flag combination.
+                    for estimated in [ 0L; 599L; 600L; 601L; 799L; 800L; 801L; 2000L ] do
+                        for compactRequested in [ false; true ] do
+                            for rejected in [ false; true ] do
+                                for available in [ false; true ] do
+                                    let plan =
+                                        Context.turnPlan policy maxOutput compactRequested rejected estimated available
+
+                                    let fits = estimated + maxOutput <= policy.windowTokens
+
+                                    let wanted =
+                                        Context.wantsCompaction policy maxOutput compactRequested rejected estimated
+
+                                    if plan = TurnPlan.Send then
+                                        Expect.isTrue fits "a sent request reserves its output"
+
+                                    if plan = TurnPlan.Compact then
+                                        Expect.isTrue (wanted && available) "compaction needs a reason and a cut"
+
+                                    if wanted && available then
+                                        Expect.equal plan TurnPlan.Compact "an available cut is always used"
+
+                                    if (compactRequested || rejected) && not available then
+                                        Expect.equal plan TurnPlan.Refuse "forced compaction is never skipped silently"
+
+                                    if not wanted then
+                                        Expect.equal plan TurnPlan.Send "small requests send unchanged"
+
+                                    if wanted && not available && not compactRequested && not rejected then
+                                        Expect.equal
+                                            plan
+                                            (if fits then TurnPlan.Send else TurnPlan.FitPending)
+                                            "without a cut, fitting requests send and others defer messages"
+                testCase "context estimates count original UTF-8 rather than storage escapes"
                 <| fun () ->
                     let plain =
                         { request "/tmp" with
