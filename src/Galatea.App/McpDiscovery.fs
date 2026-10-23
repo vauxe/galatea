@@ -3,6 +3,7 @@ namespace Galatea.App
 open System
 open System.Runtime.ExceptionServices
 open System.Text.Json
+open System.Threading
 open System.Threading.Tasks
 
 module internal McpDiscovery =
@@ -85,7 +86,7 @@ module internal McpDiscovery =
                         box {| cursor = value |} |> nonNull
 
                 pages <- pages + 1
-                let! response = client.call methodName parameters
+                let! response = client.call methodName parameters CancellationToken.None
 
                 if response.ValueKind <> JsonValueKind.Object then
                     invalidOp (sprintf "mcp %s result must be a JSON object" methodName)
@@ -177,52 +178,19 @@ module internal McpDiscovery =
           schema = schema
           serverName = serverName }
 
-    let internal discoverClient
-        (prefix: string)
-        (timeout: TimeSpan)
-        (client: McpClient)
-        : Task<MountedDeclaration list * McpClient> =
+    // A failed or expired setup disposes the client and reports the original failure.
+    let private bounded (timeout: TimeSpan) (client: McpClient) (work: Task<'value>) : Task<'value> =
         task {
             if timeout <= TimeSpan.Zero then
                 invalidArg (nameof timeout) "MCP discovery timeout must be positive"
 
-            let handshake: Task<MountedDeclaration list> =
-                task {
-                    let! initialized =
-                        client.call
-                            "initialize"
-                            {| protocolVersion = McpHandshake.protocolVersion
-                               capabilities = McpJsonRpcClient.emptyObj
-                               clientInfo = {| name = "galatea"; version = "1" |} |}
-
-                    let capabilities = McpHandshake.validateInitializeResult initialized
-                    do! client.notify "notifications/initialized" McpJsonRpcClient.emptyObj
-
-                    let! values =
-                        if capabilities.TryGetProperty("tools") |> fst then
-                            listAll client "tools/list" "tools"
-                        else
-                            Task.FromResult<JsonElement list> []
-
-                    let declarations = values |> List.map (declaration prefix)
-
-                    declarations
-                    |> List.countBy _.publicName
-                    |> List.tryFind (fun (_, count) -> count > 1)
-                    |> Option.iter (fun (name, _) ->
-                        invalidOp (sprintf "MCP mount discovered duplicate tool '%s'" name))
-
-                    return declarations
-                }
-
             try
-                let! declarations = handshake.WaitAsync timeout
-                return declarations, client
+                return! work.WaitAsync timeout
             with error ->
                 let original = ExceptionDispatchInfo.Capture error
 
-                handshake.ContinueWith(
-                    (fun (pending: Task<MountedDeclaration list>) -> pending.Exception |> ignore),
+                work.ContinueWith(
+                    (fun (pending: Task<'value>) -> pending.Exception |> ignore),
                     TaskContinuationOptions.OnlyOnFaulted
                 )
                 |> ignore
@@ -235,3 +203,55 @@ module internal McpDiscovery =
                 original.Throw()
                 return raise error
         }
+
+    let private handshake (client: McpClient) =
+        task {
+            let! initialized =
+                client.call
+                    "initialize"
+                    {| protocolVersion = McpHandshake.protocolVersion
+                       capabilities = McpJsonRpcClient.emptyObj
+                       clientInfo = {| name = "galatea"; version = "1" |} |}
+                    CancellationToken.None
+
+            let capabilities = McpHandshake.validateInitializeResult initialized
+            do! client.notify "notifications/initialized" McpJsonRpcClient.emptyObj
+            return capabilities
+        }
+
+    /// Starts a session on a replacement connection. The mounted catalog stays frozen.
+    let internal initialize (timeout: TimeSpan) (client: McpClient) : Task<unit> =
+        bounded
+            timeout
+            client
+            (task {
+                let! _ = handshake client
+                return ()
+            })
+
+    let internal discoverClient
+        (prefix: string)
+        (timeout: TimeSpan)
+        (client: McpClient)
+        : Task<MountedDeclaration list> =
+        bounded
+            timeout
+            client
+            (task {
+                let! capabilities = handshake client
+
+                let! values =
+                    if capabilities.TryGetProperty("tools") |> fst then
+                        listAll client "tools/list" "tools"
+                    else
+                        Task.FromResult<JsonElement list> []
+
+                let declarations = values |> List.map (declaration prefix)
+
+                declarations
+                |> List.countBy _.publicName
+                |> List.tryFind (fun (_, count) -> count > 1)
+                |> Option.iter (fun (name, _) -> invalidOp (sprintf "MCP mount discovered duplicate tool '%s'" name))
+
+                return declarations
+            })
