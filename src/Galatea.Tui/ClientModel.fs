@@ -888,13 +888,11 @@ type ClientAction =
     | SubmitComposer
     | RefreshLayout
     | SetReader of key: string * reader: TranscriptState
-    | SetReaderLayouts of Map<string, TranscriptState>
     | SetPanelEditor of key: (string * string * string * string) * editor: TextEditor
     | SetCompletion of key: string * completion: CommandCompletion
     | LoadPreferences of Result<ClientPreferences, string>
     | EditPreferences of ClientPreferences option
     | SelectPreferenceAction of string
-    | TerminalInteractionChanged of UiInteractionState
     | ReadingRegionChanged of string
     | RevealSearchResult of string
     | ReturnToSearch
