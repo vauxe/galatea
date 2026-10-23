@@ -56,6 +56,7 @@ let private invoke store authority root reads writes raw =
             writes
             operation
             (Request.payload (RequestOperation.Workspace operation) body)
+            Threading.CancellationToken.None
         |> Result.map (fun response ->
             if operation = WorkspaceOperation.Preview || operation = WorkspaceOperation.GitDiff then
                 Expect.isOk

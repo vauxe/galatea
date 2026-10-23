@@ -5,6 +5,7 @@ open System.Globalization
 open System.IO
 open System.Security.Cryptography
 open System.Text
+open System.Threading
 open Galatea.Core
 
 module internal LocalFileSearch =
@@ -96,7 +97,8 @@ module internal LocalFileSearch =
     let private relativePath root path =
         Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/')
 
-    let private enumerate limits authority root =
+    // Search bounds its work, and the caller's token stops it between directories and files.
+    let private enumerate (cancellation: CancellationToken) limits authority root =
         let pending = Collections.Generic.Stack<string>()
         let entries = ResizeArray<SearchEntry>()
         let excludedPaths = ResizeArray<string>()
@@ -105,6 +107,7 @@ module internal LocalFileSearch =
         let mutable failure = None
 
         while pending.Count > 0 && Option.isNone failure do
+            cancellation.ThrowIfCancellationRequested()
             let directory = pending.Pop()
 
             let children =
@@ -233,7 +236,7 @@ module internal LocalFileSearch =
           skippedBinary = 0
           skippedOversized = 0 }
 
-    let private textSnapshot limits (query: string) enumeration =
+    let private textSnapshot (cancellation: CancellationToken) limits (query: string) enumeration =
         let hits = ResizeArray<LocalSearchHit>()
         let fingerprint = ResizeArray<string>()
         let mutable skippedLinks = 0
@@ -246,6 +249,8 @@ module internal LocalFileSearch =
         |> List.iter (fun path -> fingerprint.Add(path + "|excluded"))
 
         for entry in enumeration.entries do
+            cancellation.ThrowIfCancellationRequested()
+
             if Option.isNone failure then
                 if entry.isLink then
                     skippedLinks <- skippedLinks + 1
@@ -337,7 +342,7 @@ module internal LocalFileSearch =
                   skippedBinary = skippedBinary
                   skippedOversized = skippedOversized }
 
-    let search limits authority workingDirectory (request: LocalSearchRequest) =
+    let search limits authority workingDirectory (request: LocalSearchRequest) cancellation =
         if
             request.pageSize < 1
             || request.pageSize > LocalFileLimits.maximumSearchPageSize limits
@@ -350,13 +355,13 @@ module internal LocalFileSearch =
             | Error failure -> Error failure
             | Ok root when not (Directory.Exists root) -> error (Some root) LocalFileFailure.Missing
             | Ok root ->
-                match enumerate limits authority root with
+                match enumerate cancellation limits authority root with
                 | Error failure -> Error failure
                 | Ok enumeration ->
                     let snapshot =
                         match request.mode with
                         | LocalSearchMode.Paths -> Ok(pathSnapshot request.query enumeration)
-                        | LocalSearchMode.Text -> textSnapshot limits request.query enumeration
+                        | LocalSearchMode.Text -> textSnapshot cancellation limits request.query enumeration
 
                     match snapshot with
                     | Error reason -> error (Some root) reason

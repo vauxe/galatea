@@ -125,7 +125,7 @@ module internal HttpInput =
                                     | Error error -> do! write context 400 (Notification.Problem error) timeout.Token
                                     | Ok request ->
                                         timeout.Token.ThrowIfCancellationRequested()
-                                        do! write context 200 (handlers.request request) timeout.Token
+                                        do! write context 200 (handlers.request request timeout.Token) timeout.Token
                             | "GET", "/events" ->
                                 context.Response.ContentType <- "application/x-ndjson; charset=utf-8"
                                 context.Response.SendChunked <- true

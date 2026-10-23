@@ -204,10 +204,13 @@ let tests =
                     let failure = StoreFailure(InvalidOperationException "ledger unavailable")
 
                     Expect.throwsT<StoreFailure>
-                        (fun () -> ClientHandlers.respond (fun _ -> raise failure) request |> ignore)
+                        (fun () ->
+                            ClientHandlers.respond (fun _ _ -> raise failure) request CancellationToken.None
+                            |> ignore)
                         "a storage fault must escape request handling"
 
-                    let result = ClientHandlers.respond (fun _ -> invalidOp "invalid request") request
+                    let result =
+                        ClientHandlers.respond (fun _ _ -> invalidOp "invalid request") request CancellationToken.None
 
                     Expect.equal
                         result

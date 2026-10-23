@@ -12,14 +12,14 @@ open Galatea.Protocol
 open Galatea.Core
 
 type internal ClientHandlers =
-    { request: Request -> Notification
+    { request: Request -> CancellationToken -> Notification
       failed: exn -> unit
       snapshots: unit -> Notification list }
 
 module internal ClientHandlers =
-    let respond handle request =
+    let respond handle request cancellation =
         try
-            handle request
+            handle request cancellation
         with
         | :? StoreFailure -> reraise ()
         | failure ->

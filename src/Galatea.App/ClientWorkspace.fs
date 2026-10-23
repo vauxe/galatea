@@ -7,6 +7,7 @@ open System.IO
 open System.Security.Cryptography
 open System.Text
 open System.Text.Json
+open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Protocol
@@ -59,7 +60,7 @@ module internal ClientWorkspace =
         else
             invalidOp "Path is outside the current workspace scope."
 
-    let private runGit environment accepted workdir arguments input =
+    let private runGit (cancellation: CancellationToken) environment accepted workdir arguments input =
         let start = ProcessStartInfo("git", UseShellExecute = false)
         start.WorkingDirectory <- workdir
         start.RedirectStandardOutput <- true
@@ -120,8 +121,15 @@ module internal ClientWorkspace =
                 })
 
         try
-            if not (gitProcess.WaitForExit 5000) then
+            // Each query is bounded on its own and by the client request that asked for it.
+            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            deadline.CancelAfter(TimeSpan.FromSeconds 5.)
+
+            try
+                gitProcess.WaitForExitAsync(deadline.Token).GetAwaiter().GetResult()
+            with :? OperationCanceledException ->
                 gitProcess.Kill(true)
+                cancellation.ThrowIfCancellationRequested()
                 invalidOp "Git query timed out."
 
             let stdout = output.GetAwaiter().GetResult()
@@ -140,12 +148,13 @@ module internal ClientWorkspace =
 
     // Only metadata discovery reads repository configuration. Actual queries use a private Git directory with
     // no executable configuration, while sharing the original immutable objects and read-only index.
-    let private gitMetadata accepted workdir arguments =
-        runGit [] accepted workdir arguments None
+    let private gitMetadata cancellation accepted workdir arguments =
+        runGit cancellation [] accepted workdir arguments None
 
-    let private gitWithInput accepted workdir arguments input =
+    let private gitWithInput cancellation accepted workdir arguments input =
         let locations =
             gitMetadata
+                cancellation
                 [ 0 ]
                 workdir
                 [ "rev-parse"
@@ -164,11 +173,12 @@ module internal ClientWorkspace =
             locations[0], locations[1], locations[2], locations[3]
 
         let head =
-            gitMetadata [ 0; 1 ] workdir [ "rev-parse"; "--verify"; "--quiet"; "HEAD" ]
+            gitMetadata cancellation [ 0; 1 ] workdir [ "rev-parse"; "--verify"; "--quiet"; "HEAD" ]
             |> _.Trim()
 
         if head = "" then
-            gitMetadata [ 0 ] workdir [ "symbolic-ref"; "--quiet"; "HEAD" ] |> ignore
+            gitMetadata cancellation [ 0 ] workdir [ "symbolic-ref"; "--quiet"; "HEAD" ]
+            |> ignore
         elif
             head.Length <> (if objectFormat = "sha1" then 40 else 64)
             || not (head |> Seq.forall Uri.IsHexDigit)
@@ -195,6 +205,7 @@ module internal ClientWorkspace =
 
             let values =
                 gitMetadata
+                    cancellation
                     [ 0; 1 ]
                     workdir
                     [ "config"
@@ -229,7 +240,7 @@ module internal ClientWorkspace =
             File.WriteAllText(Path.Combine(view, "config"), config.ToString())
 
             let globalExclude =
-                gitMetadata [ 0; 1 ] workdir [ "config"; "--path"; "--get"; "core.excludesFile" ]
+                gitMetadata cancellation [ 0; 1 ] workdir [ "config"; "--path"; "--get"; "core.excludesFile" ]
                 |> _.TrimEnd('\n')
 
             let defaultExclude =
@@ -255,6 +266,7 @@ module internal ClientWorkspace =
             File.WriteAllText(Path.Combine(view, "info", "exclude"), String.concat "\n" exclusions)
 
             runGit
+                cancellation
                 [ "GIT_DIR", view
                   "GIT_WORK_TREE", root
                   "GIT_INDEX_FILE", Path.Combine(gitDirectory, "index")
@@ -270,16 +282,20 @@ module internal ClientWorkspace =
         finally
             Directory.Delete(view, true)
 
-    let private gitWithCodes accepted workdir arguments =
-        gitWithInput accepted workdir arguments None
+    let private gitWithCodes cancellation accepted workdir arguments =
+        gitWithInput cancellation accepted workdir arguments None
 
-    let private git workdir arguments = gitWithCodes [ 0 ] workdir arguments
+    let private git cancellation workdir arguments =
+        gitWithCodes cancellation [ 0 ] workdir arguments
 
     let private literalPathspec relative =
         if relative = "." then "." else ":(literal)" + relative
 
-    let private gitRoot authority workdir =
-        let root = gitMetadata [ 0 ] workdir [ "rev-parse"; "--show-toplevel" ] |> _.Trim()
+    let private gitRoot cancellation authority workdir =
+        let root =
+            gitMetadata cancellation [ 0 ] workdir [ "rev-parse"; "--show-toplevel" ]
+            |> _.Trim()
+
         let full = Path.GetFullPath root
 
         if not (LocalFilePath.within (LocalAuthority.root authority) full) then
@@ -287,18 +303,19 @@ module internal ClientWorkspace =
 
         full
 
-    let private tryGitRoot authority workdir =
+    let private tryGitRoot cancellation authority workdir =
         try
-            Some(gitRoot authority workdir)
+            Some(gitRoot cancellation authority workdir)
         with :? InvalidOperationException as failure when
             failure.Message.Contains("not a git repository", StringComparison.Ordinal) ->
             None
 
-    let private statusEntries authority root directory readScope =
+    let private statusEntries cancellation authority root directory readScope =
         let relative = Path.GetRelativePath(root, directory)
 
         let raw =
             git
+                cancellation
                 root
                 [ "-c"
                   "status.relativePaths=false"
@@ -365,7 +382,7 @@ module internal ClientWorkspace =
 
         entries.ToArray()
 
-    let private ignoredEntries root (paths: string array) =
+    let private ignoredEntries cancellation root (paths: string array) =
         if paths.Length = 0 then
             Set.empty
         else
@@ -376,7 +393,7 @@ module internal ClientWorkspace =
                 invalidOp "Directory names exceed the Git query limit."
 
             let raw =
-                gitWithInput [ 0; 1 ] root [ "check-ignore"; "-z"; "--stdin" ] (Some input)
+                gitWithInput cancellation [ 0; 1 ] root [ "check-ignore"; "-z"; "--stdin" ] (Some input)
 
             raw.Split('\000', StringSplitOptions.RemoveEmptyEntries)
             |> Array.map (fun path -> Path.GetFullPath(path.TrimEnd('/'), root))
@@ -718,6 +735,7 @@ module internal ClientWorkspace =
         writeScope
         (operation: WorkspaceOperation)
         (request: JsonElement)
+        (cancellation: CancellationToken)
         =
         try
             if request.ValueKind <> JsonValueKind.Object then
@@ -755,16 +773,16 @@ module internal ClientWorkspace =
                             && (readScope |> List.exists (fun scope -> LocalFilePath.within scope entry)))
                         |> Array.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
 
-                    let repository = tryGitRoot authority directory
+                    let repository = tryGitRoot cancellation authority directory
 
                     let changed =
                         repository
-                        |> Option.map (fun root -> statusEntries authority root directory readScope)
+                        |> Option.map (fun root -> statusEntries cancellation authority root directory readScope)
                         |> Option.defaultValue [||]
 
                     let ignored =
                         match repository with
-                        | Some root when not showIgnored -> ignoredEntries root scoped
+                        | Some root when not showIgnored -> ignoredEntries cancellation root scoped
                         | _ -> Set.empty
 
                     let visible =
@@ -880,6 +898,7 @@ module internal ClientWorkspace =
                               query = string "query" "" request
                               continuation = continuation
                               pageSize = integer "page_size" 50 request }
+                            cancellation
                         |> require
 
                     let hits =
@@ -946,14 +965,14 @@ module internal ClientWorkspace =
                     if not (Directory.Exists directory) then
                         invalidOp "Directory does not exist."
 
-                    let root = gitRoot authority directory
+                    let root = gitRoot cancellation authority directory
                     let pageSize = integer "page_size" 50 request
 
                     if pageSize < 1 || pageSize > 128 then
                         invalidOp "Git status page size must be 1 to 128."
 
                     let entries =
-                        statusEntries authority root directory readScope
+                        statusEntries cancellation authority root directory readScope
                         |> Array.sortBy (fun change -> change.path, change.index, change.worktree)
                         |> Array.map (fun change ->
                             {| path = change.path
@@ -1020,12 +1039,12 @@ module internal ClientWorkspace =
                     if Directory.Exists full then
                         invalidOp "Select a file to read its diff."
 
-                    let root = gitRoot authority workdir
+                    let root = gitRoot cancellation authority workdir
                     let relative = Path.GetRelativePath(root, full)
                     let staged = boolean "staged" false request
 
                     let tracked =
-                        git root [ "ls-files"; "--cached"; "--"; literalPathspec relative ]
+                        git cancellation root [ "ls-files"; "--cached"; "--"; literalPathspec relative ]
                         |> String.IsNullOrWhiteSpace
                         |> not
 
@@ -1034,6 +1053,7 @@ module internal ClientWorkspace =
                             let empty = if OperatingSystem.IsWindows() then "NUL" else "/dev/null"
 
                             gitWithCodes
+                                cancellation
                                 [ 0; 1 ]
                                 root
                                 [ "diff"; "--no-index"; "--no-ext-diff"; "--no-textconv"; "--"; empty; full ],
@@ -1056,7 +1076,7 @@ module internal ClientWorkspace =
                                       "--"
                                       literalPathspec relative ]
 
-                            git root args, (if staged then "HEAD to index" else "index to working tree")
+                            git cancellation root args, (if staged then "HEAD to index" else "index to working tree")
 
                     let bytes = Utf8.encode diff
                     let version = ContentDigest.compute bytes |> ContentDigest.toText
