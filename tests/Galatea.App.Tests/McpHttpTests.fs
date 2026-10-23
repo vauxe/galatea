@@ -315,6 +315,81 @@ let tests =
                         server.GetAwaiter().GetResult()
                     finally
                         client.dispose ()
+                testCase "a cancelled HTTP call tells the server to stop"
+                <| fun () ->
+                    use port = new TcpListener(IPAddress.Loopback, 0)
+                    port.Start()
+                    let number = (port.LocalEndpoint :?> IPEndPoint).Port
+                    port.Stop()
+                    use listener = new HttpListener()
+                    let endpoint = $"http://127.0.0.1:{number}/"
+                    listener.Prefixes.Add endpoint
+                    listener.Start()
+                    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+
+                    let receive () =
+                        task {
+                            let! context = listener.GetContextAsync().WaitAsync deadline.Token
+                            use reader = new StreamReader(context.Request.InputStream, Encoding.UTF8)
+                            let! raw = reader.ReadToEndAsync deadline.Token
+                            use json = JsonDocument.Parse raw
+                            return context, json.RootElement.Clone()
+                        }
+
+                    let server =
+                        task {
+                            let! initialized, request = receive ()
+                            initialized.Response.ContentType <- "application/json"
+                            initialized.Response.Headers["Mcp-Session-Id"] <- "fixture-session"
+
+                            let bytes =
+                                Encoding.UTF8.GetBytes(
+                                    JsonSerializer.Serialize
+                                        {| jsonrpc = "2.0"
+                                           id = request.GetProperty("id").GetInt32()
+                                           result = {| ready = true |} |}
+                                )
+
+                            do! initialized.Response.OutputStream.WriteAsync(bytes.AsMemory(), deadline.Token)
+                            initialized.Response.Close()
+                            // The tool call stays open; the cancellation notice arrives on a separate POST.
+                            let! _, call = receive ()
+                            let! notice, cancelled = receive ()
+                            notice.Response.StatusCode <- 202
+                            notice.Response.ContentLength64 <- 0L
+                            notice.Response.Close()
+                            return call, cancelled
+                        }
+
+                    let client =
+                        McpHttpClient.connectHttp (TimeSpan.FromSeconds 4.0) 4096 endpoint (fun () -> None)
+
+                    try
+                        client.call "initialize" (dict []) CancellationToken.None
+                        |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+                        use stop = new CancellationTokenSource(TimeSpan.FromMilliseconds 200.)
+
+                        Expect.throwsT<OperationCanceledException>
+                            (fun () ->
+                                client.call "tools/call" (dict []) stop.Token
+                                |> _.GetAwaiter().GetResult()
+                                |> ignore)
+                            "the caller stops waiting"
+
+                        let call, cancelled = server.GetAwaiter().GetResult()
+
+                        Expect.equal
+                            (cancelled.GetProperty("method").GetString())
+                            "notifications/cancelled"
+                            "the server is told the request was cancelled"
+
+                        Expect.equal
+                            (cancelled.GetProperty("params").GetProperty("requestId").GetInt32())
+                            (call.GetProperty("id").GetInt32())
+                            "the notice names the cancelled request"
+                    finally
+                        client.dispose ()
                 testCase "reverse reply failures preserve confirmed tool results and session recovery"
                 <| fun () ->
                     for status in [ 202; 404; 500; 0 ] do
