@@ -632,17 +632,30 @@ let tests =
                             presentation.FocusedNode
                             |> Option.exists (fun node -> node.MetricName = "rename:entry:Title")
 
+                        let focused () =
+                            presentation.FocusedNode |> Option.map _.MetricName
+
                         let mutable attempts = 0
 
+                        // Wait for each Tab to move focus, so a slow frame cannot skip past the editor.
                         while not (isEditor ()) && attempts < 8 do
+                            let before = focused ()
                             presentation.Push "\t"
-                            Task.Delay(40, cancellation.Token).GetAwaiter().GetResult()
+
+                            SpinWait.SpinUntil((fun () -> focused () <> before), TimeSpan.FromSeconds 2.)
+                            |> ignore
+
                             attempts <- attempts + 1
 
                         Expect.isTrue (isEditor ()) "Title editor receives keyboard focus"
                         presentation.Push "新标题\r"
-                        Task.Delay(100, cancellation.Token).GetAwaiter().GetResult()
-                        Expect.contains (actionsSeen.ToArray()) (ClientAction.RenameSession "新标题") "Enter submits title"
+
+                        Expect.isTrue
+                            (SpinWait.SpinUntil(
+                                (fun () -> actionsSeen.ToArray() |> Array.contains (ClientAction.RenameSession "新标题")),
+                                TimeSpan.FromSeconds 5.
+                            ))
+                            "Enter submits title"
                     finally
                         stopView app running
 
