@@ -42,12 +42,7 @@ let private change name value (data: JsonElement) =
     JsonSerializer.SerializeToElement node
 
 let private request operation fields state =
-    let action =
-        ClientState.query
-            (RequestOperation.Workspace operation)
-            (Request.operationName (RequestOperation.Workspace operation))
-            fields
-            state
+    let action = WorkspaceResponseFixtures.query operation fields state
 
     let loading, effects = ClientTransition.update 100 40 (ClientEvent.Act action) state
 
@@ -380,11 +375,38 @@ let tests =
                     Expect.isSome restored.panel.Value.notice "saved owner retains failure"
                     Expect.isNone restored.panel.Value.request "saved request retired"
 
+                testCase "typed captures reject invalid provenance without consuming the draft"
+                <| fun () ->
+                    let initial = ClientState.create (absolutePath "/project") "draft"
+
+                    let editing =
+                        act (ClientAction.SetEditor("draft:message", Galatea.Terminal.TextEditor("unsent"))) initial
+
+                    let source = ItemCaptureSource.fromContext "input:record" None true false
+
+                    for invalid in
+                        [ { source with id = "" }
+                          { source with kind = "diff" }
+                          { source with rangeStart = Some -1L }
+                          { source with
+                              path = Some(String.replicate 4096 "x") } ] do
+                        let next, effects =
+                            ClientState.update
+                                (ClientEvent.Act(
+                                    ClientState.workspace (WorkspaceAction.CaptureText("selection", invalid)) editing
+                                ))
+                                editing
+
+                        Expect.isEmpty effects "invalid source never reaches either transport"
+                        Expect.isEmpty next.pending "no request is admitted locally"
+                        Expect.isSome next.notice "the invalid source is visible"
+                        Expect.equal next.interaction.editors["draft:message"].Text "unsent" "draft remains available"
+
                 testCase "captured selection uses supported provenance and the displayed version"
                 <| fun () ->
                     let loaded = first ()
                     let page = (loadedText loaded).Value
-                    let source = ItemCaptureSource.fromWorkspace page
+                    let source = ItemCaptureSource.fromWorkspace page |> CaptureSource.toJson
                     Expect.equal (ClientJson.text "kind" source) "diff" "diff source"
                     Expect.equal (ClientJson.text "version" source) "v1" "displayed version"
 
@@ -399,14 +421,20 @@ let tests =
                         "displayed bytes"
 
                     Expect.isNone (ClientJson.field "comparison" source) "unsupported source fields are not sent"
-                    let selected = ItemCaptureSource.fromContext page.path (Some page) true false
+
+                    let selected =
+                        ItemCaptureSource.fromContext page.path (Some page) true false
+                        |> CaptureSource.toJson
 
                     Expect.isNone
                         (ClientJson.field "range_start" selected)
                         "selection without offsets does not claim the full page range"
 
                     Expect.isNone (ClientJson.field "range_end" selected) "unknown selection end stays absent"
-                    let context = ItemCaptureSource.fromContext page.path (Some page) false false
+
+                    let context =
+                        ItemCaptureSource.fromContext page.path (Some page) false false
+                        |> CaptureSource.toJson
 
                     Expect.equal
                         (context.GetRawText())

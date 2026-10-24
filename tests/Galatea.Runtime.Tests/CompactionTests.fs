@@ -517,7 +517,13 @@ let tests =
                                           content = ExactText.tryCreate 4096L "native-tool-response" |> ok } }
 
                         let _, children, _ =
-                            store.CommitTurn(limits, observation.id, returned, (fun _ _ -> Ok(None)), now ())
+                            store.CommitTurn(
+                                limits,
+                                observation.id,
+                                returned,
+                                (fun _ _ -> Ok(CallResources.execution None)),
+                                now ()
+                            )
                             |> ok
 
                         let _, running = store.StartTool(children.Head.id, now ()) |> ok

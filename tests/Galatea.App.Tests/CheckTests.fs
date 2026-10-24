@@ -40,11 +40,11 @@ let private call = ToolRequest.ofNative native
 let private checker write execute =
     { declaration = ToolContracts.declaration "verify" "Configured checker" "{}"
       isAvailable = fun session -> not write || ToolAdapter.writable session.binding
-      resourceKey = (fun _ _ -> Ok(Some "fixture"))
+      resources = (fun _ _ -> Ok(CallResources.execution (Some "fixture")))
 
       execute = execute }
 
-let private fixture action =
+let private fixtureWithTools tools action =
     let root =
         Path.Combine(Path.GetTempPath(), "galatea-check-" + Guid.NewGuid().ToString("N"))
 
@@ -56,7 +56,7 @@ let private fixture action =
               dialect = "test"
               reasoningEffort = None
               workingDirectory = root
-              tools = set [ "check"; "verify" ]
+              tools = tools
               readScope = [ root ]
               writeScope = [ root ] }
 
@@ -87,6 +87,64 @@ let private fixture action =
     finally
         if Directory.Exists root then
             Directory.Delete(root, true)
+
+let private fixture action =
+    fixtureWithTools (set [ "check"; "verify" ]) action
+
+let private turn (store: Store) (context: OperationContext) (tool: ToolAdapter) names =
+    let history, envelopes = store.Conversation(context.session, limits) |> ok
+    let inputs = store.PendingInputs context.session |> ok
+
+    let request: TurnRequest =
+        { session = context.session
+          purpose = ModelPurpose.Respond
+          binding = (store.Session context.session |> ok |> Option.get).binding
+          prefix = body "instructions"
+          prefixDigest = "prefix"
+          tools = [ tool.declaration ]
+          envelopes = envelopes
+          inputs = inputs |> List.map _.id
+          conversation = Transcript.appendInputs history inputs }
+
+    let _, observation = store.BeginModelStep(request, Instant 1L) |> ok
+
+    let response: TurnResponse =
+        { items =
+            names
+            |> List.mapi (fun index name ->
+                ModelItem.ToolCall
+                    { native with
+                        providerCallId = string index
+                        arguments = JsonSerializer.Serialize {| name = name |} |> text })
+          envelope = None
+          visibleReasoning = None
+          stopReason = StopReason.ToolUse
+          usage = ModelUsage.unknown }
+
+    observation, response
+
+let private admitCheck store context tool =
+    let observation, response = turn store context tool [ "tests" ]
+
+    let _, calls, _ =
+        store.CommitTurn(limits, observation.id, response, tool.resources, Instant 2L)
+        |> ok
+
+    calls |> List.exactlyOne
+
+let private bindTools (store: Store) session tools =
+    store.ApplyControl(
+        limits,
+        session,
+        Guid.NewGuid().ToString("N"),
+        InputSource.User,
+        SessionControl.Bind
+            { BindingChange.empty with
+                tools = Some tools },
+        Instant 4L
+    )
+    |> ok
+    |> ignore
 
 let private decodeResult =
     function
@@ -135,39 +193,299 @@ let tests =
                         let otherCheck =
                             { firstCheck with
                                 declaration = ToolContracts.declaration "publish-test" "test" "{}"
-                                resourceKey = (fun _ _ -> Ok(Some "other-resource")) }
+                                resources = (fun _ _ -> Ok(CallResources.execution (Some "other-resource"))) }
 
                         let config =
                             configuration
                             |> Map.add "other" (CheckConfiguration.Tool("publish-test", text "{}"))
 
                         let tool = CheckTool.create None None limits store [ firstCheck; otherCheck ] config
-                        let key = tool.resourceKey context.callId call |> ok
+                        let key = tool.resources context.callId call |> ok
 
-                        Expect.equal key (Some "fixture") "selected resource"
+                        Expect.equal key (CallResources.execution (Some "fixture")) "selected resource"
 
                         let key =
-                            tool.resourceKey
+                            tool.resources
                                 context.callId
                                 { call with
                                     arguments = text """{"name":"other"}""" }
                             |> ok
 
-                        Expect.equal key (Some "other-resource") "other check has independent conditions"
+                        Expect.equal
+                            key
+                            (CallResources.execution (Some "other-resource"))
+                            "other check has independent conditions"
 
                         Expect.isError
-                            (tool.resourceKey
+                            (tool.resources
                                 context.callId
                                 { call with
                                     arguments = text """{"name":"tests","arguments":{}}""" })
                             "caller cannot alter configured command"
 
                         Expect.isError
-                            (tool.resourceKey
+                            (tool.resources
                                 context.callId
                                 { call with
                                     arguments = text """{"name":"missing"}""" })
                             "unknown requirement refused")
+                testCase "resource storage failures escape aliases and roll back the whole turn"
+                <| fun () ->
+                    fixture (fun store _ context ->
+                        let failure = StoreFailure(IOException "resource ledger unavailable")
+                        let mutable visited = []
+
+                        let underlying =
+                            { checker false (fun _ _ _ -> failtest "admission cannot execute tools") with
+                                resources =
+                                    fun _ request ->
+                                        let arguments = ExactText.value request.arguments
+                                        visited <- visited @ [ arguments ]
+
+                                        if arguments = "{\"fail\":true}" then
+                                            raise failure
+
+                                        Ok(CallResources.execution None) }
+
+                        let config =
+                            configuration
+                            |> Map.add "fatal" (CheckConfiguration.Tool("verify", text "{\"fail\":true}"))
+
+                        let alias = CheckTool.create None None limits store [ underlying ] config
+                        let observation, response = turn store context alias [ "tests"; "fatal"; "tests" ]
+                        let callsBefore = store.Calls() |> ok
+                        let observationsBefore = store.Observations() |> ok
+
+                        let caught =
+                            try
+                                store.CommitTurn(limits, observation.id, response, alias.resources, Instant 2L)
+                                |> ignore
+
+                                None
+                            with error ->
+                                Some error
+
+                        Expect.isTrue
+                            (caught |> Option.exists (fun error -> obj.ReferenceEquals(error, failure)))
+                            "the original storage failure remains fatal"
+
+                        Expect.equal visited.Length 2 "later siblings are not admitted"
+                        Expect.equal (store.Calls() |> ok) callsBefore "earlier siblings roll back"
+                        Expect.equal (store.Observations() |> ok) observationsBefore "model completion rolls back"
+
+                        let healthy =
+                            { underlying with
+                                resources = fun _ _ -> Ok(CallResources.execution None) }
+
+                        let retry = CheckTool.create None None limits store [ healthy ] config
+
+                        let _, calls, _ =
+                            store.CommitTurn(limits, observation.id, response, retry.resources, Instant 3L)
+                            |> ok
+
+                        Expect.equal calls.Length 3 "the original turn can be committed once after recovery")
+                testCase "delegation aliases execute the complete child lifecycle with original identities"
+                <| fun () ->
+                    fixtureWithTools (set [ "check"; "delegate" ]) (fun store _ context ->
+                        let underlying = DelegateTool.create limits store Map.empty
+
+                        let execute arguments =
+                            let alias =
+                                CheckTool.create
+                                    None
+                                    None
+                                    limits
+                                    store
+                                    [ underlying ]
+                                    (Map.ofList [ "tests", CheckConfiguration.Tool("delegate", text arguments) ])
+
+                            let admitted = admitCheck store context alias
+                            let _, observation = store.StartTool(admitted.id, Instant 3L) |> ok
+
+                            let invocation =
+                                { context with
+                                    callId = admitted.id
+                                    binding = admitted.binding }
+
+                            let outcome =
+                                alias.execute invocation call CancellationToken.None
+                                |> fun task -> task.GetAwaiter().GetResult()
+
+                            let content = decodeResult outcome |> Option.get |> Content.preview
+                            store.CompleteTool(limits, observation.id, outcome, Instant 4L) |> ok |> ignore
+
+                            match (store.Call admitted.id |> ok).target with
+                            | CallTarget.Tool(tool, _) ->
+                                Expect.equal tool.name "check" "history keeps the original tool"
+                            | _ -> failtest "Expected a tool Call"
+
+                            admitted, content
+
+                        let _, started =
+                            execute """{"operation":"start","objective":"Inspect the artifact."}"""
+
+                        use result = JsonDocument.Parse started
+                        let childText = result.RootElement.GetProperty("child") |> JsonValue.asString
+                        let child = SessionId.tryParse childText |> ok
+
+                        let arguments operation =
+                            JsonSerializer.Serialize
+                                {| operation = operation
+                                   target = childText
+                                   message = "Inspect changes." |}
+
+                        execute (arguments "send") |> ignore
+                        Expect.isTrue ((store.PendingInputs child |> ok).Length >= 2) "child messages are retained"
+
+                        execute (
+                            JsonSerializer.Serialize
+                                {| operation = "status"
+                                   target = childText |}
+                        )
+                        |> ignore
+
+                        let waitCall, _ =
+                            execute (
+                                JsonSerializer.Serialize
+                                    {| operation = "wait"
+                                       target = childText
+                                       timeout_ms = 1 |}
+                            )
+
+                        Expect.equal
+                            waitCall.resources
+                            CallResources.subscription
+                            "wait does not consume an execution slot"
+
+                        execute (
+                            JsonSerializer.Serialize
+                                {| operation = "cancel"
+                                   target = childText |}
+                        )
+                        |> ignore
+
+                        Expect.equal
+                            (store.AdvanceChildren(limits, Instant 5L) |> ok)
+                            1
+                            "cancellation delivers its final notification"
+
+                        execute (arguments "followup") |> ignore
+                        Expect.isNonEmpty (store.PendingInputs child |> ok) "followup submits a new task"
+                        Expect.isError (store.DelegateStatus(waitCall.id, child)) "completed aliases lose authority")
+                testCase "delegation requires captured and current grants for both alias and delegate"
+                <| fun () ->
+                    for captured, current in
+                        [ set [ "check" ], set [ "check"; "delegate" ]
+                          set [ "check"; "delegate" ], set [ "check" ]
+                          set [ "check"; "delegate" ], set [ "delegate" ] ] do
+                        fixtureWithTools captured (fun store _ context ->
+                            let underlying = DelegateTool.create limits store Map.empty
+
+                            let alias =
+                                CheckTool.create
+                                    None
+                                    None
+                                    limits
+                                    store
+                                    [ underlying ]
+                                    (Map.ofList
+                                        [ "tests",
+                                          CheckConfiguration.Tool(
+                                              "delegate",
+                                              text """{"operation":"wait","timeout_ms":1}"""
+                                          ) ])
+
+                            let admitted = admitCheck store context alias
+                            store.StartTool(admitted.id, Instant 3L) |> ok |> ignore
+                            bindTools store context.session current
+
+                            Expect.isError
+                                (store.StartedChild admitted.id)
+                                "creation checks captured and current grants"
+
+                            let waiting =
+                                store
+                                    .WaitDelegate(admitted.id, None, 1, CancellationToken.None)
+                                    .GetAwaiter()
+                                    .GetResult()
+
+                            Expect.isError waiting "waiting uses the same authority check")
+                testCase "cancelled delegation aliases cannot retain authority"
+                <| fun () ->
+                    fixtureWithTools (set [ "check"; "delegate" ]) (fun store _ context ->
+                        let underlying = DelegateTool.create limits store Map.empty
+
+                        let alias =
+                            CheckTool.create
+                                None
+                                None
+                                limits
+                                store
+                                [ underlying ]
+                                (Map.ofList
+                                    [ "tests",
+                                      CheckConfiguration.Tool(
+                                          "delegate",
+                                          text """{"operation":"wait","timeout_ms":1}"""
+                                      ) ])
+
+                        let admitted = admitCheck store context alias
+                        Expect.isError (store.StartedChild admitted.id) "queued aliases cannot act"
+                        store.StartTool(admitted.id, Instant 3L) |> ok |> ignore
+
+                        store.ApplyControl(
+                            limits,
+                            context.session,
+                            "cancel",
+                            InputSource.User,
+                            SessionControl.Cancel,
+                            Instant 4L
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.isError (store.StartedChild admitted.id) "cancelled aliases cannot create children"
+
+                        Expect.isError
+                            (store.WaitDelegate(admitted.id, None, 1, CancellationToken.None).GetAwaiter().GetResult())
+                            "cancelled aliases cannot wait")
+                testCase "configured aliases preserve delegation subscription capacity"
+                <| fun () ->
+                    fixture (fun store _ context ->
+                        let delegateTool = DelegateTool.create limits store Map.empty
+
+                        let config =
+                            Map.ofList [ "wait", CheckConfiguration.Tool("delegate", text """{"operation":"wait"}""") ]
+
+                        let alias = CheckTool.create None None limits store [ delegateTool ] config
+
+                        let resources =
+                            alias.resources
+                                context.callId
+                                { call with
+                                    arguments = text """{"name":"wait"}""" }
+                            |> ok
+
+                        Expect.equal
+                            resources
+                            CallResources.subscription
+                            "the alias keeps the selected adapter's resource requirements"
+
+                        Expect.equal
+                            (delegateTool.resources
+                                context.callId
+                                { call with
+                                    arguments = text """{"operation":"status"}""" }
+                             |> ok)
+                            (CallResources.execution None)
+                            "ordinary delegation actions still consume capacity"
+
+                        Expect.isError
+                            (delegateTool.resources
+                                context.callId
+                                { call with
+                                    arguments = text """{"operation":42}""" })
+                            "invalid operation types cannot receive a subscription grant")
                 testCase "invalid missing and ambiguous receipts remain unknown"
                 <| fun () ->
                     fixture (fun store _ context ->

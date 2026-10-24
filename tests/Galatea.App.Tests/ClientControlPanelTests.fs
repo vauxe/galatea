@@ -434,6 +434,67 @@ let tests =
                         replace settled
                         absent presentation token "Loading"
                         Expect.equal (tabRow ()) loadingY "the response leaves each control in place")
+                testCase "settings and connection setup submit the reviewed draft version"
+                <| fun _ ->
+                    for panelName, buttonName in [ "settings", "Apply"; "setup", "Save defaults" ] do
+                        let state = initial panelName
+
+                        let settings =
+                            { SettingsFixtures.defaults with
+                                version = "v2" }
+
+                        let model =
+                            { TerminalPanelModel.empty with
+                                settingsScope = "Defaults" }
+                            |> TerminalPanelModel.update (
+                                TerminalPanelAction.SelectDefaultField("model", "my-edit", "v1")
+                            )
+
+                        let state =
+                            { state with
+                                panel =
+                                    state.panel
+                                    |> Option.map (fun panel ->
+                                        { panel with
+                                            data = Some(ClientPanelData.Settings settings) })
+                                panelModels = Map.ofList [ "draft", model ] }
+
+                        inspectSized 110 50 state (fun presentation token _ _ snapshot ->
+                            shown presentation token "Saved model: echo"
+                            shown presentation token buttonName
+                            click presentation (panelName + ":button:" + buttonName)
+
+                            let submitted =
+                                SpinWait.SpinUntil(
+                                    (fun () ->
+                                        snapshot ()
+                                        |> snd
+                                        |> List.exists (function
+                                            | ClientEffect.Send(Request.Settings(_, SettingsRequest.SetDefaults _)) ->
+                                                true
+                                            | _ -> false)),
+                                    TimeSpan.FromSeconds 2.
+                                )
+
+                            Expect.isTrue submitted "the form submits through client state"
+
+                            let request =
+                                snapshot ()
+                                |> snd
+                                |> List.pick (function
+                                    | ClientEffect.Send(Request.Settings(_, request)) -> Some request
+                                    | _ -> None)
+
+                            Expect.equal
+                                request
+                                (SettingsRequest.SetDefaults("v1", [ SettingEdit.Model(Some "my-edit") ]))
+                                "both forms preserve the old version and submit only the draft"
+
+                            shown presentation token "Saving defaults. New edits remain in the draft."
+
+                            Expect.isNone
+                                (presentation.Bounds(panelName + ":button:" + buttonName))
+                                "the form shows its pending save instead of another save button")
                 testCase "Tools Edit access opens current Session settings and Apply binds this Session"
                 <| fun _ ->
                     let state = initial "tools"
@@ -457,7 +518,7 @@ let tests =
                         act (
                             ClientAction.UpdatePanel(
                                 "draft",
-                                TerminalPanelAction.SetSelectedField(
+                                TerminalPanelAction.SelectSessionField(
                                     ("draft", "settings", "Session", "read_scope"),
                                     "read_scope",
                                     "/report\n/shared"

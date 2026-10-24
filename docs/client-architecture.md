@@ -150,7 +150,38 @@ Settings use `SettingsRequest` and `SettingsSnapshot` from the operation boundar
 Panels read these values directly; they do not reinterpret settings JSON.
 [Settings operations](client.md#settings-operations) defines edits, validation, and failure behavior.
 
+Model and connection setup panels request settings when opened. Each panel owns its response snapshot and never falls back to startup defaults.
+`conversationDefaults` supplies effective and project defaults for new conversations; it is not a saved-configuration editor snapshot.
+
+Settings refresh replaces only the request held by the active view.
+Covered views retain their requests, including earlier instances with the same panel name.
+Panel names group feedback; they do not identify a navigation instance.
+Read responses update current and covered panels by request identity.
+
+Configuration writes belong to pending operations, not a panel's read slot.
+A successful write updates saved settings and confirmation notices in all current and covered configuration panels.
+It retires outstanding editor reads and resolves their failures, including failures from closed views.
+Late replies cannot replace the confirmed settings.
+
+Explicit refresh after confirmation starts a new read. Running defaults and project-default reads remain independent.
+A failed write preserves editor reads and drafts, and reports its own failure.
+
+Configuration writes never supersede earlier writes.
+Each client admits one configuration save until its response arrives; pending requests supply that state without a separate lock or queue.
+Repeated saves emit no additional write. New edits remain local and require explicit submission after the pending save completes.
+Disconnect retires the pending write locally and preserves the draft. Reconnect does not resend the uncertain write automatically.
+
+The transition validates settings editor text before it constructs a typed `SettingEdit`.
+Default settings and connection setup share a `ConfigurationDraft` containing edited fields and their reviewed configuration version.
+Refreshing settings never changes that version. Explicit review can retain edits against the displayed version; discard removes the draft.
+A matching save receipt clears the submitted draft only when its version and values remain unchanged.
+Edits made while saving remain available for review, including when another conversation is selected.
+
+The default draft owns its selected field. Session settings retain a separate selection, unaffected by default-save receipts or discard actions.
+
 Workspace requests use `WorkspaceRequest` and operation-specific `WorkspaceAction` values through App and pending client state.
+Client actions construct typed requests directly, and the transition allocates their request identities.
+Request construction does not round-trip through JSON.
 Response matching reads typed paths, positions, limits, cursors, and capture provenance from the pending request.
 It does not decode those arguments again from JSON.
 
@@ -158,6 +189,8 @@ Workspace replies use `WorkspaceReply` from App through client validation and pa
 Directory trees, search hits, Git entries, and captured references retain typed records.
 Views read those records directly; they do not reinterpret response JSON.
 File captures retain observed ranges and digests; supplied text retains unverified provenance.
+Capture actions carry typed `CaptureSource` values from selection through submission.
+The client and backend validate these values before sending requests or retaining content.
 
 Workspace previews and diffs use `WorkspaceText` after protocol and request validation.
 Each panel or reader owns its typed content; the shared browser model has no preview or diff copy.

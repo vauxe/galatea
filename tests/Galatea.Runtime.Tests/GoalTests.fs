@@ -25,7 +25,7 @@ let private owner = InputSource.User
 
 let private definition objective = { objective = text objective }
 
-let private checkBinding = (fun _ _ -> Ok None)
+let private checkBinding = (fun _ _ -> Ok(CallResources.execution None))
 
 let private goalForChecks (store: Store) session instant =
     store.ApplyControl(
@@ -206,7 +206,7 @@ let tests =
                                       parent = None
                                       target = CallTarget.Tool({ name = "work"; arguments = text "{}" }, None)
                                       binding = binding
-                                      exclusionKey = None }
+                                      resources = CallResources.execution None }
 
                                 StoreRecords.enqueueTool transaction call
                                 call)
@@ -506,7 +506,13 @@ let tests =
                               usage = ModelUsage.unknown }
 
                         let _, children, _ =
-                            store.CommitTurn(limits, observation.id, response, (fun _ _ -> Ok(None)), Instant 4L)
+                            store.CommitTurn(
+                                limits,
+                                observation.id,
+                                response,
+                                (fun _ _ -> Ok(CallResources.execution None)),
+                                Instant 4L
+                            )
                             |> ok
 
                         for recorded in call :: children do

@@ -127,11 +127,11 @@ let private emptyModel =
 let private tool key execute =
     { declaration = declaration
       isAvailable = fun _ -> true
-      resourceKey = (key)
+      resources = (key)
 
       execute = execute }
 
-let private prepareSession (store: Store) directory selector items key =
+let private prepareSessionWithResources (store: Store) directory selector items resources =
     let receipt =
         store.AdmitMessage(
             contentLimits,
@@ -144,10 +144,13 @@ let private prepareSession (store: Store) directory selector items key =
         store.BeginModelStep(request store directory receipt, now ()) |> ok
 
     let _, calls, _ =
-        store.CommitTurn(contentLimits, observation.id, response items, (fun _ _ -> Ok(key)), now ())
+        store.CommitTurn(contentLimits, observation.id, response items, (fun _ _ -> Ok resources), now ())
         |> ok
 
     receipt.session, calls
+
+let private prepareSession store directory selector items key =
+    prepareSessionWithResources store directory selector items (CallResources.execution key)
 
 let private prepare store directory items key =
     prepareSession store directory "main" items key
@@ -179,7 +182,13 @@ let private prepareGoalCall (store: Store) directory =
         |> ok
 
     let _, calls, _ =
-        store.CommitTurn(contentLimits, observation.id, response [ toolCall "work" ], (fun _ _ -> Ok(None)), Instant 2L)
+        store.CommitTurn(
+            contentLimits,
+            observation.id,
+            response [ toolCall "work" ],
+            (fun _ _ -> Ok(CallResources.execution None)),
+            Instant 2L
+        )
         |> ok
 
     receipt.session, calls.Head
@@ -197,7 +206,7 @@ let tests =
                         let _, calls = prepare store directory [ toolCall "failure" ] None
 
                         let adapter =
-                            tool (fun _ _ -> Ok None) (fun _ _ _ ->
+                            tool (fun _ _ -> Ok(CallResources.execution None)) (fun _ _ _ ->
                                 task {
                                     store.Transact(fun transaction ->
                                         StoreRecords.scalar transaction "SELECT * FROM missing_table;" [] |> ignore)
@@ -335,7 +344,7 @@ let tests =
                         let mutable current = 10L
 
                         let adapter =
-                            tool (fun _ _ -> Ok None) (fun _ _ token ->
+                            tool (fun _ _ -> Ok(CallResources.execution None)) (fun _ _ token ->
                                 token.Register(fun () -> cancelled.TrySetResult() |> ignore) |> ignore
                                 started.TrySetResult() |> ignore
                                 physical.Task)
@@ -566,7 +575,7 @@ let tests =
                             Execution(
                                 store,
                                 settings
-                                    [ tool (fun _ _ -> Ok None) (fun _ _ _ ->
+                                    [ tool (fun _ _ -> Ok(CallResources.execution None)) (fun _ _ _ ->
                                           Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))) ]
                                     emptyModel
                             )
@@ -671,7 +680,7 @@ let tests =
 
                         let configuration =
                             { settings
-                                  [ tool (fun _ _ -> Ok None) (fun _ _ _ ->
+                                  [ tool (fun _ _ -> Ok(CallResources.execution None)) (fun _ _ _ ->
                                         Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))) ]
                                   emptyModel with
                                 notify =
@@ -1382,7 +1391,7 @@ let tests =
                                 { contentLimits with maxParts = 256 },
                                 turn.id,
                                 response items,
-                                (fun _ _ -> Ok(None)),
+                                (fun _ _ -> Ok(CallResources.execution None)),
                                 now ()
                             )
                             |> ok
@@ -1562,6 +1571,87 @@ let tests =
                                 recorded
                                 [ complete |> Option.defaultValue "partial summary" ]
                                 "streamed reasoning fills only a missing complete summary")
+                testCase "captured subscriptions neither consume nor require execution capacity"
+                <| fun () ->
+                    for subscriptionFirst in [ false; true ] do
+                        temporary (fun directory ->
+                            let busy, waiting, queued, queuedCall, waitingCall =
+                                use staging = Store.openDirectory directory |> ok
+                                let busy, _ = prepareSession staging directory "busy" [ toolCall "busy" ] None
+
+                                let waiting, calls =
+                                    prepareSessionWithResources
+                                        staging
+                                        directory
+                                        "subscription"
+                                        [ toolCall "observe" ]
+                                        CallResources.subscription
+
+                                let queued, queuedCalls =
+                                    prepareSession staging directory "queued" [ toolCall "queued" ] None
+
+                                busy, waiting, queued, queuedCalls.Head, calls.Head
+
+                            use store = Store.openDirectory directory |> ok
+
+                            let saved =
+                                store.Calls()
+                                |> ok
+                                |> List.map fst
+                                |> List.find (fun call -> call.id = waitingCall.id)
+
+                            Expect.equal
+                                saved.resources
+                                CallResources.subscription
+                                "classification survives a store reopen"
+
+                            let release = gates ()
+                            let mutable entered = 0
+
+                            let adapter =
+                                tool
+                                    (fun _ _ -> failtest "Previously admitted resources must not be reclassified")
+                                    (fun _ _ token ->
+                                        task {
+                                            Interlocked.Increment(&entered) |> ignore
+                                            do! release.Task.WaitAsync token
+                                            return CallOutcome.Returned(ToolOutput.Content None)
+                                        })
+
+                            let configuration =
+                                { settings [ adapter ] emptyModel with
+                                    limits =
+                                        { ExecutionLimits.defaults with
+                                            maxRunningCalls = 1 } }
+
+                            let execution = Execution(store, configuration)
+                            let first, second = if subscriptionFirst then waiting, busy else busy, waiting
+
+                            try
+                                pump execution first (fun () -> Volatile.Read(&entered) = 1)
+                                |> fun work -> work.GetAwaiter().GetResult()
+
+                                pump execution second (fun () -> Volatile.Read(&entered) = 2)
+                                |> fun work -> work.GetAwaiter().GetResult()
+
+                                execution.Step(queued, CancellationToken.None).GetAwaiter().GetResult()
+                                |> ignore
+
+                                Expect.equal entered 2 "scheduler keeps ordinary work queued at capacity"
+
+                                Expect.isError
+                                    (store.StartTool(queuedCall.id, now ()))
+                                    "store admission enforces the same capacity"
+
+                                release.SetResult()
+
+                                for session in [ first; second; queued ] do
+                                    execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
+
+                                Expect.equal entered 3 "ordinary work proceeds after its slot is released"
+                            finally
+                                release.TrySetResult() |> ignore
+                                execution.Drain().GetAwaiter().GetResult())
                 testCase "independent work overlaps while work sharing an exclusion key waits"
                 <| fun () ->
                     for key in [ None; Some "resource" ] do
@@ -1574,7 +1664,7 @@ let tests =
                             let mutable entered = 0
 
                             let adapter =
-                                tool (fun _ _ -> Ok key) (fun _ _ token ->
+                                tool (fun _ _ -> Ok(CallResources.execution key)) (fun _ _ token ->
                                     task {
                                         Interlocked.Increment(&entered) |> ignore
                                         do! release.Task.WaitAsync token
@@ -1635,7 +1725,7 @@ let tests =
                         let mutable newEntered = 0
 
                         let adapter =
-                            tool (fun _ _ -> Ok None) (fun context _ _ ->
+                            tool (fun _ _ -> Ok(CallResources.execution None)) (fun context _ _ ->
                                 if context.session = oldSession then
                                     oldPhysical.Task
                                 else
@@ -1707,7 +1797,9 @@ let tests =
                             let problems = Collections.Concurrent.ConcurrentQueue<string>()
 
                             let configuration =
-                                { settings [ tool (fun _ _ -> Ok None) (fun _ _ _ -> physical.Task) ] emptyModel with
+                                { settings
+                                      [ tool (fun _ _ -> Ok(CallResources.execution None)) (fun _ _ _ -> physical.Task) ]
+                                      emptyModel with
                                     operationTimeout = TimeSpan.FromMilliseconds 50.0
                                     notify =
                                         function
@@ -1870,7 +1962,7 @@ let tests =
                         let requests = Collections.Concurrent.ConcurrentQueue<TurnRequest>()
 
                         let adapter =
-                            tool (fun _ _ -> Ok None) (fun context _ token ->
+                            tool (fun _ _ -> Ok(CallResources.execution None)) (fun context _ token ->
                                 task {
                                     let call = calls |> List.find (fun call -> call.id = context.callId)
 
@@ -2004,7 +2096,7 @@ let tests =
                                 Collections.Concurrent.ConcurrentQueue<SessionId * TaskCompletionSource<unit>>()
 
                             let adapter =
-                                tool (fun _ _ -> Ok None) (fun context _ token ->
+                                tool (fun _ _ -> Ok(CallResources.execution None)) (fun context _ token ->
                                     task {
                                         let release = gates ()
                                         entries.Enqueue(context.session, release)
@@ -2423,7 +2515,7 @@ let tests =
                         let executed = ResizeArray<string>()
 
                         let adapter =
-                            tool (fun _ _ -> Ok(Some "shared-resource")) (fun context _ _ ->
+                            tool (fun _ _ -> Ok(CallResources.execution (Some "shared-resource"))) (fun context _ _ ->
                                 let name =
                                     if context.callId = calls.Head.id then "unknown"
                                     elif context.callId = calls[1].id then "sibling"
@@ -2497,7 +2589,7 @@ let tests =
                         let observed = ResizeArray<TurnRequest>()
 
                         let adapter =
-                            tool (fun _ _ -> Ok None) (fun _ _ _ ->
+                            tool (fun _ _ -> Ok(CallResources.execution None)) (fun _ _ _ ->
                                 executed <- executed + 1
                                 Task.FromResult(CallOutcome.Returned(ToolOutput.Content None)))
 

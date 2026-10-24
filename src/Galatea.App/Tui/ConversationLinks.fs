@@ -6,7 +6,7 @@ open System.Text.RegularExpressions
 [<RequireQualifiedAccess>]
 type ConversationLink =
     | Web of Uri
-    | File of path: string * line: int64
+    | File of path: string * line: int
 
 module ConversationLinks =
     /// File locations are sent to the authorized workspace reader, never executed locally.
@@ -54,17 +54,18 @@ module ConversationLinks =
 
                 let line =
                     if location.Success then
-                        match Int64.TryParse location.Groups[2].Value with
-                        | true, value -> value
-                        | _ -> 1L
+                        match Int32.TryParse location.Groups[2].Value with
+                        | true, value -> Some value
+                        | _ -> None
                     else
-                        1L
+                        Some 1
 
                 if
-                    String.IsNullOrWhiteSpace path
+                    line.IsNone
+                    || String.IsNullOrWhiteSpace path
                     || path |> Seq.exists Char.IsControl
                     || scheme && not drive
                 then
                     None
                 else
-                    Some(ConversationLink.File(path, line))
+                    Some(ConversationLink.File(path, line.Value))

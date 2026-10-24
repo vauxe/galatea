@@ -979,13 +979,23 @@ let tests =
                 <| fun _ ->
                     Expect.equal
                         (ConversationLinks.parse "src/A.fs:42")
-                        (Some(ConversationLink.File("src/A.fs", 42L)))
+                        (Some(ConversationLink.File("src/A.fs", 42)))
                         "colon line suffix"
 
                     Expect.equal
                         (ConversationLinks.parse "src/A.fs#L7")
-                        (Some(ConversationLink.File("src/A.fs", 7L)))
+                        (Some(ConversationLink.File("src/A.fs", 7)))
                         "fragment line suffix"
+
+                    Expect.equal
+                        (ConversationLinks.parse "src/A.fs:2147483647")
+                        (Some(ConversationLink.File("src/A.fs", System.Int32.MaxValue)))
+                        "the largest supported preview line remains exact"
+
+                    for link in [ "src/A.fs:2147483648"; "src/A.fs#L9223372036854775808" ] do
+                        Expect.isNone
+                            (ConversationLinks.parse link)
+                            "out-of-range lines cannot wrap or fall back to line one"
 
                     match ConversationLinks.parse "https://example.test/a" with
                     | Some(ConversationLink.Web uri) ->

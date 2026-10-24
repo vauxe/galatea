@@ -378,6 +378,9 @@ Nullable fields must be explicit.
 A failed local edit displays its reason and preserves drafts.
 A settings reply cannot satisfy a capability query, or the reverse.
 
+A default-edit draft retains the configuration version reviewed when editing started.
+Later reads cannot authorize that draft against a newer version without explicit review.
+
 ## Local access
 
 The foreground process runs with its operating-system identity and configured tool grants.

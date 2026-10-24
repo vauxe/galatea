@@ -57,6 +57,7 @@ module internal Schema =
               goal_revision INTEGER,
               cancelled INTEGER NOT NULL DEFAULT 0 CHECK (cancelled IN (0, 1, 2)),
               exclusion_key TEXT,
+              consumes_slot INTEGER NOT NULL CHECK (consumes_slot IN (0, 1)),
               context_wait INTEGER NOT NULL DEFAULT 0 CHECK (context_wait IN (0, 1)),
               initial_result INTEGER NOT NULL DEFAULT 0 CHECK (initial_result IN (0, 1)),
               kind TEXT NOT NULL CHECK (kind IN ('model', 'tool')),

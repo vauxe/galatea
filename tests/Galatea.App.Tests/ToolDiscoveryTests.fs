@@ -58,7 +58,7 @@ let private publicationBoundaries () =
             |> List.map (fun declaration ->
                 { declaration = declaration
                   isAvailable = fun _ -> true
-                  resourceKey = (fun _ _ -> Ok None)
+                  resources = (fun _ _ -> Ok(CallResources.execution None))
 
                   execute = fun _ _ _ -> failtest "Publication does not execute tools." })
 
@@ -99,7 +99,7 @@ let tests =
                         |> List.map (fun name ->
                             { declaration = ToolContracts.declaration name "Fixture" "{}"
                               isAvailable = fun _ -> true
-                              resourceKey = (fun _ _ -> Ok None)
+                              resources = (fun _ _ -> Ok(CallResources.execution None))
 
                               execute = fun _ _ _ -> failtest "Publication must not execute tools." })
 
@@ -183,7 +183,7 @@ let tests =
                                                 "Fixture tool"
                                                 "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
                                           isAvailable = fun _ -> true
-                                          resourceKey = (fun _ _ -> Ok None)
+                                          resources = (fun _ _ -> Ok(CallResources.execution None))
 
                                           execute = fun _ _ _ -> failtest "Discovery does not execute selected tools." })
 

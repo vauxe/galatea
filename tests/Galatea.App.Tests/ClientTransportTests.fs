@@ -617,7 +617,7 @@ let tests =
                               tools = set [ "read" ]
                               readScope = []
                               writeScope = [] }
-                          exclusionKey = None }
+                          resources = CallResources.execution None }
 
                     let limits =
                         { maxParts = 8
@@ -823,28 +823,20 @@ let tests =
 
                         Expect.isError (Protocol.decode 4096 wire) "unsupported Goal fields are refused before mutation"
 
-                testCase "shared request construction rejects duplicate headers and fields"
+                testCase "wire requests reject duplicate headers and unsupported fields"
                 <| fun () ->
-                    let text = JsonSerializer.SerializeToElement "unexpected"
+                    let directory =
+                        JsonSerializer.Serialize(Galatea.App.TestPaths.absolutePath "/project")
 
-                    for field in [ "kind"; "id"; "operation"; "control" ] do
-                        Expect.throws
-                            (fun () ->
-                                Request.create
-                                    "request"
-                                    (RequestOperation.Workspace WorkspaceOperation.Preview)
-                                    [ field, text ]
-                                |> ignore)
-                            "headers belong to the shared encoder"
+                    for field in [ "kind"; "id"; "operation"; "control"; "path" ] do
+                        let wire =
+                            "{\"kind\":\"workspace\",\"id\":\"request\",\"operation\":\"preview\",\"workdir\":"
+                            + directory
+                            + ",\"path\":\"file\",\""
+                            + field
+                            + "\":\"unexpected\"}"
 
-                    Expect.throws
-                        (fun () ->
-                            Request.create
-                                "request"
-                                (RequestOperation.Workspace WorkspaceOperation.Preview)
-                                [ "path", text; "path", text ]
-                            |> ignore)
-                        "duplicate fields are rejected"
+                        Expect.isError (Protocol.decode 4096 wire) "invalid wire fields are rejected at the boundary"
 
                 testCase "stopping stdio wakes an uncancellable read and retains final output"
                 <| fun () ->
@@ -1497,14 +1489,15 @@ let tests =
                             let message id target =
                                 let fields =
                                     match target with
-                                    | None -> [ "session", ClientJson.value "large"; "workdir", ClientJson.value root ]
-                                    | Some session -> [ "session_id", ClientJson.value session ]
+                                    | None ->
+                                        [ "session", JsonFixture.value "large"; "workdir", JsonFixture.value root ]
+                                    | Some session -> [ "session_id", JsonFixture.value session ]
 
-                                ClientJson.objectValue (
-                                    [ "kind", ClientJson.value "message"
-                                      "id", ClientJson.value id
-                                      "text", ClientJson.value body
-                                      "context_only", ClientJson.boolean true ]
+                                JsonFixture.objectValue (
+                                    [ "kind", JsonFixture.value "message"
+                                      "id", JsonFixture.value id
+                                      "text", JsonFixture.value body
+                                      "context_only", JsonFixture.boolean true ]
                                     @ fields
                                 )
                                 |> _.GetRawText()
@@ -1548,16 +1541,16 @@ let tests =
                                 let id = "page-" + string pageNumber
 
                                 let fields =
-                                    [ "kind", ClientJson.value "history"
-                                      "id", ClientJson.value id
-                                      "view", ClientJson.value "conversation"
-                                      "session_id", ClientJson.value session
-                                      "page_size", ClientJson.integer 20L ]
+                                    [ "kind", JsonFixture.value "history"
+                                      "id", JsonFixture.value id
+                                      "view", JsonFixture.value "conversation"
+                                      "session_id", JsonFixture.value session
+                                      "page_size", JsonFixture.integer 20L ]
                                     @ (cursor
-                                       |> Option.map (fun value -> [ "cursor", ClientJson.value value ])
+                                       |> Option.map (fun value -> [ "cursor", JsonFixture.value value ])
                                        |> Option.defaultValue [])
 
-                                send client (ClientJson.objectValue fields |> _.GetRawText())
+                                send client (JsonFixture.objectValue fields |> _.GetRawText())
 
                                 let reply =
                                     receive reader (fun items ->
@@ -1595,13 +1588,13 @@ let tests =
 
                             send
                                 client
-                                (ClientJson.objectValue
-                                    [ "kind", ClientJson.value "history"
-                                      "id", ClientJson.value "anchored"
-                                      "view", ClientJson.value "conversation"
-                                      "session_id", ClientJson.value session
-                                      "around", ClientJson.value ("input:" + firstInput)
-                                      "page_size", ClientJson.integer 20L ]
+                                (JsonFixture.objectValue
+                                    [ "kind", JsonFixture.value "history"
+                                      "id", JsonFixture.value "anchored"
+                                      "view", JsonFixture.value "conversation"
+                                      "session_id", JsonFixture.value session
+                                      "around", JsonFixture.value ("input:" + firstInput)
+                                      "page_size", JsonFixture.integer 20L ]
                                  |> _.GetRawText())
 
                             let anchored =
@@ -1621,13 +1614,13 @@ let tests =
 
                             send
                                 client
-                                (ClientJson.objectValue
-                                    [ "kind", ClientJson.value "history"
-                                      "id", ClientJson.value "chunk"
-                                      "view", ClientJson.value "record_text"
-                                      "session_id", ClientJson.value session
-                                      "record", ClientJson.value ("input:" + firstInput)
-                                      "maximum_bytes", ClientJson.integer 16_384L ]
+                                (JsonFixture.objectValue
+                                    [ "kind", JsonFixture.value "history"
+                                      "id", JsonFixture.value "chunk"
+                                      "view", JsonFixture.value "record_text"
+                                      "session_id", JsonFixture.value session
+                                      "record", JsonFixture.value ("input:" + firstInput)
+                                      "maximum_bytes", JsonFixture.integer 16_384L ]
                                  |> _.GetRawText())
 
                             let chunk =
@@ -1664,19 +1657,19 @@ let tests =
                             let reader = LineReader(client, 16_777_216)
 
                             let source =
-                                ClientJson.objectValue
-                                    [ "kind", ClientJson.value "text"; "id", ClientJson.value "sample" ]
+                                JsonFixture.objectValue
+                                    [ "kind", JsonFixture.value "text"; "id", JsonFixture.value "sample" ]
 
                             let sendRequest fields =
-                                send client (ClientJson.objectValue fields |> _.GetRawText())
+                                send client (JsonFixture.objectValue fields |> _.GetRawText())
 
                             sendRequest
-                                [ "kind", ClientJson.value "message"
-                                  "id", ClientJson.value "owner"
-                                  "session", ClientJson.value "owner"
-                                  "workdir", ClientJson.value root
-                                  "text", ClientJson.value "seed"
-                                  "context_only", ClientJson.boolean true ]
+                                [ "kind", JsonFixture.value "message"
+                                  "id", JsonFixture.value "owner"
+                                  "session", JsonFixture.value "owner"
+                                  "workdir", JsonFixture.value root
+                                  "text", JsonFixture.value "seed"
+                                  "context_only", JsonFixture.boolean true ]
 
                             let accepted =
                                 receive reader (fun items ->
@@ -1691,11 +1684,11 @@ let tests =
                                 |> Option.defaultValue ""
 
                             sendRequest
-                                [ "kind", ClientJson.value "workspace"
-                                  "id", ClientJson.value "capture"
-                                  "operation", ClientJson.value "capture"
-                                  "session_id", ClientJson.value owner
-                                  "text", ClientJson.value "retained secret bytes"
+                                [ "kind", JsonFixture.value "workspace"
+                                  "id", JsonFixture.value "capture"
+                                  "operation", JsonFixture.value "capture"
+                                  "session_id", JsonFixture.value owner
+                                  "text", JsonFixture.value "retained secret bytes"
                                   "source", source ]
 
                             let captured =
@@ -1717,11 +1710,11 @@ let tests =
                                 |> Option.defaultValue ""
 
                             sendRequest
-                                [ "kind", ClientJson.value "message"
-                                  "id", ClientJson.value "attach"
-                                  "session_id", ClientJson.value owner
-                                  "text", ClientJson.value "context"
-                                  "context_only", ClientJson.boolean true
+                                [ "kind", JsonFixture.value "message"
+                                  "id", JsonFixture.value "attach"
+                                  "session_id", JsonFixture.value owner
+                                  "text", JsonFixture.value "context"
+                                  "context_only", JsonFixture.boolean true
                                   "captures", JsonSerializer.SerializeToElement [ token ] ]
 
                             receive reader (fun items ->
@@ -1730,11 +1723,11 @@ let tests =
                             |> ignore
 
                             sendRequest
-                                [ "kind", ClientJson.value "history"
-                                  "id", ClientJson.value "authorized"
-                                  "view", ClientJson.value "content_bytes"
-                                  "session_id", ClientJson.value owner
-                                  "digest", ClientJson.value digest ]
+                                [ "kind", JsonFixture.value "history"
+                                  "id", JsonFixture.value "authorized"
+                                  "view", JsonFixture.value "content_bytes"
+                                  "session_id", JsonFixture.value owner
+                                  "digest", JsonFixture.value digest ]
 
                             let content =
                                 receive reader (fun items ->
@@ -1752,11 +1745,11 @@ let tests =
                             let multibyte = String.replicate 6_000 "界"
 
                             sendRequest
-                                [ "kind", ClientJson.value "workspace"
-                                  "id", ClientJson.value "capture-utf8"
-                                  "operation", ClientJson.value "capture"
-                                  "session_id", ClientJson.value owner
-                                  "text", ClientJson.value multibyte
+                                [ "kind", JsonFixture.value "workspace"
+                                  "id", JsonFixture.value "capture-utf8"
+                                  "operation", JsonFixture.value "capture"
+                                  "session_id", JsonFixture.value owner
+                                  "text", JsonFixture.value multibyte
                                   "source", source ]
 
                             let capturedUtf8 =
@@ -1779,11 +1772,11 @@ let tests =
                                 |> Option.defaultValue ""
 
                             sendRequest
-                                [ "kind", ClientJson.value "message"
-                                  "id", ClientJson.value "attach-utf8"
-                                  "session_id", ClientJson.value owner
-                                  "text", ClientJson.value "context"
-                                  "context_only", ClientJson.boolean true
+                                [ "kind", JsonFixture.value "message"
+                                  "id", JsonFixture.value "attach-utf8"
+                                  "session_id", JsonFixture.value owner
+                                  "text", JsonFixture.value "context"
+                                  "context_only", JsonFixture.boolean true
                                   "captures", JsonSerializer.SerializeToElement [ utf8Token ] ]
 
                             let attached =
@@ -1799,13 +1792,13 @@ let tests =
 
                             let recordPage id offset maximum =
                                 sendRequest
-                                    [ "kind", ClientJson.value "history"
-                                      "id", ClientJson.value id
-                                      "view", ClientJson.value "record_text"
-                                      "session_id", ClientJson.value owner
-                                      "record", ClientJson.value recordId
-                                      "maximum_bytes", ClientJson.integer maximum
-                                      "offset", ClientJson.integer offset ]
+                                    [ "kind", JsonFixture.value "history"
+                                      "id", JsonFixture.value id
+                                      "view", JsonFixture.value "record_text"
+                                      "session_id", JsonFixture.value owner
+                                      "record", JsonFixture.value recordId
+                                      "maximum_bytes", JsonFixture.integer maximum
+                                      "offset", JsonFixture.integer offset ]
 
                                 receive reader (fun items ->
                                     items |> List.exists (fun item -> requestId item = Some id))
@@ -1855,12 +1848,12 @@ let tests =
 
                             let contentPage id offset =
                                 sendRequest
-                                    [ "kind", ClientJson.value "history"
-                                      "id", ClientJson.value id
-                                      "view", ClientJson.value "content_bytes"
-                                      "session_id", ClientJson.value owner
-                                      "digest", ClientJson.value utf8Digest
-                                      "offset", ClientJson.integer offset ]
+                                    [ "kind", JsonFixture.value "history"
+                                      "id", JsonFixture.value id
+                                      "view", JsonFixture.value "content_bytes"
+                                      "session_id", JsonFixture.value owner
+                                      "digest", JsonFixture.value utf8Digest
+                                      "offset", JsonFixture.integer offset ]
 
                                 receive reader (fun items ->
                                     items
@@ -1888,12 +1881,12 @@ let tests =
                                 "last content page completes the retained value"
 
                             sendRequest
-                                [ "kind", ClientJson.value "message"
-                                  "id", ClientJson.value "other"
-                                  "session", ClientJson.value "other"
-                                  "workdir", ClientJson.value root
-                                  "text", ClientJson.value "seed"
-                                  "context_only", ClientJson.boolean true ]
+                                [ "kind", JsonFixture.value "message"
+                                  "id", JsonFixture.value "other"
+                                  "session", JsonFixture.value "other"
+                                  "workdir", JsonFixture.value root
+                                  "text", JsonFixture.value "seed"
+                                  "context_only", JsonFixture.boolean true ]
 
                             let other =
                                 receive reader (fun items ->
@@ -1907,11 +1900,11 @@ let tests =
                                     |> Option.defaultValue ""
 
                             sendRequest
-                                [ "kind", ClientJson.value "history"
-                                  "id", ClientJson.value "denied"
-                                  "view", ClientJson.value "content_bytes"
-                                  "session_id", ClientJson.value other
-                                  "digest", ClientJson.value digest ]
+                                [ "kind", JsonFixture.value "history"
+                                  "id", JsonFixture.value "denied"
+                                  "view", JsonFixture.value "content_bytes"
+                                  "session_id", JsonFixture.value other
+                                  "digest", JsonFixture.value digest ]
 
                             let denied =
                                 receive reader (fun items ->

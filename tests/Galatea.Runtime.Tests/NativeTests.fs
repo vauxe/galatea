@@ -95,7 +95,7 @@ let private admittedTool (store: Store) directory name =
                       { providerCallId = "native-tool"
                         name = name
                         arguments = exact (if name = "check" then """{"name":"artifact"}""" else "{}") } ],
-            (fun _ _ -> Ok(None)),
+            (fun _ _ -> Ok(CallResources.execution None)),
             Instant 2L
         )
         |> ok
@@ -186,7 +186,7 @@ let tests =
                                                 limits,
                                                 observation.id,
                                                 output,
-                                                (fun _ _ -> Ok None),
+                                                (fun _ _ -> Ok(CallResources.execution None)),
                                                 Instant 3L
                                             )
                                             |> ignore)
@@ -206,7 +206,13 @@ let tests =
                                     trigger "DROP TRIGGER refuse_rejection;"
 
                                 let completed, tools, replies =
-                                    store.CommitTurn(limits, observation.id, output, (fun _ _ -> Ok None), Instant 3L)
+                                    store.CommitTurn(
+                                        limits,
+                                        observation.id,
+                                        output,
+                                        (fun _ _ -> Ok(CallResources.execution None)),
+                                        Instant 3L
+                                    )
                                     |> ok
 
                                 Expect.isEmpty tools "no partial dispatch"
@@ -480,7 +486,13 @@ let tests =
                             "input consumption rolls back"
 
                         let completed, children, replies =
-                            store.CommitTurn(limits, observation.id, returned, (fun _ _ -> Ok(None)), Instant 2L)
+                            store.CommitTurn(
+                                limits,
+                                observation.id,
+                                returned,
+                                (fun _ _ -> Ok(CallResources.execution None)),
+                                Instant 2L
+                            )
                             |> ok
 
                         Expect.isGreaterThan
@@ -584,7 +596,7 @@ let tests =
                         let tool =
                             { declaration = declaration
                               isAvailable = fun _ -> true
-                              resourceKey = (fun _ _ -> Ok None)
+                              resources = (fun _ _ -> Ok(CallResources.execution None))
 
                               execute =
                                 fun context _ _ ->

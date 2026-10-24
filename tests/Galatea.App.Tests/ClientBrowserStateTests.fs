@@ -302,10 +302,9 @@ let tests =
                         act (ClientAction.UpdatePanel("first", TerminalPanelAction.ExpandDirectory "src")) listed
 
                     let childQuery =
-                        ClientState.query
-                            (RequestOperation.Workspace WorkspaceOperation.List)
-                            "list"
-                            [ "path", ClientJson.value "src" ]
+                        WorkspaceResponseFixtures.query
+                            WorkspaceOperation.List
+                            [ "path", JsonFixture.value "src" ]
                             expanded
 
                     let loading, childEffects = act childQuery expanded
@@ -343,10 +342,9 @@ let tests =
                                             View = selected.interaction.terminal.View.WithScroll("files:list", 4) } } }
 
                     let preview =
-                        ClientState.query
-                            (RequestOperation.Workspace WorkspaceOperation.Preview)
-                            "preview"
-                            [ "path", ClientJson.value "src/One.fs" ]
+                        WorkspaceResponseFixtures.query
+                            WorkspaceOperation.Preview
+                            [ "path", JsonFixture.value "src/One.fs" ]
                             selected
 
                     let reading, previewEffects = act preview selected
@@ -422,10 +420,9 @@ let tests =
                             opened
 
                     let search =
-                        ClientState.query
-                            (RequestOperation.Workspace WorkspaceOperation.Search)
-                            "search"
-                            [ "path", ClientJson.value "src"; "query", ClientJson.value "needle" ]
+                        WorkspaceResponseFixtures.query
+                            WorkspaceOperation.Search
+                            [ "path", JsonFixture.value "src"; "query", JsonFixture.value "needle" ]
                             searching
 
                     let loading, effects = act search searching
@@ -457,10 +454,9 @@ let tests =
                             result
 
                     let preview =
-                        ClientState.query
-                            (RequestOperation.Workspace WorkspaceOperation.Preview)
-                            "preview"
-                            [ "path", ClientJson.value "src/One.fs" ]
+                        WorkspaceResponseFixtures.query
+                            WorkspaceOperation.Preview
+                            [ "path", JsonFixture.value "src/One.fs" ]
                             selected
 
                     let reading, _ = act preview selected
@@ -521,10 +517,9 @@ let tests =
                         let prepared = expanded
 
                         let request =
-                            ClientState.query
-                                (RequestOperation.Workspace WorkspaceOperation.List)
-                                "list"
-                                [ "path", ClientJson.value path ]
+                            WorkspaceResponseFixtures.query
+                                WorkspaceOperation.List
+                                [ "path", JsonFixture.value path ]
                                 prepared
 
                         let loading, effects = act request prepared
@@ -582,11 +577,10 @@ let tests =
                     let pageReady = receivedBoth
 
                     let pageRequest =
-                        ClientState.query
-                            (RequestOperation.Workspace WorkspaceOperation.List)
-                            "list"
-                            [ "path", ClientJson.value (absolutePath "/project/a")
-                              "cursor", ClientJson.value "next-a" ]
+                        WorkspaceResponseFixtures.query
+                            WorkspaceOperation.List
+                            [ "path", JsonFixture.value (absolutePath "/project/a")
+                              "cursor", JsonFixture.value "next-a" ]
                             pageReady
 
                     let pageWaiting, pageEffects = act pageRequest pageReady
@@ -594,10 +588,9 @@ let tests =
                     let otherReady = pageWaiting
 
                     let otherRequest =
-                        ClientState.query
-                            (RequestOperation.Workspace WorkspaceOperation.List)
-                            "list"
-                            [ "path", ClientJson.value (absolutePath "/project/b") ]
+                        WorkspaceResponseFixtures.query
+                            WorkspaceOperation.List
+                            [ "path", JsonFixture.value (absolutePath "/project/b") ]
                             otherReady
 
                     let waitingBothPages, _ = act otherRequest otherReady
@@ -650,10 +643,9 @@ let tests =
                         let prepared = state
 
                         let request =
-                            ClientState.query
-                                (RequestOperation.Workspace WorkspaceOperation.List)
-                                "list"
-                                [ "path", ClientJson.value "a" ]
+                            WorkspaceResponseFixtures.query
+                                WorkspaceOperation.List
+                                [ "path", JsonFixture.value "a" ]
                                 prepared
 
                         let loading, effects = act request prepared
@@ -754,10 +746,9 @@ let tests =
                             opened
 
                     let alpha =
-                        ClientState.query
-                            (RequestOperation.Workspace WorkspaceOperation.Search)
-                            "search"
-                            [ "path", ClientJson.value "src"; "query", ClientJson.value "alpha" ]
+                        WorkspaceResponseFixtures.query
+                            WorkspaceOperation.Search
+                            [ "path", JsonFixture.value "src"; "query", JsonFixture.value "alpha" ]
                             searching
 
                     let loading, alphaEffects = act alpha searching
@@ -785,10 +776,9 @@ let tests =
                         act (ClientAction.UpdatePanel("first", TerminalPanelAction.SetFileSearch("beta", "src"))) found
 
                     let beta =
-                        ClientState.query
-                            (RequestOperation.Workspace WorkspaceOperation.Search)
-                            "search"
-                            [ "path", ClientJson.value "src"; "query", ClientJson.value "beta" ]
+                        WorkspaceResponseFixtures.query
+                            WorkspaceOperation.Search
+                            [ "path", JsonFixture.value "src"; "query", JsonFixture.value "beta" ]
                             betaReady
 
                     let waiting, betaEffects = act beta betaReady
@@ -848,10 +838,9 @@ let tests =
                                             FocusedRegion = "panel" } } }
 
                     let preview =
-                        ClientState.query
-                            (RequestOperation.Workspace WorkspaceOperation.Preview)
-                            "preview"
-                            [ "path", ClientJson.value "One.fs" ]
+                        WorkspaceResponseFixtures.query
+                            WorkspaceOperation.Preview
+                            [ "path", JsonFixture.value "One.fs" ]
                             focused
 
                     let reading, _ = act preview focused
@@ -929,10 +918,9 @@ let tests =
                                             View = selected.interaction.terminal.View.WithScroll("changes:list", 3) } } }
 
                     let diff =
-                        ClientState.query
-                            (RequestOperation.Workspace WorkspaceOperation.GitDiff)
-                            "git_diff"
-                            [ "path", ClientJson.value "src/One.fs" ]
+                        WorkspaceResponseFixtures.query
+                            WorkspaceOperation.GitDiff
+                            [ "path", JsonFixture.value "src/One.fs" ]
                             selected
 
                     let reading, _ = act diff selected

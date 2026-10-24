@@ -540,10 +540,9 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "draft"
 
                     let preview =
-                        ClientState.query
-                            (RequestOperation.Workspace WorkspaceOperation.Preview)
-                            "preview"
-                            [ "path", ClientJson.value "note.txt" ]
+                        WorkspaceResponseFixtures.query
+                            WorkspaceOperation.Preview
+                            [ "path", JsonFixture.value "note.txt" ]
                             initial
 
                     let reading, _ = ClientState.update (ClientEvent.Act preview) initial

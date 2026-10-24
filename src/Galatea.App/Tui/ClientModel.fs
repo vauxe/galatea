@@ -4,7 +4,6 @@ open System
 open System.IO
 open System.Text
 open System.Text.Json
-open System.Text.Json.Nodes
 open Galatea.Protocol
 open Galatea.Terminal
 
@@ -47,18 +46,6 @@ module ClientJson =
         |> Option.map (fun item -> item.EnumerateArray() |> Seq.map _.Clone() |> Seq.toList)
         |> Option.defaultValue []
 
-    let value (text: string) = JsonSerializer.SerializeToElement text
-    let boolean (value: bool) = JsonSerializer.SerializeToElement value
-    let integer (value: int64) = JsonSerializer.SerializeToElement value
-    let empty = JsonSerializer.SerializeToElement {| |}
-
-    let objectValue (fields: (string * JsonElement) list) =
-        let result = JsonObject()
-
-        for name, value in fields do
-            result[name] <- JsonNode.Parse(value.GetRawText())
-
-        JsonSerializer.SerializeToElement result
 
 module SessionDisplay =
     let private meaningful (value: string) =
@@ -466,9 +453,71 @@ type GoalEdit =
     member this.NeedsReview(revision) =
         this.isEditing && this.baseRevision <> revision
 
+/// Saved-default edits retain the version the user reviewed, independent of later replies.
+type ConfigurationDraft =
+    { version: string
+      values: Map<string, string>
+      selectedField: string option }
+
+module ConfigurationDraft =
+    let private edit name (draft: string) =
+        let value = if draft = "" then None else Some draft
+
+        let integer create =
+            match value with
+            | None -> Ok(create None)
+            | Some text ->
+                match
+                    Int64.TryParse(text, Globalization.NumberStyles.Integer, Globalization.CultureInfo.InvariantCulture)
+                with
+                | true, number -> Ok(create (Some number))
+                | _ -> Error(name + " must be an integer.")
+
+        match name with
+        | "kind" -> Ok(SettingEdit.Kind value)
+        | "model" -> Ok(SettingEdit.Model value)
+        | "base_url" -> Ok(SettingEdit.BaseUrl value)
+        | "key_env" -> Ok(SettingEdit.KeyEnvironment value)
+        | "auth_file" -> Ok(SettingEdit.AuthFile value)
+        | "reasoning_effort" -> Ok(SettingEdit.ReasoningEffort value)
+        | "local.root" -> Ok(SettingEdit.LocalRoot value)
+        | "context_window" -> integer SettingEdit.ContextWindow
+        | "max_tokens" -> integer SettingEdit.MaxTokens
+        | "local.enabled" ->
+            match value with
+            | None -> Ok(SettingEdit.LocalEnabled None)
+            | Some text ->
+                match Boolean.TryParse text with
+                | true, flag -> Ok(SettingEdit.LocalEnabled(Some flag))
+                | _ -> Error "local.enabled must be true or false."
+        | _ -> Error "Unknown setting."
+
+    let set version name value draft =
+        let draft =
+            defaultArg
+                draft
+                { version = version
+                  values = Map.empty
+                  selectedField = None }
+
+        { draft with
+            values = draft.values.Add(name, value) }
+
+    let request draft =
+        if String.IsNullOrEmpty draft.version then
+            Error "Load configuration before editing defaults."
+        elif draft.values.IsEmpty then
+            Error "No settings were supplied."
+        else
+            (Ok [], Map.toList draft.values)
+            ||> List.fold (fun result (name, value) ->
+                result
+                |> Result.bind (fun edits -> edit name value |> Result.map (fun edit -> edit :: edits)))
+            |> Result.map (fun edits -> SettingsRequest.SetDefaults(draft.version, List.rev edits))
+
 /// Local panel interaction state. The keyed model belongs to the client, not to a rendered widget.
 type TerminalPanelModel =
-    { fields: Map<string, string>
+    { defaultsDraft: ConfigurationDraft option
       fieldDrafts: Map<string * string * string * string, string>
       listSelections: Map<string, string>
       browserData: Map<string, WorkspaceReply>
@@ -502,17 +551,19 @@ type TerminalPanelModel =
       showIgnored: bool
       workspaceOptions: bool
       staged: bool
-      selectedField: string
+      selectedSessionField: string
       lineValue: string
       selectedCall: string
       settingsScope: string
-      settingsVersion: string
       goalEdit: GoalEdit }
 
 [<RequireQualifiedAccess>]
 type TerminalPanelAction =
     | SetDraft of (string * string * string * string) * string
-    | SetSetupField of string * string
+    | EditDefault of field: string * value: string * version: string
+    | SelectDefaultField of field: string * value: string * version: string
+    | ReviewDefaults of version: string
+    | DiscardDefaults
     | SelectList of string * string
     | SetContext of id: string * text: string * selected: bool
     | SetCodeBlock of string option
@@ -527,8 +578,7 @@ type TerminalPanelAction =
     | SetLine of string
     | SetCall of string
     | SetSettingsScope of string
-    | SetSelectedField of (string * string * string * string) * string * string
-    | SetSettingsVersion of string
+    | SelectSessionField of (string * string * string * string) * string * string
     | CancelGoalEdit
     | SetStaged of bool
     | SetWorkspaceOptions of bool
@@ -544,7 +594,7 @@ type TerminalPanelAction =
 
 module TerminalPanelModel =
     let empty =
-        { fields = Map.empty
+        { defaultsDraft = None
           fieldDrafts = Map.empty
           listSelections = Map.empty
           browserData = Map.empty
@@ -578,11 +628,10 @@ module TerminalPanelModel =
           showIgnored = false
           workspaceOptions = false
           staged = false
-          selectedField = ""
+          selectedSessionField = ""
           lineValue = ""
           selectedCall = ""
           settingsScope = "Session"
-          settingsVersion = ""
           goalEdit = GoalEdit.Viewing }
 
     let update action model =
@@ -590,9 +639,25 @@ module TerminalPanelModel =
         | TerminalPanelAction.SetDraft(key, value) ->
             { model with
                 fieldDrafts = model.fieldDrafts.Add(key, value) }
-        | TerminalPanelAction.SetSetupField(name, value) ->
+        | TerminalPanelAction.EditDefault(name, value, version) ->
             { model with
-                fields = model.fields.Add(name, value) }
+                defaultsDraft = Some(ConfigurationDraft.set version name value model.defaultsDraft) }
+        | TerminalPanelAction.SelectDefaultField(name, value, version) ->
+            let value =
+                model.defaultsDraft
+                |> Option.bind (fun draft -> draft.values.TryFind name)
+                |> Option.defaultValue value
+
+            let draft = ConfigurationDraft.set version name value model.defaultsDraft
+
+            { model with
+                defaultsDraft = Some { draft with selectedField = Some name } }
+        | TerminalPanelAction.ReviewDefaults version ->
+            { model with
+                defaultsDraft =
+                    model.defaultsDraft
+                    |> Option.map (fun draft -> { draft with version = version }) }
+        | TerminalPanelAction.DiscardDefaults -> { model with defaultsDraft = None }
         | TerminalPanelAction.SelectList(key, value) ->
             { model with
                 listSelections = model.listSelections.Add(key, value) }
@@ -618,15 +683,11 @@ module TerminalPanelModel =
         | TerminalPanelAction.SetReferenceQuery value -> { model with referenceQuery = value }
         | TerminalPanelAction.SetLine value -> { model with lineValue = value }
         | TerminalPanelAction.SetCall value -> { model with selectedCall = value }
-        | TerminalPanelAction.SetSettingsScope value ->
+        | TerminalPanelAction.SetSettingsScope value -> { model with settingsScope = value }
+        | TerminalPanelAction.SelectSessionField(key, name, value) ->
             { model with
-                settingsScope = value
-                selectedField = "" }
-        | TerminalPanelAction.SetSelectedField(key, name, value) ->
-            { model with
-                selectedField = name
+                selectedSessionField = name
                 fieldDrafts = model.fieldDrafts.Add(key, value) }
-        | TerminalPanelAction.SetSettingsVersion value -> { model with settingsVersion = value }
         | TerminalPanelAction.CancelGoalEdit ->
             { model with
                 goalEdit = GoalEdit.Viewing }
@@ -750,6 +811,7 @@ type PendingPurpose =
     | RecordText of RecordRead
     | ContentBytes of ContentRead
     | Capture of draft: (string * int64 * int * int) option
+    | SettingsRead of panel: string
     | Operation of string
 
     member this.operation =
@@ -757,6 +819,7 @@ type PendingPurpose =
         | PendingPurpose.RecordText _ -> "record_text"
         | PendingPurpose.ContentBytes _ -> "content_bytes"
         | PendingPurpose.Capture _ -> "capture"
+        | PendingPurpose.SettingsRead _ -> "get"
         | PendingPurpose.Operation name -> name
 
 type PendingRequest =
@@ -914,7 +977,7 @@ type ClientSnapshot =
       shellInputs: Map<string, string>
       recordProgress: Map<string * string * string * string, int64 * ClientText>
       pendingCopy: (string * string * string * string) option
-      configuration: SettingsSnapshot option
+      conversationDefaults: SettingsSnapshot option
       capabilities: Map<string, CapabilityView>
       workView: ClientWorkView
       settings: ClientPanel
@@ -979,7 +1042,11 @@ type ClientAction =
     | ReviewGoalEdit
     | ApplyGoalEdit
     | QuerySessions of SessionsQuery
-    | CreateRequest of request: RequestOperation * operation: string * fields: (string * JsonElement) list
+    | QueryWorkspace of WorkspaceRequest
+    | QuerySettings of SettingsRequest
+    | QueryHistory of operation: string * request: HistoryRead
+    | QueryConfiguration
+    | ApplyDefaults
     | SendRequest of operation: string * request: Request
     | SendControl of ControlRequest
     | RenameSession of string
@@ -1037,6 +1104,8 @@ type ClientEffect =
 
 /// Finds the owner of a query, including panels temporarily covered by navigation.
 module internal ClientPanels =
+    let configurationNames = [ "settings"; "model"; "setup" ]
+
     let map transform (state: ClientSnapshot) =
         { state with
             panel = state.panel |> Option.map (transform state.selected)
@@ -1048,6 +1117,15 @@ module internal ClientPanels =
                         state.interaction.searchReturn
                         |> Option.map (fun (owner, panel, bookmark, expanded) ->
                             owner, transform owner panel, bookmark, expanded) } }
+
+    let mapConfiguration transform state =
+        map
+            (fun target panel ->
+                if List.contains panel.name configurationNames then
+                    transform target panel
+                else
+                    panel)
+            state
 
     let forTarget target (state: ClientSnapshot) =
         [ if target = state.selected then

@@ -231,7 +231,7 @@ let tests =
                         let writer: ToolAdapter =
                             { declaration = ToolContracts.declaration "mcp_write" "External writer" "{}"
                               isAvailable = fun session -> FileTools.workspaceWritable access session.binding
-                              resourceKey = (fun _ _ -> Ok None)
+                              resources = (fun _ _ -> Ok(CallResources.execution None))
                               execute = (fun _ _ _ -> failtest "No dispatch in scope fixture") }
 
                         let snapshot binding =

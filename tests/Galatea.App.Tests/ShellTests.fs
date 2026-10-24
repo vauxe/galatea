@@ -184,7 +184,7 @@ let private childOwner fixture =
                           providerCallId = "child"
                           arguments = exact "{}" } ] with
                 stopReason = StopReason.ToolUse },
-            (fun _ _ -> Ok(None)),
+            (fun _ _ -> Ok(CallResources.execution None)),
             now ()
         )
         |> ok

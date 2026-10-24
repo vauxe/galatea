@@ -23,14 +23,12 @@ let tests =
                     let initial = ClientState.create "/project" "draft"
 
                     let waiting, effects =
-                        apply
-                            (ClientState.query (RequestOperation.Workspace WorkspaceOperation.List) "list" [] initial)
-                            initial
+                        apply (WorkspaceResponseFixtures.query WorkspaceOperation.List [] initial) initial
 
                     let id = requests effects |> List.exactlyOne |> Request.id
 
                     let data =
-                        ClientJson.objectValue [ "items", System.Text.Json.JsonSerializer.SerializeToElement [||] ]
+                        JsonFixture.objectValue [ "items", System.Text.Json.JsonSerializer.SerializeToElement [||] ]
 
                     for notification in
                         [ Notification.Capabilities(id, QueryResponseFixtures.capabilities "s")
@@ -83,8 +81,7 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create "/project" "first"
 
-                    let action =
-                        ClientState.query (RequestOperation.Workspace WorkspaceOperation.List) "list" [] initial
+                    let action = WorkspaceResponseFixtures.query WorkspaceOperation.List [] initial
 
                     let first, a = apply action initial
                     let second, b = apply action first

@@ -92,7 +92,7 @@ let private decide raw =
 
 let private bind _ (tool: ToolRequest) =
     if tool.name = "goal_decide" then
-        Ok(None)
+        Ok(CallResources.execution None)
     else
         Error "No configured tools"
 
@@ -165,7 +165,7 @@ let private internalCall (store: Store) session identity target =
               parent = None
               target = target
               binding = (StoreRecords.sessionIn transaction session |> Option.get).binding
-              exclusionKey = None }
+              resources = CallResources.execution None }
 
         StoreRecords.enqueueTool transaction call
         call)
@@ -290,7 +290,7 @@ let tests =
                                       parent = None
                                       target = CallTarget.Tool({ name = "job"; arguments = text "{}" }, None)
                                       binding = (StoreRecords.sessionIn transaction session |> Option.get).binding
-                                      exclusionKey = None }
+                                      resources = CallResources.execution None }
 
                                 StoreRecords.enqueueTool transaction call
                                 call)
@@ -538,7 +538,7 @@ let tests =
                                   inputSchema = text "{}"
                                   contractKey = "job" }
                               isAvailable = fun _ -> true
-                              resourceKey = (fun _ _ -> Ok None)
+                              resources = (fun _ _ -> Ok(CallResources.execution None))
 
                               execute =
                                 fun _ _ _ ->
@@ -892,7 +892,10 @@ let tests =
                                 store.BeginModelStep(request store session declarations, Instant 2L) |> ok
 
                             let allBind id (tool: ToolRequest) =
-                                if tool.name = "goal_decide" then bind id tool else Ok(None)
+                                if tool.name = "goal_decide" then
+                                    bind id tool
+                                else
+                                    Ok(CallResources.execution None)
 
                             match
                                 store.CommitTurn(

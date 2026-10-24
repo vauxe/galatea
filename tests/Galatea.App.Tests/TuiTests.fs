@@ -124,18 +124,18 @@ let private sentSettings effects =
         | _ -> None)
 
 let private projectDefaults workdir model effort =
-    ClientJson.objectValue
+    JsonFixture.objectValue
         [ "effective",
-          ClientJson.objectValue
-              [ "kind", ClientJson.value "openai-responses"
-                "model", ClientJson.value "global"
-                "reasoning_effort", ClientJson.value "low" ]
-          "saved", ClientJson.objectValue [ "model", ClientJson.value "saved-global" ]
+          JsonFixture.objectValue
+              [ "kind", JsonFixture.value "openai-responses"
+                "model", JsonFixture.value "global"
+                "reasoning_effort", JsonFixture.value "low" ]
+          "saved", JsonFixture.objectValue [ "model", JsonFixture.value "saved-global" ]
           "project",
-          ClientJson.objectValue
-              [ "workdir", ClientJson.value workdir
-                "model", ClientJson.value model
-                "reasoning_effort", ClientJson.value effort ] ]
+          JsonFixture.objectValue
+              [ "workdir", JsonFixture.value workdir
+                "model", JsonFixture.value model
+                "reasoning_effort", JsonFixture.value effort ] ]
 
 let tests =
     testList
@@ -625,8 +625,7 @@ let tests =
                     let bound, _ =
                         ClientState.update (ClientEvent.Received(Notification.Session session)) initial
 
-                    let workspace =
-                        ClientState.query (RequestOperation.Workspace WorkspaceOperation.List) "list" [] bound
+                    let workspace = WorkspaceResponseFixtures.query WorkspaceOperation.List [] bound
 
                     let _, effects = act workspace bound
 
@@ -638,8 +637,7 @@ let tests =
 
                     Expect.equal (ClientJson.text "session_id" payload) "s" "workspace uses ID"
 
-                    let settings =
-                        ClientState.query (RequestOperation.Settings SettingsOperation.Get) "get" [] bound
+                    let settings = ClientAction.QuerySettings(SettingsRequest.Get None)
 
                     let _, effects = act settings bound
 
@@ -652,10 +650,10 @@ let tests =
                     Expect.isNone (ClientJson.field "session_id" payload) "settings query has no Session target"
 
                     let detail =
-                        ClientState.query
-                            RequestOperation.History
+                        ClientState.queryHistory
                             "detail"
-                            [ "view", ClientJson.value "conversation"; "record", ClientJson.value "c" ]
+                            { ConversationQuery.empty with
+                                record = Some "c" }
                             bound
 
                     let _, effects = act detail bound
@@ -946,7 +944,7 @@ let tests =
                 <| fun _ ->
                     let state = ClientState.create "/tmp" "main"
                     let chosen, _ = act (ClientAction.SetBinding(None, Some "personal", None)) state
-                    let query = ClientState.queryConfiguration ()
+                    let query = ClientAction.QueryConfiguration
                     let awaiting, effects = act query chosen
 
                     let id =
@@ -974,7 +972,7 @@ let tests =
                 testCase "project defaults are displayed without becoming explicit first-message overrides"
                 <| fun _ ->
                     let initial = ClientState.create "/project" "main"
-                    let loading, effects = act (ClientState.queryConfiguration ()) initial
+                    let loading, effects = act (ClientAction.QueryConfiguration) initial
                     let id, request = sentSettings effects
                     Expect.equal (ClientJson.text "workdir" request) "/project" "query names this draft directory"
 
@@ -997,7 +995,7 @@ let tests =
                     Expect.equal (ClientState.conversation loaded).effort (Some "high") "project effort is shown"
 
                     Expect.equal
-                        loaded.configuration.Value.effective.model
+                        loaded.conversationDefaults.Value.effective.model
                         "global"
                         "effective remains the backend configuration"
 
@@ -1011,7 +1009,7 @@ let tests =
                 testCase "directory changes refresh automatic defaults and preserve explicit choices"
                 <| fun _ ->
                     let initial = ClientState.create "/first" "main"
-                    let loading, effects = act (ClientState.queryConfiguration ()) initial
+                    let loading, effects = act (ClientAction.QueryConfiguration) initial
                     let id, _ = sentSettings effects
 
                     let loaded, _ =
@@ -1094,7 +1092,7 @@ let tests =
                 testCase "late defaults stay with their originating draft and latest directory query"
                 <| fun _ ->
                     let initial = ClientState.create "/first" "main"
-                    let loading, effects = act (ClientState.queryConfiguration ()) initial
+                    let loading, effects = act (ClientAction.QueryConfiguration) initial
                     let firstId, _ = sentSettings effects
                     let second, _ = act (ClientAction.SetBinding(Some "/second", None, None)) loading
                     let back, effects = act (ClientAction.SetBinding(Some "/first", None, None)) second
@@ -1125,7 +1123,7 @@ let tests =
                         (Some "latest-model")
                         "old response from the same directory cannot replace a newer query"
 
-                    let loading, effects = act (ClientState.queryConfiguration ()) stale
+                    let loading, effects = act (ClientAction.QueryConfiguration) stale
                     let id, _ = sentSettings effects
                     let other, _ = act (ClientAction.NewSession "other") loading
                     let other, _ = act (ClientAction.SetBinding(Some "/third", None, None)) other
@@ -1151,7 +1149,7 @@ let tests =
                 testCase "defaults replies cannot rebind an admitted Session"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"
-                    let loading, effects = act (ClientState.queryConfiguration ()) initial
+                    let loading, effects = act (ClientAction.QueryConfiguration) initial
                     let id, _ = sentSettings effects
 
                     let bound, _ =
@@ -1179,7 +1177,7 @@ let tests =
                 testCase "failed project defaults clear automatic display values and keep explicit choices"
                 <| fun _ ->
                     let initial = ClientState.create "/project" "main"
-                    let loading, effects = act (ClientState.queryConfiguration ()) initial
+                    let loading, effects = act (ClientAction.QueryConfiguration) initial
                     let id, _ = sentSettings effects
 
                     let loaded, _ =
@@ -1195,7 +1193,7 @@ let tests =
                     let chosen, _ =
                         act (ClientAction.SetBinding(None, Some "personal-model", None)) loaded
 
-                    let loading, effects = act (ClientState.queryConfiguration ()) chosen
+                    let loading, effects = act (ClientAction.QueryConfiguration) chosen
                     let id, _ = sentSettings effects
 
                     let failed, _ =
@@ -1222,7 +1220,7 @@ let tests =
                     let bound, _ =
                         ClientState.update (ClientEvent.Received(Notification.Session session)) initial
 
-                    let loading, effects = act (ClientState.queryConfiguration ()) bound
+                    let loading, effects = act (ClientAction.QueryConfiguration) bound
                     let id, request = sentSettings effects
                     Expect.isNone (ClientJson.field "workdir" request) "existing Session queries global configuration"
 
@@ -1237,8 +1235,8 @@ let tests =
                             ))
                             loading
 
-                    Expect.isSome loaded.configuration "global response is retained"
-                    let configuration = loaded.configuration.Value
+                    Expect.isSome loaded.conversationDefaults "global response is retained"
+                    let configuration = loaded.conversationDefaults.Value
 
                     Expect.equal configuration.effective.model "global" "global model is available"
 
@@ -1747,9 +1745,9 @@ let tests =
                             loading
 
                     let reference =
-                        ClientJson.objectValue
-                            [ "kind", ClientJson.value "reference"
-                              "digest", ClientJson.value (String.replicate 64 "a") ]
+                        JsonFixture.objectValue
+                            [ "kind", JsonFixture.value "reference"
+                              "digest", JsonFixture.value (String.replicate 64 "a") ]
 
                     let view = listed.conversations["main"]
 
@@ -1869,14 +1867,14 @@ let tests =
                     Expect.equal failed.notice (Some "Content is unavailable.") "failure is visible"
 
                     let invalid =
-                        ClientJson.objectValue
-                            [ "entry", ClientJson.value "stream:turn"
-                              "field", ClientJson.value "text"
-                              "range_start", ClientJson.integer 3L
-                              "range_end", ClientJson.integer 8L
-                              "total_bytes", ClientJson.integer 8L
-                              "complete", ClientJson.boolean true
-                              "text", ClientJson.value "x" ]
+                        JsonFixture.objectValue
+                            [ "entry", JsonFixture.value "stream:turn"
+                              "field", JsonFixture.value "text"
+                              "range_start", JsonFixture.integer 3L
+                              "range_end", JsonFixture.integer 8L
+                              "total_bytes", JsonFixture.integer 8L
+                              "complete", JsonFixture.boolean true
+                              "text", JsonFixture.value "x" ]
 
                     let rejected, rejectedEffects =
                         ClientState.update
@@ -1967,7 +1965,7 @@ let tests =
 
                     let late, lateEffects =
                         ClientState.update
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (firstId, ClientJson.empty)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (firstId, JsonFixture.empty)))
                             disconnected
 
                     Expect.isEmpty lateEffects "a disconnected request cannot produce effects"
