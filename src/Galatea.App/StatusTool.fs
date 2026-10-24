@@ -16,7 +16,7 @@ module internal StatusTool =
 
         [ { declaration = status
             isAvailable = fun _ -> true
-            resourceKey = (fun _ _ -> Ok None)
+            resources = (fun _ _ -> Ok(CallResources.execution None))
 
             execute =
               fun context call _ ->

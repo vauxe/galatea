@@ -13,11 +13,7 @@ let private event notification state =
 
 let private query text state =
     let action =
-        ClientState.query
-            (RequestOperation.Workspace WorkspaceOperation.Search)
-            "search"
-            [ "query", ClientJson.value text ]
-            state
+        WorkspaceResponseFixtures.query WorkspaceOperation.Search [ "query", JsonFixture.value text ] state
 
     let state, effects = ClientState.update (ClientEvent.Act action) state
 
@@ -31,11 +27,11 @@ let private query text state =
 
 let private capture id state =
     let request =
-        Request.create
+        WorkspaceResponseFixtures.request
             id
-            (RequestOperation.Workspace WorkspaceOperation.Capture)
-            [ "path", ClientJson.value "file"
-              "workdir", ClientJson.value (absolutePath "/project") ]
+            WorkspaceOperation.Capture
+            [ "path", JsonFixture.value "file"
+              "workdir", JsonFixture.value (absolutePath "/project") ]
 
     act (ClientAction.SendRequest("capture", request)) state
 
@@ -189,11 +185,11 @@ let tests =
 
                     let request id path state =
                         let request =
-                            Request.create
+                            WorkspaceResponseFixtures.request
                                 id
-                                (RequestOperation.Workspace WorkspaceOperation.List)
-                                [ "path", ClientJson.value path
-                                  "workdir", ClientJson.value (absolutePath "/project") ]
+                                WorkspaceOperation.List
+                                [ "path", JsonFixture.value path
+                                  "workdir", JsonFixture.value (absolutePath "/project") ]
 
                         act (ClientAction.SendRequest("list", request)) state
 
@@ -307,12 +303,12 @@ let tests =
                 <| fun _ ->
                     let captureFile id path state =
                         let request =
-                            Request.create
+                            WorkspaceResponseFixtures.request
                                 id
-                                (RequestOperation.Workspace WorkspaceOperation.Capture)
-                                [ "workdir", ClientJson.value (absolutePath "/project")
-                                  "path", ClientJson.value path
-                                  "expected_version", ClientJson.value (WorkspaceResponseFixtures.digest "content") ]
+                                WorkspaceOperation.Capture
+                                [ "workdir", JsonFixture.value (absolutePath "/project")
+                                  "path", JsonFixture.value path
+                                  "expected_version", JsonFixture.value (WorkspaceResponseFixtures.digest "content") ]
 
                         act (ClientAction.SendRequest("capture", request)) state
 
@@ -341,19 +337,19 @@ let tests =
 
                     let captureText id version reversed state =
                         let fields =
-                            [ "kind", ClientJson.value "text"
-                              "id", ClientJson.value "c.txt"
-                              "version", ClientJson.value version ]
+                            [ "kind", JsonFixture.value "text"
+                              "id", JsonFixture.value "c.txt"
+                              "version", JsonFixture.value version ]
 
-                        let source = ClientJson.objectValue (if reversed then List.rev fields else fields)
+                        let source = JsonFixture.objectValue (if reversed then List.rev fields else fields)
 
                         let request =
-                            Request.create
+                            WorkspaceResponseFixtures.request
                                 id
-                                (RequestOperation.Workspace WorkspaceOperation.Capture)
-                                [ "text", ClientJson.value version
+                                WorkspaceOperation.Capture
+                                [ "text", JsonFixture.value version
                                   "source", source
-                                  "workdir", ClientJson.value (absolutePath "/project") ]
+                                  "workdir", JsonFixture.value (absolutePath "/project") ]
 
                         act (ClientAction.SendRequest("capture", request)) state
 
@@ -456,7 +452,7 @@ let tests =
                     let third, thirdId = query "gamma" late
 
                     let stillFailed =
-                        event (WorkspaceResponseFixtures.forRequest (firstId) None (ClientJson.objectValue [])) third
+                        event (WorkspaceResponseFixtures.forRequest (firstId) None (JsonFixture.objectValue [])) third
 
                     Expect.equal stillFailed.notice (Some "beta refused") "old success cannot resolve newer condition"
 

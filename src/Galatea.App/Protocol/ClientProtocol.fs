@@ -166,10 +166,8 @@ module ClientProtocol =
 
                 let decoded =
                     try
-                        match RequestOperation.parse "workspace" (text "operation") with
-                        | RequestOperation.Workspace operation ->
-                            WorkspaceResponse.decode operation (root.GetProperty "items")
-                        | _ -> Error "Unknown workspace response operation."
+                        let operation = text "operation" |> WorkspaceOperation.parse
+                        WorkspaceResponse.decode operation (root.GetProperty "items")
                     with
                     | :? InvalidOperationException as error -> Error error.Message
                     | :? Collections.Generic.KeyNotFoundException -> Error "A workspace response property is missing."

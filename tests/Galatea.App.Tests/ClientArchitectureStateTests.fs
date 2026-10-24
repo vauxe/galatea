@@ -118,7 +118,7 @@ let tests =
                     let late =
                         moved
                         |> step (
-                            ClientEvent.Received(WorkspaceResponseFixtures.forRequest (id) None (ClientJson.empty))
+                            ClientEvent.Received(WorkspaceResponseFixtures.forRequest (id) None (JsonFixture.empty))
                         )
 
                     let restored = late |> step (ClientEvent.Act ClientAction.ClosePanel)
@@ -1633,7 +1633,7 @@ let tests =
                         entry.AsObject().Remove missing |> ignore
 
                         let response =
-                            ClientJson.objectValue [ "entries", JsonSerializer.SerializeToElement [| entry |] ]
+                            JsonFixture.objectValue [ "entries", JsonSerializer.SerializeToElement [| entry |] ]
 
                         let rejected, effects =
                             ClientState.update

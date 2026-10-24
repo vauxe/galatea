@@ -571,7 +571,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
                       visibleReasoning = None
                       stopReason = StopReason.ToolUse
                       usage = ModelUsage.unknown },
-                    (fun _ _ -> Ok(None)),
+                    (fun _ _ -> Ok(CallResources.execution None)),
                     Instant 2L
                 )
                 |> requireOk "commit"

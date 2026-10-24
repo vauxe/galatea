@@ -307,14 +307,14 @@ module Shell =
 
         { declaration = declaration
           isAvailable = fun session -> fullScope session.binding
-          resourceKey =
+          resources =
             (fun callId call ->
                 parse call.arguments
                 |> Result.map (function
                     | Run _ -> ShellWorker.deriveSession callId
                     | Interact(session, _, _, _)
                     | Terminate(session, _) -> session)
-                |> Result.map (fun session -> Some("shell:" + session)))
+                |> Result.map (fun session -> CallResources.execution (Some("shell:" + session))))
 
           execute = dispatch }
 

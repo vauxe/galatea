@@ -221,7 +221,13 @@ let tests =
                               usage = ModelUsage.unknown }
 
                         let _, calls, _ =
-                            store.CommitTurn(limits, model.id, response, (fun _ _ -> Ok(None)), Instant 2L)
+                            store.CommitTurn(
+                                limits,
+                                model.id,
+                                response,
+                                (fun _ _ -> Ok(CallResources.execution None)),
+                                Instant 2L
+                            )
                             |> ok
 
                         store.StartTool(calls.Head.id, Instant 3L) |> ok |> ignore
@@ -235,7 +241,7 @@ let tests =
                         let adapter =
                             { declaration = declaration
                               isAvailable = fun _ -> true
-                              resourceKey = (fun _ _ -> Ok None)
+                              resources = (fun _ _ -> Ok(CallResources.execution None))
                               execute =
                                 fun _ _ _ ->
                                     executed <- true

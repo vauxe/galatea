@@ -45,7 +45,7 @@ module CallStore =
                       parent = None
                       target = CallTarget.Model
                       binding = request.binding
-                      exclusionKey = None }
+                      resources = CallResources.execution None }
 
                 let observation = beginModelIn transaction call request now
 
@@ -57,7 +57,7 @@ module CallStore =
             this.BeginModelStepForDispatch(request, now)
             |> Result.mapError DispatchError.message
 
-        member this.CommitTurn(limits, observationId, response: TurnResponse, toolResourceKey, now) =
+        member this.CommitTurn(limits, observationId, response: TurnResponse, toolResources, now) =
             this.Transact(fun transaction ->
                 let observation = observationIn transaction observationId
 
@@ -169,7 +169,7 @@ module CallStore =
                     let admitted =
                         actions
                         |> List.mapi (fun ordinal action ->
-                            let create identity target key =
+                            let create identity target resources =
                                 let child =
                                     { id = CallId.derive [ CallId.toText call.id; identity ] |> Database.require
                                       session = call.session
@@ -177,7 +177,7 @@ module CallStore =
                                       parent = Some call.id
                                       target = target
                                       binding = request.binding
-                                      exclusionKey = key }
+                                      resources = resources }
 
                                 enqueueTool transaction child
                                 Some child
@@ -189,8 +189,9 @@ module CallStore =
                                     CallId.derive [ CallId.toText call.id; "tool:" + tool.providerCallId ]
                                     |> Database.require
 
-                                match toolResourceKey toolId (ToolRequest.ofNative tool) with
-                                | Ok(key) -> create ("tool:" + tool.providerCallId) (CallTarget.nativeTool tool) key
+                                match toolResources toolId (ToolRequest.ofNative tool) with
+                                | Ok resources ->
+                                    create ("tool:" + tool.providerCallId) (CallTarget.nativeTool tool) resources
                                 | Error reason ->
                                     derivedInput
                                         transaction

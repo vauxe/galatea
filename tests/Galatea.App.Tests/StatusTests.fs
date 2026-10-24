@@ -46,7 +46,7 @@ let tests =
                         let writer =
                             { declaration = ToolContracts.declaration "writer" "Writer" "{}"
                               isAvailable = fun session -> ToolAdapter.writable session.binding
-                              resourceKey = (fun _ _ -> Ok None)
+                              resources = (fun _ _ -> Ok(CallResources.execution None))
 
                               execute = fun _ _ _ -> failtest "read-only session cannot execute writer" }
 

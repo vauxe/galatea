@@ -90,13 +90,14 @@ module internal CheckTool =
 
         let problem text = body text |> Problem.create
 
-        let resourceKey id call =
+        let resources id call =
             try
                 let _, adapter, request = select checks call
 
-                ToolAdapter.resourceKey id request adapter
-            with failure ->
-                Error failure.Message
+                ToolAdapter.resources id request adapter
+            with
+            | :? StoreFailure -> reraise ()
+            | failure -> Error failure.Message
 
         let dispatch (context: OperationContext) call (cancellation: CancellationToken) =
             task {
@@ -132,6 +133,6 @@ module internal CheckTool =
 
         { declaration = declaration
           isAvailable = fun _ -> true
-          resourceKey = resourceKey
+          resources = resources
 
           execute = dispatch }

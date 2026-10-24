@@ -68,7 +68,7 @@ let private tool name execute =
           inputSchema = exact "{}"
           contractKey = name }
       isAvailable = fun _ -> true
-      resourceKey = (fun _ _ -> Ok None)
+      resources = (fun _ _ -> Ok(CallResources.execution None))
 
       execute = execute }
 
@@ -212,7 +212,7 @@ let tests =
                             limits,
                             observation.id,
                             response [ native "record" ],
-                            (fun _ _ -> Ok None),
+                            (fun _ _ -> Ok(CallResources.execution None)),
                             now ()
                         )
                         |> ok
@@ -323,7 +323,7 @@ let tests =
                                     limits,
                                     observation.id,
                                     response [ native "record" ],
-                                    (fun _ _ -> Ok None),
+                                    (fun _ _ -> Ok(CallResources.execution None)),
                                     now ()
                                 )
                                 |> ok
@@ -363,7 +363,7 @@ let tests =
                             limits,
                             model.id,
                             response [ native "record"; native "later" ],
-                            (fun _ _ -> Ok None),
+                            (fun _ _ -> Ok(CallResources.execution None)),
                             now ()
                         )
                         |> ok
@@ -427,7 +427,7 @@ let tests =
                             limits,
                             observation.id,
                             response [ native "record"; native "later" ],
-                            (fun _ _ -> Ok None),
+                            (fun _ _ -> Ok(CallResources.execution None)),
                             now ()
                         )
                         |> ok
@@ -649,7 +649,7 @@ let tests =
                                     limits,
                                     parentObservation.id,
                                     response [ native "delegate" ],
-                                    (fun _ _ -> Ok(None)),
+                                    (fun _ _ -> Ok(CallResources.execution None)),
                                     now ()
                                 )
                                 |> ok

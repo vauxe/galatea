@@ -17,6 +17,17 @@ type WorkspaceOperation =
     | Capture
 
 module WorkspaceOperation =
+    let parse =
+        function
+        | "list" -> WorkspaceOperation.List
+        | "search" -> WorkspaceOperation.Search
+        | "preview" -> WorkspaceOperation.Preview
+        | "git_status" -> WorkspaceOperation.GitStatus
+        | "git_diff" -> WorkspaceOperation.GitDiff
+        | "mkdir" -> WorkspaceOperation.Mkdir
+        | "capture" -> WorkspaceOperation.Capture
+        | _ -> invalidOp "Unknown workspace operation."
+
     let name =
         function
         | WorkspaceOperation.List -> "list"
@@ -54,6 +65,52 @@ type CaptureSource =
       rangeEnd: int64 option }
 
 module CaptureSource =
+    let toJson source =
+        let root = JsonObject()
+        root["kind"] <- JsonValue.Create source.kind
+        root["id"] <- JsonValue.Create source.id
+
+        for name, value in
+            [ "version", source.version
+              "path", source.path
+              "base", source.baseVersion
+              "target", source.target ] do
+            value |> Option.iter (fun value -> root[name] <- JsonValue.Create value)
+
+        for name, value in [ "range_start", source.rangeStart; "range_end", source.rangeEnd ] do
+            value |> Option.iter (fun value -> root[name] <- JsonValue.Create value)
+
+        JsonSerializer.SerializeToElement root
+
+    let validate source =
+        let required name value =
+            if String.IsNullOrWhiteSpace value || Encoding.UTF8.GetByteCount value > 256 then
+                invalidOp ("Invalid capture source " + name + ".")
+
+        required "kind" source.kind
+        required "id" source.id
+        source.version |> Option.iter (required "version")
+
+        if not (List.contains source.kind [ "diff"; "message"; "log"; "text" ]) then
+            invalidOp "Unknown capture source kind."
+
+        if source.kind = "diff" then
+            required "base" (source.baseVersion |> Option.defaultValue "")
+            required "target" (source.target |> Option.defaultValue "")
+
+        for value in [ source.path; source.baseVersion; source.target ] do
+            if value |> Option.exists (fun text -> Encoding.UTF8.GetByteCount text > 4096) then
+                invalidOp "Capture source fields must be bounded text."
+
+        if
+            [ source.rangeStart; source.rangeEnd ]
+            |> List.exists (Option.exists (fun value -> value < 0L))
+        then
+            invalidOp "Capture range must be nonnegative."
+
+        if Encoding.UTF8.GetByteCount((toJson source).GetRawText()) > 4096 then
+            invalidOp "Capture source must be a bounded object."
+
     let ofJson (root: JsonElement) =
         if
             root.ValueKind <> JsonValueKind.Object
@@ -77,69 +134,21 @@ module CaptureSource =
         let text name =
             match root.TryGetProperty(name: string) with
             | false, _ -> None
-            | true, value ->
-                if value.ValueKind <> JsonValueKind.String then
-                    invalidOp (name + " must be text.")
+            | true, value when value.ValueKind = JsonValueKind.String -> Some(value.GetString() |> nonNull)
+            | _ -> invalidOp (name + " must be text.")
 
-                let text = value.GetString() |> nonNull
+        let source =
+            { kind = text "kind" |> Option.defaultValue ""
+              id = text "id" |> Option.defaultValue ""
+              version = text "version"
+              path = text "path"
+              baseVersion = text "base"
+              target = text "target"
+              rangeStart = WireJson.optionalInt64 root "range_start"
+              rangeEnd = WireJson.optionalInt64 root "range_end" }
 
-                if Encoding.UTF8.GetByteCount text > 4096 then
-                    invalidOp "Capture source fields must be bounded text."
-
-                Some text
-
-        let required name =
-            let value =
-                text name
-                |> Option.defaultWith (fun () -> invalidOp ("Missing capture source " + name + "."))
-
-            if String.IsNullOrWhiteSpace value || Encoding.UTF8.GetByteCount value > 256 then
-                invalidOp ("Invalid capture source " + name + ".")
-
-            value
-
-        let position name =
-            WireJson.optionalInt64 root name
-            |> Option.map (fun value ->
-                if value < 0L then
-                    invalidOp "Capture range must be nonnegative."
-
-                value)
-
-        let kind = required "kind"
-
-        if not (List.contains kind [ "diff"; "message"; "log"; "text" ]) then
-            invalidOp "Unknown capture source kind."
-
-        { kind = kind
-          id = required "id"
-          version = text "version" |> Option.map (fun _ -> required "version")
-          path = text "path"
-          baseVersion = if kind = "diff" then Some(required "base") else text "base"
-          target =
-            if kind = "diff" then
-                Some(required "target")
-            else
-                text "target"
-          rangeStart = position "range_start"
-          rangeEnd = position "range_end" }
-
-    let toJson source =
-        let root = JsonObject()
-        root["kind"] <- JsonValue.Create source.kind
-        root["id"] <- JsonValue.Create source.id
-
-        for name, value in
-            [ "version", source.version
-              "path", source.path
-              "base", source.baseVersion
-              "target", source.target ] do
-            value |> Option.iter (fun value -> root[name] <- JsonValue.Create value)
-
-        for name, value in [ "range_start", source.rangeStart; "range_end", source.rangeEnd ] do
-            value |> Option.iter (fun value -> root[name] <- JsonValue.Create value)
-
-        JsonSerializer.SerializeToElement root
+        validate source
+        source
 
 [<RequireQualifiedAccess>]
 type WorkspaceAction =
@@ -345,17 +354,7 @@ module WorkspaceRequest =
         root["kind"] <- JsonValue.Create "workspace"
         root["id"] <- JsonValue.Create(id: string)
 
-        root["operation"] <-
-            JsonValue.Create(
-                match WorkspaceAction.operation request.action with
-                | WorkspaceOperation.List -> "list"
-                | WorkspaceOperation.Search -> "search"
-                | WorkspaceOperation.Preview -> "preview"
-                | WorkspaceOperation.GitStatus -> "git_status"
-                | WorkspaceOperation.GitDiff -> "git_diff"
-                | WorkspaceOperation.Mkdir -> "mkdir"
-                | WorkspaceOperation.Capture -> "capture"
-            )
+        root["operation"] <- JsonValue.Create(WorkspaceAction.operation request.action |> WorkspaceOperation.name)
 
         match request.target with
         | WorkspaceTarget.Session session -> root["session_id"] <- JsonValue.Create session

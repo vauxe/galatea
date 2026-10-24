@@ -250,7 +250,7 @@ module McpTools =
 
         { declaration = definition
           isAvailable = available
-          resourceKey = (fun _ _ -> Ok None)
+          resources = (fun _ _ -> Ok(CallResources.execution None))
 
           execute =
             fun _ call cancellation ->

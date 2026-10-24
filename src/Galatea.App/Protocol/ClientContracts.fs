@@ -268,6 +268,16 @@ type ConversationQuery =
       through: int64 option
       pageSize: int }
 
+module ConversationQuery =
+    let empty =
+        { query = None
+          around = None
+          record = None
+          cursor = None
+          after = None
+          through = None
+          pageSize = 20 }
+
 [<RequireQualifiedAccess>]
 type HistoryReadView =
     | ContentBytes of digest: string * range: HistoryRange

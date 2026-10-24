@@ -10,22 +10,32 @@ open Galatea.Terminal
 open Galatea.Protocol
 
 module private SettingsDisplay =
-    let provider (value: ProviderSettings) =
-        [ "kind", value.kind
-          "model", value.model
-          "base_url", value.base_url
-          "key_env", defaultArg value.key_env ""
-          "auth_file", defaultArg value.auth_file ""
-          "context_window", string value.context_window
-          "max_tokens", string value.max_tokens
-          "reasoning_effort", defaultArg value.reasoning_effort "" ]
-        |> Map.ofList
+    let field name (value: ProviderSettings option) =
+        match value with
+        | None -> ""
+        | Some value ->
+            match name with
+            | "kind" -> value.kind
+            | "model" -> value.model
+            | "base_url" -> value.base_url
+            | "key_env" -> defaultArg value.key_env ""
+            | "auth_file" -> defaultArg value.auth_file ""
+            | "context_window" -> string value.context_window
+            | "max_tokens" -> string value.max_tokens
+            | "reasoning_effort" -> defaultArg value.reasoning_effort ""
+            | _ -> ""
 
-    let field name value =
-        value
-        |> Option.map provider
-        |> Option.bind (Map.tryFind name)
-        |> Option.defaultValue ""
+    let savedField name settings =
+        match name with
+        | "local.enabled" ->
+            settings
+            |> Option.map (fun value -> if value.local.saved_enabled then "true" else "false")
+            |> Option.defaultValue ""
+        | "local.root" ->
+            settings
+            |> Option.bind (fun value -> value.local.saved_root)
+            |> Option.defaultValue ""
+        | _ -> field name (settings |> Option.map _.saved)
 
 /// Panel drafts are client editing state; accepted execution facts remain in ClientState.
 type TerminalPanelActions =
@@ -356,58 +366,49 @@ module ItemCaptureSource =
             |> Option.bind _.data
             |> Option.bind ClientPanelData.workspaceText)
 
-    let private workspaceSource includeRange (page: WorkspaceText) =
-        let str name value = name, ClientJson.value value
+    let private workspaceSource includeRange (page: WorkspaceText) : CaptureSource =
         let comparison = defaultArg page.comparison ""
 
-        ClientJson.objectValue (
-            [ str "kind" (if page.comparison.IsSome then "diff" else "text")
-              str
-                  "id"
-                  (if comparison = "" then
-                       page.path
-                   else
-                       page.path + ":" + comparison)
-              str "path" page.path
-              str "version" page.version ]
-            @ (if includeRange then
-                   [ "range_start", ClientJson.integer page.rangeStart
-                     "range_end", ClientJson.integer page.rangeEnd ]
-               else
-                   [])
-            @ (match page.comparison with
-               | None -> []
-               | Some comparison ->
-                   let baseName, targetName =
-                       match comparison with
-                       | "HEAD to index" -> "HEAD", "index"
-                       | "empty to working tree" -> "empty", "working tree"
-                       | _ -> "index", "working tree"
+        let baseName, targetName =
+            match page.comparison with
+            | None -> None, None
+            | Some "HEAD to index" -> Some "HEAD", Some "index"
+            | Some "empty to working tree" -> Some "empty", Some "working tree"
+            | Some _ -> Some "index", Some "working tree"
 
-                   [ str "base" baseName; str "target" targetName ])
-        )
+        { kind = if page.comparison.IsSome then "diff" else "text"
+          id =
+            if comparison = "" then
+                page.path
+            else
+                page.path + ":" + comparison
+          path = Some page.path
+          version = Some page.version
+          baseVersion = baseName
+          target = targetName
+          rangeStart = if includeRange then Some page.rangeStart else None
+          rangeEnd = if includeRange then Some page.rangeEnd else None }
 
     let fromWorkspace page = workspaceSource true page
 
     let fromContext (contextId: string) (previewSource: WorkspaceText option) selected toolItem =
-        let str name value = name, ClientJson.value value
-
-        if
-            contextId <> ""
-            && (previewSource |> Option.exists (fun page -> page.path = contextId))
-        then
-            workspaceSource (not selected) previewSource.Value
-        else
-            ClientJson.objectValue
-                [ str
-                      "kind"
-                      (if selected || toolItem then
-                           "text"
-                       elif contextId.StartsWith("call:", StringComparison.Ordinal) then
-                           "log"
-                       else
-                           "message")
-                  str "id" contextId ]
+        match previewSource with
+        | Some page when contextId <> "" && page.path = contextId -> workspaceSource (not selected) page
+        | _ ->
+            { kind =
+                if selected || toolItem then
+                    "text"
+                elif contextId.StartsWith("call:", StringComparison.Ordinal) then
+                    "log"
+                else
+                    "message"
+              id = contextId
+              path = None
+              version = None
+              baseVersion = None
+              target = None
+              rangeStart = None
+              rangeEnd = None }
 
 type TerminalPanels(actions: TerminalPanelActions) =
     let dispatch = actions.dispatch
@@ -553,7 +554,20 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let view = ClientState.conversation state
         let panelState = ClientState.panelModel state
 
-        let fields = panelState.fields
+        let settings = panel.data |> Option.bind ClientPanelData.settings
+
+        let settingsVersion = settings |> Option.map _.version |> Option.defaultValue ""
+        let defaultsDraft = panelState.defaultsDraft
+        let savingDefaults = ClientRequests.savingDefaults state
+
+        let editDefault name value =
+            change (TerminalPanelAction.EditDefault(name, value, settingsVersion))
+
+        let defaultValue name fallback =
+            defaultsDraft
+            |> Option.bind (fun draft -> draft.values.TryFind name)
+            |> Option.defaultValue fallback
+
         let fieldDrafts = panelState.fieldDrafts
         let listSelections = panelState.listSelections
         let sessionRows = panelState.sessionRows
@@ -579,11 +593,16 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let showIgnored = panelState.showIgnored
         let workspaceOptions = panelState.workspaceOptions
         let staged = panelState.staged
-        let selectedField = panelState.selectedField
+
+        let selectedField =
+            if panelState.settingsScope = "Defaults" then
+                defaultsDraft |> Option.bind _.selectedField |> Option.defaultValue ""
+            else
+                panelState.selectedSessionField
+
         let lineValue = panelState.lineValue
         let selectedCall = panelState.selectedCall
         let settingsScope = panelState.settingsScope
-        let settingsVersion = panelState.settingsVersion
 
         let previewSource = ItemCaptureSource.contextWorkspace state
 
@@ -609,7 +628,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let draftFor field =
             let key = draftKey field
 
-            fieldDrafts.TryFind key
+            (if panel.name = "settings" && settingsScope = "Defaults" then
+                 defaultsDraft |> Option.bind (fun draft -> draft.values.TryFind field)
+             else
+                 fieldDrafts.TryFind key)
             |> Option.defaultWith (fun () ->
                 if panel.name = "rename" then
                     ClientState.selectedSession state
@@ -624,7 +646,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     "")
 
         let setDraft field value =
-            change (TerminalPanelAction.SetDraft(draftKey field, value))
+            if panel.name = "settings" && settingsScope = "Defaults" then
+                editDefault field value
+            else
+                change (TerminalPanelAction.SetDraft(draftKey field, value))
 
         let fieldName =
             (match panel.name with
@@ -643,7 +668,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let fieldValue = draftFor fieldName
 
         let liveDraft () =
-            (model ()).fieldDrafts.TryFind(draftKey fieldName)
+            (if panel.name = "settings" && settingsScope = "Defaults" then
+                 (model ()).defaultsDraft
+                 |> Option.bind (fun draft -> draft.values.TryFind fieldName)
+             else
+                 (model ()).fieldDrafts.TryFind(draftKey fieldName))
             |> Option.defaultValue fieldValue
 
         let setFieldValue value = setDraft fieldName value
@@ -771,33 +800,25 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         let list values = listNamed "list" values
 
-        let query kind operation data =
+        let query action =
             let state = current ()
 
             if state.selected = actions.target then
-                dispatch (ClientState.query kind operation data state)
+                dispatch (action state)
 
-        let workspace operation data =
-            query operation (Request.operationName operation) data
-
-        let str name value = name, ClientJson.value value
+        let workspace action = query (ClientState.workspace action)
 
         let loadDiff file offset =
-            workspace
-                (RequestOperation.Workspace WorkspaceOperation.GitDiff)
-                ([ str "path" file
-                   "staged", ClientJson.boolean staged
-                   "offset", ClientJson.integer offset ]
-                 @ (if offset = 0L then
-                        []
-                    else
-                        [ str
-                              "expected_version"
-                              ((ClientState.conversation (current ())).reader
-                               |> Option.bind _.data
-                               |> Option.bind ClientPanelData.workspaceText
-                               |> Option.map _.version
-                               |> Option.defaultValue "") ]))
+            let version =
+                if offset = 0L then
+                    None
+                else
+                    (ClientState.conversation (current ())).reader
+                    |> Option.bind _.data
+                    |> Option.bind ClientPanelData.workspaceText
+                    |> Option.map _.version
+
+            workspace (WorkspaceAction.GitDiff(file, staged, offset, 65536, version))
 
         let control create =
             let state = current ()
@@ -834,7 +855,36 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         let sessionPage = payload |> Option.bind ClientPanelData.sessions
 
-        let settings = panel.data |> Option.bind ClientPanelData.settings
+
+        let defaultDraftControls () =
+            if savingDefaults then
+                rows.Add(text "Saving defaults. New edits remain in the draft.")
+
+            rows.Add(
+                button "Refresh saved settings" (fun () ->
+                    dispatch (ClientAction.QuerySettings(SettingsRequest.Get None)))
+            )
+
+            match defaultsDraft with
+            | None -> ()
+            | Some draft ->
+                rows.Add(text (sprintf "%d edited default fields" draft.values.Count))
+
+                for KeyValue(name, value) in draft.values do
+                    rows.Add(text ("Pending " + name + ": " + value))
+
+                if draft.version <> settingsVersion then
+                    rows.Add(text "Configuration changed. Review the saved values before keeping these edits.")
+
+                    for name in draft.values.Keys do
+                        rows.Add(text ("Saved " + name + ": " + SettingsDisplay.savedField name settings))
+
+                    rows.Add(
+                        button "Keep edits against current version" (fun () ->
+                            change (TerminalPanelAction.ReviewDefaults settingsVersion))
+                    )
+
+                rows.Add(button "Discard default edits" (fun () -> change TerminalPanelAction.DiscardDefaults))
 
         let settingsChoices name =
             settings
@@ -860,10 +910,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
             | "files" ->
                 let root = if directoryRoot = "" then path else directoryRoot
 
-                workspace
-                    (RequestOperation.Workspace WorkspaceOperation.List)
-                    [ str "path" root; "show_ignored", ClientJson.boolean showIgnored ]
-            | "changes" -> workspace (RequestOperation.Workspace WorkspaceOperation.GitStatus) []
+                workspace (WorkspaceAction.List(root, None, 128, showIgnored))
+            | "changes" -> workspace (WorkspaceAction.GitStatus(".", None, 50))
             | _ -> dispatch (ClientAction.OpenPanel panel.name)
 
         let display slot title content =
@@ -1377,10 +1425,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                     if not ((ClientState.conversation latest).toolDetails.ContainsKey callId) then
                         dispatch (
-                            ClientState.query
-                                RequestOperation.History
+                            ClientState.queryHistory
                                 "detail"
-                                [ str "view" "conversation"; str "record" callId ]
+                                { ConversationQuery.empty with
+                                    record = Some callId }
                                 latest
                         ))
 
@@ -1511,9 +1559,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                   )
                               )
                           elif selectedText <> "" then
-                              workspace
-                                  (RequestOperation.Workspace WorkspaceOperation.Capture)
-                                  [ str "text" selectedText; "source", source ]
+                              workspace (WorkspaceAction.CaptureText(selectedText, source))
                           else
                               dispatch (
                                   ClientAction.ValidationFailed("capture", "Select text before adding a reference.")
@@ -2151,14 +2197,17 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 rows.Add(button "More sessions" (fun () -> fetch (Some cursor)))
         | "search" ->
             let search cursor =
-                query
-                    RequestOperation.History
-                    "search"
-                    ([ str "view" "conversation"; str "query" (model ()).queryText ] @ cursor)
+                query (
+                    ClientState.queryHistory
+                        "search"
+                        { ConversationQuery.empty with
+                            query = Some (model ()).queryText
+                            cursor = cursor }
+                )
 
-            enterAction <- (fun () -> search [])
+            enterAction <- (fun () -> search None)
             rows.Add(entry "Find in conversation" queryText (fun value -> change (TerminalPanelAction.SetQuery value)))
-            rows.Add(button "Search" (fun () -> search []))
+            rows.Add(button "Search" (fun () -> search None))
 
             let page =
                 panel.data
@@ -2180,7 +2229,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             page
             |> Option.bind _.cursor
-            |> Option.iter (fun cursor -> rows.Add(button "More results" (fun () -> search [ str "cursor" cursor ])))
+            |> Option.iter (fun cursor -> rows.Add(button "More results" (fun () -> search (Some cursor))))
         | "references" ->
             let references = (ClientState.conversation state).references
             rows.Add(text (sprintf "%d retained reference(s)" references.Length))
@@ -2257,15 +2306,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             let candidateSlot = rows.Count
 
-            let directory (name: string) (cursor: (string * JsonElement) list) =
-
-                workspace
-                    (RequestOperation.Workspace WorkspaceOperation.List)
-                    ([ str "path" name; "show_ignored", ClientJson.boolean showIgnored ] @ cursor)
+            let directory name cursor =
+                workspace (WorkspaceAction.List(name, cursor, 128, showIgnored))
 
             let openDirectory name =
                 change (TerminalPanelAction.ExpandDirectory name)
-                directory name []
+                directory name None
 
             if not reading && not readerActions then
                 enterAction <- (fun () -> this.SearchReference())
@@ -2331,10 +2377,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                   change (TerminalPanelAction.SetDirectoryRoot "")
                                   openDirectory (if panel.name = "reference" then referenceQuery else path))
                               if panel.name = "files" then
-                                  button "Create directory" (fun () ->
-                                      workspace
-                                          (RequestOperation.Workspace WorkspaceOperation.Mkdir)
-                                          [ str "path" path ])
+                                  button "Create directory" (fun () -> workspace (WorkspaceAction.Mkdir(path)))
 
                                   button "Use directory" (fun () ->
                                       dispatch (ClientAction.SetBinding(Some path, None, None))) ]
@@ -2407,16 +2450,18 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                                       rangeStart = offset + byteStart
                                                       rangeEnd = offset + byteEnd }
 
-                                          [ str "text" captured; "source", provenance ]
-                                      | None when isDiff -> [ str "text" sourceText; "source", source ]
+                                          WorkspaceAction.CaptureText(captured, provenance)
+                                      | None when isDiff -> WorkspaceAction.CaptureText(sourceText, source)
                                       | None ->
-                                          [ str "path" file
-                                            "offset", ClientJson.integer offset
-                                            "maximum_bytes", ClientJson.integer (max 1L (ending - offset))
-                                            str "expected_version" page.version ]
+                                          WorkspaceAction.CaptureFile(
+                                              file,
+                                              offset,
+                                              Some(int (max 1L (ending - offset))),
+                                              Some page.version
+                                          )
 
                                   if sourceText <> "" then
-                                      workspace (RequestOperation.Workspace WorkspaceOperation.Capture) fields
+                                      workspace fields
                                   else
                                       dispatch (
                                           ClientAction.ValidationFailed(
@@ -2426,14 +2471,16 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                       ))
                               button "Previous" (fun () ->
                                   if not isDiff then
-                                      workspace
-                                          (RequestOperation.Workspace WorkspaceOperation.Preview)
-                                          [ str "path" file; "offset", ClientJson.integer (max 0L (offset - 8192L)) ])
+                                      workspace (
+                                          WorkspaceAction.Preview(
+                                              file,
+                                              PreviewPosition.Offset((max 0L (offset - 8192L))),
+                                              8192
+                                          )
+                                      ))
                               button "Next" (fun () ->
                                   if not isDiff then
-                                      workspace
-                                          (RequestOperation.Workspace WorkspaceOperation.Preview)
-                                          [ str "path" file; "offset", ClientJson.integer ending ]) ]
+                                      workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset(ending), 8192))) ]
                     )
 
                     if isDiff && ending < total then
@@ -2446,9 +2493,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             button "Go" (fun () ->
                                 match Int32.TryParse(liveDraft ()) with
                                 | true, position when position >= 0 ->
-                                    workspace
-                                        (RequestOperation.Workspace WorkspaceOperation.Preview)
-                                        [ str "path" file; "offset", ClientJson.integer (int64 position) ]
+                                    workspace (
+                                        WorkspaceAction.Preview(file, PreviewPosition.Offset((int64 position)), 8192)
+                                    )
                                 | _ ->
                                     dispatch (
                                         ClientAction.ValidationFailed("preview", "Enter a nonnegative byte offset.")
@@ -2461,9 +2508,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             button "Go to line" (fun () ->
                                 match Int32.TryParse (model ()).lineValue with
                                 | true, position when position > 0 ->
-                                    workspace
-                                        (RequestOperation.Workspace WorkspaceOperation.Preview)
-                                        [ str "path" file; "line", ClientJson.integer (int64 position) ]
+                                    workspace (WorkspaceAction.Preview(file, PreviewPosition.Line position, 8192))
                                 | _ ->
                                     dispatch (
                                         ClientAction.ValidationFailed("preview", "Enter a positive line number.")
@@ -2527,13 +2572,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                         else
                                             openDirectory file
                                     elif panel.name = "reference" then
-                                        workspace
-                                            (RequestOperation.Workspace WorkspaceOperation.Capture)
-                                            [ str "path" file ]
+                                        workspace (WorkspaceAction.CaptureFile(file, 0L, None, None))
                                     else
-                                        workspace
-                                            (RequestOperation.Workspace WorkspaceOperation.Preview)
-                                            [ str "path" file ]
+                                        workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset 0L, 8192))
 
                                 (file, label, action)
                                 :: (if isDirectory && expandedDirectories.Contains file then
@@ -2547,7 +2588,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                            else
                                [ "more:" + directoryPath,
                                  String.replicate depth "  " + "More in " + directoryPath,
-                                 fun () -> directory directoryPath [ str "cursor" cursor ] ])
+                                 fun () -> directory directoryPath (Some cursor) ])
 
             if not reading && not readerActions then
                 let values =
@@ -2580,13 +2621,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 change (TerminalPanelAction.SetPath file)
 
                                 if panel.name = "reference" then
-                                    workspace
-                                        (RequestOperation.Workspace WorkspaceOperation.Capture)
-                                        [ str "path" file ]
+                                    workspace (WorkspaceAction.CaptureFile(file, 0L, None, None))
                                 else
-                                    workspace
-                                        (RequestOperation.Workspace WorkspaceOperation.Preview)
-                                        [ str "path" file ])
+                                    workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset 0L, 8192)))
                     elif directoryRoot = "" then
                         []
                     else
@@ -2614,9 +2651,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         rows.Add(
                             button "More changes" (fun () ->
 
-                                workspace
-                                    (RequestOperation.Workspace WorkspaceOperation.GitStatus)
-                                    [ str "cursor" gitStatusCursor ])
+                                workspace (WorkspaceAction.GitStatus(".", Some gitStatusCursor, 50)))
                         )
 
                 let continuation =
@@ -2625,11 +2660,15 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 if continuation <> "" then
                     rows.Add(
                         button "More matches" (fun () ->
-                            workspace
-                                (RequestOperation.Workspace WorkspaceOperation.Search)
-                                [ str "path" fileSearchDirectory
-                                  str "query" fileSearch
-                                  str "continuation" continuation ])
+                            workspace (
+                                WorkspaceAction.Search(
+                                    fileSearchDirectory,
+                                    fileSearch,
+                                    WorkspaceSearchMode.Paths,
+                                    Some continuation,
+                                    50
+                                )
+                            ))
                     )
         | "model" ->
             let currentModel =
@@ -2741,6 +2780,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
                       button "More settings" (fun () -> dispatch ClientAction.OpenSettings) ]
             )
         | "settings" ->
+            if settingsScope = "Defaults" then
+                defaultDraftControls ()
+
             rows.Add(
                 buttons
                     [ button "Current Session" (fun () -> change (TerminalPanelAction.SetSettingsScope "Session"))
@@ -2764,58 +2806,39 @@ type TerminalPanels(actions: TerminalPanelActions) =
             if selectedField <> "" then
                 rows.Add(entry selectedField (liveDraft ()) (fun value -> setFieldValue value))
 
-                rows.Add(
-                    button "Apply" (fun () ->
-                        if settingsScope = "Session" then
-                            match selectedField with
-                            | "model" -> dispatch (ClientAction.SetBinding(None, Some(liveDraft ()), None))
-                            | "workdir" -> dispatch (ClientAction.SetBinding(Some(liveDraft ()), None, None))
-                            | "reasoning_effort" when (liveDraft ()) = "" -> dispatch ClientAction.ClearEffort
-                            | "reasoning_effort" -> dispatch (ClientAction.SetBinding(None, None, Some(liveDraft ())))
-                            | _ ->
-                                let values =
-                                    (liveDraft ()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                                    |> Array.toList
-                                    |> Some
+                if settingsScope = "Session" || not savingDefaults then
+                    rows.Add(
+                        button "Apply" (fun () ->
+                            if settingsScope = "Session" then
+                                match selectedField with
+                                | "model" -> dispatch (ClientAction.SetBinding(None, Some(liveDraft ()), None))
+                                | "workdir" -> dispatch (ClientAction.SetBinding(Some(liveDraft ()), None, None))
+                                | "reasoning_effort" when (liveDraft ()) = "" -> dispatch ClientAction.ClearEffort
+                                | "reasoning_effort" ->
+                                    dispatch (ClientAction.SetBinding(None, None, Some(liveDraft ())))
+                                | _ ->
+                                    let values =
+                                        (liveDraft ()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                                        |> Array.toList
+                                        |> Some
 
-                                let change =
-                                    match selectedField with
-                                    | "tools" ->
-                                        { BindingRequest.empty with
-                                            tools = values }
-                                    | "read_scope" ->
-                                        { BindingRequest.empty with
-                                            read_scope = values }
-                                    | "write_scope" ->
-                                        { BindingRequest.empty with
-                                            write_scope = values }
-                                    | _ -> invalidOp "Unknown binding field."
+                                    let change =
+                                        match selectedField with
+                                        | "tools" ->
+                                            { BindingRequest.empty with
+                                                tools = values }
+                                        | "read_scope" ->
+                                            { BindingRequest.empty with
+                                                read_scope = values }
+                                        | "write_scope" ->
+                                            { BindingRequest.empty with
+                                                write_scope = values }
+                                        | _ -> invalidOp "Unknown binding field."
 
-                                control (fun session -> ControlRequest.Bind(session, change))
-                        else
-                            let value =
-                                if (liveDraft ()) = "" then
-                                    JsonSerializer.SerializeToElement null
-                                elif selectedField = "context_window" || selectedField = "max_tokens" then
-                                    match Int64.TryParse(liveDraft ()) with
-                                    | true, n -> ClientJson.integer n
-                                    | _ -> ClientJson.value (liveDraft ())
-                                elif selectedField = "local.enabled" then
-                                    match Boolean.TryParse(liveDraft ()) with
-                                    | true, value -> ClientJson.boolean value
-                                    | _ -> ClientJson.value (liveDraft ())
-                                else
-                                    ClientJson.value (liveDraft ())
-
-                            query
-                                (RequestOperation.Settings SettingsOperation.SetDefaults)
-                                "set_defaults"
-                                [ "values", ClientJson.objectValue [ selectedField, value ]
-                                  str "expected_version" settingsVersion ])
-                )
-
-            let saved = settings |> Option.map _.saved
-            let local = settings |> Option.map _.local
+                                    control (fun session -> ControlRequest.Bind(session, change))
+                            else
+                                dispatch ClientAction.ApplyDefaults)
+                    )
 
             let choices = settingsChoices
 
@@ -2854,17 +2877,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                       "max_tokens"
                       "local.enabled"
                       "local.root" ]
-                    |> List.map (fun name ->
-                        let value =
-                            match name with
-                            | "local.enabled" ->
-                                local
-                                |> Option.map (fun value -> if value.saved_enabled then "true" else "false")
-                                |> Option.defaultValue ""
-                            | "local.root" -> local |> Option.bind _.saved_root |> Option.defaultValue ""
-                            | _ -> SettingsDisplay.field name saved
-
-                        name, value)
+                    |> List.map (fun name -> name, SettingsDisplay.savedField name settings)
                 else
                     [ "model", defaultArg view.model ""
                       "reasoning_effort", defaultArg view.effort ""
@@ -2891,29 +2904,26 @@ type TerminalPanels(actions: TerminalPanelActions) =
                          name + " · " + value.Replace("\n", ", "),
                          fun () ->
                              change (
-                                 TerminalPanelAction.SetSelectedField(
-                                     (state.selected, panel.name, settingsScope, name),
-                                     name,
-                                     value
-                                 )
+                                 if settingsScope = "Defaults" then
+                                     TerminalPanelAction.SelectDefaultField(name, value, settingsVersion)
+                                 else
+                                     TerminalPanelAction.SelectSessionField(
+                                         (state.selected, panel.name, settingsScope, name),
+                                         name,
+                                         value
+                                     )
                              )))
             )
 
             rows.Add(button "Connection setup" (fun () -> dispatch (ClientAction.OpenPanel "setup")))
         | "setup" ->
-            let settingsVersion =
-                if settingsVersion = "" then
-                    state.configuration |> Option.map _.version |> Option.defaultValue ""
-                else
-                    settingsVersion
-
-            let saved = state.configuration |> Option.map _.saved
+            defaultDraftControls ()
+            let saved = settings |> Option.map _.saved
 
             for name in [ "kind"; "model"; "key_env"; "auth_file"; "base_url" ] do
-                let value =
-                    fields.TryFind name |> Option.defaultValue (SettingsDisplay.field name saved)
+                let value = defaultValue name (SettingsDisplay.field name saved)
 
-                rows.Add(entry name value (fun value -> change (TerminalPanelAction.SetSetupField(name, value))))
+                rows.Add(entry name value (fun value -> editDefault name value))
 
             rows.Add(
                 buttons (
@@ -2923,44 +2933,18 @@ type TerminalPanels(actions: TerminalPanelActions) =
                       "openai-chatgpt"
                       "openai-chatgpt-lite"
                       "anthropic" ]
-                    |> List.map (fun kind ->
-                        button kind (fun () -> change (TerminalPanelAction.SetSetupField("kind", kind))))
+                    |> List.map (fun kind -> button kind (fun () -> editDefault "kind" kind))
                 )
             )
 
-            let choices =
-                state.configuration |> Option.map _.model_choices |> Option.defaultValue []
+            let choices = settings |> Option.map _.model_choices |> Option.defaultValue []
 
-            rows.Add(
-                list (
-                    choices
-                    |> List.map (fun name ->
-                        name, name, fun () -> change (TerminalPanelAction.SetSetupField("model", name)))
-                )
-            )
+            rows.Add(list (choices |> List.map (fun name -> name, name, fun () -> editDefault "model" name)))
 
             rows.Add(text "Enter environment variable names or authentication file paths. Never paste a secret here.")
 
-            rows.Add(
-                button "Save defaults" (fun () ->
-                    let values =
-                        [ "kind"; "model"; "key_env"; "auth_file"; "base_url" ]
-                        |> List.choose (fun name ->
-                            let value =
-                                (model ()).fields.TryFind name
-                                |> Option.defaultValue (SettingsDisplay.field name saved)
-
-                            if value = "" then
-                                None
-                            else
-                                Some(name, ClientJson.value value))
-
-                    query
-                        (RequestOperation.Settings SettingsOperation.SetDefaults)
-                        "set_defaults"
-                        [ "values", ClientJson.objectValue values
-                          str "expected_version" settingsVersion ])
-            )
+            if not savingDefaults then
+                rows.Add(button "Save defaults" (fun () -> dispatch ClientAction.ApplyDefaults))
         | "pause"
         | "resume"
         | "cancel"

@@ -56,43 +56,6 @@ module Message =
         | MessageTarget.Selector(_, _, _, effort) -> effort
         | MessageTarget.Session _ -> None
 
-/// The decoded operation is shared by clients and backend handlers.
-[<RequireQualifiedAccess>]
-type RequestOperation =
-    | Workspace of WorkspaceOperation
-    | Settings of SettingsOperation
-    | History
-
-module RequestOperation =
-    let wire operation =
-        match operation with
-        | RequestOperation.Workspace WorkspaceOperation.List -> "workspace", Some "operation", "list"
-        | RequestOperation.Workspace WorkspaceOperation.Search -> "workspace", Some "operation", "search"
-        | RequestOperation.Workspace WorkspaceOperation.Preview -> "workspace", Some "operation", "preview"
-        | RequestOperation.Workspace WorkspaceOperation.GitStatus -> "workspace", Some "operation", "git_status"
-        | RequestOperation.Workspace WorkspaceOperation.GitDiff -> "workspace", Some "operation", "git_diff"
-        | RequestOperation.Workspace WorkspaceOperation.Mkdir -> "workspace", Some "operation", "mkdir"
-        | RequestOperation.Workspace WorkspaceOperation.Capture -> "workspace", Some "operation", "capture"
-        | RequestOperation.Settings SettingsOperation.Get -> "settings", Some "operation", "get"
-        | RequestOperation.Settings SettingsOperation.SetDefaults -> "settings", Some "operation", "set_defaults"
-        | RequestOperation.Settings SettingsOperation.Capabilities -> "settings", Some "operation", "capabilities"
-        | RequestOperation.History -> "history", None, "history"
-
-    let parse kind name =
-        match kind, name with
-        | "workspace", "list" -> RequestOperation.Workspace WorkspaceOperation.List
-        | "workspace", "search" -> RequestOperation.Workspace WorkspaceOperation.Search
-        | "workspace", "preview" -> RequestOperation.Workspace WorkspaceOperation.Preview
-        | "workspace", "git_status" -> RequestOperation.Workspace WorkspaceOperation.GitStatus
-        | "workspace", "git_diff" -> RequestOperation.Workspace WorkspaceOperation.GitDiff
-        | "workspace", "mkdir" -> RequestOperation.Workspace WorkspaceOperation.Mkdir
-        | "workspace", "capture" -> RequestOperation.Workspace WorkspaceOperation.Capture
-        | "settings", "get" -> RequestOperation.Settings SettingsOperation.Get
-        | "settings", "set_defaults" -> RequestOperation.Settings SettingsOperation.SetDefaults
-        | "settings", "capabilities" -> RequestOperation.Settings SettingsOperation.Capabilities
-        | "history", _ -> RequestOperation.History
-        | _ -> invalidOp "Unknown request operation."
-
 type RenameRequest = { session_id: string; title: string }
 
 [<RequireQualifiedAccess>]
@@ -117,31 +80,6 @@ module Request =
         | Request.Workspace(id, _)
         | Request.Settings(id, _)
         | Request.QuitAgent id -> id
-
-    let operationName request =
-        let _, _, name = RequestOperation.wire request
-        name
-
-    let isSettings =
-        function
-        | RequestOperation.Settings _ -> true
-        | _ -> false
-
-    let create id request fields =
-        let root = JsonObject()
-
-        for name, value: JsonElement in fields do
-            if List.contains name [ "kind"; "id"; "operation"; "control" ] then
-                invalidArg "fields" "Request headers and operation are supplied separately."
-
-            root.Add(name, JsonNode.Parse(value.GetRawText()))
-
-        let payload = JsonSerializer.SerializeToElement root
-
-        match request with
-        | RequestOperation.Settings operation -> Request.Settings(id, SettingsRequest.ofJson operation payload)
-        | RequestOperation.Workspace operation -> Request.Workspace(id, WorkspaceRequest.ofJson operation payload)
-        | RequestOperation.History -> Request.ReadHistory(id, HistoryRead.ofJson payload)
 
     let responseKind =
         function
@@ -384,21 +322,13 @@ module Protocol =
                 )
             | "sessions" -> Ok(Request.Sessions(id, SessionsQuery.ofJson root))
             | "control" -> Ok(Request.Control(id, ControlRequest.ofJson (requiredString root "control") root))
-            | "workspace"
-            | "settings"
-            | "history" as kind ->
-                let name =
-                    match kind with
-                    | "history" -> "history"
-                    | _ -> requiredString root "operation"
-
-                let operation = RequestOperation.parse kind name
-
-                match operation with
-                | RequestOperation.Workspace workspace ->
-                    Ok(Request.Workspace(id, WorkspaceRequest.ofJson workspace root))
-                | RequestOperation.Settings settings -> Ok(Request.Settings(id, SettingsRequest.ofJson settings root))
-                | RequestOperation.History -> Ok(Request.ReadHistory(id, HistoryRead.ofJson root))
+            | "workspace" ->
+                let operation = requiredString root "operation" |> WorkspaceOperation.parse
+                Ok(Request.Workspace(id, WorkspaceRequest.ofJson operation root))
+            | "settings" ->
+                let operation = requiredString root "operation" |> SettingsOperation.parse
+                Ok(Request.Settings(id, SettingsRequest.ofJson operation root))
+            | "history" -> Ok(Request.ReadHistory(id, HistoryRead.ofJson root))
             | "rename" ->
                 if
                     names

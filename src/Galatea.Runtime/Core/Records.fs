@@ -309,23 +309,19 @@ module CallTarget =
     let nativeTool (call: NativeToolCall) =
         CallTarget.Tool(ToolRequest.ofNative call, Some call.providerCallId)
 
-module InvocationCapacity =
-    /// The built-in delegation subscription waits for local state and owns no execution slot.
-    let consumesSlot target =
-        match target with
-        | CallTarget.Tool(tool, _) when tool.name = "delegate" ->
-            try
-                use document = System.Text.Json.JsonDocument.Parse(ExactText.value tool.arguments)
-                let mutable operation = Unchecked.defaultof<System.Text.Json.JsonElement>
+/// Trusted resource requirements captured when a tool call is admitted.
+type CallResources =
+    { exclusionKey: string option
+      consumesSlot: bool }
 
-                not (
-                    document.RootElement.TryGetProperty("operation", &operation)
-                    && operation.ValueKind = System.Text.Json.JsonValueKind.String
-                    && operation.GetString() = "wait"
-                )
-            with :? System.Text.Json.JsonException ->
-                true
-        | _ -> true
+module CallResources =
+    let execution key =
+        { exclusionKey = key
+          consumesSlot = true }
+
+    let subscription =
+        { exclusionKey = None
+          consumesSlot = false }
 
 /// A logical operation. Each model CallObservation retains the request composed for that execution.
 type Call =
@@ -335,7 +331,7 @@ type Call =
       parent: CallId option
       target: CallTarget
       binding: SessionBinding
-      exclusionKey: string option }
+      resources: CallResources }
 
 [<RequireQualifiedAccess>]
 type InvocationOutput =

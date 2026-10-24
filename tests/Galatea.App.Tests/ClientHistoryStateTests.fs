@@ -26,7 +26,7 @@ let private answer id state =
         (ClientEvent.Received(
             HistoryResponseFixtures.notification (
                 id,
-                ClientJson.objectValue [ "entries", JsonSerializer.SerializeToElement([||]: obj array) ]
+                JsonFixture.objectValue [ "entries", JsonSerializer.SerializeToElement([||]: obj array) ]
             )
         ))
         state
@@ -44,7 +44,7 @@ let private answerWithEntry id state =
         (ClientEvent.Received(
             HistoryResponseFixtures.notification (
                 id,
-                ClientJson.objectValue [ "entries", JsonSerializer.SerializeToElement entries ]
+                JsonFixture.objectValue [ "entries", JsonSerializer.SerializeToElement entries ]
             )
         ))
         state
@@ -66,10 +66,10 @@ let private historyPage entries continuation state =
     let fields =
         [ "entries", JsonSerializer.SerializeToElement entries ]
         @ (continuation
-           |> Option.map (fun value -> [ "cursor", ClientJson.value value ])
+           |> Option.map (fun value -> [ "cursor", JsonFixture.value value ])
            |> Option.defaultValue [])
 
-    receive (HistoryResponseFixtures.notification (request, ClientJson.objectValue fields)) loading
+    receive (HistoryResponseFixtures.notification (request, JsonFixture.objectValue fields)) loading
 
 let private observationEntries turn _observation sequence reasoning answer =
     [| {| id = "stream:" + turn

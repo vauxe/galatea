@@ -130,7 +130,7 @@ module CompactionStore =
                         |> List.tryHead
                       target = CallTarget.Model
                       binding = request.binding
-                      exclusionKey = None }
+                      resources = CallResources.execution None }
 
                 call, beginModelIn transaction call request now)
 

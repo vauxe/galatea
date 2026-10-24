@@ -104,7 +104,7 @@ let private admit (store: Store) work (tool: ToolAdapter) =
           usage = ModelUsage.unknown }
 
     let _, calls, _ =
-        store.CommitTurn(limits, turn.id, response, tool.resourceKey, now ()) |> ok
+        store.CommitTurn(limits, turn.id, response, tool.resources, now ()) |> ok
 
     calls |> List.exactlyOne
 

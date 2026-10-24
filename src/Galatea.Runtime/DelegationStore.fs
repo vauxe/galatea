@@ -39,18 +39,8 @@ module internal Delegation =
             if granted = 0L then
                 Dispatch.reject "The parent cannot grant content it cannot read."
 
-    let admittedSource transaction names callId =
-        let call, state = callIn transaction callId
-
-        if state <> "running" || callCancelled transaction call then
-            Dispatch.reject "This delegation Call can no longer change work."
-
-        match call.target with
-        | CallTarget.Tool(tool, _) when Set.contains tool.name names -> call
-        | _ -> Dispatch.reject "Delegation requires an admitted delegate Call."
-
     let sessionTarget transaction source target allowParent =
-        let caller = admittedSource transaction (set [ "delegate" ]) source
+        let caller = requireDelegationCall transaction source
 
         let recipient =
             sessionIn transaction target
@@ -495,8 +485,7 @@ module DelegationStore =
             this.Transact(fun transaction ->
                 requireAdmission transaction
 
-                let source =
-                    Delegation.admittedSource transaction (set [ "delegate"; "check" ]) sourceCall
+                let source = requireDelegationCall transaction sourceCall
 
                 let id = Delegation.childId sourceCall
 
@@ -581,8 +570,7 @@ module DelegationStore =
 
         member this.StartedChild(sourceCall) =
             this.Transact(fun transaction ->
-                Delegation.admittedSource transaction (set [ "delegate"; "check" ]) sourceCall
-                |> ignore
+                requireDelegationCall transaction sourceCall |> ignore
 
                 sessionIn transaction (Delegation.childId sourceCall) |> Option.map _.id)
 
@@ -785,7 +773,7 @@ module DelegationStore =
                 else
                     let snapshot () =
                         this.Transact(fun transaction ->
-                            let caller = Delegation.admittedSource transaction (set [ "delegate" ]) sourceCall
+                            let caller = requireDelegationCall transaction sourceCall
 
                             target
                             |> Option.iter (fun child ->

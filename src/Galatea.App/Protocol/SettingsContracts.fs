@@ -10,6 +10,20 @@ type SettingsOperation =
     | SetDefaults
     | Capabilities
 
+module SettingsOperation =
+    let name =
+        function
+        | SettingsOperation.Get -> "get"
+        | SettingsOperation.SetDefaults -> "set_defaults"
+        | SettingsOperation.Capabilities -> "capabilities"
+
+    let parse =
+        function
+        | "get" -> SettingsOperation.Get
+        | "set_defaults" -> SettingsOperation.SetDefaults
+        | "capabilities" -> SettingsOperation.Capabilities
+        | _ -> invalidOp "Unknown settings operation."
+
 /// Each edit carries the value type accepted by its configuration field.
 /// None removes the saved field and restores its configured default.
 [<RequireQualifiedAccess>]
@@ -164,12 +178,11 @@ module SettingsRequest =
             value
             |> Option.iter (fun (value: string) -> root[name] <- JsonValue.Create value)
 
+        root["operation"] <- JsonValue.Create(operation request |> SettingsOperation.name)
+
         match request with
-        | SettingsRequest.Get workdir ->
-            root["operation"] <- JsonValue.Create "get"
-            optional "workdir" workdir
+        | SettingsRequest.Get workdir -> optional "workdir" workdir
         | SettingsRequest.SetDefaults(version, edits) ->
-            root["operation"] <- JsonValue.Create "set_defaults"
             root["expected_version"] <- JsonValue.Create version
             let values = JsonObject()
 
@@ -179,7 +192,6 @@ module SettingsRequest =
 
             root["values"] <- values
         | SettingsRequest.Capabilities query ->
-            root["operation"] <- JsonValue.Create "capabilities"
             root["session_id"] <- JsonValue.Create query.session_id
             root["query"] <- JsonValue.Create query.query
             root["page_size"] <- JsonValue.Create query.page_size

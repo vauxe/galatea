@@ -127,7 +127,7 @@ let private prepareAt (store: Store) root count goal selector =
             { response items with
                 visibleReasoning = None
                 stopReason = StopReason.ToolUse },
-            (fun _ _ -> Ok(None)),
+            (fun _ _ -> Ok(CallResources.execution None)),
             Instant 2L
         )
         |> ok
@@ -601,7 +601,7 @@ let tests =
                                 limits,
                                 model.id,
                                 response [ ModelItem.ToolCall native ],
-                                (fun _ _ -> Ok None),
+                                (fun _ _ -> Ok CallResources.subscription),
                                 Instant 6L
                             )
                             |> ok
@@ -734,7 +734,7 @@ let tests =
                             limits,
                             model.id,
                             response [ ModelItem.Text(body "done") ],
-                            (fun _ _ -> Ok None),
+                            (fun _ _ -> Ok(CallResources.execution None)),
                             Instant 6L
                         )
                         |> ok
@@ -763,7 +763,7 @@ let tests =
                             limits,
                             model.id,
                             response [ ModelItem.Text(body "done") ],
-                            (fun _ _ -> Ok None),
+                            (fun _ _ -> Ok(CallResources.execution None)),
                             Instant 6L
                         )
                         |> ok
@@ -866,7 +866,7 @@ let tests =
                                         limits,
                                         model.id,
                                         response [ ModelItem.ToolCall call ],
-                                        (fun _ _ -> Ok None),
+                                        (fun _ _ -> Ok(CallResources.execution None)),
                                         Instant 6L
                                     )
                                     |> ok
@@ -1341,7 +1341,7 @@ let tests =
                                 { limits with maxParts = 64 },
                                 model.id,
                                 response items,
-                                (fun _ _ -> Ok None),
+                                (fun _ _ -> Ok(CallResources.execution None)),
                                 Instant 6L
                             )
                             |> ok
@@ -1530,7 +1530,7 @@ let tests =
                                   providerCallId = "decision"
                                   arguments = exact decision }
 
-                            let bind _ _ = Ok(None)
+                            let bind _ _ = Ok(CallResources.execution None)
 
                             let _, calls, _ =
                                 store.CommitTurn(

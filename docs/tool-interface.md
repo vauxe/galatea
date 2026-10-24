@@ -71,6 +71,12 @@ This identity does not grant authority or authorize replay.
 These controls do not coordinate external writers or infer dependencies from tool arguments.
 This behavior needs no dependency graph or separate persistent task type.
 
+At admission, it also declares whether the invocation consumes an execution slot.
+Runtime saves both requirements with the invocation and uses them for capacity and exclusion checks.
+Physical tasks retain those saved requirements until they terminate.
+Local subscriptions can wait without an execution slot; ordinary tool execution requires one.
+Runtime does not infer these requirements from tool names or JSON arguments.
+
 Within an admitted response, invalid requests receive explicit tool errors without blocking valid siblings.
 [Response limits](providers.md#response-limits) apply before item admission.
 

@@ -241,7 +241,7 @@ let tests =
                                               { name = "check"
                                                 providerCallId = "review"
                                                 arguments = text """{"name":"quality"}""" } ],
-                                    checker.resourceKey,
+                                    checker.resources,
                                     now ()
                                 )
                                 |> ok
@@ -521,7 +521,7 @@ let tests =
                                               { name = name
                                                 providerCallId = "operation"
                                                 arguments = text arguments } ],
-                                    adapter.resourceKey,
+                                    adapter.resources,
                                     now ()
                                 )
                                 |> ok
@@ -669,7 +669,7 @@ let tests =
                                                   { name = "check"
                                                     providerCallId = "native-review"
                                                     arguments = text """{"name":"quality"}""" } ],
-                                        checker.resourceKey,
+                                        checker.resources,
                                         now ()
                                     )
                                     |> ok
