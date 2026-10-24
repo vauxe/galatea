@@ -204,6 +204,7 @@ module internal HttpInput =
 
         { new ClientTransport with
             member _.Instance = instance
+            member _.Mode = HostMode.Shared
             member _.PublicationGate = publicationGate
 
             // The gate orders snapshots and events; encoding happens once, before it.
@@ -214,14 +215,14 @@ module internal HttpInput =
                     for writer in clients.Values do
                         writer.Send line)
 
-            member _.Run(handlers, canExit, cancellation) =
+            member _.Run(handlers, cancellation) =
                 task {
                     use linked =
                         CancellationTokenSource.CreateLinkedTokenSource(cancellation, shutdown.Token)
 
                     let mutable endpoint = ""
                     let mutable listening = false
-                    let mutable attempts = 0
+                    let mutable observations = 0
 
                     while not listening do
                         linked.Token.ThrowIfCancellationRequested()
@@ -236,8 +237,8 @@ module internal HttpInput =
                         try
                             listener.Start()
                             listening <- true
-                        with :? HttpListenerException when attempts < 9 ->
-                            attempts <- attempts + 1
+                        with :? HttpListenerException when observations < 9 ->
+                            observations <- observations + 1
 
                     BackendDiscovery.publish
                         directory
@@ -247,38 +248,6 @@ module internal HttpInput =
 
                     published <- true
                     use _stop = linked.Token.Register(fun () -> listener.Stop())
-
-                    let idleMonitor =
-                        match canExit with
-                        | None -> Task.CompletedTask
-                        | Some canExit ->
-                            task {
-                                let mutable idleSince = Diagnostics.Stopwatch.GetTimestamp()
-
-                                try
-                                    while not linked.IsCancellationRequested do
-                                        do! Task.Delay(100, linked.Token)
-
-                                        let exit =
-                                            lock admissionGate (fun () ->
-                                                if requests > 0 || streams > 0 || not (canExit ()) then
-                                                    idleSince <- Diagnostics.Stopwatch.GetTimestamp()
-                                                    false
-                                                elif
-                                                    Diagnostics.Stopwatch.GetElapsedTime(idleSince)
-                                                    >= TimeSpan.FromSeconds 1.
-                                                then
-                                                    closing <- true
-                                                    true
-                                                else
-                                                    false)
-
-                                        if exit then
-                                            linked.Cancel()
-                                with :? OperationCanceledException ->
-                                    ()
-                            }
-                            :> Task
 
                     let! failure =
                         task {
@@ -331,7 +300,6 @@ module internal HttpInput =
                         }
 
                     linked.Cancel()
-                    do! idleMonitor
                     do! complete ()
 
                     if fatal.Task.IsCompletedSuccessfully then

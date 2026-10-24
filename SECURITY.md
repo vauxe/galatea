@@ -41,18 +41,16 @@ prompt injection.
 
 [Instruction trust and precedence](docs/layout-and-config.md#instruction-trust-and-precedence) defines workspace instruction loading and intended conflict handling.
 
-Before an adapter executes a Call, Runtime saves the Call and its running
-Attempt.
-A Call records one action; an Attempt records one execution of that action.
-A timeout or client interruption does not prove that the external action
-stopped. Runtime repeats an action only when the adapter contract makes
-repetition safe.
+Before an adapter executes an invocation, Runtime saves its identity and start observation.
+The same identity associates the request, result, and usage.
+A timeout or client interruption does not prove that the external action stopped.
+Interrupted external operations are not replayed.
+After restart, unfinished Sessions wait for explicit resume.
 
-For other actions, Runtime can check the original outcome through the adapter.
-If it cannot establish the outcome, that outcome remains unknown. An authorized
-operator may need to resolve it. See the
-[adapter contract](docs/tool-interface.md#adapter-contract) and
-[operator resolution](docs/tool-interface.md#operator-resolution).
+Further inspection uses a new authorized invocation.
+Its observation does not replace the original unknown outcome.
+See the [adapter contract](docs/tool-interface.md#adapter-contract) and
+[recovery transition](docs/status.md#design-transition).
 
 ## Credentials and provider data
 
@@ -77,7 +75,7 @@ The application data directory can contain the following data:
 | data | contents |
 |---|---|
 | instructions and state | identity instructions and Session state |
-| retained history | Input, Call, and Attempt records |
+| retained history | Input and invocation records |
 | model and tool data | provider envelopes, tool arguments, and tool results |
 | referenced content | content files addressed by retained references |
 | shell state | durable shell-session records |

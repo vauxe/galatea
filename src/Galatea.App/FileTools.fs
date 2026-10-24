@@ -61,19 +61,6 @@ module internal FileTools =
                     None)
         | None, _ -> None
 
-    /// A stable description of the authority for adapter fingerprints.
-    let identity (access: FileAuthority) =
-        let authority value =
-            Canonical.encodeFields (LocalAuthority.root value :: LocalAuthority.excluded value)
-
-        Canonical.encodeFields
-            [ match access.workspace with
-              | WorkspaceAccess.Disabled -> "disabled"
-              | WorkspaceAccess.Root root -> "root:" + authority root
-              | WorkspaceAccess.SessionScopes -> "session-scopes"
-              Canonical.encodeFields access.excluded
-              authority access.notes ]
-
     /// Whether the binding can write workspace files, apart from notes.
     let workspaceWritable (access: FileAuthority) (binding: SessionBinding) =
         binding.writeScope
@@ -148,7 +135,7 @@ module internal FileTools =
         let returned value =
             CallOutcome.Returned(ToolOutput.Content(Some(json value)))
 
-        let bound (context: AttemptContext) writing requested =
+        let bound (context: OperationContext) writing requested =
             let requested =
                 LocalFilePath.normalized limits context.binding.workingDirectory requested
                 |> Option.defaultWith (fun () -> invalidOp "Invalid file path.")
@@ -236,20 +223,13 @@ module internal FileTools =
             |> ToolOutput.Content
             |> CallOutcome.Returned
 
-        let adapter name description schema policy execute =
+        let adapter name description schema execute =
             let declaration = ToolContracts.declaration name description schema
-
-            let identity =
-                [ "files"; declaration.contractKey; identity access ]
-                |> Canonical.encodeFields
-                |> Utf8.encode
-                |> ContentDigest.compute
-                |> ContentDigest.toText
 
             { declaration = declaration
               isAvailable = fun session -> name <> "apply_patch" || ToolAdapter.writable session.binding
-              bind = ToolAdapter.binding (identity) policy ((fun _ _ -> Ok None))
-              reconcile = None
+              resourceKey = ((fun _ _ -> Ok None))
+
               execute =
                 fun context call cancellation ->
                     task {
@@ -268,19 +248,26 @@ module internal FileTools =
         let openTool =
             adapter
                 "open"
-                "Read a byte range of a retained content digest or an authorized file. A digest identifies only the returned range; read the whole file before using its digest in apply_patch. Continue at end_offset; large text includes a preview and a retained content digest."
-                """{"type":"object","properties":{"path":{"type":"string"},"digest":{"type":"string"},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":262144}},"additionalProperties":false}"""
-                ReplayPolicy.Repeatable
+                "Read a byte range of an authorized file, retained content digest, or current Session entry_id. Entry reads without part return bounded part metadata. A digest identifies only the returned range; read the whole file before using its digest in apply_patch. Continue at end_offset; large text includes a preview and a retained content digest."
+                """{"type":"object","properties":{"path":{"type":"string"},"digest":{"type":"string"},"entry_id":{"type":"string"},"part":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":262144}},"additionalProperties":false}"""
                 (fun context root _ _ ->
-                    fields [ "path"; "digest"; "offset"; "max_bytes" ] root
+                    fields [ "path"; "digest"; "entry_id"; "part"; "offset"; "max_bytes" ] root
                     let offset = number "offset" 0L root
                     let count = number "max_bytes" 16_384L root
 
                     if count < 1L || count > int64 (LocalFileLimits.maximumOpenBytes limits) then
                         invalidOp "max_bytes is outside the read limit."
 
-                    match text "path" root, text "digest" root with
-                    | Some requested, None ->
+                    let hasPart = JsonValue.field root "part" |> Option.isSome
+
+                    if hasPart && (text "entry_id" root).IsNone then
+                        invalidOp "part requires entry_id."
+
+                    if hasPart && number "part" -1L root < 0L then
+                        invalidOp "part must be nonnegative."
+
+                    match text "path" root, text "digest" root, text "entry_id" root with
+                    | Some requested, None, None ->
                         let authority, path = bound context false requested
 
                         let value =
@@ -298,7 +285,7 @@ module internal FileTools =
                             (LocalOpen.fileByteLength value)
                             (LocalOpen.mediaType value)
                             (LocalOpen.bytes value)
-                    | None, Some digest ->
+                    | None, Some digest, None ->
                         let parsedDigest = ContentDigest.tryParse digest |> Failures.require
 
                         if not (store.CanReadContent(context.session, parsedDigest) |> Failures.require) then
@@ -318,14 +305,99 @@ module internal FileTools =
                             (ExactContentRef.byteLength reference)
                             (ExactContentRef.mediaType reference)
                             bytes
-                    | _ -> invalidOp "Specify exactly one of path or digest.")
+                    | None, None, Some identity ->
+                        let parts = store.RetainedEntryParts(context.session, identity) |> Failures.require
+
+                        let length =
+                            function
+                            | ContentPart.Text value -> int64 (Utf8.byteCount (ExactText.value value))
+                            | ContentPart.Media reference
+                            | ContentPart.Reference reference -> ExactContentRef.byteLength reference
+
+                        let part = number "part" -1L root
+
+                        if part < -1L || part >= int64 parts.Length then
+                            invalidOp "Entry part is outside the retained content."
+
+                        if part = -1L then
+                            let metadata =
+                                parts
+                                |> List.truncate 32
+                                |> List.mapi (fun index value ->
+                                    let media =
+                                        match value with
+                                        | ContentPart.Text _ -> "text/plain; charset=utf-8"
+                                        | ContentPart.Media reference
+                                        | ContentPart.Reference reference -> ExactContentRef.mediaType reference
+
+                                    {| part = index
+                                       byte_length = length value
+                                       media_type = media |})
+
+                            returned
+                                {| entry_id = identity
+                                   available = true
+                                   part_count = parts.Length
+                                   parts = metadata |}
+                        else
+                            let selected = parts[int part]
+                            let total = length selected
+
+                            if offset < 0L || offset > total then
+                                invalidOp "Entry range is outside the retained part."
+
+                            let bytes, media =
+                                match selected with
+                                | ContentPart.Text value ->
+                                    let all = Utf8.encode (ExactText.value value)
+
+                                    all |> Array.skip (int offset) |> Array.truncate (int count),
+                                    "text/plain; charset=utf-8"
+                                | ContentPart.Media reference
+                                | ContentPart.Reference reference ->
+                                    if
+                                        not (
+                                            store.CanReadContent(context.session, ExactContentRef.digest reference)
+                                            |> Failures.require
+                                        )
+                                    then
+                                        invalidOp "Retained part is unavailable to this Session."
+
+                                    store.ReadContent(
+                                        reference,
+                                        offset,
+                                        int count,
+                                        LocalFileLimits.maximumOpenBytes limits
+                                    )
+                                    |> Failures.require,
+                                    ExactContentRef.mediaType reference
+
+                            let result = observed offset total media bytes
+
+                            let source =
+                                json
+                                    {| entry_id = identity
+                                       part = part
+                                       offset = offset
+                                       end_offset = offset + bytes.LongLength
+                                       complete = offset + bytes.LongLength = total |}
+
+                            result
+                            |> CallOutcome.map (fun (ToolOutput.Content body) ->
+                                body
+                                |> Option.map (fun body ->
+                                    AgentContent.tryCreate
+                                        contentLimits
+                                        (AgentContent.parts source @ AgentContent.parts body)
+                                    |> Failures.require)
+                                |> ToolOutput.Content)
+                    | _ -> invalidOp "Specify exactly one of path, digest, or entry_id.")
 
         let searchTool =
             adapter
                 "search"
                 "Search authorized paths or UTF-8 text. Results use a stable snapshot cursor; restart the search if files change."
                 """{"type":"object","properties":{"path":{"type":"string"},"mode":{"type":"string","enum":["paths","text"]},"query":{"type":"string"},"continuation":{"type":"string"},"page_size":{"type":"integer","minimum":1,"maximum":128}},"required":["path","mode","query"],"additionalProperties":false}"""
-                ReplayPolicy.Repeatable
                 (fun context root _ (cancellation: CancellationToken) ->
                     fields [ "path"; "mode"; "query"; "continuation"; "page_size" ] root
                     let path = required "path" root
@@ -375,7 +447,6 @@ module internal FileTools =
                 "apply_patch"
                 "Create, update, or delete UTF-8 files. Update and delete require expected_digest of the entire file. Update replaces one unique old_text with new_text. All paths are validated before writing; multi-file changes may report a partial outcome. Parent directories must exist."
                 """{"type":"object","properties":{"changes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["create","update","delete"]},"path":{"type":"string"},"content":{"type":"string"},"expected_digest":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["kind","path"],"additionalProperties":false}}},"required":["changes"],"additionalProperties":false}"""
-                ReplayPolicy.AtMostOnce
                 (fun context root beginEffect _ ->
                     fields [ "changes" ] root
                     let changes = root.GetProperty("changes").EnumerateArray() |> Seq.toList

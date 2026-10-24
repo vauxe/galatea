@@ -80,17 +80,11 @@ let private response items =
             outputTokens = Some 10L } }
 
 let private turn (store: Store) binding session tools items =
-    let call, attempt =
-        store.ClaimTurn(request store binding session tools, "model", Instant 1L) |> ok
+    let call, observation =
+        store.BeginModelStep(request store binding session tools, Instant 1L) |> ok
 
     let _, children, _ =
-        store.CommitTurn(
-            limits,
-            attempt.id,
-            response items,
-            (fun _ _ -> Ok("tool", ReplayPolicy.AtMostOnce, None)),
-            Instant 2L
-        )
+        store.CommitTurn(limits, observation.id, response items, (fun _ _ -> Ok(None)), Instant 2L)
         |> ok
 
     call, children
@@ -99,40 +93,39 @@ let private compact (store: Store) binding session =
     let request = request store binding session []
 
     let compact =
-        store.CompactionRequest(request, request.conversation.Length - request.inputs.Length, 128000L, 0, limits)
+        store.CompactionRequest(request, request.conversation.Length - request.inputs.Length, 128000L, 4096L, limits)
         |> ok
         |> Option.get
 
-    let _, attempt = store.ClaimCompaction(compact, "model", Instant 3L) |> ok
+    let _, observation = store.BeginCompaction(compact, Instant 3L) |> ok
 
     store.CompleteCompaction(
         limits,
         4096L,
-        attempt.id,
+        observation.id,
         CallOutcome.Returned(response [ ModelItem.Text(body "Current task facts.") ]),
         Instant 4L
     )
     |> ok
     |> ignore
 
-let private recall (store: Store) session id =
-    store.Recall(
-        session,
-        { scope = "history"
-          query = None
-          kind = None
-          source = None
-          identity = Some id
-          fromTime = None
-          untilTime = None },
-        None,
-        1,
-        0L,
-        16384
-    )
+// Inspect retained storage facts without depending on a model-facing search tool.
+let private retainedInput (store: Store) session id =
+    store.Transact(fun tx ->
+        StoreRecords.query
+            tx
+            "SELECT payload IS NOT NULL, metadata FROM entries WHERE session_id = @session AND id = @id;"
+            [ "@session", box (SessionId.toText session); "@id", box id ]
+            (fun reader ->
+                use document = System.Text.Json.JsonDocument.Parse(reader.GetFieldValue<byte[]> 1)
+                let metadata = document.RootElement.Clone()
+
+                {| available = reader.GetBoolean 0
+                   source = metadata.GetProperty("source").GetString()
+                   byteLength = metadata.GetProperty("byteLength").GetInt64()
+                   metadata = metadata |})
+        |> List.exactlyOne)
     |> ok
-    |> _.entries
-    |> List.head
 
 let private execution store clock notify =
     Execution(
@@ -140,16 +133,16 @@ let private execution store clock notify =
         { context = ContextPolicy.defaults
           contentLimits = limits
           model = fun _ -> failwith "Paused and ended Sessions must not call a model."
-          compactionModel = None
+
           tools = []
           toolPublication = ToolPublicationPolicy.empty
           prefix = fun _ -> body "instructions"
-          presentation = fun _ -> None
+
           notify = notify
           clock = clock
-          attemptTimeout = TimeSpan.FromSeconds 1.
+          operationTimeout = TimeSpan.FromSeconds 1.
           inlineResultBytes = 1024L
-          resultWindow = TimeSpan.Zero
+
           limits = ExecutionLimits.defaults },
         historyBytes = 0L
     )
@@ -182,7 +175,7 @@ let tests =
                         let remaining () =
                             store.WithConnection(fun connection ->
                                 use command = connection.CreateCommand()
-                                command.CommandText <- "SELECT COUNT(*) FROM inputs WHERE payload IS NOT NULL;"
+                                command.CommandText <- "SELECT COUNT(*) FROM entries WHERE payload IS NOT NULL;"
                                 command.ExecuteScalar() |> unbox<int64>)
 
                         use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
@@ -254,7 +247,7 @@ let tests =
 
                         now <- Instant 180_000L
                         step ()
-                        let retained = recall store first.session (InputId.toText first.input)
+                        let retained = retainedInput store first.session (EntryId.toText first.entry)
                         Expect.isFalse retained.available "later cleanup notices newly eligible history"
                         Expect.isNone execution.HistoryLimit "meeting the budget clears the current warning"
                         Expect.equal reports.Count 3 "recovery is published to existing clients"
@@ -263,7 +256,7 @@ let tests =
                         now <- Instant 240_000L
                         step ()
                         Expect.equal reports.Count 3 "unchanged recovery does not repeat events")
-                testCase "cleanup stops after freeing the last owner of shared context"
+                testCase "cleanup bounds request metadata removal without shared context owners"
                 <| fun () ->
                     for shared in [ false; true ] do
                         temporary (fun _ store binding _ ->
@@ -287,12 +280,12 @@ let tests =
                                               prefix = body (String.replicate 60000 prefix)
                                               prefixDigest = prefix }
 
-                                      let _, attempt = store.ClaimTurn(requested, "model", Instant 1L) |> ok
+                                      let _, observation = store.BeginModelStep(requested, Instant 1L) |> ok
 
                                       let completed, _, _ =
                                           store.CommitTurn(
                                               limits,
-                                              attempt.id,
+                                              observation.id,
                                               response [],
                                               (fun _ _ -> Error "No tools"),
                                               Instant 2L
@@ -316,20 +309,23 @@ let tests =
                             let budget = initial.retainedBytes - 30000L
                             let bounded = store.CleanHistory(budget, 2) |> ok
                             Expect.equal bounded.removedRecords 2 "the mutation bound still applies"
-                            Expect.isFalse bounded.budgetMet "the first two payloads cannot release request context"
+
+                            Expect.isFalse
+                                bounded.budgetMet
+                                "the first two records do not include the large request metadata"
 
                             let cleaned = store.CleanHistory(budget, 1024) |> ok
-                            Expect.isTrue cleaned.budgetMet "unowned context counts toward released bytes"
-                            let remaining = if shared then List.skip 2 saved else List.tail saved
+                            Expect.isTrue cleaned.budgetMet "removing the large request metadata meets the budget"
+                            let remaining = List.tail saved
 
                             Expect.equal
-                                (store.Attempts() |> ok)
+                                (store.Observations() |> ok)
                                 (remaining |> List.map snd)
-                                "newer exact requests survive"
+                                "newer request metadata survives"
 
                             for receipt, _ in remaining do
                                 Expect.isTrue
-                                    (recall store receipt.session (InputId.toText receipt.input)).available
+                                    (retainedInput store receipt.session (EntryId.toText receipt.entry)).available
                                     "newer input payloads survive"
 
                             let measured = store.CleanHistory(Int64.MaxValue, 1024) |> ok
@@ -337,27 +333,116 @@ let tests =
                             Expect.equal
                                 cleaned.retainedBytes
                                 measured.retainedBytes
-                                "the report includes shared storage exactly once")
-                testCase "shared request reconstruction refuses corrupt or missing context"
+                                "the report matches retained payload bytes")
+                testCase "dispatch refuses a request that silently drops retained context"
                 <| fun () ->
-                    for sql in
-                        [ "UPDATE request_context SET payload = CAST('null' AS BLOB);"
-                          "UPDATE attempts SET payload = CAST(json_set(CAST(payload AS TEXT), '$.request.prefix', 'missing') AS BLOB);" ] do
-                        temporary (fun _ store binding admit ->
-                            let receipt = admit "first" (body "message")
+                    temporary (fun _ store binding admit ->
+                        let first = admit "first" (body "first message")
 
-                            store.ClaimTurn(request store binding receipt.session [], "model", Instant 1L)
-                            |> ok
-                            |> ignore
+                        let _, started =
+                            store.BeginModelStep(request store binding first.session [], Instant 1L) |> ok
 
-                            store.Transact(fun transaction -> StoreRecords.execute transaction sql [])
-                            |> ok
-                            |> ignore
+                        store.CommitTurn(limits, started.id, response [], (fun _ _ -> Error "No tools"), Instant 2L)
+                        |> ok
+                        |> ignore
 
-                            Expect.throwsT<StoreFailure>
-                                (fun () -> store.Attempts() |> ignore)
-                                "invalid context cannot become a reconstructed model request")
-                testCase "shared request context survives reopen, search and retention"
+                        let next = admit "second" (body "second message")
+                        let complete = request store binding first.session []
+
+                        let incomplete =
+                            { complete with
+                                conversation = complete.conversation |> List.tail }
+
+                        Expect.isError
+                            (store.BeginModelStep(incomplete, Instant 3L))
+                            "current history cannot be silently dropped"
+
+                        Expect.equal
+                            (store.PendingInputs first.session |> ok |> List.map _.id)
+                            [ next.entry ]
+                            "failed admission preserves new input"
+
+                        store.BeginModelStep(complete, Instant 3L) |> ok |> ignore)
+                testCase "context append and response commit roll back together"
+                <| fun () ->
+                    temporary (fun _ store binding admit ->
+                        let receipt = admit "first" (body "message")
+
+                        let _, observation =
+                            store.BeginModelStep(request store binding receipt.session [], Instant 1L) |> ok
+
+                        let change sql =
+                            store.Transact(fun tx -> StoreRecords.execute tx sql []) |> ok |> ignore
+
+                        change
+                            "CREATE TEMP TRIGGER refuse_context BEFORE INSERT ON session_context WHEN NEW.observation_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'context append failed'); END;"
+
+                        let complete () =
+                            store.CommitTurn(
+                                limits,
+                                observation.id,
+                                response [ ModelItem.Text(body "reply") ],
+                                (fun _ _ -> Error "No tools"),
+                                Instant 2L
+                            )
+
+                        Expect.throwsT<StoreFailure>
+                            (fun () -> complete () |> ignore)
+                            "context failure aborts the response transaction"
+
+                        Expect.equal
+                            (store.Conversation(receipt.session, limits) |> ok)
+                            ([], [])
+                            "partial input references roll back"
+
+                        Expect.equal
+                            (store.PendingInputs receipt.session |> ok |> List.map _.id)
+                            [ receipt.entry ]
+                            "input remains pending"
+
+                        Expect.isNone
+                            (store.Observations() |> ok |> List.exactlyOne).outcome
+                            "no response was falsely committed"
+
+                        change "DROP TRIGGER refuse_context;"
+                        complete () |> ok |> ignore
+
+                        Expect.equal
+                            (store.Conversation(receipt.session, limits) |> ok |> fst |> List.length)
+                            2
+                            "retrying the same commit appends one exchange")
+                testCase "unavailable context sources fail explicitly without hiding request history"
+                <| fun () ->
+                    temporary (fun _ store binding admit ->
+                        let receipt = admit "first" (body "message")
+
+                        let _, observation =
+                            store.BeginModelStep(request store binding receipt.session [], Instant 1L) |> ok
+
+                        store.CommitTurn(
+                            limits,
+                            observation.id,
+                            response [],
+                            (fun _ _ -> Error "No tools"),
+                            Instant 2L
+                        )
+                        |> ok
+                        |> ignore
+
+                        store.Transact(fun transaction ->
+                            StoreRecords.execute transaction "UPDATE entries SET payload = NULL;" [])
+                        |> ok
+                        |> ignore
+
+                        Expect.isError
+                            (store.Conversation(receipt.session, limits))
+                            "missing context is not silently dropped"
+
+                        Expect.equal
+                            (store.Observations() |> ok |> List.length)
+                            1
+                            "request diagnostics remain inspectable")
+                testCase "request metadata and context references survive reopen, search and retention"
                 <| fun () ->
                     temporary (fun root store binding admit ->
                         let mutable saved = None
@@ -370,27 +455,32 @@ let tests =
                                 { request store binding receipt.session [] with
                                     prefix = body "searchable shared instructions" }
 
-                            let _, attempt = store.ClaimTurn(requested, "model", Instant 1L) |> ok
+                            let _, observation = store.BeginModelStep(requested, Instant 1L) |> ok
 
                             let completed, _, _ =
                                 store.CommitTurn(
                                     limits,
-                                    attempt.id,
+                                    observation.id,
                                     response [],
                                     (fun _ _ -> Error "No tools"),
                                     Instant 2L
                                 )
                                 |> ok
 
-                            logicalBytes <- logicalBytes + (Serialization.encode completed).LongLength
+                            logicalBytes <- logicalBytes + (Serialization.encode requested).LongLength
                             saved <- Some(receipt.session, completed)
 
                         let session, expected = saved.Value
                         let retained = store.CleanHistory(Int64.MaxValue, 1024) |> ok
-                        Expect.isLessThan retained.retainedBytes (logicalBytes / 2L) "unchanged history shares storage"
+
+                        Expect.isLessThan
+                            retained.retainedBytes
+                            (logicalBytes / 2L)
+                            "history references use less space than complete request snapshots"
+
                         (store :> IDisposable).Dispose()
                         use reopened = Store.openDirectory root |> ok
-                        let actual = reopened.Attempts() |> ok |> List.last
+                        let actual = reopened.Observations() |> ok |> List.last
                         Expect.equal actual expected "every request field and outcome survives restart"
 
                         let search =
@@ -404,61 +494,55 @@ let tests =
                             )
                             |> ok
 
-                        Expect.equal search.entries.Length 3 "search traverses shared context"
+                        Expect.equal search.entries.Length 3 "search includes saved request metadata"
                         Expect.isSome search.continuation "search retains pagination"
 
-                        let filter =
-                            { scope = "history"
-                              query = Some "shared instructions"
-                              kind = Some "attempt"
-                              source = None
-                              identity = Some(AttemptId.toText expected.id)
-                              fromTime = None
-                              untilTime = None }
+                        let retained =
+                            reopened.ConversationRecord(session, CallId.toText expected.id)
+                            |> ok
+                            |> Option.get
 
-                        let recalled = reopened.Recall(session, filter, None, 1, 13L, 100) |> ok
-
-                        Expect.equal
-                            recalled.entries.Head.bytes
-                            (Serialization.encode expected).[13..112]
-                            "recall offsets address the full logical record"
+                        match retained.payload with
+                        | ConversationPayload.CallObservation actual ->
+                            Expect.equal
+                                (Serialization.encode actual)
+                                (Serialization.encode expected)
+                                "history returns the full logical record"
+                        | _ -> failtest "Expected a retained CallObservation."
 
                         reopened.ApplyControl(limits, session, "end", source, SessionControl.Close, Instant 3L)
                         |> ok
                         |> ignore
 
                         let cleaned = reopened.CleanHistory(0L, 1024) |> ok
-                        Expect.equal cleaned.retainedBytes 0L "retention releases shared context after its final owner"
+                        Expect.equal cleaned.retainedBytes 0L "retention releases closed history payloads"
 
                         let nodes =
                             reopened.Transact(fun tx ->
-                                StoreRecords.scalar tx "SELECT COUNT(*) FROM request_context;" []
+                                StoreRecords.scalar
+                                    tx
+                                    "SELECT (SELECT COUNT(*) FROM session_context) + (SELECT COUNT(*) FROM context_envelopes);"
+                                    []
                                 |> unbox<int64>)
                             |> ok
 
-                        Expect.equal nodes 0L "shared storage has no orphaned nodes"
+                        Expect.equal nodes 0L "closed context references are released"
 
                         let absent =
-                            reopened.Recall(
-                                session,
-                                { filter with
-                                    query = Some "shared instructions" },
-                                None,
-                                1,
-                                0L,
-                                100
-                            )
+                            reopened.ConversationPage(session, Some "shared instructions", None, None, None, 1)
                             |> ok
 
-                        Expect.isEmpty absent.entries "removed context cannot match a retained-metadata search"
+                        Expect.isEmpty absent.entries "removed context cannot match a history search"
 
                         let metadata =
-                            reopened.Recall(session, { filter with query = Some "Execute" }, None, 1, 0L, 100)
+                            reopened.ConversationRecord(session, CallId.toText expected.id)
                             |> ok
+                            |> Option.get
 
-                        Expect.isFalse
-                            metadata.entries.Head.available
-                            "metadata remains searchable after context removal")
+                        Expect.equal
+                            metadata.payload
+                            ConversationPayload.Unavailable
+                            "history retains the identity and reports unavailable detail")
                 testCase "ended Sessions release history without requiring compaction"
                 <| fun () ->
                     for hasSummary in [ false; true ] do
@@ -486,7 +570,7 @@ let tests =
                             store.CleanHistory(0L, 1024) |> ok |> ignore
 
                             Expect.isTrue
-                                (recall store first.session (InputId.toText tail.input)).available
+                                (retainedInput store first.session (EntryId.toText tail.entry)).available
                                 "open context stays protected"
 
                             store.ApplyControl(
@@ -504,7 +588,7 @@ let tests =
                             Expect.isTrue report.budgetMet "ended history has no permanently protected context"
 
                             Expect.isFalse
-                                (recall store first.session (InputId.toText tail.input)).available
+                                (retainedInput store first.session (EntryId.toText tail.entry)).available
                                 "the final tail is eligible"
 
                             Expect.isError
@@ -531,11 +615,11 @@ let tests =
                         let parent, calls =
                             turn store binding first.session [ declaration ] [ ModelItem.ToolCall tool ]
 
-                        let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
+                        let _, observation = store.StartTool(calls.Head.id, Instant 3L) |> ok
 
-                        store.CompleteCall(
+                        store.CompleteTool(
                             limits,
-                            attempt.id,
+                            observation.id,
                             CallOutcome.Indeterminate(Problem.create (body "Unknown effect.")),
                             Instant 4L
                         )
@@ -549,7 +633,7 @@ let tests =
                         store.CleanHistory(0L, 1024) |> ok |> ignore
 
                         Expect.isTrue
-                            (recall store first.session (InputId.toText first.input)).available
+                            (retainedInput store first.session (EntryId.toText first.entry)).available
                             "unresolved action protects its authorizing input"
 
                         Expect.equal (store.Call parent.id |> ok) parent "model ancestry remains recoverable"
@@ -589,7 +673,7 @@ let tests =
                         let firstPass = store.CleanHistory(0L, 1) |> ok
                         Expect.equal firstPass.removedRecords 1 "pass respects its mutation bound"
                         store.CleanHistory(0L, 1024) |> ok |> ignore
-                        let old = recall store first.session (InputId.toText first.input)
+                        let old = retainedInput store first.session (EntryId.toText first.entry)
                         Expect.isFalse old.available "removed detail is explicitly unavailable"
                         Expect.equal old.source "user" "source survives cleanup"
                         Expect.isGreaterThan old.byteLength 0L "original length survives"
@@ -607,7 +691,7 @@ let tests =
                             "current summary and tail stay intact"
 
                         Expect.isTrue
-                            (store.HasReturnedAttempt firstCall.id |> ok)
+                            (store.HasReturnedObservation firstCall.id |> ok)
                             "known success does not depend on retained text"
 
                         Expect.isTrue
@@ -623,7 +707,7 @@ let tests =
                                 Path.Combine(root, "content", ExactContentRef.digest reference |> ContentDigest.toText)
                             ))
                             "unreferenced file is removed")
-                testCase "unsettled tool work protects its Call ancestry and original input"
+                testCase "cancelled running tool protects its Call ancestry until its outcome is known"
                 <| fun () ->
                     temporary (fun _ store binding admit ->
                         let first = admit "first" (body (String.replicate 4000 "original"))
@@ -642,7 +726,9 @@ let tests =
                         let parent, children =
                             turn store binding first.session [ declaration ] [ ModelItem.ToolCall tool ]
 
-                        store.PendingResults(limits, first.session, Instant Int64.MaxValue, TimeSpan.Zero)
+                        store.StartTool(children.Head.id, Instant 3L) |> ok |> ignore
+
+                        store.ApplyControl(limits, first.session, "cancel", source, SessionControl.Cancel, Instant 4L)
                         |> ok
                         |> ignore
 
@@ -654,14 +740,14 @@ let tests =
                         store.CleanHistory(0L, 1024) |> ok |> ignore
 
                         Expect.isTrue
-                            (recall store first.session (InputId.toText first.input)).available
+                            (retainedInput store first.session (EntryId.toText first.entry)).available
                             "original input belongs to protected ancestry"
 
                         Expect.equal (store.Call parent.id |> ok) parent "parent Call stays recoverable"
                         Expect.equal (store.Call children.Head.id |> ok) children.Head "pending tool stays recoverable"
 
                         Expect.isFalse
-                            (recall store first.session (InputId.toText second.input)).available
+                            (retainedInput store first.session (EntryId.toText second.entry)).available
                             "unrelated old detail is still cleaned")
                 testCase "failed database cleanup cannot delete content whose record rolls back"
                 <| fun () ->
@@ -686,7 +772,7 @@ let tests =
                             command.Transaction <- transaction.transaction
 
                             command.CommandText <-
-                                "CREATE TRIGGER refuse_cleanup BEFORE UPDATE OF payload ON inputs WHEN NEW.payload IS NULL BEGIN SELECT RAISE(ABORT, 'injected cleanup failure'); END;"
+                                "CREATE TRIGGER refuse_cleanup BEFORE UPDATE OF payload ON entries WHEN NEW.payload IS NULL BEGIN SELECT RAISE(ABORT, 'injected cleanup failure'); END;"
 
                             command.ExecuteNonQuery() |> ignore)
                         |> ok
@@ -696,7 +782,7 @@ let tests =
                             "storage failure is reported"
 
                         Expect.isTrue
-                            (recall store first.session (InputId.toText first.input)).available
+                            (retainedInput store first.session (EntryId.toText first.entry)).available
                             "payload deletion rolled back"
 
                         Expect.equal

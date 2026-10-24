@@ -5,37 +5,38 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="Core/Primitives.fs" />
+    <Compile Include="Core/RecordIdentity.fs" />
+    <Compile Include="Core/Content.fs" />
+    <Compile Include="Core/Goal.fs" />
+    <Compile Include="Core/Records.fs" />
+    <Compile Include="Core/Admission.fs" />
     <Compile Include="DispatchError.fs" />
     <Compile Include="Schema.fs" />
     <Compile Include="Serialization.fs" />
-    <Compile Include="CheckResults.fs" />
     <Compile Include="ContentPreview.fs" />
     <Compile Include="Context.fs" />
     <Compile Include="Authority.fs" />
     <Compile Include="StoreRecords.fs" />
-    <Compile Include="WorkRecords.fs" />
+    <Compile Include="SessionContext.fs" />
+    <Compile Include="ChildMessages.fs" />
+    <Compile Include="GoalRecords.fs" />
     <Compile Include="GoalTool.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="SessionStore.fs" />
-    <Compile Include="CheckWork.fs" />
-    <Compile Include="WorkStore.fs" />
+    <Compile Include="GoalStore.fs" />
     <Compile Include="CallStore.fs" />
     <Compile Include="RecoveryStore.fs" />
     <Compile Include="HistoryStore.fs" />
     <Compile Include="CompactionStore.fs" />
     <Compile Include="ContentStore.fs" />
-    <Compile Include="RecallStore.fs" />
     <Compile Include="DelegationStore.fs" />
     <Compile Include="PresentationStore.fs" />
     <Compile Include="RetentionStore.fs" />
-    <Compile Include="DeferredStore.fs" />
     <Compile Include="Execution.fs" />
     <Compile Include="Backup.fs" />
   </ItemGroup>
 
-  <ItemGroup>
-    <ProjectReference Include="..\Galatea.Core\Galatea.Core.fsproj" />
-  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="FSharp.SystemTextJson" />

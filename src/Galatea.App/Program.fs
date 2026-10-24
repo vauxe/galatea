@@ -7,49 +7,43 @@ open System.Runtime.InteropServices
 open Galatea.Tui
 open Galatea.App
 
-let private client relay =
+let private runClient directory connection finishInput cancellation =
     task {
-        let directory = AgentDirectory.defaultPath ()
         let workdir = Directory.GetCurrentDirectory()
 
-        let! connection = Connection.Connect(directory, HostProcess.startInfo, CancellationToken.None)
+        if Console.IsInputRedirected || Console.IsOutputRedirected then
+            use input = Console.OpenStandardInput()
 
+            match finishInput with
+            | Some finish -> do! LocalClient.relayAndDrain finish workdir connection input Console.Out cancellation
+            | None -> do! LocalClient.relay workdir connection input Console.Out cancellation
+        else
+            do!
+                TerminalClient.run
+                    (Path.Combine(directory, "tui.json"))
+                    workdir
+                    ("session-" + Guid.NewGuid().ToString("N"))
+                    connection
+                    cancellation
+    }
+
+let private attach () =
+    task {
+        let directory = AgentDirectory.defaultPath ()
+        let! connection = Connection.Attach(directory, CancellationToken.None)
         let mutable failure = None
 
         try
-            if relay then
-                use input = Console.OpenStandardInput()
-                do! LocalClient.relay workdir connection input Console.Out CancellationToken.None
-            else
-                do!
-                    TerminalClient.run
-                        (Path.Combine(directory, "tui.json"))
-                        workdir
-                        ("session-" + Guid.NewGuid().ToString("N"))
-                        connection
-                        CancellationToken.None
+            do! runClient directory connection None CancellationToken.None
         with error ->
             failure <- Some error.Message
 
         do! connection.Close()
-
-        return
-            match failure with
-            | None -> Ok()
-            | Some detail -> Error detail
+        return failure |> Option.map Error |> Option.defaultValue (Ok())
     }
 
-let private serve idleExit detach =
+let private host shared =
     let directory = AgentDirectory.defaultPath ()
-    AgentDirectory.initialize directory
-
-    use detached =
-        if detach then
-            HostProcess.detach directory
-        else
-            { new IDisposable with
-                member _.Dispose() = () }
-
     use shutdown = new CancellationTokenSource()
 
     let cancel =
@@ -59,35 +53,41 @@ let private serve idleExit detach =
 
     Console.CancelKeyPress.AddHandler cancel
 
-    let termination =
+    let signals =
         if OperatingSystem.IsWindows() then
-            None
+            []
         else
-            Some(
+            [ PosixSignal.SIGTERM; PosixSignal.SIGHUP ]
+            |> List.map (fun signal ->
                 PosixSignalRegistration.Create(
-                    PosixSignal.SIGTERM,
+                    signal,
                     fun context ->
                         context.Cancel <- true
                         shutdown.Cancel()
-                )
-            )
+                ))
 
     try
-        match
-            AgentHost.start directory idleExit shutdown.Token
-            |> fun task -> task.GetAwaiter().GetResult()
-        with
+        let execution =
+            if shared then
+                AgentHost.start directory shutdown.Token
+            else
+                AgentHost.standalone
+                    directory
+                    (fun _ ->
+                        InProcessTransport.create (fun connection finish token ->
+                            runClient directory connection (Some finish) token))
+                    shutdown.Token
+
+        match execution.GetAwaiter().GetResult() with
         | Ok true -> 0
         | Ok false ->
-            if not detach then
-                eprintfn "galatea: another backend owns this store."
-
+            eprintfn "galatea: another process owns this store. Use galatea open to attach to a shared host."
             75
         | Error detail ->
             eprintfn "galatea: %s" detail
             2
     finally
-        termination |> Option.iter _.Dispose()
+        signals |> List.iter _.Dispose()
         Console.CancelKeyPress.RemoveHandler cancel
 
 let private run arguments =
@@ -101,16 +101,17 @@ let private run arguments =
     match arguments with
     | [| "backup"; destination |] -> Maintenance.backup (AgentDirectory.defaultPath ()) destination |> complete
     | [| "restore"; source |] -> Maintenance.restore (AgentDirectory.defaultPath ()) source |> complete
-    | [||] when Console.IsInputRedirected || Console.IsOutputRedirected ->
-        complete (Error "The terminal client needs an interactive terminal. Use open for JSONL.")
-    | [||] -> client false |> fun task -> task.GetAwaiter().GetResult() |> complete
-    | [| "open" |] -> client true |> fun task -> task.GetAwaiter().GetResult() |> complete
-    | [| "serve" |] -> serve false false
-    | [| "serve"; "--idle-exit" |] -> serve true false
-    | [| "serve"; "--idle-exit"; "--detach" |] -> serve true true
+    | [||] -> host false
+    | [| "open" |] -> attach () |> fun work -> work.GetAwaiter().GetResult() |> complete
+    | [| "serve" |] -> host true
+    | [| "serve"; "--idle-exit" |]
+    | [| "serve"; "--detach" |]
+    | [| "serve"; "--idle-exit"; "--detach" |] ->
+        complete (
+            Error "Automatic detachment and idle exit are no longer supported. Run galatea serve in the foreground."
+        )
     | _ ->
-        eprintfn "Usage: galatea [open | serve [--idle-exit] | backup <destination> | restore <source>]"
-
+        eprintfn "Usage: galatea [open | serve | backup <destination> | restore <source>]"
         1
 
 [<EntryPoint>]
@@ -119,7 +120,9 @@ let main arguments =
     | Some result -> result
     | None ->
         try
-            run arguments
+            match OwnedProcess.tryRun arguments with
+            | Some result -> result
+            | None -> run arguments
         with error ->
             eprintfn "galatea: %s" error.Message
             2

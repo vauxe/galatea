@@ -15,7 +15,7 @@ let private toolItem id kind sequence state text =
       state = state
       call = Some "call-1"
       turn = None
-      attempt = None
+
       record = Some("record:" + id)
       arguments = None
       parts = []
@@ -191,7 +191,9 @@ let tests =
                                complete = true |}
 
                     let rejected, effects =
-                        ClientState.update (ClientEvent.Received(Notification.Query("recall", id, malformed))) loading
+                        ClientState.update
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (id, malformed)))
+                            loading
 
                     Expect.equal
                         rejected.conversations["main"].items[item.id]
@@ -257,8 +259,7 @@ let tests =
 
                         ClientState.update
                             (ClientEvent.Received(
-                                Notification.Query(
-                                    "recall",
+                                HistoryResponseFixtures.notification (
                                     request,
                                     JsonSerializer.SerializeToElement
                                         {| entry = item.id
@@ -330,8 +331,14 @@ let tests =
 
                     let selected =
                         reader
-                            .BeginSelection({ entryId = "sample.txt"; offset = 0 })
-                            .ExtendSelection({ entryId = "sample.txt"; offset = 6 })
+                            .BeginSelection(
+                                { entryId = reader.Entries.Head.id
+                                  offset = 0 }
+                            )
+                            .ExtendSelection(
+                                { entryId = reader.Entries.Head.id
+                                  offset = 6 }
+                            )
 
                     let selectedState =
                         { loaded with
@@ -350,6 +357,161 @@ let tests =
                     Expect.isNone
                         reverted.interaction.readers["draft:reader"].Selection
                         "restoring text does not restore old selection"
+                testCase "reader identity distinguishes versions and ranges while preserving append selections"
+                <| fun () ->
+                    let reader version start text =
+                        { kind = "files"
+                          path = "sample.txt"
+                          request = None
+                          notice = None
+                          data =
+                            Some(
+                                ClientPanelData.WorkspaceText
+                                    { path = "sample.txt"
+                                      version = version
+                                      text = Some text
+                                      rangeStart = start
+                                      rangeEnd = start + int64 text.Length
+                                      totalBytes = 100L
+                                      mediaType = Some "text/plain"
+                                      comparison = None
+                                      lineStart = None }
+                            ) }
+
+                    let source = reader "v1" 0L "abc" |> TerminalPanelState.sourceEntry |> Option.get
+
+                    let selected =
+                        TranscriptState()
+                            .SetEntries([ source ])
+                            .BeginSelection({ entryId = source.id; offset = 0 })
+                            .ExtendSelection({ entryId = source.id; offset = 3 })
+
+                    for version, start in [ "v2", 0L; "v1", 10L ] do
+                        let replacement =
+                            reader version start "abc" |> TerminalPanelState.sourceEntry |> Option.get
+
+                        Expect.isNone
+                            (selected.SetEntries([ replacement ]).Selection)
+                            "equal bytes from a different source invalidate selection"
+
+                    let appended =
+                        reader "v1" 0L "abcdef" |> TerminalPanelState.sourceEntry |> Option.get
+
+                    Expect.equal
+                        (selected.SetEntries([ appended ]).SelectedText)
+                        "abc"
+                        "same source append preserves selected bytes"
+
+                    let capture =
+                        { token = "one"
+                          digest = "digest"
+                          media_type = "text/plain"
+                          byte_length = 3L
+                          preview = Some "abc"
+                          preview_truncated = false
+                          origin = CaptureOrigin.File("sample.txt", 0L, 3L) }
+
+                    let captured value =
+                        { reader "v1" 0L "abc" with
+                            data = Some(ClientPanelData.Workspace(WorkspaceReply.Capture value)) }
+                        |> TerminalPanelState.sourceEntry
+                        |> Option.get
+
+                    let first = captured capture
+                    let second = captured { capture with token = "two" }
+                    Expect.equal first.text "abc" "capture source can be prepared without union serialization"
+                    Expect.notEqual first.id second.id "different captures have different source identities"
+
+                testCase "generated panel source replacement is committed before reuse"
+                <| fun () ->
+                    let mutable current = ClientState.create "/project" "main"
+
+                    current <-
+                        { current with
+                            panel =
+                                Some
+                                    { name = "notice"
+                                      request = None
+                                      data = None
+                                      notice = None } }
+
+                    let panels =
+                        TerminalPanels
+                            { target = "main"
+                              current = (fun () -> current)
+                              dispatch = ignore
+                              append = (fun _ _ -> ())
+                              palette = (fun () -> TerminalTheme.create None)
+                              reconnect = ignore
+                              openLink = ignore
+                              revealResult = ignore }
+
+                    let prepare text =
+                        current <-
+                            { current with
+                                feedback = ClientFeedback.report "test" text (Some "main") text ClientFeedback.empty }
+
+                        let mutable prepared = Map.empty
+
+                        panels.Render(
+                            current,
+                            width = 80,
+                            height = 24,
+                            prepareReader = (fun key reader -> prepared <- prepared.Add(key, reader))
+                        )
+                        |> ignore
+
+                        current <- TerminalPanelState.commitPrepared prepared current
+
+                    let recovered =
+                        { target = "main"
+                          text = "same text"
+                          references = []
+                          editor = Galatea.Terminal.TextEditor()
+                          admission = "unknown" }
+
+                    current <-
+                        { current with
+                            recoveredDrafts = Map.ofList [ "one", recovered; "two", recovered ] }
+
+                    prepare "original"
+
+                    Expect.isTrue
+                        (current.interaction.readers.ContainsKey "main:notice:recovered-one")
+                        "first recovered message has its own reader"
+
+                    Expect.isTrue
+                        (current.interaction.readers.ContainsKey "main:notice:recovered-two")
+                        "equal second message has an independent reader"
+
+                    let key = "main:notice:summary"
+                    let reader = current.interaction.readers[key]
+
+                    let selected =
+                        reader
+                            .BeginSelection(
+                                { entryId = reader.Entries.Head.id
+                                  offset = 0 }
+                            )
+                            .ExtendSelection(
+                                { entryId = reader.Entries.Head.id
+                                  offset = 3 }
+                            )
+
+                    current <-
+                        { current with
+                            interaction =
+                                { current.interaction with
+                                    readers = current.interaction.readers.Add(key, selected) } }
+
+                    prepare "replacement"
+                    Expect.isNone current.interaction.readers[key].Selection "replacement clears saved selection"
+                    prepare "original"
+
+                    Expect.isNone
+                        current.interaction.readers[key].Selection
+                        "restoring content does not resurrect selection"
+
                 testCase "confirmed explicit copy clears its selection without moving the reader"
                 <| fun _ ->
                     let entry =
@@ -484,13 +646,13 @@ let tests =
                             arguments = Some argumentText }
 
                     let previous =
-                        { toolItem "attempt:old" "attempt" 2L "returned" "stale successful output" with
-                            attempt = Some "old"
+                        { toolItem "observation:old" "observation" 2L "returned" "stale successful output" with
+
                             availability = Some "exact" }
 
                     let latest =
-                        { toolItem "attempt:new" "attempt" 3L "failed" "latest failure output" with
-                            attempt = Some "new"
+                        { toolItem "observation:new" "observation" 3L "failed" "latest failure output" with
+
                             availability = Some "chunked" }
 
                     let conversation =
@@ -533,7 +695,7 @@ let tests =
 
                     Expect.isFalse
                         (text.Contains("stale successful output", StringComparison.Ordinal))
-                        "an earlier attempt is not presented as the current result"
+                        "an earlier observation is not presented as the current result"
 
                     let details =
                         ToolPresentation.detailProjection "shell" call [ latest; call; previous ]
@@ -545,7 +707,7 @@ let tests =
 
                     Expect.equal
                         (details.records |> List.map _.id)
-                        [ "call:call-1"; "attempt:old"; "attempt:new" ]
+                        [ "call:call-1"; "observation:old"; "observation:new" ]
                         "the explicit projection retains all source records in sequence order"
                 testCase "default conversation shows reasoning and consecutive reads individually"
                 <| fun _ ->
@@ -592,17 +754,17 @@ let tests =
 
                     let addChunk (state: ClientSnapshot) =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Delta("main", "turn", "attempt", false, chunk)))
+                            (ClientEvent.Received(Notification.Delta("main", "turn", false, chunk)))
                             state
                         |> fst
 
                     let first = addChunk initial
-                    let firstItem = first.conversations["main"].items["stream:turn:attempt"]
+                    let firstItem = first.conversations["main"].items["stream:turn"]
                     let firstText = firstItem.text
 
                     let streamed = [ 1..4095 ] |> List.fold (fun state _ -> addChunk state) first
 
-                    let current = streamed.conversations["main"].items["stream:turn:attempt"]
+                    let current = streamed.conversations["main"].items["stream:turn"]
 
                     match current.textContent with
                     | ClientText.Segmented(chunks, length, materialized) ->
@@ -622,12 +784,12 @@ let tests =
                 testCase "cursor validation on a streaming message checks length without flattening"
                 <| fun _ ->
                     let chunk = String.replicate 64 "x"
-                    let id = "stream:turn:attempt"
+                    let id = "stream:turn"
                     let initial = ClientState.create "/project" "main"
 
                     let addChunk (state: ClientSnapshot) =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Delta("main", "turn", "attempt", false, chunk)))
+                            (ClientEvent.Received(Notification.Delta("main", "turn", false, chunk)))
                             state
                         |> fst
 
@@ -692,12 +854,10 @@ let tests =
                     | ClientText.Complete _ -> failtest "stream content stays segmented"
                 testCase "stream selection validation preserves append ancestry without flattening each revision"
                 <| fun _ ->
-                    let id = "stream:turn:attempt"
+                    let id = "stream:turn"
 
                     let delta text state =
-                        ClientState.update
-                            (ClientEvent.Received(Notification.Delta("main", "turn", "attempt", false, text)))
-                            state
+                        ClientState.update (ClientEvent.Received(Notification.Delta("main", "turn", false, text))) state
                         |> fst
 
                     let first =
@@ -737,12 +897,10 @@ let tests =
                     Expect.equal selected.SelectedText (String.replicate 16 "x") "older reader remains unchanged"
                 testCase "unpresented Unicode appends extend a selected grapheme and a later rewrite invalidates it"
                 <| fun _ ->
-                    let id = "stream:turn:attempt"
+                    let id = "stream:turn"
 
                     let delta text state =
-                        ClientState.update
-                            (ClientEvent.Received(Notification.Delta("main", "turn", "attempt", false, text)))
-                            state
+                        ClientState.update (ClientEvent.Received(Notification.Delta("main", "turn", false, text))) state
                         |> fst
 
                     let first = ClientState.create "/project" "main" |> delta "A👩"
@@ -847,9 +1005,7 @@ let tests =
 
                     let changed, _ =
                         ClientState.update
-                            (ClientEvent.Received(
-                                Notification.Delta("main", "turn", "attempt", false, "new streamed output")
-                            ))
+                            (ClientEvent.Received(Notification.Delta("main", "turn", false, "new streamed output")))
                             hidden
 
                     let reconciled = ClientPresentation.reconcileChanged hidden 80 24 changed
@@ -874,12 +1030,12 @@ let tests =
                           preview = None }
 
                     for newRecord, newDigest in
-                        [ "attempt:new", oldDigest
-                          "attempt:new", String.replicate 64 "b"
-                          "attempt:old", String.replicate 64 "b" ] do
+                        [ "observation:new", oldDigest
+                          "observation:new", String.replicate 64 "b"
+                          "observation:old", String.replicate 64 "b" ] do
                         let oldItem =
                             { toolItem "call:tool" "tool" 10L "returned" "preview" with
-                                record = Some "attempt:old"
+                                record = Some "observation:old"
                                 parts = [ part oldDigest ] }
 
                         let initial = ClientState.create "/project" "main"
@@ -900,14 +1056,13 @@ let tests =
                         let request effects =
                             effects
                             |> List.pick (function
-                                | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
+                                | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
                                 | _ -> None)
 
                         let reply id digest state =
                             ClientState.update
                                 (ClientEvent.Received(
-                                    Notification.Query(
-                                        "recall",
+                                    HistoryResponseFixtures.notification (
                                         id,
                                         JsonSerializer.SerializeToElement
                                             {| digest = digest
@@ -951,7 +1106,7 @@ let tests =
                         let slice = loaded.conversations["main"].items[oldItem.id].contentSlices[0]
                         Expect.equal slice.digest newDigest "current content is retained"
 
-                        if newRecord <> "attempt:old" then
+                        if newRecord <> "observation:old" then
                             let concurrent, effects = load updated
                             let concurrentId, _ = request effects
                             let loaded = reply concurrentId newDigest concurrent
@@ -988,7 +1143,7 @@ let tests =
                     let request effects =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
                     let copying, effects =
@@ -1012,8 +1167,7 @@ let tests =
                     let loaded, effects =
                         ClientState.update
                             (ClientEvent.Received(
-                                Notification.Query(
-                                    "recall",
+                                HistoryResponseFixtures.notification (
                                     request effects,
                                     JsonSerializer.SerializeToElement
                                         {| entry = item.id
@@ -1033,11 +1187,11 @@ let tests =
                         ClientState.update (ClientEvent.Act(ClientAction.CopyItem(item.id, "output"))) loaded
 
                     Expect.equal effects [ ClientEffect.Copy "bc" ] "explicit retry copies only the output"
-                testCase "stale record text read cannot overwrite a newer tool Attempt"
+                testCase "stale record text read cannot overwrite a newer tool CallObservation"
                 <| fun _ ->
                     let oldItem =
                         { toolItem "call:tool" "tool" 10L "returned" "old preview" with
-                            record = Some "attempt:old"
+                            record = Some "observation:old"
                             availability = Some "chunked" }
 
                     let initial = ClientState.create "/project" "main"
@@ -1056,7 +1210,7 @@ let tests =
                     let request effects =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, body)) when
+                            | ClientEffect.Send(HistoryRequest(id, body)) when
                                 ClientJson.text "view" body = "record_text"
                                 ->
                                 Some(id, body)
@@ -1065,8 +1219,7 @@ let tests =
                     let reply id start finish total complete text state =
                         ClientState.update
                             (ClientEvent.Received(
-                                Notification.Query(
-                                    "recall",
+                                HistoryResponseFixtures.notification (
                                     id,
                                     JsonSerializer.SerializeToElement
                                         {| entry = oldItem.id
@@ -1087,8 +1240,8 @@ let tests =
 
                     Expect.equal
                         (ClientJson.text "record" oldBody)
-                        "attempt:old"
-                        "the first read targets the old Attempt"
+                        "observation:old"
+                        "the first read targets the old CallObservation"
 
                     let partial, effects = reply oldId 0L 4L 9L false "old " readingOld
                     let oldContinuationId, _ = request effects
@@ -1097,7 +1250,7 @@ let tests =
                         { oldItem with
                             textContent = ClientText.ofString "new preview"
                             source = ClientItemSource.Record 20L
-                            record = Some "attempt:new" }
+                            record = Some "observation:new" }
 
                     let newView = partial.conversations["main"]
 
@@ -1114,11 +1267,16 @@ let tests =
                         ClientState.update (ClientEvent.Act(ClientAction.CopyItem(newItem.id, "text"))) updated
 
                     let newId, newBody = request effects
-                    Expect.equal (ClientJson.text "record" newBody) "attempt:new" "old read does not block the new one"
-                    Expect.equal (ClientJson.number "offset" newBody) 0L "new Attempt starts at byte zero"
+
+                    Expect.equal
+                        (ClientJson.text "record" newBody)
+                        "observation:new"
+                        "old read does not block the new one"
+
+                    Expect.equal (ClientJson.number "offset" newBody) 0L "new CallObservation starts at byte zero"
 
                     let afterOld, oldEffects = reply oldContinuationId 4L 9L 9L true "exact" readingNew
-                    Expect.isEmpty oldEffects "stale Attempt produces no copy"
+                    Expect.isEmpty oldEffects "stale CallObservation produces no copy"
                     Expect.equal afterOld.pendingCopy readingNew.pendingCopy "old response leaves the new copy pending"
 
                     Expect.equal
@@ -1127,7 +1285,11 @@ let tests =
                         "old text is ignored"
 
                     let completed, copyEffects = reply newId 0L 9L 9L true "new exact" afterOld
-                    Expect.equal copyEffects [ ClientEffect.Copy "new exact" ] "new Attempt copies its own exact text"
+
+                    Expect.equal
+                        copyEffects
+                        [ ClientEffect.Copy "new exact" ]
+                        "new CallObservation copies its own exact text"
 
                     Expect.equal
                         completed.conversations["main"].items[newItem.id].text

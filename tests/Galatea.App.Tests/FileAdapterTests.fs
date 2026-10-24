@@ -66,8 +66,8 @@ let private temporary action =
             { session = receipt.session
               binding = binding
               callId = CallId.derive [ "test" ] |> ok
-              attemptId = AttemptId.derive [ "test" ] |> ok
-              kind = AttemptKind.Execute
+
+
               deadline = Instant Int64.MaxValue
               stream = ignore
               observeUsage = ignore }
@@ -90,7 +90,47 @@ let tests =
         "file adapters"
         [ testList
               "integration"
-              [ testCase "opening a complete image exposes media while byte ranges remain references"
+              [ testCase "open reads only visible retained entries in the current Session"
+                <| fun () ->
+                    temporary (fun work store _ context invoke ->
+                        let input = store.PendingInputs context.session |> ok |> List.head
+
+                        let read identity =
+                            invoke
+                                "open"
+                                (box
+                                    {| entry_id = identity
+                                       part = 0
+                                       max_bytes = 2 |})
+                            |> fun pending -> pending.GetAwaiter().GetResult()
+
+                        match read (EntryId.toText input.id) with
+                        | CallOutcome.Returned(ToolOutput.Content(Some body)) ->
+                            Expect.stringContains (Content.preview body) "ed" "exact retained text range"
+
+                            Expect.stringContains
+                                (Content.preview body)
+                                (EntryId.toText input.id)
+                                "source identity remains visible"
+                        | other -> failtestf "Expected entry content: %A" other
+
+                        let other =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = "other-input"
+                                  selector = "other"
+                                  requestedWorkdir = None
+                                  binding =
+                                    { context.binding with
+                                        workingDirectory = work }
+                                  content = Content.text limits "private other conversation" |> ok }
+                            )
+                            |> ok
+
+                        match read (EntryId.toText other.entry) with
+                        | CallOutcome.Refused _ -> ()
+                        | other -> failtestf "Cross-Session source must be refused: %A" other)
+                testCase "opening a complete image exposes media while byte ranges remain references"
                 <| fun () ->
                     temporary (fun work store _ _ invoke ->
                         let bytes =

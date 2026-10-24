@@ -134,4 +134,61 @@ let tests =
                             |> fun work -> work.GetAwaiter().GetResult()
 
                         Expect.equal code 137 "the shell is killed"
-                        Expect.equal remaining "" "the descendant releases the output pipe" ] ]
+                        Expect.equal remaining "" "the descendant releases the output pipe"
+
+                testCase "escaped descendants are reaped on stop disposal and root exit"
+                <| fun () ->
+                    if OperatingSystem.IsLinux() then
+                        for ending in [ "stop"; "dispose"; "exit" ] do
+                            let directory =
+                                Path.Combine(
+                                    Path.GetTempPath(),
+                                    "galatea-terminal-owner-" + Guid.NewGuid().ToString("N")
+                                )
+
+                            Directory.CreateDirectory directory |> ignore
+
+                            try
+                                use child =
+                                    UnixCommandProcess.Start(
+                                        "/usr/bin/setsid /bin/sh -c 'echo $$ > escaped.pid; exec sleep 30' & "
+                                        + "while [ ! -f release ]; do sleep 0.01; done; exit 19",
+                                        directory
+                                    )
+
+                                let path = Path.Combine(directory, "escaped.pid")
+
+                                Expect.isTrue
+                                    (SpinWait.SpinUntil(
+                                        (fun () -> File.Exists path && File.ReadAllText(path).Trim().Length > 0),
+                                        4000
+                                    ))
+                                    "the escaped descendant starts before closure"
+
+                                let pid = Int32.Parse(File.ReadAllText(path).Trim())
+                                let output = child.StandardOutput
+                                use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                                match ending with
+                                | "exit" -> File.WriteAllText(Path.Combine(directory, "release"), "")
+                                | "dispose" -> child.Dispose()
+                                | _ -> child.Stop()
+
+                                let code = child.WaitForExitAsync(timeout.Token).GetAwaiter().GetResult()
+
+                                Expect.equal
+                                    code
+                                    (if ending = "exit" then 19 else 137)
+                                    "cleanup retains the actual shell status"
+
+                                Expect.isFalse
+                                    (Directory.Exists(sprintf "/proc/%d" pid))
+                                    "completion includes reaping the escaped descendant"
+
+                                if ending <> "dispose" then
+                                    let remaining =
+                                        readAll output timeout.Token |> fun work -> work.GetAwaiter().GetResult()
+
+                                    Expect.equal remaining "" "the escaped descendant releases inherited output"
+                            finally
+                                Directory.Delete(directory, true) ] ]

@@ -10,6 +10,9 @@
     <Compile Include="..\TerminalSupport\TestTerminalDevice.fs"><Link>TestTerminalDevice.fs</Link></Compile>
     <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
     <Compile Include="TestPaths.fs" />
+    <Compile Include="SettingsFixtures.fs" />
+    <Compile Include="QueryResponseFixtures.fs" />
+    <Compile Include="HistoryResponseFixtures.fs" />
     <Compile Include="BackendFixture.fs" />
     <Compile Include="WorkspaceResponseFixtures.fs" />
     <Compile Include="NativeTests.fs" />
@@ -19,6 +22,7 @@
     <Compile Include="ProviderTests.fs" />
     <Compile Include="CodexTransportTests.fs" />
     <Compile Include="FileAdapterTests.fs" />
+    <Compile Include="OwnedProcessTests.fs" />
     <Compile Include="McpTests.fs" />
     <Compile Include="DockerSandboxTests.fs" />
     <Compile Include="ShellTests.fs" />
@@ -28,13 +32,14 @@
     <Compile Include="McpHttpTests.fs" />
     <Compile Include="AgentContextTests.fs" />
     <Compile Include="MaintenanceTests.fs" />
-    <Compile Include="TimerTests.fs" />
     <Compile Include="DelegateTests.fs" />
+    <Compile Include="CheckFixtures.fs" />
     <Compile Include="CheckTests.fs" />
     <Compile Include="CommandCheckTests.fs" />
     <Compile Include="ReviewTests.fs" />
     <Compile Include="BindingTests.fs" />
     <Compile Include="ClientTransportTests.fs" />
+    <Compile Include="InProcessTransportTests.fs" />
     <Compile Include="HttpInputTests.fs" />
     <Compile Include="ClientLayoutStateTests.fs" />
     <Compile Include="ClientReaderStateTests.fs" />
@@ -87,7 +92,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Galatea.App\Galatea.App.fsproj" />
     <ProjectReference Include="..\..\src\Galatea.Runtime\Galatea.Runtime.fsproj" />
-    <ProjectReference Include="..\..\src\Galatea.Core\Galatea.Core.fsproj" />
+    <ProjectReference Include="..\..\src\Galatea.Runtime\Galatea.Runtime.fsproj" />
   </ItemGroup>
 
 </Project>

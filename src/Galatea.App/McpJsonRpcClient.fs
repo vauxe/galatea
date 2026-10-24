@@ -103,6 +103,7 @@ module internal McpJsonRpcClient =
         let pending = ConcurrentDictionary<int, TaskCompletionSource<JsonElement>>()
         let mutable nextId = 0
         let mutable closeReason: exn option = None
+        let mutable cleanupFailure: exn option = None
 
         let closeCompleted =
             TaskCompletionSource<exn> TaskCreationOptions.RunContinuationsAsynchronously
@@ -118,12 +119,13 @@ module internal McpJsonRpcClient =
         // `dispose` is the transport's synchronous cleanup boundary. Publish pending-call failure only after it returns,
         // and make concurrent close paths join the same cleanup rather than racing to report an earlier state.
         // Callers receive the reason their calls failed; a cleanup failure, such as a process that did not stop,
-        // is an operator diagnostic and goes to the host log.
+        // goes to the host log and is also raised by explicit disposal.
         let close (reason: exn) =
             if Interlocked.CompareExchange(&closeReason, Some reason, None) |> Option.isNone then
                 try
                     t.dispose ()
                 with cleanup ->
+                    cleanupFailure <- Some cleanup
                     eprintfn "galatea: MCP transport cleanup failed: %s" cleanup.Message
 
                 failAllPending reason
@@ -299,4 +301,7 @@ module internal McpJsonRpcClient =
         { call = call
           notify = notify
           isClosed = fun () -> Volatile.Read(&closeReason).IsSome
-          dispose = fun () -> close (ObjectDisposedException "MCP client") |> ignore }
+          dispose =
+            fun () ->
+                close (ObjectDisposedException "MCP client") |> ignore
+                cleanupFailure |> Option.iter (fun failure -> raise failure) }

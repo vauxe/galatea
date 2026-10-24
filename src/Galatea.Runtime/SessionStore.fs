@@ -11,13 +11,15 @@ open StoreRecords
 type SessionStatus =
     { session: Session
       preview: string
+      historyPosition: int64
       state: string
-      goal: Work option
+      goal: Goal option
       budgetOwner: SessionId
       budgetLimit: int64 option
       tokensCharged: int64
       blockedCalls: CallId list
-      runningCalls: int }
+      runningCalls: int
+      activeCalls: (Call * CallObservation option * CallState) list }
 
 type SessionListEntry =
     { session: Session
@@ -128,17 +130,19 @@ module SessionStore =
 
         if controls.ended then
             "ended"
-        elif List.contains ("model", "blocked") states then
+        elif unobservedToolStates transaction session |> List.contains "blocked" then
             "blocked"
         elif controls.paused || controls.budgetPaused then
             "paused"
+        elif controls.stopped then
+            "stopped"
         elif List.contains ("model", "running") states then
             "running"
         else
             let pending =
                 scalar
                     transaction
-                    "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1;"
+                    "SELECT COUNT(*) FROM entries WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1;"
                     [ "@session", box (SessionId.toText session) ]
                 |> unbox<int64>
 
@@ -160,19 +164,20 @@ module SessionStore =
                         match call.target with
                         | CallTarget.Model -> "model request"
                         | CallTarget.Tool(tool, _) -> tool.name
-                        | CallTarget.Reply _ -> "reply"
 
                     target, reader.GetString 1)
             |> List.tryHead
 
         let waiting =
-            WorkRecords.read transaction session
-            |> Option.filter (fun goal -> goal.state = WorkState.Waiting)
+            GoalRecords.read transaction session
+            |> Option.filter (fun goal -> goal.state = GoalState.Waiting)
 
         match active with
         | Some(target, "blocked") -> 0, "Needs resolution: " + target
         | _ when state = "ended" -> 2, "Ended"
         | _ when state = "blocked" || state = "paused" -> 0, (if state = "paused" then "Paused" else "Needs resolution")
+        | _ when state = "stopped" -> 0, "Stopped; pending guidance is retained"
+        | _ when state = "waiting" -> 0, "Waiting for parent inbox capacity"
         | _ when waiting.IsSome ->
             0,
             "Waiting: "
@@ -228,6 +233,8 @@ module SessionStore =
                 (contextOnly: string option)
             ) =
             this.Transact(fun transaction ->
+                requireAdmission transaction
+
                 if
                     String.IsNullOrWhiteSpace admission.requestId
                     || String.IsNullOrWhiteSpace admission.selector
@@ -239,7 +246,7 @@ module SessionStore =
                 |> ignore
 
                 match
-                    MessageReceipt.duplicateIn
+                    EntryReceipt.duplicateIn
                         transaction
                         inputId
                         meaning
@@ -248,22 +255,15 @@ module SessionStore =
                 with
                 | Some receipt -> receipt
                 | None ->
-                    let pending =
-                        scalar
-                            transaction
-                            "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND kind IN ('message', 'context_only') AND consumed_by IS NULL AND retired = 0;"
-                            [ "@session", box (SessionId.toText sessionId) ]
-                        |> unbox<int64>
-
-                    if pending >= int64 transaction.limits.maxPendingInputs then
-                        Dispatch.reject "Pending Input capacity is full."
+                    if not (ChildMessages.capacity transaction sessionId) then
+                        Dispatch.reject "Pending input capacity is full."
 
                     match sessionIn transaction sessionId with
                     | Some _ when (controlsIn transaction sessionId).ended -> Dispatch.reject "Session has ended."
                     | Some _ when admission.requestedWorkdir.IsSome ->
                         Dispatch.reject "workdir is accepted only when creating a Session."
                     | Some session ->
-                        WorkRecords.requireOpenAssignment transaction session
+                        GoalRecords.requireOpenAssignment transaction session
 
                         if contextOnly.IsNone && session.preview.IsNone then
                             match normalizedPreview admission.content with
@@ -319,12 +319,17 @@ module SessionStore =
                             |> Option.defaultValue InputKind.Message
                           content = admission.content }
 
+                    if contextOnly.IsNone then
+                        ChildMessages.activate transaction sessionId input.position
+
                     appendInput transaction input meaning
 
                     if contextOnly.IsNone then
-                        WorkRecords.resume transaction input.session
+                        let controls = controlsIn transaction input.session
+                        saveControls transaction input.session { controls with stopped = false }
+                        GoalRecords.resume transaction input.session
 
-                    { input = input.id
+                    { entry = input.id
                       session = input.session
                       position = input.position
                       duplicate = false })
@@ -363,7 +368,9 @@ module SessionStore =
 
                 match
                     this.Transact(fun transaction ->
-                        MessageReceipt.duplicateIn
+                        requireAdmission transaction
+
+                        EntryReceipt.duplicateIn
                             transaction
                             inputId
                             meaning
@@ -397,25 +404,48 @@ module SessionStore =
             this.Transact(fun transaction ->
                 effectiveSessionIn transaction id
                 |> Option.map (fun session ->
-                    let calls =
+                    let active =
                         query
                             transaction
-                            "SELECT id, state FROM calls WHERE session_id = @session AND state IN ('running', 'blocked');"
+                            "SELECT c.payload, c.state, (SELECT a.payload FROM observations a WHERE a.id = c.id ORDER BY a.position DESC LIMIT 1) FROM calls c WHERE c.session_id = @session AND c.state <> 'settled' ORDER BY c.position;"
                             [ "@session", box (SessionId.toText id) ]
                             (fun reader ->
-                                CallId.tryParse (reader.GetString 0) |> Database.require, reader.GetString 1)
+                                let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)
+
+                                let observation =
+                                    if reader.IsDBNull 2 then
+                                        None
+                                    else
+                                        Some(decodeObservation transaction (reader.GetFieldValue<byte[]> 2))
+
+                                let state =
+                                    match reader.GetString 1 with
+                                    | "admitted" -> CallState.Admitted
+                                    | "running" -> CallState.Running
+                                    | "blocked" -> CallState.Blocked
+                                    | _ -> invalidOp "Invalid active Call state."
+
+                                call, observation, state)
 
                     { session = session
+                      activeCalls = active
                       preview = sessionPreviewIn session |> Option.defaultValue ""
+                      historyPosition =
+                        scalar transaction "SELECT next_position - 1 FROM metadata WHERE id = 1;" []
+                        |> unbox<int64>
                       state = sessionStateIn transaction id
-                      goal = WorkRecords.goal transaction id
+                      goal = GoalRecords.read transaction id
                       budgetOwner = rootSessionIn transaction id
                       budgetLimit = (dispatchControlsIn transaction id).budget
                       tokensCharged = budgetUsageIn transaction id
                       blockedCalls =
-                        calls
-                        |> List.choose (fun (call, state) -> if state = "blocked" then Some call else None)
-                      runningCalls = calls |> List.filter (fun (_, state) -> state = "running") |> List.length }))
+                        active
+                        |> List.choose (fun (call, _, state) ->
+                            if state = CallState.Blocked then Some call.id else None)
+                      runningCalls =
+                        active
+                        |> List.filter (fun (_, _, state) -> state = CallState.Running)
+                        |> List.length }))
 
         member this.SessionPreview(id) =
             this.Transact(fun transaction ->
@@ -426,6 +456,8 @@ module SessionStore =
 
         member this.SetSessionTitle(id, title: string) =
             this.Transact(fun transaction ->
+                requireAdmission transaction
+
                 let title = validatedTitle title
 
                 let session =
@@ -444,11 +476,8 @@ module SessionStore =
 
                     true)
 
-        member this.Work(id) =
-            this.Transact(fun transaction -> WorkRecords.read transaction id)
-
         member this.Goal(id) =
-            this.Transact(fun transaction -> WorkRecords.goal transaction id)
+            this.Transact(fun transaction -> GoalRecords.read transaction id)
 
         member this.Sessions() =
             this.Transact(fun transaction ->
@@ -456,51 +485,23 @@ module SessionStore =
                     SessionId.tryParse (reader.GetString 0) |> Database.require)
                 |> List.choose (effectiveSessionIn transaction))
 
-        /// Earliest future transition. Committed changes and workers wake the loop separately.
-        member internal this.NextWake(Instant now, resultWindow: TimeSpan) =
-            this.Transact(fun transaction ->
-                let due =
-                    query transaction """
-                        SELECT due FROM (
-                            SELECT eligible_at AS due FROM calls WHERE state = 'admitted'
-                            UNION ALL
-                            SELECT due_at FROM deferred_results WHERE state = 'pending'
-                            UNION ALL
-                            SELECT json_extract(a.metadata, '$.completedAt') + @window
-                            FROM calls c JOIN attempts a ON a.call_id = c.parent_id
-                            WHERE c.kind = 'tool' AND c.initial_result = 0 AND a.context_committed = 1
-                        ) WHERE due > @now ORDER BY due LIMIT 1;
-                        """ [ "@now", box now; "@window", box (int64 resultWindow.TotalMilliseconds) ] (fun reader ->
-                        Instant(reader.GetInt64 0))
-
-                let work =
-                    query
-                        transaction
-                        "SELECT payload FROM work WHERE state IN ('active', 'waiting', 'verifying');"
-                        []
-                        (fun reader -> Serialization.decode<Work> (reader.GetFieldValue<byte[]> 0))
-                    |> List.choose (fun goal -> goal.definition.deadline)
-                    |> List.filter (fun (Instant due) -> due > now)
-
-                due @ work |> List.sort |> List.tryHead)
-
         member internal this.SchedulingSessions() =
             this.Transact(fun transaction ->
                 // Keep this a conservative candidate query. Dispatch owns readiness,
-                // authority, retry deadlines, reconciliation, and capacity checks.
+                // authority, cancellation, and capacity checks.
                 query transaction """
                     SELECT s.id FROM sessions s
                     WHERE EXISTS(SELECT 1 FROM calls c WHERE c.session_id = s.id
                                  AND (c.state IN ('admitted', 'running', 'blocked')
                                       OR (c.kind = 'tool' AND c.initial_result = 0)))
                        OR (s.ended = 0 AND (
-                           EXISTS(SELECT 1 FROM inputs i WHERE i.session_id = s.id
+                           EXISTS(SELECT 1 FROM entries i WHERE i.session_id = s.id
                                   AND i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1)
                            OR json_extract(s.controls, '$.compactRequested') = 1
-                           OR EXISTS(SELECT 1 FROM work g WHERE g.session_id = s.id AND g.policy = 'continue'
-                                     AND g.state IN ('active', 'waiting', 'verifying'))
-                           OR EXISTS(SELECT 1 FROM deferred_results d WHERE d.session_id = s.id
-                                     AND d.state = 'pending')
+                           OR EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id
+                                     AND g.state IN ('active', 'waiting'))
+                           OR EXISTS(SELECT 1 FROM sessions child JOIN calls source ON source.id = child.execution_call
+                                     WHERE source.session_id = s.id AND source.cancelled <> 1 AND child.report_input IS NULL)
                        ))
                     ORDER BY s.id;
                     """ [] (fun reader -> SessionId.tryParse (reader.GetString 0) |> Database.require))
@@ -526,7 +527,18 @@ module SessionStore =
                 if
                     stateFilter
                     |> Option.exists (fun value ->
-                        not (List.contains value [ "ended"; "blocked"; "paused"; "running"; "runnable"; "idle" ]))
+                        not (
+                            List.contains
+                                value
+                                [ "ended"
+                                  "blocked"
+                                  "paused"
+                                  "stopped"
+                                  "waiting"
+                                  "running"
+                                  "runnable"
+                                  "idle" ]
+                        ))
                 then
                     Dispatch.reject "Unknown Session state filter."
 
@@ -588,9 +600,9 @@ module SessionStore =
                         """
                         SELECT s.rowid, s.id,
                           max(
-                            COALESCE((SELECT MAX(position) FROM inputs WHERE session_id = s.id AND position <= @history), 0),
+                            COALESCE((SELECT MAX(position) FROM entries WHERE session_id = s.id AND position <= @history), 0),
                             COALESCE((SELECT MAX(position) FROM calls WHERE session_id = s.id AND position <= @history), 0),
-                            COALESCE((SELECT MAX(a.position) FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = s.id AND a.position <= @history), 0)
+                            COALESCE((SELECT MAX(a.position) FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = s.id AND a.position <= @history), 0)
                           )
                         FROM sessions s WHERE s.rowid <= @sessions
                           AND (@session IS NULL OR s.id = @session)
@@ -696,75 +708,32 @@ module SessionStore =
                 let controls = controlsIn transaction session
                 saveControls transaction session { controls with budgetPaused = true })
 
-        member this.PauseContext(limits, session, detail) =
+        member this.RecordContextNotice(limits, session, detail, suspend) =
             this.Transact(fun transaction ->
                 let controls = controlsIn transaction session
-                saveControls transaction session { controls with paused = true }
+
+                saveControls
+                    transaction
+                    session
+                    { controls with
+                        paused = controls.paused || suspend
+                        compactRequested = false }
+
                 let position = nextPosition transaction
                 let body = content limits detail
 
                 let input =
                     { id =
-                        InputId.derive [ "context-problem"; SessionId.toText session; string position ]
+                        EntryId.derive [ "context-problem"; SessionId.toText session; string position ]
                         |> Database.require
                       session = session
                       position = position
                       source = InputSource.Runtime "context"
-                      kind = InputKind.Control
+                      kind = InputKind.Notice
                       content = body }
 
                 appendInput transaction input "runtime"
                 input)
-
-        member this.RefuseContextInput(limits, inputId) =
-            this.Transact(fun transaction ->
-                let input =
-                    query
-                        transaction
-                        "SELECT payload FROM inputs WHERE id = @id AND consumed_by IS NULL AND retired = 0;"
-                        [ "@id", box (InputId.toText inputId) ]
-                        (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
-                    |> List.tryHead
-
-                match input with
-                | None -> None
-                | Some input ->
-                    if input.kind <> InputKind.Message then
-                        Dispatch.reject "Only an ordinary message can be refused for context size."
-
-                    let detail =
-                        "Input "
-                        + InputId.toText input.id
-                        + " was refused because it cannot fit the context window. Shorten the message, put large text in a file, or increase the configured window."
-
-                    let body = content limits detail
-
-                    execute
-                        transaction
-                        "UPDATE inputs SET retired = 1 WHERE id = @id;"
-                        [ "@id", box (InputId.toText input.id) ]
-                    |> ignore
-
-                    let notice =
-                        { input with
-                            id =
-                                InputId.derive [ "context-refusal"; InputId.toText input.id ]
-                                |> Database.require
-                            position = nextPosition transaction
-                            source = InputSource.Runtime "context"
-                            kind = InputKind.Control
-                            content = body }
-
-                    appendInput transaction notice "context-refusal"
-                    // The refusal is delivered to its source and remains recallable.
-                    // It does not fill the next model request with administrative text.
-                    execute
-                        transaction
-                        "UPDATE inputs SET retired = 1 WHERE id = @id;"
-                        [ "@id", box (InputId.toText notice.id) ]
-                    |> ignore
-
-                    Some notice)
 
         member this.Controls(session) =
             this.Transact(fun transaction -> dispatchControlsIn transaction session)
@@ -776,7 +745,7 @@ module SessionStore =
             this.Transact(fun transaction ->
                 query
                     transaction
-                    "SELECT payload FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 ORDER BY position;"
+                    "SELECT payload FROM entries WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 ORDER BY position;"
                     [ "@session", box (SessionId.toText session) ]
                     (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0)))
 
@@ -784,7 +753,7 @@ module SessionStore =
             this.Transact(fun transaction ->
                 scalar
                     transaction
-                    "SELECT EXISTS(SELECT 1 FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1);"
+                    "SELECT EXISTS(SELECT 1 FROM entries WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1);"
                     [ "@session", box (SessionId.toText session) ]
                 |> unbox<int64>
                 <> 0L)
@@ -797,9 +766,12 @@ module SessionStore =
                 source: InputSource,
                 control,
                 now,
-                ?validateBinding: SessionBinding -> Result<SessionBinding, string>
+                ?validateBinding: SessionBinding -> Result<SessionBinding, string>,
+                ?sourceCall: CallId
             ) =
             this.Transact(fun transaction ->
+                requireAdmission transaction
+
                 let session =
                     sessionIn transaction sessionId
                     |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
@@ -828,7 +800,7 @@ module SessionStore =
                     |> ContentDigest.toText
 
                 match
-                    MessageReceipt.duplicateIn
+                    EntryReceipt.duplicateIn
                         transaction
                         id
                         meaning
@@ -837,6 +809,22 @@ module SessionStore =
                 with
                 | Some receipt -> receipt
                 | None ->
+                    sourceCall
+                    |> Option.iter (fun callId ->
+                        let call, state = callIn transaction callId
+
+                        match source, call.target with
+                        | InputSource.Session parent, CallTarget.Tool(tool, _) when
+                            parent = call.session
+                            && tool.name = "delegate"
+                            && state = "running"
+                            && not (callCancelled transaction call)
+                            ->
+                            ()
+                        | _ ->
+                            Dispatch.reject
+                                "The originating delegation invocation can no longer control this Session.")
+
                     let controls = controlsIn transaction sessionId
 
                     if controls.ended then
@@ -844,10 +832,7 @@ module SessionStore =
 
                     match control with
                     | SessionControl.Goal(expected, _) ->
-                        let revision =
-                            WorkRecords.goal transaction sessionId
-                            |> Option.map _.revision
-                            |> Option.defaultValue 0L
+                        let revision = GoalRecords.revision transaction sessionId
 
                         if expected < 0L || expected <> revision then
                             Dispatch.reject "Goal changed. Review its current definition before applying this draft."
@@ -860,19 +845,71 @@ module SessionStore =
                         | SessionControl.Compact ->
                             { controls with
                                 compactRequested = true }
+                        | SessionControl.WithdrawInput inputId ->
+                            let row =
+                                query
+                                    transaction
+                                    "SELECT payload, dispatched_by, consumed_by, retired FROM entries WHERE id = @input AND session_id = @session AND kind = 'message';"
+                                    [ "@input", box (EntryId.toText inputId)
+                                      "@session", box (SessionId.toText sessionId) ]
+                                    (fun reader ->
+                                        (if reader.IsDBNull 0 then
+                                             None
+                                         else
+                                             Some(Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))),
+                                        not (reader.IsDBNull 1) || not (reader.IsDBNull 2),
+                                        reader.GetInt64 3 = 1L)
+                                |> List.tryHead
+                                |> Option.defaultWith (fun () ->
+                                    Dispatch.reject "User input is unavailable in this Session.")
+
+                            let input, dispatched, _ = row
+
+                            if input |> Option.forall (fun input -> input.source <> InputSource.User) then
+                                Dispatch.reject "Only retained user messages can be withdrawn."
+
+                            if dispatched then
+                                Dispatch.reject
+                                    "Input was already reserved for model dispatch and cannot be withdrawn."
+
+                            execute
+                                transaction
+                                "UPDATE entries SET retired = 1 WHERE id = @input;"
+                                [ "@input", box (EntryId.toText inputId) ]
+                            |> ignore
+
+                            controls
                         | SessionControl.Pause -> { controls with paused = true }
                         | SessionControl.Resume ->
+                            let pending =
+                                scalar
+                                    transaction
+                                    "SELECT COUNT(*) FROM entries WHERE session_id = @session AND kind IN ('message', 'observation') AND consumed_by IS NULL AND retired = 0;"
+                                    [ "@session", box (SessionId.toText sessionId) ]
+                                |> unbox<int64>
+
+                            if pending > 0L then
+                                ChildMessages.activate transaction sessionId position
+
+                            execute
+                                transaction
+                                "UPDATE entries SET useful = 1 WHERE session_id = @session AND kind IN ('message', 'observation') AND consumed_by IS NULL AND retired = 0;"
+                                [ "@session", box (SessionId.toText sessionId) ]
+                            |> ignore
+
                             { controls with
                                 paused = false
+                                stopped = false
                                 outputRepairs = 0 }
                         | SessionControl.Cancel ->
                             { controls with
                                 cancelPosition = position
-                                ended = session.assignment.IsSome
+                                stopped = true
                                 compactRequested = false }
                         | SessionControl.Close ->
                             { controls with
                                 cancelPosition = position
+                                stopped = true
                                 ended = true
                                 compactRequested = false }
                         | SessionControl.Budget amount ->
@@ -885,7 +922,10 @@ module SessionStore =
                             { controls with
                                 budget = Some amount
                                 budgetPaused = false }
-                        | SessionControl.Goal _ -> controls
+                        | SessionControl.Goal(_, Some _) ->
+                            ChildMessages.activate transaction sessionId position
+                            { controls with stopped = false }
+                        | SessionControl.Goal(_, None) -> controls
                         | SessionControl.Bind change ->
                             let binding = BindingChange.apply session.binding change
 
@@ -933,29 +973,33 @@ module SessionStore =
                     if updated.cancelPosition = position then
                         cancelSessionWork transaction contentLimits sessionId now
 
-                    let input =
+                    let record =
                         { id = id
                           session = sessionId
                           position = position
                           source = source
-                          kind = InputKind.Control
-                          content = content contentLimits (sprintf "%A" control) }
+                          operation = control }
 
-                    appendInput transaction input meaning
+                    appendControl transaction record meaning
 
                     match control with
-                    | SessionControl.Goal(_, definition) -> WorkRecords.set transaction contentLimits input definition
+                    | SessionControl.Goal(_, definition) ->
+                        GoalRecords.set transaction contentLimits sessionId id definition
                     | SessionControl.Cancel
                     | SessionControl.Close ->
-                        WorkRecords.cancel transaction contentLimits sessionId "Work was cancelled."
+                        GoalRecords.cancel transaction contentLimits sessionId "Goal was cancelled."
                     | SessionControl.Resume ->
-                        WorkRecords.read transaction sessionId
-                        |> Option.filter Work.isOpen
+                        GoalRecords.read transaction sessionId
+                        |> Option.filter Goal.isOpen
                         |> Option.iter (fun goal ->
-                            WorkRecords.save transaction sessionId { goal with continuations = 0 })
+                            GoalRecords.save
+                                transaction
+                                sessionId
+                                { Goal.resume goal.reason goal with
+                                    continuations = 0 })
                     | _ -> ()
 
-                    { input = id
+                    { entry = id
                       session = sessionId
                       position = position
                       duplicate = false })

@@ -25,6 +25,8 @@ let private session id title =
       balance = None
       instance = "fixture"
       revision = 0L
+      history_position = 0L
+      active_calls = []
       tokens_charged = 4L
       blocked_calls = []
       running_calls = 1
@@ -54,7 +56,69 @@ let tests =
         "client chrome"
         [ testList
               "unit"
-              [ testCase "status colors distinguish fields and keep disconnection local to its label"
+              [ testCase "host mode and quit scope remain visible without changing local input"
+                <| fun () ->
+                    let initial, _ =
+                        state ()
+                        |> ClientState.update (
+                            ClientEvent.Act(ClientAction.SetEditor("main:message", TextEditor "unsent draft"))
+                        )
+
+                    for mode, label, purpose in
+                        [ HostMode.Standalone, "Standalone", "Stop this agent and all its Sessions"
+                          HostMode.Shared, "Shared", "Disconnect; shared agent work continues" ] do
+                        let current, effects =
+                            initial
+                            |> ClientState.update (
+                                ClientEvent.Received(Notification.Host { instance = "fixture"; mode = mode })
+                            )
+
+                        Expect.isEmpty effects "host metadata never submits work"
+
+                        Expect.equal
+                            current.interaction.editors
+                            initial.interaction.editors
+                            "mode updates retain drafts"
+
+                        for width in [ 32; 80; 120 ] do
+                            Expect.stringContains
+                                (ClientChrome.status width current)
+                                label
+                                "launch mode stays in the status line"
+
+                        let quit =
+                            ClientCommands.forState current
+                            |> List.find (fun command -> command.action = ClientAction.Quit)
+
+                        Expect.equal quit.purpose purpose "quit explains its actual host scope"
+
+                        Expect.stringContains
+                            (ClientChrome.details current)
+                            ("Launch mode: " + label)
+                            "status details name the mode"
+
+                        let stale, _ =
+                            current
+                            |> ClientState.update (
+                                ClientEvent.Received(Notification.Host { instance = "old"; mode = mode })
+                            )
+
+                        Expect.equal stale.host current.host "a stale host cannot replace current ownership"
+                        let reconnecting, _ = current |> ClientState.update ClientEvent.Reconnected
+                        Expect.isNone reconnecting.host "reconnection waits for fresh host metadata"
+
+                        let refreshed, _ =
+                            reconnecting
+                            |> ClientState.update (
+                                ClientEvent.Received(Notification.Host { instance = "new"; mode = mode })
+                            )
+
+                        Expect.equal
+                            (refreshed.host |> Option.map _.instance)
+                            (Some "new")
+                            "new connection establishes its own instance"
+
+                testCase "status colors distinguish fields and keep disconnection local to its label"
                 <| fun _ ->
                     let current = state ()
                     let palette = TerminalTheme.createWithAppearance HighContrastDark None
@@ -182,15 +246,14 @@ let tests =
                         { revision = 1L
                           state = "waiting"
                           objective = "Wait"
-                          requirements = []
-                          deadline = None
+
                           reason = ""
-                          evidence = []
-                          waiting_for = [] }
+                          evidence = [] }
 
                     for stateName, blockedCalls, goal, connected, label, color in
                         [ "failed", [], None, true, "Failed", palette.Error
                           "paused", [], None, true, "Paused", palette.Attention
+                          "stopped", [], None, true, "Stopped", palette.Attention
                           "working", [ "call-one" ], None, true, "Blocked", palette.Attention
                           "working", [], Some waiting, true, "Waiting", palette.Attention
                           "failed", [], None, false, "Disconnected", palette.Attention ] do
@@ -316,6 +379,8 @@ let tests =
                         { original.sessions["abcd-one"] with
                             budget_owner = Unchecked.defaultof<string>
                             balance = Some 0L
+                            history_position = 0L
+                            active_calls = []
                             tokens_charged = 500L }
 
                     let current =

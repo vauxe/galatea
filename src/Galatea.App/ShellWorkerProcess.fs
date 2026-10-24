@@ -18,12 +18,6 @@ module internal ShellWorkerProcess =
 
     open ShellWorkerStore
 
-    [<Literal>]
-    let private setChildSubreaper = 36
-
-    [<Literal>]
-    let private waitNoHang = 1
-
     type private TerminationRequest =
         { requestedAt: DateTimeOffset
           reason: string
@@ -60,103 +54,8 @@ module internal ShellWorkerProcess =
             | :? IOException
             | :? UnauthorizedAccessException -> false
 
-    let internal signalGroup processId signal =
-        if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
-            Native.signalProcess (-processId, signal) = 0
-        else
-            false
-
-    let private signalProcess processId signal =
-        Native.signalProcess (processId, signal) = 0
-
-    let private enableChildSubreaper () =
-        if
-            (OperatingSystem.IsLinux() || OperatingSystem.IsAndroid())
-            && Native.configureProcess (setChildSubreaper, 1un, 0un, 0un, 0un) <> 0
-        then
-            raise (
-                IOException(
-                    sprintf "could not establish shell descendant ownership: errno %d" (Marshal.GetLastPInvokeError())
-                )
-            )
-
-    let private processIsLive processId =
-        try
-            let stat = File.ReadAllText(sprintf "/proc/%d/stat" processId)
-            let commandEnd = stat.LastIndexOf(')')
-
-            if commandEnd < 0 || commandEnd + 2 >= stat.Length then
-                invalidOp "could not inspect an owned shell descendant"
-
-            let state = stat.[commandEnd + 2]
-
-            if state = 'Z' || state = 'X' then
-                // Reap adopted exits without racing the root process owned by System.Diagnostics.Process.
-                let mutable status = 0
-                Native.waitForChild (processId, &status, waitNoHang) |> ignore
-                false
-            else
-                true
-        with
-        | :? FileNotFoundException
-        | :? DirectoryNotFoundException -> false
-
-    let private ownedDescendants rootProcessId =
-        Directory.EnumerateDirectories "/proc/self/task"
-        |> Seq.collect (fun taskDirectory ->
-            try
-                File
-                    .ReadAllText(Path.Combine(taskDirectory, "children"))
-                    .Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                |> Seq.choose (fun value ->
-                    match Int32.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture) with
-                    | true, processId when processId > 0 && processId <> rootProcessId -> Some processId
-                    | _ -> None)
-            with
-            | :? FileNotFoundException
-            | :? DirectoryNotFoundException -> Seq.empty)
-        |> Seq.distinct
-        |> Seq.filter processIsLive
-        |> List.ofSeq
-
-    let private signalOwnedProcessSet rootProcessId signal =
-        signalGroup rootProcessId signal |> ignore
-
-        ownedDescendants rootProcessId
-        |> List.iter (fun processId -> signalProcess processId signal |> ignore)
-
     let internal workerProcessStartInfo directory =
-        let assembly = typeof<ShellWorkerLimits>.Assembly.Location
-
-        let assemblyDirectory =
-            Path.GetDirectoryName assembly
-            |> Option.ofObj
-            |> Option.defaultWith (fun () -> invalidOp ("application assembly has no parent directory: " + assembly))
-
-        let appHost =
-            Path.Combine(
-                assemblyDirectory,
-                if OperatingSystem.IsWindows() then
-                    "Galatea.App.exe"
-                else
-                    "Galatea.App"
-            )
-
-        let info = ProcessStartInfo()
-
-        if File.Exists appHost then
-            info.FileName <- appHost
-        else
-            info.FileName <- "dotnet"
-            info.ArgumentList.Add assembly
-
-        info.ArgumentList.Add workerArgument
-        info.ArgumentList.Add directory
-        info.UseShellExecute <- false
-        info.CreateNoWindow <- true
-        info.RedirectStandardInput <- true
-        info.RedirectStandardOutput <- true
-        info.RedirectStandardError <- true
+        let info = HelperProcess.startInfo [ workerArgument; directory ]
         info.Environment[workerEnvironment] <- workerEnvironmentValue
         info
 
@@ -205,14 +104,33 @@ module internal ShellWorkerProcess =
 
     let internal runWorker directory =
         task {
+            use _lifetime =
+                new FileStream(
+                    Path.Combine(directory, "worker.lock"),
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None
+                )
+
             let launch = readLaunch directory
             let storeDirectory = Path.GetFullPath(Path.Combine(directory, "..", ".."))
 
             let ownerStopReason () =
-                match Store.callOwnerEnded storeDirectory launch.actionId with
+                match Store.callOwnerStopped storeDirectory launch.actionId with
                 | Ok false -> None
-                | Ok true -> Some "owning Session has ended"
+                | Ok true -> Some "owning Session has ended or its launch was cancelled"
                 | Error reason -> Some("cannot verify the owning Session: " + reason)
+
+            // The host retains this pipe for the helper's entire lifetime.
+            // EOF also covers host death without depending on a reusable parent PID.
+            use hostInput = Console.OpenStandardInput()
+            let hostClosed = hostInput.ReadAsync((Array.zeroCreate<byte> 1).AsMemory()).AsTask()
+
+            hostClosed.ContinueWith(
+                (fun (pending: Task<int>) -> pending.Exception |> ignore),
+                TaskContinuationOptions.OnlyOnFaulted
+            )
+            |> ignore
 
             let gate = obj ()
             let currentProcess = Process.GetCurrentProcess()
@@ -320,7 +238,7 @@ module internal ShellWorkerProcess =
                             captureReason = Some reason })
 
             use command = new Process(StartInfo = commandStartInfo launch)
-            let mutable startAttempted = false
+            let mutable startObservationed = false
             let mutable termination: TerminationRequest option = None
             let mutable inputClosed = false
             use inputCancellation = new CancellationTokenSource()
@@ -338,7 +256,7 @@ module internal ShellWorkerProcess =
                         try
                             command.HasExited
                             && (not (OperatingSystem.IsLinux() || OperatingSystem.IsAndroid())
-                                || List.isEmpty (ownedDescendants command.Id))
+                                || not (LinuxChildProcesses.hasDescendants command))
                         with _ ->
                             false
 
@@ -356,7 +274,7 @@ module internal ShellWorkerProcess =
                     try
                         if not exitedBeforeRequest then
                             if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
-                                signalOwnedProcessSet command.Id 15
+                                LinuxChildProcesses.signalAll 15
                             elif not command.HasExited then
                                 command.Kill true
                     with _ ->
@@ -369,10 +287,15 @@ module internal ShellWorkerProcess =
                     acknowledgementJson status reason |> Durable.writeJsonNew path
 
             try
-                ownerStopReason () |> Option.iter invalidOp
-                enableChildSubreaper ()
+                if hostClosed.IsCompleted then
+                    invalidOp "owning host connection closed"
 
-                startAttempted <- true
+                ownerStopReason () |> Option.iter invalidOp
+
+                if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
+                    LinuxChildProcesses.enable ()
+
+                startObservationed <- true
 
                 if not (command.Start()) then
                     invalidOp "shell command did not start"
@@ -456,6 +379,9 @@ module internal ShellWorkerProcess =
                 let mutable nextOwnerCheck = Environment.TickCount64 + 1000L
 
                 while not finished do
+                    if hostClosed.IsCompleted then
+                        terminate "owning host connection closed"
+
                     match pendingInput with
                     | Some(request, writing) when writing.IsCompleted ->
                         let! result = writing
@@ -491,8 +417,15 @@ module internal ShellWorkerProcess =
                                 acknowledge request.operationId "refused" (Some "session input is closed")
                             else
                                 pendingInput <- Some(request, writeInput request)
-                        | "terminate" ->
-                            terminate "termination requested"
+                        | "terminate"
+                        | "close-owner" ->
+                            terminate (
+                                if request.operation = "close-owner" then
+                                    "owning child Session is closing"
+                                else
+                                    "termination requested"
+                            )
+
                             acknowledge request.operationId "applied" None
                         | _ -> acknowledge request.operationId "refused" (Some "unknown session operation")
 
@@ -506,7 +439,7 @@ module internal ShellWorkerProcess =
 
                     let ownedRunning =
                         if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
-                            rootExitCode.IsNone || not (List.isEmpty (ownedDescendants command.Id))
+                            rootExitCode.IsNone || LinuxChildProcesses.hasDescendants command
                         else
                             not command.HasExited
 
@@ -561,9 +494,7 @@ module internal ShellWorkerProcess =
                         | Some request when not request.exitedBeforeRequest && ownedRunning ->
                             let terminationAge = DateTimeOffset.UtcNow - request.requestedAt
 
-                            signalOwnedProcessSet
-                                command.Id
-                                (if terminationAge > TimeSpan.FromSeconds 1.0 then 9 else 15)
+                            LinuxChildProcesses.signalAll (if terminationAge > TimeSpan.FromSeconds 1.0 then 9 else 15)
 
                             if terminationAge > TimeSpan.FromSeconds 5.0 then
                                 markCaptureLoss "termination did not stop the controlled process set"
@@ -596,7 +527,13 @@ module internal ShellWorkerProcess =
 
                 try
                     if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
-                        signalOwnedProcessSet command.Id 9
+                        let cleanup = Stopwatch.StartNew()
+                        let mutable pending = startObservationed
+
+                        while pending && cleanup.Elapsed < TimeSpan.FromSeconds 5.0 do
+                            LinuxChildProcesses.signalAll 9
+                            do! Task.Delay 20
+                            pending <- not command.HasExited || LinuxChildProcesses.hasDescendants command
                     elif not command.HasExited then
                         command.Kill true
                 with _ ->
@@ -604,12 +541,12 @@ module internal ShellWorkerProcess =
 
                 update (fun current ->
                     { current with
-                        status = if startAttempted then "lost" else "terminated"
-                        ownershipComplete = not startAttempted
-                        inputClosed = not startAttempted || current.inputClosed
+                        status = if startObservationed then "lost" else "terminated"
+                        ownershipComplete = not startObservationed
+                        inputClosed = not startObservationed || current.inputClosed
                         reason =
                             Some(
-                                (if startAttempted then
+                                (if startObservationed then
                                      "shell worker failed: "
                                  else
                                      "command not started: ")

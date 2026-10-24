@@ -1,7 +1,6 @@
 namespace Galatea.App
 
 open System
-open System.Diagnostics
 open System.IO
 open System.Net.Http
 open System.Net.Http.Headers
@@ -30,13 +29,13 @@ type Connection
 
     let mutable closed = 0
     let completionGate = obj ()
-    let mutable sending = false
+    let mutable sending = 0
     let mutable eventsEnded = false
     let mutable eventFailure: exn option = None
 
     let completeIncoming () =
         // An event-stream failure must still allow an in-flight POST receipt.
-        if eventsEnded && not sending then
+        if eventsEnded && sending = 0 then
             match eventFailure with
             | Some error -> incoming.Writer.TryComplete error |> ignore
             | None -> incoming.Writer.TryComplete() |> ignore
@@ -113,14 +112,21 @@ type Connection
                               text = "Request exceeds its byte limit." }
                 else
                     use stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, token)
-                    do! writeGate.WaitAsync stop.Token
+
+                    let urgent =
+                        match request with
+                        | Request.QuitAgent _ -> true
+                        | _ -> false
+
+                    if not urgent then
+                        do! writeGate.WaitAsync stop.Token
 
                     try
                         lock completionGate (fun () ->
                             if eventsEnded then
                                 raise (IOException "Backend event stream has closed.")
 
-                            sending <- true)
+                            sending <- sending + 1)
 
                         try
                             let! notification = Connection.Post(client, request, encoded, stop.Token)
@@ -128,10 +134,11 @@ type Connection
                             return Ok()
                         finally
                             lock completionGate (fun () ->
-                                sending <- false
+                                sending <- sending - 1
                                 completeIncoming ())
                     finally
-                        writeGate.Release() |> ignore
+                        if not urgent then
+                            writeGate.Release() |> ignore
             }
 
         member _.Reconnect cancellation = reconnect cancellation
@@ -196,110 +203,13 @@ type Connection
                 return raise error
         }
 
-    static member Connect(directory: string, start: unit -> ProcessStartInfo, cancellation: CancellationToken) =
+    static member Attach(directory: string, cancellation: CancellationToken) =
         task {
             use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
             timeout.CancelAfter(TimeSpan.FromSeconds 15.)
-            let mutable child: Process option = None
-            let mutable diagnostics: Task<string> option = None
-            let mutable connected = None
-            let mutable failure = "Backend did not become ready."
-            let mutable lostOwnerAt: DateTime option = None
 
-            try
-                try
-                    while connected.IsNone do
-                        timeout.Token.ThrowIfCancellationRequested()
-
-                        try
-                            match BackendDiscovery.read directory with
-                            | None -> ()
-                            | Some endpoint ->
-                                let! connection =
-                                    Connection.Open(
-                                        endpoint,
-                                        (fun token -> Connection.Connect(directory, start, token)),
-                                        timeout.Token
-                                    )
-
-                                connected <- Some connection
-                        with
-                        | :? HttpRequestException as error -> failure <- error.Message
-                        | :? IOException as error -> failure <- error.Message
-                        | :? OperationCanceledException when not timeout.IsCancellationRequested ->
-                            failure <- "Backend readiness request timed out."
-
-                        if connected.IsNone then
-                            let restart =
-                                match child with
-                                | None -> true
-                                | Some value when value.HasExited && (value.ExitCode = 75 || value.ExitCode = 0) ->
-                                    match lostOwnerAt with
-                                    | None ->
-                                        lostOwnerAt <- Some DateTime.UtcNow
-                                        false
-                                    | Some since -> DateTime.UtcNow - since >= TimeSpan.FromSeconds 1.
-                                | Some value when value.HasExited ->
-                                    let detail =
-                                        diagnostics
-                                        |> Option.map (fun task -> task.GetAwaiter().GetResult())
-                                        |> Option.defaultValue ""
-
-                                    let detail =
-                                        if String.IsNullOrWhiteSpace detail then
-                                            "See " + Path.Combine(directory, "host.log") + "."
-                                        else
-                                            detail.Trim()
-
-                                    raise (InvalidOperationException("Cannot start the backend: " + detail))
-                                | _ -> false
-
-                            if restart then
-                                child |> Option.iter _.Dispose()
-                                lostOwnerAt <- None
-                                let info = start ()
-                                info.UseShellExecute <- false
-                                info.CreateNoWindow <- true
-                                info.RedirectStandardInput <- true
-                                info.RedirectStandardOutput <- true
-                                info.RedirectStandardError <- true
-
-                                let launched =
-                                    Process.Start info
-                                    |> Option.ofObj
-                                    |> Option.defaultWith (fun () -> invalidOp "Cannot start the backend.")
-
-                                child <- Some launched
-                                launched.StandardInput.Close()
-                                launched.StandardOutput.Close()
-
-                                diagnostics <-
-                                    Some(
-                                        task {
-                                            let buffer = Array.zeroCreate<char> 4096
-                                            let mutable tail = ""
-                                            let mutable reading = true
-
-                                            while reading do
-                                                let! count = launched.StandardError.ReadAsync(buffer.AsMemory())
-
-                                                if count = 0 then
-                                                    reading <- false
-                                                else
-                                                    tail <- tail + String(buffer, 0, count)
-
-                                                    if tail.Length > 16384 then
-                                                        tail <- tail.Substring(tail.Length - 16384)
-
-                                            return tail
-                                        }
-                                    )
-
-                            do! Task.Delay(50, timeout.Token)
-
-                    return connected.Value
-                with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
-                    return raise (TimeoutException("Cannot connect to the backend: " + failure))
-            finally
-                child |> Option.iter _.Dispose()
+            match BackendDiscovery.read directory with
+            | None -> return invalidOp "No shared host is running. Start galatea serve, then use galatea open."
+            | Some endpoint ->
+                return! Connection.Open(endpoint, (fun token -> Connection.Attach(directory, token)), timeout.Token)
         }

@@ -47,38 +47,27 @@ let private invoke store authority root reads writes raw =
         RequestOperation.parse "workspace" (body.GetProperty("operation").GetString() |> Option.ofObj |> Option.get)
     with
     | RequestOperation.Workspace operation ->
-        ClientWorkspace.handle
-            limits
-            store
-            authority
-            root
-            reads
-            writes
-            operation
-            (Request.payload (RequestOperation.Workspace operation) body)
-            Threading.CancellationToken.None
-        |> Result.map (fun response ->
-            if operation = WorkspaceOperation.Preview || operation = WorkspaceOperation.GitDiff then
-                Expect.isOk
-                    (WorkspaceText.tryDecode operation response)
-                    "backend emits a valid workspace text response"
-            else
-                let complete =
-                    if operation = WorkspaceOperation.Capture then
-                        let node =
-                            System.Text.Json.Nodes.JsonNode.Parse(response.GetRawText())
-                            |> Option.ofObj
-                            |> Option.get
+        let decoded =
+            try
+                Ok(WorkspaceAction.ofJson operation body)
+            with failure ->
+                Error failure.Message
 
-                        node["token"] <- System.Text.Json.Nodes.JsonValue.Create "host-issued-token"
-                        JsonSerializer.SerializeToElement node
-                    else
-                        response
+        decoded
+        |> Result.bind (fun action ->
+            ClientWorkspace.handle limits store authority root reads writes action Threading.CancellationToken.None)
 
-                Expect.isOk
-                    (WorkspaceResponse.tryValidate operation complete)
-                    "backend emits a valid workspace response"
+        |> Result.map (fun reply ->
+            let reply =
+                match reply with
+                | WorkspaceReply.Capture capture ->
+                    WorkspaceReply.Capture
+                        { capture with
+                            token = "host-issued-token" }
+                | reply -> reply
 
+            let response = WorkspaceReply.toJson reply
+            Expect.isOk (WorkspaceResponse.decode operation response) "backend emits a valid workspace response"
             response)
     | _ -> failtest "Expected a workspace operation."
 
@@ -534,7 +523,7 @@ let tests =
                           root
                           [ root ]
                           []
-                          """{"operation":"capture","text":"log excerpt","source":{"kind":"log","id":"attempt-1"}}"""
+                          """{"operation":"capture","text":"log excerpt","source":{"kind":"log","id":"observation-1"}}"""
                       |> ok
 
                   Expect.equal

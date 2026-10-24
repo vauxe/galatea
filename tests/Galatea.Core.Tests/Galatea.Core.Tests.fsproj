@@ -20,7 +20,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\Galatea.Core\Galatea.Core.fsproj" />
+    <ProjectReference Include="..\..\src\Galatea.Runtime\Galatea.Runtime.fsproj" />
   </ItemGroup>
 
 </Project>

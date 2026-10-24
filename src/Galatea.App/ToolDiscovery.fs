@@ -10,7 +10,7 @@ module internal ToolDiscovery =
         let declaration =
             ToolContracts.declaration
                 "tools"
-                "Search authorized tools, then select exact contract keys for following turns. Selection replaces the previous selection. status, recall, open, and tools remain available."
+                "Search authorized tools, then select exact contract keys for following turns. Selection replaces the previous selection. status, open, and tools remain available."
                 (sprintf
                     """{"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer","minimum":0},"select":{"type":"array","items":{"type":"string"},"maxItems":%d}},"additionalProperties":false}"""
                     ToolPublicationPolicy.maximumTools)
@@ -20,15 +20,8 @@ module internal ToolDiscovery =
 
         { declaration = declaration
           isAvailable = fun _ -> true
-          bind =
-            ToolAdapter.binding
-                (ToolContracts.fingerprint (
-                    declaration.contractKey
-                    :: (tools |> List.map _.declaration.contractKey |> List.sort)
-                ))
-                ReplayPolicy.Repeatable
-                (fun _ _ -> Ok None)
-          reconcile = None
+          resourceKey = (fun _ _ -> Ok None)
+
           execute =
             fun context call cancellation ->
                 task {

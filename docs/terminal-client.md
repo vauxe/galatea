@@ -1,5 +1,7 @@
 # Terminal client
 
+Workspace browser and capture rules apply only when those optional features are enabled.
+
 This document defines how people compose messages, read output, inspect work,
 and control Sessions in the terminal client. It is an interaction design contract.
 [Implementation status](status.md#client-architecture) identifies implemented behavior and acceptance in real terminal windows.
@@ -24,17 +26,25 @@ Choose a task to find its interaction rules:
 - Select, copy, and navigate: [selection and copying](#selection-and-copying),
   and [keys and commands](#keys-and-commands).
 
-Running `galatea` opens `Galatea.Tui`, using Protocol types and Terminal input, layout, and rendering.
-App supplies the [shared HTTP client](client-architecture.md#shared-communication).
-It discovers or starts the executor in the selected application directory.
-It loads the local access key and subscribes to events before submitting work that needs streamed output.
+Standalone launch runs Tui and Runtime in one foreground application.
+For multiple windows, explicitly start the shared foreground host and attach TUI clients.
+Clients use [interface operations](client-architecture.md#interface-operations) without accessing the writable store.
+Every authorized window can submit messages and controls to the same Session.
+Runtime executes that Session once and publishes updates to its subscribers.
 
-When creating a local root Session, the client supplies its selected directory in `message.workdir`.
-The backend applies [inbound authority checks](client.md#inbound-objects).
-Existing Sessions keep their saved binding.
+Each window keeps its own draft, selection, and reading position.
+Display connection mode and current host status.
 
-The [script interface](client.md#one-protocol) defines single and multiple request handling and exit conditions.
-Client exit leaves admitted work running.
+In standalone mode, `/quit` stops Runtime and exits.
+In attached mode, `/quit` disconnects this TUI.
+Use `/quit-agent` to stop the connected host and all its Sessions.
+Standalone `/quit` and `/quit-agent` request shutdown without waiting for pending message admission.
+Ctrl+C interrupts the selected running Session through the same control path in either mode.
+
+When creating a root Session, the interface supplies the selected working directory.
+Runtime applies [admission and authority checks](client.md#inbound-objects).
+Existing Sessions keep their saved settings.
+[Script interface](client.md#application-lifetime) defines EOF and exit behavior.
 
 ## Scope
 
@@ -111,6 +121,7 @@ The footer has one persistent context row and at most one supporting row:
 
 | content | placement |
 |---|---|
+| Standalone or Shared launch mode | context row; Status and Quit describe the exit scope |
 | directory, Git branch, stable Session identity | context row, directory/branch distinct; paths keep their final component |
 | full model, reasoning effort, estimated context percentage | enabled by default when known and space permits; full values remain in Status |
 | connection problem, unresolved attention, recovery | priority over optional fields; supporting row for actions/notices |
@@ -120,7 +131,7 @@ The footer has one persistent context row and at most one supporting row:
 Duplicate titles use stable short IDs. Identity, draft, and action target switch
 together. Separate connection from execution.
 
-Show paused, blocked, and ended states explicitly. Omit routine Idle labels and
+Show paused, stopped, blocked, and ended states explicitly. Omit routine Idle labels and
 duplicate activity that is already visible. Give identity, actual directory,
 problem markers, and attention counts priority over optional telemetry.
 Attention counts must remain clear without color. Use `!1` where space is
@@ -203,7 +214,7 @@ Retain the supporting row for nonempty drafts, references, contextual actions, n
 
 Input remains editable during setup/recoverable configuration failure. Explain
 why Send is unavailable. Link to Settings and label demo mode. Saving does not
-establish readiness. Setup and reconnect never submit drafts.
+establish readiness. Setup and opening saved state never submit drafts.
 
 Settings returns to its origin. `Back to conversation` names a separate
 destination.
@@ -226,7 +237,6 @@ needed. Known-color code/menus may use subtle fills.
   └ Checking session restoration...
 
 • I found a race in session restoration.
-
 
 > █ Message Galatea
 
@@ -269,7 +279,7 @@ Auxiliary headers have no speaker bullet.
 Separate tools and reasoning with one blank row, reclaiming decoration first on
 narrow screens. Name other sources when attribution requires it. Preserve these
 roles in records and accessibility output, both during live updates and after
-recall.
+history loading.
 
 Use broad backgrounds to identify selections and local surfaces. Do not assign
 each speaker a saturated palette. Syntax and diff colors describe content. Diff
@@ -376,7 +386,7 @@ tests do not establish accessible interaction.
 
 | fact | location and meaning |
 |---|---|
-| connection | Show it in the status row. After disconnection, label execution information as last known. |
+| application failure | Show it in the status row. Distinguish saved observations from interrupted execution. |
 | delivery | Show admission state beside the message or recovered draft: pending, rejected, or unknown. Admission is separate from execution. |
 | execution | Show recorded progress, waiting, interruption, and outcomes in activity and status views. |
 | attention | Identify the target and reason. Make diagnostics and supported recovery reachable from the work view or Status. |
@@ -418,15 +428,15 @@ local draft. Group its content in this order:
 
 | group | content and relevant destinations |
 |---|---|
-| identity and connection | title, full Session ID, parent, full working directory, connection, and freshness; Open parent and Reconnect when applicable |
-| work and attention | execution state, running Call count, known blocked Calls and waiting reasons; Open source or Inspect Call |
+| identity and execution | title, full Session ID, parent, full working directory, and execution state; Open parent and Inspect failure |
+| work and attention | execution state, running operation count, known blocked operations and waiting reasons; Open source or Inspect operation |
 | model and context | effective Session model and reasoning override, estimated context tokens and window; Model and Compact context |
 | usage and budget | reported charged tokens and remaining balance, with the budget owner and scope; Budget |
 | goal | recorded objective, state, and reason, or No goal; Goal |
 | authority | a concise binding summary; Tools and access |
 
 Use Session snapshots for effective Session values. Use saved and effective
-settings for backend defaults. Use Call records for activity.
+settings for backend defaults. Use operation records for activity.
 
 A local draft shows its candidate model/directory as unsent choices and has no
 fabricated usage or Session identity. Missing data is unavailable, not zero.
@@ -625,7 +635,7 @@ results together under [Conversation details](#conversation-details). Commentary
 stays visible, and final replies link artifacts with relevant checks and
 unresolved work.
 
-Opening a Session or reconnecting loads its latest recall. Follow new output
+Opening a saved Session loads its latest history. Follow new output
 only when the reader is at the bottom and has no text selection. Browsing older
 output preserves the source anchor and shows that new content is available.
 Place a centered, accented, bold `Jump to latest` action in a stable navigation
@@ -638,7 +648,7 @@ clamp the viewport to the anchored content rather than jumping to the newest
 output.
 
 Fullscreen search is scoped to the current Session. Results name the message or
-Call and show surrounding text. Opening a result reveals its place, expands the
+operation and show surrounding text. Opening a result reveals its place, expands the
 relevant detail, and highlights the source. Return restores the query, reading
 anchor, and folds without changing the draft. Search includes retained reasoning
 and tool details beyond collapsed labels.
@@ -664,13 +674,13 @@ Session or a question mark in model text does not establish a pending decision.
 
 Keep supported unresolved attention visible in Sessions and at its source.
 Background attention never opens a modal, changes the selected Session, or takes
-editing focus. Another client's action updates the same recorded condition.
+editing focus. A Runtime update updates the same recorded condition.
 Obsolete actions become unavailable without erasing this client's draft.
 
 The attention action opens the existing Sessions overview with an explicit Needs
 attention filter. Preserve the previous query, filters, and selected identity
 for Back. A highlighted Session shows its recorded reason and an Open reason
-action. A known Call opens Call details. A goal wait opens Goal.
+action. A known operation opens operation details. A goal wait opens Goal.
 
 A retained message opens its source in the conversation. If the source cannot be
 resolved, show the known reason and Open conversation. Never guess a message or
@@ -679,7 +689,7 @@ labelled source. Inspecting a child names that child and its parent. Mutation
 controls never silently target the parent.
 
 Confirmation follows [tool authority](tool-interface.md#authority): the model
-asks for a sourced answer and then issues a new Call. There is no suspended tool
+asks for a sourced answer and then issues a new operation. There is no suspended tool
 awaiting a client-side Approve button. When requesting confirmation, make the
 proposed action, target, and requested scope readable. Show long commands or
 evidence in the existing detail reader. Provide a return to the same source.
@@ -689,19 +699,17 @@ check confirmation against the exact request. Model wording cannot create
 authority or an interactive approval control.
 
 Make backend-supported recovery reachable from the work view, Status, or the action menu.
-Name the target and effect, such as retrying a read or resolving a blocked Call. Closing details,
+Name the target and effect, such as retrying a read or inspecting an unknown operation. Closing details,
 hiding a notice, declining a proposed action in a reply, and stopping work are
 different operations. Esc returns under the common navigation rules. It never
 submits a refusal, clears a waiting state, or cancels execution. Do not offer
 Skip or Resolve unless the corresponding operation has a defined backend effect.
 
-Before blocked-Call resolution, make that Call's state, arguments, problem, and retained evidence available.
-Require the operator's resolution evidence and name Retry, Return result, and Mark failed distinctly.
-For check results, collect the configured check name, checked input digest, and observed details.
-Offer explicit pass, fail, and unknown verdicts. A passing result requires the digest.
-Submit the resolution through an explicit action. Recheck the target and state at
-activation. Another client's resolution removes obsolete controls. Keep the
-reader open and preserve any unsubmitted evidence draft.
+For an unknown outcome, show the operation's arguments, observations, and available inspection handle.
+Let the user provide attributed evidence or explicitly request another action.
+Explain whether that action can repeat external effects.
+Do not offer a generic Return result control that turns a user assertion into a confirmed tool return.
+A Runtime update can remove obsolete actions without erasing an unsubmitted draft.
 
 ## Conversation details
 
@@ -736,7 +744,7 @@ follows [visible reasoning](providers.md#visible-reasoning), independently of
 the display limit.
 
 Details inspects the source and labels it as retained Markdown or literal
-output. Technical diagnostics show arguments, Attempts, metadata, and structured
+output. Technical diagnostics show arguments, submissions, metadata, and structured
 records separately. Never reconstruct source from rendered cells or summaries.
 Generic tools may show excerpts or formatted data with an accurate description
 of their scope. Command output stays literal and cannot become Markdown or
@@ -784,13 +792,13 @@ or context controls.
 
 A click or focused Enter toggles a labelled disclosure through its own pointer
 target. Selecting a summary or result never toggles it, and folded summaries
-remain selectable. On-demand recall labels loading, failure, and unavailability
+remain selectable. On-demand history loading labels loading, failure, and unavailability
 without rerunning work.
 
 Keep outcomes visible and source order stable during parallel completion. Bind
-disclosure to its Call through updates, resize, and paging. Readers preserve
+disclosure to its operation through updates, resize, and paging. Readers preserve
 copy scope and return origin. Consecutive reads and searches remain separate in
-source order. Multiple Attempts cannot be presented as one successful execution.
+source order. Multiple submissions cannot be presented as one successful execution.
 Copying plain text, Markdown, or a raw preview preserves the named scope and
 completeness.
 
@@ -899,7 +907,7 @@ label.
 New messages guide a later model request, without changing or interrupting one
 already in flight. A receipt or running state does not prove that a message was
 processed. Rejection preserves the draft and references for editing. Uncertain
-admission follows the [reconnect rules](client.md#startup-and-reconnect).
+admission follows the [restart rules](client.md#startup-and-shutdown).
 
 Resolve each key against one interaction owner. Check the topmost picker first,
 then the focused editor's active completion. Check editing and submit actions
@@ -909,8 +917,8 @@ An Enter that accepts a candidate is consumed even if the accepted result closes
 the menu. Tab completes a command or traverses focus according to the [key
 contract](#keys-and-commands). It never queues or sends a message. Empty input
 does not acquire a second meaning such as jumping the conversation to its end.
-While disconnected or awaiting readiness, preserve edits and explain why
-submission is unavailable. Reconnection does not submit the draft automatically.
+While initialization has failed or shutdown is pending, preserve edits and explain why submission is unavailable.
+Opening saved state never submits a draft automatically.
 
 While a request is running, the message hint explains that new input is for a
 later model request. It does not offer an unsupported steer or queue mode.
@@ -924,12 +932,14 @@ does not implicitly jump there.
 | Pause | stop starting new work; running operations may still finish |
 | Resume | continue when the pause and resource conditions permit |
 | Stop | send `cancel` to the selected Session; report remaining operations, without implying rollback |
-| Exit | disconnect this client; admitted work continues |
+| Close attached client | disconnect this client, restore its terminal, and clean up its local user commands; keep host execution running |
+| Exit standalone / Quit agent | stop the owning or connected Runtime and all its Sessions, save state, and clean up owned resources |
 
-These actions follow [Session controls](../ARCHITECTURE.md#session-state). Exit
-reports continuing work and how to return without requiring a confirmation every
-time. If a Session was selected, name it. Explain that users can reopen it
-through Sessions after launching the client again.
+Session controls affect selected work; Quit agent affects every Session on the connected host.
+Standalone exit and Quit agent stop new dispatch and enter bounded cleanup without waiting for Goal completion.
+Save unfinished Goals for explicit resume on a later launch.
+Report unknown effects or save failures without pretending that all external actions stopped.
+Normal exit needs no extra confirmation solely because work is running.
 
 Do not promise that unsent drafts survive process exit unless they were durably
 saved. Continuing admitted work and retaining unsent local text are separate
@@ -1003,6 +1013,11 @@ owned commands and report any unconfirmed termination. They do not inherit the
 backend's durable shell recovery. Never rerun a command because recording or
 delivery failed.
 
+Command completion includes owned descendant cleanup, even when a descendant creates a new operating system session.
+After successful cleanup, report the command's exit code.
+An incomplete cleanup remains visible; command exit alone does not establish it.
+See [Process and network boundary](sandbox.md#host-side-adapters) for operating requirements.
+
 Read standard output and error through separate pipes. Sanitize each stream
 before showing or sharing it. Remove terminal styling, queries, and control
 bytes. Apply carriage return, backspace, and erase-line to the current progress
@@ -1019,7 +1034,7 @@ output remains open two seconds after the command exits, stop waiting and mark
 the result incomplete. No raw terminal controls enter the UI or model context.
 
 `Share with agent` is the default. On completion or interruption, submit the
-observed execution as one [context-only message](../ARCHITECTURE.md#inputs),
+observed execution as one [context-only message](memory.md#request),
 using normal admission, content retention, and deduplication. Store the command,
 execution host, directory, outcome, and any captured output. The complete
 message text, including its descriptive prefix, must fit the 65,536-byte UTF-8
@@ -1045,8 +1060,8 @@ other effects the command creates.
 ## Sessions
 
 List Sessions by name, directory, activity, state, and parent. Finishing a reply
-does not close a Session. It remains available for further input. A child report
-does not prove success. Goal outcomes follow recorded state and checks.
+does not close a root Session. It remains available for further input. A child report
+does not prove success. Goal outcomes show the recorded model decision and its stated observations.
 
 Open the fullscreen Session overview with `/sessions`, the visible Sessions
 action, or Sessions from `/`. It uses the available terminal width and height.
@@ -1125,7 +1140,7 @@ stable routing keys.
 `/rename` opens an inline editor beside the current Session identity. Rename in
 the overview edits its explicitly selected Session. `/rename <title>` saves
 directly. Titles must be a nonblank single line of at most 80 Unicode text
-elements. The backend broadcasts the updated Session to its clients and returns
+elements. Runtime publishes the updated Session to the interface and returns
 a `renamed` response with the request `id` and Session ID in `items`. Renaming
 adds no conversation Input and does not change model context.
 
@@ -1155,39 +1170,39 @@ Opening a local draft does not create a stored Session or call a model. The
 first message creates the root Session with the chosen settings. On rejection,
 preserve the draft and settings instead of silently substituting different ones.
 
-Users can open any authorized root or child to inspect its retained messages,
-tool activity, and outcomes. The heading and action controls name the target.
-Viewing a child never silently directs an action to its parent. Guidance to an
-active child is a direct message from the authenticated user. It does not
-impersonate a parent `delegate.steer`. It does not revise the assignment or goal
-by itself.
+Users can open any authorized root or child to inspect retained messages, tool activity, and outcomes.
+Headings and action controls name the target; viewing a child never redirects an action to its parent.
+Direct user input retains its user source and follows Session input rules.
+It does not impersonate a parent message or revise a Goal by itself.
 
-Follow-up to an ended child explicitly sends the parent a request for a new
-assignment referencing the old results, under the [delegation
-contract](subagents.md). It does not revive the ended child or claim a new
-assignment exists before creation. Parent controls show their descendant scope.
-Child reports still return to the parent, which is responsible for presenting
-the combined result.
+Show whether a child is running, idle, suspended, or closed, separately from pending report delivery.
+An idle child can receive an authorized follow-up under the [delegation contract](subagents.md).
+Completion alone does not require creating another child.
+A closed child remains inspectable; further work requires a new Session.
+Parent controls show their descendant scope.
+Child reports return to the parent for integration.
 
 ## Goal and budget
 
-Goal opens a work-area view of the selected Session's recorded objective,
-revision, state, reason, required checks, deadline, evidence, and waiting
-references. Show No goal when absent, with Set goal for an eligible root.
-Display evidence and waiting references as links to retained sources. Label
-unavailable sources. An unavailable source does not imply a passed check. Goal
-completion follows recorded state, never the wording of the latest reply.
+Goal shows the selected Session's objective, revision, status, reason, and available observation references.
+Show No goal when absent, with Set goal for an eligible root.
+Display retained sources as links and label unavailable detail.
+Completion means that the model reported completion from its available observations.
+It does not mean that the harness independently verified the result.
 
-Keep the current definition above an explicit Edit goal action. Editing creates
-a local draft prefilled with the complete objective, requirements, and optional
-deadline. Apply sends the complete definition: omitted requirements or deadline
-would clear them under the control contract. Accept a complete ISO 8601 date and
-time with an explicit time zone. Do not infer values from locale or the current
-date.
+Show execution suspension separately from Goal status.
+A waiting Goal explains what input or observed change it needs.
+A suspended Session names the limiting resource, interruption, or user control.
+Explicit Resume uses current authority and does not replay unknown tool actions.
 
-Display the time zone and convert to UTC for the protocol. Name check
-requirements without inventing results or choices unavailable from
-configuration.
+Show Reactivate goal separately for a completed, failed, or cancelled Goal.
+This action checks the reviewed revision and preserves earlier decisions.
+It permits a fresh run without bypassing independent pause, restart, or resource blocks.
+
+Keep the recorded objective above Edit goal.
+Editing creates a local draft with the complete objective.
+Apply sends that objective and the reviewed revision.
+Tests and reviews appear as ordinary observations, without a mandatory checklist or verification stage.
 
 If the revision changes during editing, preserve the edit. Ask
 the user to review the newer definition before applying. Do not overwrite the
@@ -1200,8 +1215,8 @@ descendant scope and uncertain effects.
 
 The view describes each effect before its explicit action. An admission receipt
 is not a completed cancellation. Child goals can be inspected here. Changing an
-assignment follows the parent delegation contract rather than silently issuing a
-root goal edit to a child.
+assignment uses the explicit `followup.goal_change` contract and its revision check.
+The view identifies the parent authority and child target before submission.
 
 Budget shows the root owner, reported charged tokens and balance, and current
 limit from the Session snapshot's budget metadata. If that information is
@@ -1223,7 +1238,22 @@ unknown admission. Show pending separately from the last recorded balance and
 update from authoritative state. Raising the budget does not clear another pause
 reason or guarantee that work has resumed.
 
+### Pending input recovery
+
+For a context-fit block, show the blocking message and its retained content.
+Offer Withdraw only for pending user input under [Input withdrawal](client.md#input-withdrawal).
+Preserve the message after success and label it withdrawn.
+A shorter replacement is a new message; it does not rewrite the original.
+If dispatch wins the race, show the conflict and retain the original message.
+After correction, offer explicit Resume and show any remaining suspension reason.
+
 ## Workspace and review
+
+The full Workspace browser is an optional client feature.
+The baseline supports path or attachment input, source inspection, and a read-only diff view.
+File trees, change filters, and excerpt capture are not prerequisites for Session execution or recovery.
+The following browser and capture rules apply when those features are enabled.
+Existing implementations retain their source, draft, and conflict protections.
 
 Workspace follows the viewed Session's actual directory.
 Files and Changes open two filters of the same fullscreen browser.
@@ -1314,16 +1344,16 @@ Editing in the client and Git write operations are outside this iteration.
 
 ## Client operation boundary
 
-[Inbound objects](client.md#inbound-objects) owns wire forms shared by
-terminal/script clients:
+[Inbound objects](client.md#inbound-objects) owns operations used by
+terminal and script interfaces:
 
 | operation | boundary |
 |---|---|
 | list Sessions | authorized roots/children/retained ended work, parent identity and paging without a known ID |
-| read/inspect | explicit Session/Call/Attempt, retained text/arguments/errors/reasoning and source/availability, source-qualified live events |
+| read/inspect | explicit Session/operation/submission, retained text/arguments/errors/reasoning and source/availability, source-qualified live events |
 | send guidance | new root selector versus existing Session ID; preserve source, reject ended targets |
 | share shell | context-only metadata/output, deduplicated without execution or model wake |
-| control | explicit Session/Call, scope, admission and subsequent outcome |
+| control | explicit Session/operation, scope, admission and subsequent outcome |
 | start conversation | local until first message and chosen binding admit atomically; directory creation explicit |
 | workspace/capture | authorized query/comparison and versioned selected bytes, not formatted output or a path reread |
 | configure | Session bindings versus defaults, refusal/restart needs |
@@ -1689,14 +1719,18 @@ actions first.
 
 Show each action's target and explain unavailability. Files remains available
 through the action picker. `/diff` opens Changes. Stop cancels the named
-Session. `/quit` and guarded Ctrl+C/Ctrl+D exits leave this client through the
-same handler. There is no double-press exit gesture.
+Session. `/quit` and guarded Ctrl+C/Ctrl+D exits follow the selected launch mode under [Application lifetime](client.md#application-lifetime).
+There is no double-press exit gesture.
 
-Normal exit waits for admission results of submitted messages and completion of accepted connection writes.
-That wait has a bounded deadline. It does
-not wait for the agent's reply. Rejection or uncertain admission postpones exit,
-preserves recovered drafts and explains the failure. The user can inspect the
-draft or explicitly quit again.
+An attached client's exit disconnects its subscription and cleans up only its own terminal and local user commands.
+Its terminal closure or termination signal does not shut down the shared host.
+
+Standalone exit and Quit agent stop host admission and dispatch immediately.
+Cancel owned model requests, tools, and child agents.
+Within a bounded interval, save observations and unfinished Goals and clean up owned execution.
+Restore the exiting client's terminal and clean up its local user commands.
+Host termination requests this shutdown when the signal is delivered.
+Forced termination may bypass cleanup and final writes.
 
 If recovered messages or a retained newer draft contain unsaved content,
 empty-composer keyboard exit keeps the client open. It opens Warnings with
@@ -1766,22 +1800,26 @@ Common actions have these direct commands:
 | `/model` | choose a model and supported reasoning effort |
 | `/copy` | copy the latest completed agent reply in the current Session |
 | `/compact` | open the context-compaction controls |
-| `/goal` | inspect goal state and verification checks, then explicitly edit or clear automatic continuation |
+| `/goal` | inspect the objective, decision, and observations; explicitly edit, resume, or clear continued work |
 | `/settings` | edit current-Session settings, defaults, and interface preferences with explicit scope |
 | `/help` | show effective shortcuts and basic interaction guidance |
-| `/quit` | exit this client |
+| `/quit` | exit standalone mode and stop its Runtime, or close an attached TUI without stopping the shared host |
 
 Other actions remain searchable through the action menu or available in Status.
-Entries can also offer shortcuts to their relevant actions. Session actions offer Pause,
-Resume, Stop, and Close according to state. Explain that Close ends the Session,
-whereas quitting only leaves the client. Session settings links to access, goal,
-and budget controls in their owning views. Message and call details open from
-their entries. Recovery identifies the blocked Call and its evidence before an explicit action.
+Entries can also offer shortcuts to their relevant actions.
+Session actions offer Pause, Resume, Stop, and Close according to state.
+Goal reactivation has its own action; explain that Session resume preserves a terminal Goal decision.
+Explain that Close ends the selected Session and Quit agent stops the connected host.
+Client exit follows the selected launch mode.
 
-Use pickers and labelled fields rather than requiring selectors, Call IDs, or
+Session settings links to access, goal, and budget controls in their owning views.
+Message and call details open from their entries.
+Recovery identifies the blocked operation and its evidence before an explicit action.
+
+Use pickers and labelled fields rather than requiring selectors, operation IDs, or
 JSON. Session selection is local. Execution controls still use the existing
 protocol and authority checks. Explain that controls are unavailable for ended
-Sessions and that Resume needs a paused or blocked Session. Keep Pause and Stop
+Sessions and that Resume needs a paused, stopped, or blocked Session. Keep Pause and Stop
 available for other established Sessions.
 
 An idle snapshot does not rule out future work or pending completions. Pause can

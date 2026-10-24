@@ -4,7 +4,6 @@ open System
 open System.IO
 open System.Collections.Generic
 open System.Text.Json
-open System.Text.Json.Nodes
 open System.Threading
 open Galatea.Core
 open Galatea.Runtime
@@ -65,7 +64,8 @@ module internal BackendRequests =
           validateBinding: SessionBinding -> Result<SessionBinding, string>
           captures: CaptureGrants
           snapshot: Session -> SessionSnapshot
-          publishSession: SessionId -> unit }
+          publishSession: SessionId -> unit
+          quitAgent: unit -> unit }
 
     let private message (backend: Backend) (message: Message) =
         let store = backend.store
@@ -184,7 +184,7 @@ module internal BackendRequests =
         Notification.Accepted(
             message.id,
             SessionId.toText receipt.session,
-            InputId.toText receipt.input,
+            EntryId.toText receipt.entry,
             receipt.position
         )
 
@@ -202,49 +202,45 @@ module internal BackendRequests =
             )
             |> Failures.require
 
-        let result =
-            JsonSerializer.SerializeToElement
-                {| entries =
-                    page.sessions
-                    |> List.map (fun entry ->
-                        let item =
-                            JsonSerializer.SerializeToNode(backend.snapshot entry.session)
-                            |> Option.ofObj
-                            |> Option.defaultWith (fun () -> invalidOp "Session snapshot is unavailable.")
-                            :?> JsonObject
+        Notification.Sessions(
+            id,
+            { entries =
+                page.sessions
+                |> List.map (fun entry ->
+                    { snapshot = backend.snapshot entry.session
+                      activity = entry.activity
+                      priority = int64 entry.priority
+                      last_activity = entry.lastActivity })
+              cursor = page.continuation }
+        )
 
-                        item["activity"] <- JsonValue.Create(entry.activity)
-                        item["priority"] <- JsonValue.Create(entry.priority)
-                        item["last_activity"] <- JsonValue.Create(entry.lastActivity)
-                        item)
-                   cursor = page.continuation |}
-
-        Notification.Query("sessions", id, result)
-
-    let private workspace (backend: Backend) id operation (request: JsonElement) cancellation =
+    let private workspace (backend: Backend) id (request: WorkspaceRequest) cancellation =
         let textCapture =
-            operation = WorkspaceOperation.Capture && fst (request.TryGetProperty "text")
+            match request.action with
+            | WorkspaceAction.CaptureText _ -> true
+            | _ -> false
 
         if not backend.config.localEnabled && not textCapture then
             invalidOp "Workspace access is disabled."
 
         let selected =
-            JsonValue.optionalString request "session_id"
-            |> Option.map (fun value ->
+            match request.target with
+            | WorkspaceTarget.Session value ->
                 backend.store.Session(session value)
                 |> Failures.require
-                |> Option.defaultWith (fun () -> invalidOp "Session is unavailable."))
+                |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
+                |> Some
+            | WorkspaceTarget.Directory _ -> None
 
         let workdir =
-            selected
-            |> Option.map _.binding.workingDirectory
-            |> Option.orElse (JsonValue.optionalString request "workdir")
-            |> Option.defaultWith (fun () -> invalidOp "Workspace requires a Session or draft workdir.")
-            |> fun value ->
-                if not (Path.IsPathFullyQualified value) then
+            match selected, request.target with
+            | Some selected, _ -> selected.binding.workingDirectory
+            | None, WorkspaceTarget.Directory directory ->
+                if not (Path.IsPathFullyQualified directory) then
                     invalidOp "Workspace workdir must be absolute."
 
-                Path.GetFullPath value
+                Path.GetFullPath directory
+            | _ -> invalidOp "Session is unavailable."
 
         if not (Directory.Exists workdir) then
             invalidOp "Workspace directory is unavailable."
@@ -269,38 +265,35 @@ module internal BackendRequests =
                 workdir
                 reads
                 writes
-                operation
-                request
+                request.action
                 cancellation
-            |> Result.map (fun output ->
-                if operation = WorkspaceOperation.Capture then
+            |> Result.map (function
+                | WorkspaceReply.Capture captured ->
                     let token =
                         backend.captures.Issue(
                             selected |> Option.map _.id,
                             workdir,
-                            JsonValue.stringField output "digest",
-                            output.GetProperty("byte_length").GetInt64()
+                            captured.digest,
+                            captured.byte_length
                         )
 
-                    let data =
-                        JsonNode.Parse(output.GetRawText())
-                        |> Option.ofObj
-                        |> Option.defaultWith (fun () -> invalidOp "Capture response is empty.")
-                        |> _.AsObject()
-
-                    data["token"] <- JsonValue.Create token
-                    JsonSerializer.SerializeToElement data
-                else
-                    output)
+                    WorkspaceReply.Capture { captured with token = token }
+                | output -> output)
             |> Failures.require
 
-        Notification.Query("workspace", id, output)
+        Notification.Workspace(id, output)
 
     /// The token ends work that outlives the client request deadline.
     let handle (backend: Backend) request (cancellation: CancellationToken) =
         cancellation.ThrowIfCancellationRequested()
 
+        if backend.store.IsStopping then
+            invalidOp "The host is stopping. New requests are refused."
+
         match request with
+        | Request.QuitAgent id ->
+            backend.quitAgent ()
+            Notification.Quitting id
         | Request.Message request -> message backend request
         | Request.Rename(id, request) ->
             let target = session request.session_id
@@ -310,7 +303,7 @@ module internal BackendRequests =
             |> ignore
 
             backend.publishSession target
-            Notification.Query("renamed", id, JsonSerializer.SerializeToElement {| session = SessionId.toText target |})
+            Notification.Renamed(id, SessionId.toText target)
         | Request.Control(id, control) ->
             let receipt =
                 ClientControl.admit backend.limits backend.store backend.validateBinding id control
@@ -319,18 +312,19 @@ module internal BackendRequests =
             backend.publishSession receipt.session
             backend.execution.Wake()
 
-            Notification.Accepted(id, SessionId.toText receipt.session, InputId.toText receipt.input, receipt.position)
+            Notification.Accepted(id, SessionId.toText receipt.session, EntryId.toText receipt.entry, receipt.position)
         | Request.Sessions(id, request) -> sessions backend id request
-        | Request.ReadHistory(id, request) -> Notification.Query("recall", id, ClientRecall.read backend.store request)
-        | Request.Execute(id, RequestOperation.Recall, request) ->
-            Notification.Query("recall", id, ClientRecall.handle backend.store request)
-        | Request.Execute(id, RequestOperation.Workspace operation, request) ->
-            workspace backend id operation request cancellation
-        | Request.Execute(id, RequestOperation.Settings operation, request) ->
-            let result =
-                if operation = SettingsOperation.Capabilities then
-                    ClientCapabilities.handle backend.store backend.tools backend.capabilities request
-                else
-                    ClientSettings.handle backend.directory backend.config operation request
-
-            Notification.Query("settings", id, Failures.require result)
+        | Request.ReadHistory(id, request) -> Notification.History(id, ClientHistory.read backend.store request)
+        | Request.Workspace(id, request) -> workspace backend id request cancellation
+        | Request.Settings(id, SettingsRequest.Capabilities request) ->
+            Notification.Capabilities(
+                id,
+                ClientCapabilities.handle backend.store backend.tools backend.capabilities request
+                |> Failures.require
+            )
+        | Request.Settings(id, request) ->
+            Notification.Settings(
+                id,
+                ClientSettings.handle backend.directory backend.config request
+                |> Failures.require
+            )

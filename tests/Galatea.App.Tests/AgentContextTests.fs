@@ -56,13 +56,6 @@ let private admit (store: Store) work notes =
     )
     |> ok
 
-let private response text =
-    { items = [ ModelItem.Text(body text) ]
-      envelope = None
-      visibleReasoning = None
-      stopReason = StopReason.Natural
-      usage = ModelUsage.unknown }
-
 let tests =
     testList
         "agent context"
@@ -206,8 +199,8 @@ let tests =
                             { session = second.session
                               binding = binding
                               callId = CallId.derive [ "dynamic-open" ] |> ok
-                              attemptId = AttemptId.derive [ "dynamic-open" ] |> ok
-                              kind = AttemptKind.Execute
+
+
                               deadline = Instant Int64.MaxValue
                               stream = ignore
                               observeUsage = ignore }
@@ -235,121 +228,41 @@ let tests =
                         | outcome -> failtestf "shared notes read was refused: %A" outcome
 
                         Expect.notEqual first.session second.session "the roots are independent")
-                testCase "recorded notes survive restart and refresh after compaction"
+                testCase "prefix advertises ordinary note paths without reading or creating note files"
                 <| fun () ->
                     temporary (fun data work workspace notes ->
-                        let index = Path.Combine(LocalAuthority.root notes, "index.md")
-                        File.WriteAllText(index, "original note")
+                        use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
+                        let receipt = admit store work notes
+                        let session = store.Session receipt.session |> ok |> Option.get
+                        let root = LocalAuthority.root notes
+                        let plan = Path.Combine(root, "plan-" + SessionId.toText session.id + ".md")
+                        let index = Path.Combine(root, "index.md")
+                        File.WriteAllText(index, "private note body")
 
-                        let sessionId, originalInput =
-                            use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
-                            let receipt = admit store work notes
-                            let session = store.Session receipt.session |> ok |> Option.get
-                            let epoch = store.PresentationEpoch session.id |> ok |> Option.get
-                            let content = AgentContext.presentation limits store notes session
-                            store.RecordPresentation(limits, session.id, epoch, content) |> ok |> ignore
-                            let inputs = store.PendingInputs session.id |> ok
+                        let prefix () =
+                            AgentContext.prefix
+                                limits
+                                data
+                                { workspace = WorkspaceAccess.Root workspace
+                                  excluded = []
+                                  notes = notes }
+                                session
 
-                            let notesInput =
-                                inputs |> List.find (fun input -> input.kind = InputKind.Presentation)
-
-                            let request =
-                                { session = session.id
-                                  purpose = ModelPurpose.Respond
-                                  binding = session.binding
-                                  prefix =
-                                    AgentContext.prefix
-                                        limits
-                                        data
-                                        { workspace = WorkspaceAccess.Root workspace
-                                          excluded = []
-                                          notes = notes }
-                                        session
-                                  prefixDigest = "prefix"
-                                  tools = []
-                                  conversation = Transcript.appendInputs [] inputs
-                                  envelopes = []
-                                  inputs = inputs |> List.map _.id }
-
-                            let _, attempt = store.ClaimTurn(request, "model", Instant 1L) |> ok
-
-                            store.CommitTurn(
-                                limits,
-                                attempt.id,
-                                response "continue later",
-                                (fun _ _ -> Error "no tools"),
-                                Instant 2L
-                            )
-                            |> ok
-                            |> ignore
-
-                            session.id, notesInput
-
-                        File.WriteAllText(index, "revised note")
-                        use reopened = Store.openDirectory (Path.Combine(data, "store")) |> ok
-
-                        Expect.isNone
-                            (reopened.PresentationEpoch sessionId |> ok)
-                            "restart reuses the recorded presentation"
-
-                        let session = reopened.Session sessionId |> ok |> Option.get
-                        let history, envelopes = reopened.Conversation(sessionId, limits) |> ok
-
-                        let request =
-                            { session = sessionId
-                              purpose = ModelPurpose.Respond
-                              binding = session.binding
-                              prefix = body "instructions"
-                              prefixDigest = "prefix"
-                              tools = []
-                              conversation = history
-                              envelopes = envelopes
-                              inputs = [] }
-
-                        let compact =
-                            reopened.CompactionRequest(request, history.Length, 128000L, 0, limits)
-                            |> ok
-                            |> Option.get
-
-                        let _, attempt = reopened.ClaimCompaction(compact, "model", Instant 3L) |> ok
-
-                        reopened.CompleteCompaction(
-                            limits,
-                            4096L,
-                            attempt.id,
-                            CallOutcome.Returned(response "The task remains open."),
-                            Instant 4L
-                        )
-                        |> ok
-                        |> ignore
-
-                        let epoch = reopened.PresentationEpoch sessionId |> ok |> Option.get
-
-                        reopened.RecordPresentation(
-                            limits,
-                            sessionId,
-                            epoch,
-                            AgentContext.presentation limits reopened notes session
-                        )
-                        |> ok
-                        |> ignore
-
-                        let refreshed =
-                            reopened.PendingInputs sessionId
-                            |> ok
-                            |> List.find (fun input -> input.kind = InputKind.Presentation)
+                        let first = prefix ()
 
                         Expect.stringContains
-                            (Content.preview refreshed.content)
-                            "revised note"
-                            "new presentation reads current files"
+                            (Content.preview first)
+                            plan
+                            "plan can be created in the existing directory"
 
-                        Expect.stringContains
-                            (Content.preview originalInput.content)
-                            "original note"
-                            "old recorded content was not rewritten"
+                        Expect.isFalse
+                            ((Content.preview first).Contains "private note body")
+                            "notes require an explicit read"
 
-                        Expect.notEqual refreshed.id originalInput.id "new epoch appends a different Input")
+                        File.WriteAllText(index, String.replicate 300000 "x")
+                        Expect.equal (prefix ()) first "note contents and size do not change request preparation"
+                        Expect.isFalse (File.Exists plan) "the model owns plan creation"
+                        Expect.isEmpty (Directory.GetDirectories root) "preparation creates no session directories")
                 testCase "patches across workspace and notes validate every target before writing"
                 <| fun () ->
                     temporary (fun data work workspace notes ->
@@ -392,8 +305,8 @@ let tests =
                             { session = session.id
                               binding = session.binding
                               callId = CallId.derive [ "test" ] |> ok
-                              attemptId = AttemptId.derive [ "test" ] |> ok
-                              kind = AttemptKind.Execute
+
+
                               deadline = Instant Int64.MaxValue
                               stream = ignore
                               observeUsage = ignore }

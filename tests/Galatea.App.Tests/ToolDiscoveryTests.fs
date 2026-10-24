@@ -58,8 +58,8 @@ let private publicationBoundaries () =
             |> List.map (fun declaration ->
                 { declaration = declaration
                   isAvailable = fun _ -> true
-                  bind = ToolAdapter.binding declaration.contractKey ReplayPolicy.Repeatable (fun _ _ -> Ok None)
-                  reconcile = None
+                  resourceKey = (fun _ _ -> Ok None)
+
                   execute = fun _ _ _ -> failtest "Publication does not execute tools." })
 
         ToolAdapter.offered
@@ -99,8 +99,8 @@ let tests =
                         |> List.map (fun name ->
                             { declaration = ToolContracts.declaration name "Fixture" "{}"
                               isAvailable = fun _ -> true
-                              bind = ToolAdapter.binding name ReplayPolicy.Repeatable (fun _ _ -> Ok None)
-                              reconcile = None
+                              resourceKey = (fun _ _ -> Ok None)
+
                               execute = fun _ _ _ -> failtest "Publication must not execute tools." })
 
                     let binding =
@@ -183,10 +183,8 @@ let tests =
                                                 "Fixture tool"
                                                 "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
                                           isAvailable = fun _ -> true
-                                          bind =
-                                            ToolAdapter.binding ("fixture") ReplayPolicy.Repeatable (fun _ _ ->
-                                                Ok None)
-                                          reconcile = None
+                                          resourceKey = (fun _ _ -> Ok None)
+
                                           execute = fun _ _ _ -> failtest "Discovery does not execute selected tools." })
 
                                 let selected = tools[39].declaration
@@ -229,9 +227,7 @@ let tests =
                                             0L,
                                             Some
                                                 { objective =
-                                                    ExactText.tryCreate 4096L "Inspect the selected tools." |> ok
-                                                  requiredChecks = Set.empty
-                                                  deadline = None }
+                                                    ExactText.tryCreate 4096L "Inspect the selected tools." |> ok }
                                         ),
                                         Instant 1L
                                     )
@@ -247,8 +243,7 @@ let tests =
                                 let mutable turns = 0
 
                                 let model =
-                                    { adapter = "fixture"
-                                      turn =
+                                    { turn =
                                         fun _ request _ ->
                                             turns <- turns + 1
 
@@ -295,7 +290,7 @@ let tests =
                                                         [ native
                                                               "goal_decide"
                                                               "wait"
-                                                              """{"action":"wait","reason":"Wait for further guidance now that the selected tools are known.","calls":[]}""" ]
+                                                              """{"action":"wait","reason":"Wait for further guidance now that the selected tools are known.","observations":[]}""" ]
                                                     else
                                                         []
                                                 | _ -> failtest "Status inspection must not trigger extra turns."
@@ -315,16 +310,16 @@ let tests =
                                         { context = ContextPolicy.defaults
                                           contentLimits = limits
                                           model = fun _ -> model
-                                          compactionModel = None
+
                                           tools = tools
                                           toolPublication = ToolContracts.publication
                                           prefix = (fun _ -> body "test")
-                                          presentation = fun _ -> None
+
                                           notify = ignore
                                           clock = (fun () -> Instant 1L)
-                                          attemptTimeout = TimeSpan.FromSeconds 5.0
+                                          operationTimeout = TimeSpan.FromSeconds 5.0
                                           inlineResultBytes = 8192L
-                                          resultWindow = TimeSpan.FromSeconds 1.0
+
                                           limits = ExecutionLimits.defaults }
                                     )
 

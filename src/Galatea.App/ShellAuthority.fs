@@ -45,11 +45,6 @@ module ShellAuthority =
 
     let local authority = authority.localValue
 
-    let fingerprintMaterial authority =
-        match authority.targetValue with
-        | ShellTarget.Host(program, arguments) ->
-            "host" :: program :: (arguments |> List.map (fun value -> "arg=" + value))
-        | ShellTarget.DockerSandbox binding -> [ "docker-sandbox"; binding |> DockerSandbox.fingerprint ]
 
     let internal plan workingDirectory command authority =
         match authority.targetValue with

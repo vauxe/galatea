@@ -59,8 +59,8 @@ let private fixture action =
 let private tool name available =
     { declaration = ToolContracts.declaration name ("Description of " + name) "{\"type\":\"object\"}"
       isAvailable = available
-      bind = fun _ _ -> failtest "Inspection must not bind a Call."
-      reconcile = None
+      resourceKey = fun _ _ -> failtest "Inspection must not bind a Call."
+
       execute = fun _ _ _ -> failtest "Inspection must not execute a tool." }
 
 let private catalog: ClientCapabilities.Catalog =
@@ -69,15 +69,14 @@ let private catalog: ClientCapabilities.Catalog =
       version = "fixture" }
 
 let private request session query cursor size =
-    JsonSerializer.SerializeToElement
-        {| operation = "capabilities"
-           session_id = SessionId.toText session
-           query = query
-           cursor = cursor
-           page_size = size |}
+    { CapabilityQuery.session_id = SessionId.toText session
+      query = query
+      cursor = cursor
+      page_size = size }
 
 let private inspect store tools session query cursor size =
     ClientCapabilities.handle store tools catalog (request session query cursor size)
+    |> Result.map JsonSerializer.SerializeToElement
 
 let private entries (response: JsonElement) =
     response.GetProperty("entries").EnumerateArray() |> Seq.toList
@@ -153,7 +152,8 @@ let tests =
                         let result =
                             notifications
                             |> Array.pick (function
-                                | Notification.Query("settings", "inspect", items) -> Some items
+                                | Notification.Capabilities("inspect", items) ->
+                                    Some(JsonSerializer.SerializeToElement items)
                                 | _ -> None)
 
                         Expect.equal
@@ -166,7 +166,7 @@ let tests =
                         let attentionResult =
                             notifications
                             |> Array.pick (function
-                                | Notification.Query("sessions", "attention", items) -> Some items
+                                | Notification.Sessions("attention", items) -> Some(SessionPage.encode items)
                                 | _ -> None)
 
                         Expect.isEmpty (entries attentionResult) "idle context-only Session does not need attention"
@@ -222,7 +222,7 @@ let tests =
                         Expect.equal (store.ActiveCalls() |> ok) [] "inspection records no Calls"
 
                         let snapshot =
-                            ClientPresentation.session 4096L (store.SessionStatus session |> ok |> Option.get)
+                            ClientPresentation.session limits 4096L (store.SessionStatus session |> ok |> Option.get)
 
                         Expect.equal
                             snapshot.budget_owner
@@ -236,7 +236,8 @@ let tests =
                         |> ignore
 
                         let snapshot =
-                            ClientPresentation.session 4096L (store.SessionStatus session |> ok |> Option.get)
+                            { ClientPresentation.session limits 4096L (store.SessionStatus session |> ok |> Option.get) with
+                                instance = "fixture" }
 
                         Expect.equal snapshot.budget_limit (Some 100L) "configured total is explicit"
 
@@ -259,7 +260,7 @@ let tests =
                               tool "second" (fun _ -> true) ]
 
                         let first = inspect store tools session "" None 1 |> ok
-                        let cursor = Some(first.GetProperty("cursor").GetString())
+                        let cursor = (first.GetProperty("cursor").GetString() |> Option.ofObj)
                         let second = inspect store tools session "" cursor 1 |> ok
                         Expect.notEqual (entries first).Head (entries second).Head "next page advances"
                         Expect.isError (inspect store tools session "first" cursor 1) "search identity is bound"
@@ -278,7 +279,7 @@ let tests =
                             (first.GetProperty("version").GetString())
                             "availability changes snapshot version"
 
-                        let cursor = Some(fresh.GetProperty("cursor").GetString())
+                        let cursor = (fresh.GetProperty("cursor").GetString() |> Option.ofObj)
 
                         store.ApplyControl(
                             limits,
@@ -318,6 +319,7 @@ let tests =
                             { prefix = "service"
                               writes = false
                               auth = Some(McpAuth.Environment "PRIVATE_AUTH_ENV")
+                              required = false
                               discoveryTimeout = TimeSpan.FromSeconds 1.
                               callTimeout = TimeSpan.FromSeconds 1.
                               transport =
@@ -326,10 +328,17 @@ let tests =
                                     "https://username:password@example.test/api?token=secret#fragment"
                                 ) }
 
-                        let catalog = ClientCapabilities.catalog skills plugins [ options, mounted ]
+                        let catalog =
+                            ClientCapabilities.catalog
+                                skills
+                                plugins
+                                [ options, mounted ]
+                                [ { options with prefix = "offline" }, "Discovery failed." ]
 
                         let result =
-                            ClientCapabilities.handle store [] catalog (request session "" None 100) |> ok
+                            ClientCapabilities.handle store [] catalog (request session "" None 100)
+                            |> ok
+                            |> JsonSerializer.SerializeToElement
 
                         let raw = result.GetRawText()
 
@@ -337,6 +346,19 @@ let tests =
                             Expect.isFalse (raw.Contains secret) ("excluded " + secret)
 
                         let rows = entries result
+
+                        let unavailable =
+                            rows |> List.find (fun row -> row.GetProperty("name").GetString() = "offline")
+
+                        Expect.equal
+                            (unavailable.GetProperty("activation").GetString())
+                            "unavailable"
+                            "optional failure stays inspectable"
+
+                        Expect.equal
+                            (unavailable.GetProperty("reason").GetString())
+                            "Discovery failed."
+                            "failure reason stays visible"
 
                         let skill =
                             rows |> List.find (fun row -> row.GetProperty("name").GetString() = "example")

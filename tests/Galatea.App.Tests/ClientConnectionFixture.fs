@@ -22,12 +22,7 @@ type ClientConnectionFixture(?reconnect: CancellationToken -> Task<IClientConnec
         requests.Reader.ReadAsync(cancellation).AsTask()
 
     member _.Notify(notification, cancellation: CancellationToken) =
-        let captured =
-            match notification with
-            | Notification.Query(kind, id, body) -> Notification.Query(kind, id, body.Clone())
-            | value -> value
-
-        notifications.Writer.WriteAsync(captured, cancellation).AsTask()
+        notifications.Writer.WriteAsync(notification, cancellation).AsTask()
 
     member _.Disconnect() = disconnect ()
     member this.Connection = this :> IClientConnection

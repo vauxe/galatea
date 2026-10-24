@@ -187,21 +187,14 @@ let tests =
                       JsonSerializer.Serialize {| operation = "get"; workdir = root |} |> parse
 
                   let view =
-                      ClientSettings.handle home configuration SettingsOperation.Get request |> ok
+                      ClientSettings.handle home configuration (SettingsRequest.ofJson SettingsOperation.Get request)
+                      |> ok
 
-                  Expect.equal
-                      (view.GetProperty("project").GetProperty("model").GetString())
-                      "project-model"
-                      "project projection"
+                  Expect.equal view.project.Value.model "project-model" "project projection"
 
-                  Expect.equal
-                      (view.GetProperty("effective").GetProperty("model").GetString())
-                      configuration.model.model
-                      "global remains global"
+                  Expect.equal view.effective.model configuration.model.model "global remains global"
 
-                  Expect.isFalse
-                      (view.GetProperty("restart_required").GetBoolean())
-                      "project defaults do not require host restart")
+                  Expect.isFalse view.restart_required "project defaults do not require host restart")
           testCase "one host applies independent project defaults and preserves existing bindings and redelivery"
           <| fun () ->
               temporary (fun root ->

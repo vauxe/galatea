@@ -1,691 +1,403 @@
-# Client protocol
+# Application interfaces
 
-This document defines HTTP requests, JSON responses, and the NDJSON event stream for all clients.
-Use it to connect a script or another client. It covers request validation,
-admission receipts, history queries, and connection lifecycle.
+This document defines terminal and script access to Runtime.
+App supplies operations directly or through a local client transport.
+[Architecture](../ARCHITECTURE.md#application-lifetime) defines execution ownership and exit behavior.
+[Implementation status](status.md#design-transition) records the differences from the running code.
 
-The protocol is a design contract. [Implementation status](status.md) records
-current support and verification. [Terminal client](terminal-client.md) defines
-terminal interactions. [Client architecture](client-architecture.md) defines
-implementation boundaries. [Client acceptance](client-acceptance.md) defines
-acceptance requirements.
+## Shared operations
 
-## One protocol
+All clients use the same admission, Session controls, history queries, and tool authority rules.
+TUI and scripts are client forms with different input and presentation needs.
+Here, a script client calls the agent; a shell tool runs commands requested by the model.
 
-A **client** is a program that sends requests and receives responses and events.
-TUI and local scripts act for one user through the same loopback HTTP endpoints.
-All clients share access to that user's Sessions. [Local access](#local-access) protects the backend.
-HTTP responses acknowledge independent requests. The event stream carries ongoing output and state changes.
+The shared contract defines requests, responses, notifications, and errors.
+In-process calls pass values directly.
+Transport adapters encode these values when crossing process boundaries.
+The operation meanings remain the same; framing and encoding depend on the transport.
 
-The local interfaces serve two uses:
-
-| command | responsibility |
+| access | representation |
 |---|---|
-| `galatea` | Provide terminal editing, navigation, and rendering. |
-| `galatea open` | Exchange one or more requests and backend notifications through standard input and output. |
+| In-process client | Shared request and notification values. |
+| Script standard input and output | Plain text input or selected JSONL requests, with JSONL output. |
+| Attached client | JSON requests and notification lines over the local HTTP transport. |
 
-`galatea serve` runs the backend explicitly.
-The terminal and script interfaces share endpoint discovery, HTTP requests, authentication, and event subscription.
-[Client architecture](client-architecture.md#shared-communication) defines their responsibilities.
+Plain text input maps to a message operation.
+[Inbound objects](#inbound-objects) and [outbound objects](#outbound-objects) define the shared operations.
+Standalone TUI and script handling call App operations in process.
+Attached TUI and script clients use App's local transport.
+Transport choice does not change which Session operations an authorized client can use.
+Tui owns view state and accepts injected operations.
 
-Messages have three roles:
+Multiple clients can display and operate the same Session.
+Runtime orders accepted messages by commit order, with stable request identities and recorded sources.
+Each message joins the next eligible model request under [Context and memory](memory.md#request).
+A second window does not create a second model request or execution loop.
 
-| role | meaning |
+Controls use the same Runtime path from every client.
+Goal edits include the revision that the client reviewed; conflicting edits preserve the draft and report the conflict.
+Cancellation affects the selected Session, including work submitted from another window.
+Unsent drafts, editor selection, and reading position remain local to each client.
+
+Publish committed messages, tool results, replies, and Session changes to subscribed clients.
+Use bounded event queues and history positions to detect missing committed entries.
+On reconnect or an event gap, refresh the snapshot and query missing history.
+A slow or disconnected client cannot block execution or another client's updates.
+
+Connected clients can display matching provisional model deltas.
+Deltas can be lost on disconnection; retained history supplies the completed response.
+Do not claim identical displays while a client is disconnected or catching up.
+Request IDs match submissions and receipts; they do not identify people.
+The `accepted.input` wire field identifies the committed history entry for either a message or a control.
+Controls remain structured history and do not enter the model inbox.
+
+Register a subscription and capture its immutable Session snapshot and history position in one serialized Session operation.
+Queue subsequent updates before releasing that operation; send network data outside the state owner.
+The snapshot contains `history_position` and `active_calls`, captured with Session state in one storage transaction.
+Context estimates remain advisory and can be sampled separately.
+Snapshot notifications and exact Session queries use the same validation.
+
+The client applies this snapshot and reads history through its position.
+Live updates can merge during this read; entry identities and positions prevent duplicate or older content from replacing newer observations.
+Discard results from a superseded client connection.
+
+The conversation query accepts an exclusive `after` position and an inclusive `through` position.
+The cursor binds both limits and the query; changing them invalidates the cursor.
+The response repeats the snapshot position; a mismatch fails the read without advancing coverage.
+The first read loads a recent page and keeps its cursor for older history.
+After reconnect, read every page after the last completed boundary through the new snapshot.
+Advance that boundary only after the complete interval arrives.
+
+Keep later snapshot positions while a read is pending; continue from the completed boundary when needed.
+The interface shows synchronization progress or a history gap after failure.
+Local drafts remain unchanged.
+`active_calls` restores current operations whose completed records are not yet available.
+An older notification cannot restore an operation absent from a newer snapshot.
+These rules require neither a second client event queue nor a durable event broker.
+
+If the subscription queue overflows, invalidate that subscription and require a fresh snapshot and subscription.
+Do not drop committed updates silently or block Runtime while waiting for a client.
+A reconnect uses this same procedure and reports unavailable retained detail explicitly.
+Live deltas remain optional; their loss does not change saved replies or execution.
+
+## Startup and shutdown
+
+The command meanings are:
+
+| command | behavior |
 |---|---|
-| request | Ask the backend to accept a message, perform a query, or apply a control. |
-| response | Return a receipt, query result, or problem for the matching request `id`. |
-| event | Report Session state, provisional output, or committed results independently of a pending request. |
+| `galatea` | Run standalone TUI, or standalone script handling when input is piped. Exit owns Runtime shutdown. |
+| `galatea serve` | Run the shared host in the foreground until explicit host shutdown. |
+| `galatea open` | Attach TUI or script handling to an already running shared host. Never start one implicitly. |
 
-Responses and events use the notification types defined under [Outbound objects](#outbound-objects).
-A receipt confirms durable admission. Task progress and completion require execution evidence.
-A response completes a pending request only when its type and `id` match.
+Endpoint discovery identifies an existing host and never authorizes host creation.
+Launch does not use automatic detachment or client-count idle shutdown.
 
-Protocol owns the shared `SessionsQuery`, `HistoryItem`, and `HistoryPart` wire
-contracts. App converts retained records into these types. Tui converts them
-into presentation state. Operation-specific workspace payloads and history
-metadata remain JSON values.
-Protocol decodes operation identities into shared types. Control, rename, and fixed history-read requests also carry typed arguments.
-Other arguments remain JSON values validated by the owning handler.
-`HistoryRead` carries conversation queries, content byte ranges, or record text ranges.
-Its decoder validates range bounds and preserves 64-bit offsets before backend dispatch.
-The encoder supplies `kind`, `id`, and the operation field from the typed request.
-The decoder removes these fields from the argument object.
-`RenameRequest` carries the Session ID and title.
+Standalone launch starts one foreground Runtime with its TUI or script interface.
+Shared launch explicitly starts one foreground Runtime host for the selected application data directory.
+Additional clients attach to that host; they do not open a writable store.
+Keep connection discovery separate from host creation.
+A failed connection does not automatically start or detach another host.
 
-The protocol uses UTF-8 JSON.
-Each HTTP request or response contains one object. Each NDJSON event line contains one object.
-The size limit is 1 MiB per request, response, or event line.
-The backend replaces an oversized outbound object with a `problem`.
+The Runtime host acquires exclusive store ownership before recovery.
+A second host targeting that directory fails without modifying the first host's state.
+If standalone mode owns the directory, explain that shared access requires an explicitly started shared host.
+Do not silently change its lifetime policy when another client appears.
+Use the same Runtime implementation and operation contracts in both launch modes.
 
-[HTTP input](#http-input) defines both endpoints.
-NDJSON reuses the existing notification objects and line framing.
+Opening a client reads Session state without resuming execution.
+Host restart preserves interrupted work and requires explicit resume.
+History and Goal persistence do not keep a process alive after host exit.
 
-`open` accepts protocol objects on stdin and writes responses and events as JSON Lines to stdout.
-The script interface merges HTTP responses and subscribed events into this output.
-Events can arrive between responses. Scripts select responses by type and request `id`.
-Local process diagnostics use stderr.
-If stdout fails, `open` cancels pending client I/O and exits with that error.
+Quit agent stops new admission, invalidates runs, and cancels owned requests and child agents.
+Clean up owned local processes within the shutdown interval.
+Save observations while storage remains available.
+Retain unfinished Goals and child assignments for explicit resume.
+Cancellation of an in-flight request does not itself decide its Goal.
 
-If the first non-whitespace character is `{`, `open` decodes the line as a
-protocol object. For other lines, `open` generates an ID and sends a `message`
-to the client's selected Session. To send ordinary text beginning with `{`, put
-it in a `message` object's `text` field.
+The host request is `{"kind":"quit_agent","id":"request-id"}`.
+It has no Session target and uses the connection's existing authority.
+When the host accepts this request, it closes admission before requesting cancellation.
+Concurrent attachment capture cannot commit a new message after this boundary.
+Late model responses remain observations; they cannot admit tools or consume pending guidance.
+The host can still save tool results and suspension state.
 
-Message text is limited to 65,536 UTF-8 bytes, independently of the enclosing JSON line limit.
+The response is `{"kind":"quitting","id":"request-id"}`.
+It confirms requested shutdown; it does not confirm completed cleanup.
+If the connection closes before this response, the client cannot confirm acceptance.
+Quit requests bypass the client's ordinary send queue.
+A pending response must not prevent the user from requesting host shutdown.
 
-One input line uses the same processing and output rules as several lines.
-At EOF, `open` waits for matching receipts, query responses, or problems for sent requests, within a bounded deadline.
-It then disconnects while admitted work continues in the backend.
-If the connection closes or the deadline expires first, unresolved admissions remain unknown.
-The client reports failure without automatically resending those requests.
+Report incomplete cleanup or save failures instead of claiming a clean stop.
+A forced kill or crash can bypass handlers and final writes.
+Platform process-tree containment and exit tests establish cleanup behavior.
 
-To observe execution, a script keeps input open and reads events, or reconnects to query retained state.
+## Application lifetime
 
-## Startup and reconnect
+Every client displays its connection mode and the scope of exit actions.
+Expose these actions consistently:
 
-Each application data store has one executor.
-Local clients discover its loopback HTTP endpoint from an owner-private record in the application directory.
-Each backend instance generates a fresh local access key.
-The record identifies that instance, its loopback endpoint, and its access key.
+| action or event | execution effect |
+|---|---|
+| Stop work | Cancel the selected run, its open Goal, and owned descendants. Update every subscribed view. |
+| Close Session | Stop that Session and reject further input to it. Keep other Sessions available. |
+| Close an attached TUI or script connection | Disconnect that client. Leave the explicitly started host and its work running. |
+| Exit standalone TUI | Shut down its Runtime and owned execution. |
+| Quit agent | Shut down the connected host and all its Sessions. Preserve unfinished Goals for explicit resume. |
+| Switch Session or view | Change navigation without stopping execution. |
+| Terminate the host or close its owning terminal | Enter shutdown when the operating system delivers the event. A forced kill can bypass cleanup. |
 
-Only the store-lock owner can publish or remove its record.
-It publishes after recovery and listener readiness, using an atomic replacement.
-Clients accept discovery only from the selected private application directory and only for loopback endpoints.
-File access restrictions protect the record, access key, and store.
+In a standalone TUI, `/quit` exits the application and stops its Runtime.
+In an attached TUI, `/quit` closes that client only.
+Quit agent is a separate host action that any authorized client can request.
+Its label states that all Sessions on the connected host will stop.
+Ctrl+C in the conversation composer interrupts the selected running Session in either mode.
 
-If no ready local executor exists, the client starts a candidate process.
-The candidate acquires the store lock before opening the store or replacing stale discovery data.
-A candidate that loses the lock waits for the owner.
-Clients verify readiness through an authenticated, read-only request within the startup deadline.
-They refresh discovery after failure without sending credentials to another host or following redirects.
+Shared hosts do not stop when the last client disconnects.
+The user keeps the explicitly started foreground host running for continued work.
+Client presence and reconnection timers do not control Session execution.
+Host exit suspends unfinished Goals without marking them completed.
+Reconnecting to a running host does not require execution resume.
 
-HTTP connections carry no working-directory defaults.
-For local Session creation, clients explicitly supply their selected directory in `message.workdir`.
-They prepare this field before sending the request or saving it for redelivery.
-Existing Sessions retain their binding; redelivery retains the original request content.
+Standalone scripts drain accepted work after EOF until it ends, waits for input, or reaches a limit.
+Waiting for input after EOF produces an incomplete result and process exit.
+This result includes unfinished descendants of accepted tasks.
+Unrelated suspended Sessions do not change that result.
 
-Each event stream has a bounded output queue.
-If a client is too slow, the host closes that stream instead of blocking scheduling.
-A stream closing leaves admitted work running.
-Clients reconnect for Session snapshots and use `recall` for committed history.
-They refresh cached Sessions with `include_ended: true` to recover closures missed during disconnection.
-Provisional deltas are not replayed, and reconnection never automatically resends actions.
+A standalone signal, broken stdout pipe, or explicit quit starts host shutdown.
+An attached script finishes its response handling and disconnects without shutting down the shared host.
+Attached script interruption also disconnects; cancelling work requires an explicit Session control.
 
-If a message or control receipt is missing, the client reports unknown
-admission. It does not retry the request automatically. A caller can explicitly
-redeliver the same request identity. This returns the original receipt without
-applying the request again.
+An input decoding error is reported before admission.
+Exit status describes the requested operation and launch mode.
+A successful admission receipt does not prove task completion.
+Shutdown failure, rejected input, interruption, and incomplete standalone work must produce distinguishable outcomes.
 
-Metadata edits such as renaming return a query response instead of a durable
-admission receipt. If that response is lost, read the current state before
-submitting another edit.
+## Additional clients
 
-With idle exit enabled, the executor exits after both conditions remain true for one second:
-
-- No HTTP request or event stream is active.
-- The store has no runnable work, running work, future retries, timers, or deferred work that still requires execution.
-
-Paused, blocked, and user-waiting Sessions alone do not keep it alive.
-Idle pooled connections do not count as active clients.
-Explicit persistent hosting disables idle exit; an HTTP listener alone does not.
-If idle shutdown overlaps reconnection, local clients repeat discovery and startup.
-
-If execution exits unexpectedly, the host stops accepting requests and waits for
-active connections to end. The host reports scheduler failure as a host failure.
-The listener does not remain available without a running executor. The host
-waits for execution cleanup before closing the store and adapters.
+The shared operations support additional clients without changing Runtime execution ownership.
+This refactor delivers the existing TUI and script clients; implementing a browser interface is a separate feature.
+A future client must use the same admission, history, authority, and cancellation contracts.
+Client disconnection releases its subscription and queue, while explicit host shutdown stops execution.
+The architecture explanation HTML is documentation, not an agent client.
 
 ## Inbound objects
 
-| kind | fields | effect |
-|---|---|---|
-| `message` | `id`, exactly one of root `session` selector or existing `session_id`, `text`; optional `workdir`, `model`, `reasoning_effort`, `attachments`, `captures`, `context_only`, `capture` | admits a message on the selected Session |
-| `control` | `id`, `session` or `call`, `control`, control-specific fields | admits a control Input: `pause`, `resume`, `cancel`, `close`, `compact`, `goal`, `budget`, `bind` on a Session; `resolve` on a Call |
-| `sessions` | `id`, optional `include_ended`, `attention_only`, `session_id`, `query`, `directory`, `state`, `cursor`, `page_size` | pages accessible roots and children, including ended Sessions when requested |
-| `rename` | `id`, `session_id`, `title` | saves the accessible Session's display title without changing its identity or conversation |
-| `recall` | `id`, `session`, filters, page token; or `view: "conversation"` with an explicit Session ID | searches history and content or pages neutral conversation items |
-| `workspace` | `id`, `operation`, `session_id` or draft `workdir`, operation fields | browses or captures authorized workspace content, and explicitly creates a directory |
-| `settings` | `id`, `operation`, operation fields | discovers saved and effective settings or edits saved defaults |
+These are operation meanings, not a requirement to serialize terminal actions.
+Script input supports plain text and explicitly selected JSONL input.
+JSONL requests carry a nonempty request ID and a Session selector when operating on an existing Session.
+Reject malformed input and unknown operation fields before admission.
 
-Every request `id` must contain at least one non-whitespace character. It must
-fit within 256 UTF-8 bytes. A message's `session` selector or `session_id` has
-the same bounds. The decoder rejects duplicate top-level JSON properties. It
-also rejects unknown fields in `message`, `sessions`, and
-`rename`. Unknown or malformed operation names fail decoding. The owning operation validates its data fields.
-
-Optional `capture` metadata must be a JSON object whose serialized text fits
-within 16,384 UTF-8 bytes. The decoder accepts it only with `context_only:
-true`. These bounds apply in addition to the message and JSON Lines limits.
-
-Settings `get` accepts an optional absolute `workdir`. Its
-`project` result contains that directory and the combined model and reasoning
-defaults. `saved` and `effective` describe user-level settings. Editing defaults
-writes user configuration.
-
-When a draft's directory changes, the terminal refreshes its project defaults.
-It preserves explicit choices and ignores replies for obsolete directory
-queries. Only explicit draft choices enter the first message; the backend
-resolves other defaults at admission.
-
-A request that creates a root Session must supply an absolute `message.workdir`.
-The directory must already exist on the backend host. Creation uses workspace `mkdir`.
-
-TUI and plain-text `open` input use their selected local working directory for a new conversation.
-JSONL callers supply `workdir` when creating a root Session.
-`open` preserves these structured requests, including their directory and request identity.
-When `tools.local` is enabled, the directory must lie under its configured `tools.local.root`.
-
-Each attachment is an explicit local upload. The adapter resolves its path
-against the Session's working directory. Before acknowledging admission, the
-adapter saves the complete file. Redelivery returns the receipt without
-rereading the file. Images become media; other files become references.
-Uploading a file grants access to those bytes, not to its directory.
-
-Before reading an attachment, the adapter checks its length against the remaining shared byte limit.
-It also enforces that limit while reading.
-
-`message.session_id` addresses only an existing authorized Session, including a
-child. It never creates a root. The adapter refuses messages to ended Sessions.
-`model`, `reasoning_effort`, and `workdir` apply only to a new root selector.
-The protocol refuses them with `session_id`. Its first message and binding commit together.
-
-`context_only: true` stores text and the optional `capture` metadata as sourced
-context for the next model request. It does not make the Session runnable. The
-user shell uses this form with command, directory, exit code, interruption, and
-truncation metadata.
-
-`captures` lists opaque tokens returned by `workspace` capture. Admission uses
-the retained bytes without reopening the source. A matching redelivery finds its
-committed receipt before redeeming tokens.
-
-The host retains at most 128 capture grants totaling 64 MiB. When issuing a new
-grant, it evicts the oldest grants as needed. A token that was evicted or lost
-across backend restart must be captured again before admission.
-
-`sessions` returns `{entries,cursor}`. Each entry is a Session snapshot.
-It contains identity, selector, parent identity, state, binding, goal, budget, and an active Call summary.
-Queries and events share the snapshot versions defined under [Outbound objects](#outbound-objects).
-It also contains `activity`, `priority`, and `last_activity`.
-
-Activity names
-the current work or reason for attention. Priority is 0 for attention, 1 for
-active or ready work, and 2 for recent idle or ended Sessions. `last_activity`
-is the latest history position in that Session. The list sorts by priority and
-then recent activity.
-
-`page_size` is 1–100, default 30. The opaque cursor excludes Sessions created
-after the first page and binds the source identity and filters. If an existing result
-changes while paging, the backend asks the client to refresh the list.
-
-`query` matches a Session ID, selector, title, or message preview. `directory`
-matches the saved working directory and `state` matches the derived Session
-state. `include_ended` defaults to false. An optional `session_id` restricts
-this same query to one exact authorized Session.
-
-Selecting a retained Session whose snapshot is not cached requests that identity
-with `include_ended: true` before using its directory, goal, budget or access
-metadata. The result remains an `entries` page with the request ID. An
-inaccessible or missing identity returns no entry. A malformed identity is a
-query failure.
-
-Missing metadata means unavailable metadata, not a local draft. The client must
-not substitute its own working directory. Late query replies cannot replace a
-newer live Session snapshot. The history response's `snapshot` is a history
-watermark, not Session metadata.
-
-`attention_only: true` filters across the complete authorized result set before
-paging. A Session needs attention when it has blocked Calls, is paused, or has a
-recorded waiting goal. These conditions also receive priority 0. A waiting goal
-can belong to an otherwise idle Session. Ended Sessions retain attention only
-for unresolved blocked Calls when `include_ended` permits them. The activity
-names the recorded condition.
-
-This filter combines with the other filters and is part of cursor identity.
-Parent row summaries can identify an affected child. Counts include each
-affected Session once.
-
-Local admission failures and client warnings have separate recovery paths. The
-server does not infer them from this query.
-
-`recall` with `view: "conversation"` requires the exact `session_id` (or an
-exact Session ID in `session`). It returns `{snapshot,entries,cursor}` in
-latest-first order. `page_size` is 1–32, default 20.
-
-`cursor` requests older records under the original snapshot. `around` anchors
-the first page at a retained record ID or display ID. `query` searches retained
-records. `record` selects an Input, Call, or Attempt ID. It also includes
-records owned by a selected Call. Cursors are bound to the Session and filters.
-
-Each entry has these fields:
-
-| purpose | fields |
+| operation | purpose |
 |---|---|
-| identity and position | `id`, `session`, `sequence`, `record`, `recorded_at_ms` |
-| presentation and state | `kind`, `label`, `text`, `state`, `availability` |
-| execution identity | `call`, `turn`, `attempt` |
-| source identity | `source`: `user`, `session:<id>`, `call:<id>`, or `runtime:<name>` |
-| content and details | `parts`, `part_count`, `arguments`, `metadata` |
+| message | Admit text and authorized content references to a Session. |
+| control | Pause, resume, cancel, close, compact, withdraw pending input, edit a Goal, change a budget, or change Session settings. |
+| sessions | List or inspect saved Sessions within this store. |
+| rename | Change a Session's display title without changing its identity. |
+| quit_agent | Request shutdown of the connected host and all its Sessions. |
+| history | Read authorized retained history or exact content ranges. |
+| workspace | Browse, inspect, or capture accessible files; explicitly create a directory. |
+| settings | Inspect or change supported application settings and Session defaults. |
 
-`record` is the exact stored identity. Parts expose exact inline text or a
-content digest, media type, byte length, and preview. Read referenced bytes with
-`recall` content scope. Clients never decode serialized Core records.
+A message contains the user's text and attachments.
+Clients capture the selected Session when the user submits a message; later navigation cannot redirect that message.
+Scripts identify an existing Session in their request when needed.
+This selector routes the operation; it is not the user's task objective.
+New root Sessions use an explicitly selected directory; existing Sessions keep their saved settings.
+A working directory does not grant file access.
 
-User items use `input:<Input ID>`. Tool items use `call:<Call ID>`. A completed
-tool Attempt updates that same tool item with its result and state.
-This also applies when the original Call lies on an older page.
+App records source metadata from the local interface, authorized client connection, or parent relation.
+A sender name inside message text cannot override that source or grant authority.
+Child messages and tool observations retain their actual sources in history.
+Request IDs associate asynchronous responses and deduplicate submissions; they do not identify people.
+Neither source metadata nor a request ID needs to appear in the message composer.
 
-A responding model Attempt joins its complete text parts into
-`stream:<turn>:<attempt>`, matching live deltas and reply events. Its retained
-visible reasoning summary uses the same ID with `:reasoning`. Failed or
-cancelled provisional streams remain client-local `Interrupted` items.
+The receiving operation checks whether its selected Session exists and accepts that operation.
+Goal revision checks belong to Goal controls; tool authority checks belong to tool execution.
+Connection access checks stay at the local transport boundary.
+Keep these rules in their existing owners rather than adding a general input-validation layer.
 
-If serialized output would exceed the client line limit, the host reduces the
-page's record count within the captured snapshot. An anchored first page keeps records around its requested position.
-The returned cursor starts after the last emitted record. A
-single oversized record has `availability: "chunked"` and marked, bounded
-previews rather than silently lost text.
+Transport and script decoders bound request bodies and lines before reading unbounded data.
+File and attachment operations enforce their own byte limits under [Tool interface](tool-interface.md).
+Runtime enforces queue and retained-content capacity regardless of the entry point.
+Model-context fit follows [Context and memory](memory.md#request-fit).
+These are limits on specific resources, not fields or one universal size limit on a user message.
+Each owner reports the exceeded limit and whether the operation was accepted.
 
-Read its exact UTF-8 text with `recall` view `record_text`, `session_id`, the
-entry's raw `record`, and `field` (`text`, `arguments`, or `part:<index>`).
-Optional `entry` selects a reasoning display entry from its Attempt.
+Save accepted message content, source metadata, and its receipt before confirming admission.
+Identical redelivery returns its original receipt; conflicting request ID reuse is rejected.
+On refusal, preserve any locally held draft and explain the cause without silently truncating or partially accepting it.
+Scripts receive an explicit refusal rather than a successful receipt.
+Acceptance does not prove that the model consumed the message or completed an action.
 
-`offset` and `maximum_bytes` request a chunk. `maximum_bytes` defaults to 16,384
-and accepts values from 1 through 16,384. If the first UTF-8 character needs
-more bytes, the response includes that whole character, up to four bytes. The
-response gives `entry`, `field`, `range_start`, `range_end`, `total_bytes`,
-`complete`, and `text`.
+Keep message editing and submission available during model generation and tool execution.
+Show accepted messages as saved and waiting until a model request includes them.
+Submitting a message does not interrupt current execution.
 
-Continue from `range_end`, which always falls on a UTF-8 boundary. Text reads
-resolve retained text references under the same Session authority instead of
-returning their previews. An offset inside a UTF-8 character fails. Unavailable
-content or non-text media fails explicitly.
+For immediate interruption, use Stop work.
+In the TUI conversation composer, press Ctrl+C to interrupt running work.
+[Context and memory](memory.md#request) defines when queued messages enter the next request.
 
-For a referenced part, use `recall` view `content_bytes` with the exact
-`session_id` and its `digest`. Optional fields are `offset` and `maximum_bytes`,
-which accepts at most 16,384. The host checks that this Session has access to
-the retained digest before reading it. The result contains `digest`, `media_type`,
-`byte_length`, byte range, `complete`, and exact `base64`. If the isolated byte
-range is valid UTF-8, the result also contains `text`.
+A Goal edit supplies the complete objective and the revision reviewed by the user.
+Check that revision and save the edit in one transaction.
+A conflict preserves the user's draft for review.
+Clearing a Goal stops automatic continuation without silently cancelling already started actions.
 
-Continue from `range_end`. If text characters cross chunk boundaries, decode the
-accumulated bytes.
+Goal reactivation is an explicit revision-checked operation; Session resume alone cannot revive a terminal Goal.
+Messages and controls follow the committed ordering and stop rules in [Session state](../ARCHITECTURE.md#session-state).
+Goal decisions and status follow [Goals](../ARCHITECTURE.md#goals).
 
-Retained text and content responses require all identity, range, length, completeness, and payload fields defined above.
-Clients reject duplicate fields, incorrect types, inconsistent ranges, and payload lengths that disagree with their ranges.
-When content includes `text`, its UTF-8 bytes must match `base64`.
-A malformed response preserves the existing preview and cannot complete a copy operation.
+Session settings changes take effect at a model boundary and cannot expand configured authority.
+Unknown external results remain unknown observations.
+A user can supply attributed evidence or request a new action; no generic resolve operation fabricates a confirmed tool result.
 
-`workspace` operations are `list`, `search`, `preview`, `git_status`,
-`git_diff`, `mkdir`, and `capture`. A draft uses an explicit absolute `workdir`;
-an existing Session uses `session_id`.
-Clients validate required response fields, types, and duplicate properties before updating workspace state.
+### Input withdrawal
 
-`list` returns `path`, `items`, `repository`, `cursor`, and `complete`.
-Each item includes `name`, `path`, `directory`, `link`, and optional Git status under `git`.
-The returned path must match the requested directory.
-Directory continuations must match the cursor of the accepted page.
-For directory and Git pages, `complete` means that no cursor remains.
-Incomplete pages must contain entries.
+`withdraw_input` is a user control with the selected Session and accepted input identity.
+It removes that user message from pending model context, not from retained history.
+The operation uses ordinary request deduplication and Session control authority.
+It cannot withdraw tool results, child reports, or already consumed messages.
 
-`search` returns `hits`, `continuation`, `complete`, and counts for excluded entries, links, binary files, and oversized files.
-Each hit includes `path`, `kind`, optional `line`, `column`, and `preview`, plus `preview_truncated`.
-Search `complete` means that no content was skipped. It does not indicate pagination exhaustion.
+Serialize withdrawal with model dispatch.
+Once dispatch has reserved a request containing the input, return a conflict instead of claiming withdrawal.
+An unknown provider outcome does not establish that input was unread.
+If withdrawal commits first, discard any prepared request containing that input before dispatch.
 
-`preview` accepts an optional 1-based `line` instead of byte `offset`. If it
-resolves the line, its response includes `line_start`. A bounded direct scan
-finds the byte position or reports that the line is beyond the file or the scan
-limit.
+Commit the withdrawal record and pending-context change together.
+Keep the original message, source, and admission receipt inspectable.
+Repeated withdrawal of the same eligible input returns its recorded state.
+Withdrawal does not cancel actions, undo files, alter a Goal, or clear suspension.
+The user can submit a shorter replacement as a new message and explicitly resume.
 
-For UTF-8 previews, an offset inside a character advances to the next character boundary.
-The page ends before an incomplete character and returns its actual byte range and digest.
-Continue from `range_end`. Capture the returned range with its `source_version`.
-If the range cannot hold a complete character, the preview fails.
-Invalid UTF-8 within the range or at EOF remains unavailable as text.
-
-Preview responses require `path`, `source_version`, `media_type`, `file_byte_length`, `range_start`, `range_end`, `complete`, and `text`.
-Only unavailable text uses `null`; an empty text range uses an empty string.
-Clients validate required fields, types, duplicate properties, byte lengths, and completeness before accepting previews or diffs.
-They also check the requested file, byte limit, offset or line, and diff comparison.
-Diff continuations must match the displayed source version, total length, and next offset.
-Invalid responses fail their requests and preserve previously loaded content.
-
-File capture accepts a `path`, optional `offset`, `maximum_bytes`, and
-`expected_version`. Text capture accepts exact `text` and `source`. The source
-requires `kind` (`message`, `log`, `diff`, or `text`) and `id`. It can also
-include `version`, `path`, and range. For a diff, `base` and `target` are
-required. These forms are mutually exclusive.
-
-Capture returns a retained digest, byte length, source metadata and version,
-plus a host-issued `token`. Capture responses also include a bounded `preview`,
-`preview_truncated`, and `preview_unavailable` from the retained bytes. Opening
-a captured reference does not read its source path again.
-
-Clients require a token, digest, media type, byte length, preview availability, source metadata, and source verification status.
-File responses must match the requested path, offset, byte limit, and expected version.
-Text responses must match the supplied source and text byte count.
-Invalid capture responses fail without adding a reference or changing the draft.
-
-For user-provided text, `source_verified` is false. This capture remains
-available when local file tools are disabled.
-
-`mkdir` returns its path and whether it created the directory. Retrying after a
-lost response does not create another directory. Every missing ancestor it
-creates must also be within write scope. Workspace operations enforce the selected directory and Session scopes.
-Settings operations remain under the user's control.
-
-`git_status` accepts optional `path`, `page_size` (1–128), and opaque `cursor`.
-It returns structured `entries`, `total_entries`, `source_version`, `cursor`,
-and `complete`. Each page stays within its serialized size bound. If the status
-snapshot changes, an old cursor fails explicitly.
-Before appending, clients require the same repository, source version, total count, and requested cursor as the accepted page.
-Continuations cannot repeat accepted entries. The final accumulated count must equal `total_entries`.
-
-`git_diff` requires a file `path` and accepts `staged`, byte `offset`,
-`maximum_bytes` (up to 262,144), and `expected_version`. It returns
-`comparison`, `diff`, `range_start`, `range_end`, `total_bytes`,
-`source_version`, and `complete`. Continue at `range_end` with the returned
-version. If the diff changes, the query fails instead of mixing versions. Each
-diff page ends at a UTF-8 boundary. Git source output over the process's 1 MiB
-capture ceiling reports an explicit error.
-
-Git queries use a temporary, controlled metadata directory with the repository's
-read-only index and objects. They do not run repository-configured filters,
-filesystem monitors, text converters, or external diff commands.
-They do not inspect submodule working trees. Results can therefore differ from a Git CLI
-configured with those features. Repository and user ignore patterns still apply.
-
-`settings` `get` returns the configuration version and saved and effective provider values.
-It also returns model and reasoning choices, local-file settings, and whether restart is needed.
-
-`set_defaults` accepts `values` and `expected_version` to change one or
-more saved fields together. The version check prevents a blind retry from
-overwriting a newer edit. After an uncertain response, refresh settings. Saved
-defaults take effect on backend restart. A Session's current binding still uses
-`bind`.
-
-`capabilities` inspects the selected Session's activated tools and access
-through the local-only [capability inspection
-query](#capability-inspection-query).
-
-A `goal` control requires `expected_revision`, the goal revision read by the client.
-Use `0` only when the Session has no goal record.
-Runtime compares this revision and updates the goal in one transaction.
-A mismatch rejects the request without changing the goal or admitting an Input.
-The revision condition forms part of the request identity.
-An identical redelivery returns its original receipt before the revision check.
-Clearing or cancelling an open goal advances its revision.
-
-The control sets or revises `objective`. It accepts optional `requirements`
-and `deadline`. Requirements are configured check names. The deadline follows the
-[shared UTC time format](tool-interface.md#built-in-tools). The control replaces the definition. Omitted
-requirements become empty; an omitted deadline becomes absent.
-
-An editor must send the complete intended definition on revision. Use `clear:
-true` without those fields to clear automatic continuation under
-[Goals](../ARCHITECTURE.md#goals).
-
-A `bind` control changes only the supplied fields: `model`, `reasoning_effort`,
-`workdir`, `tools`, `read_scope`, and `write_scope`. Omitted fields retain their
-values. `reasoning_effort: null` clears that override. Scope arrays replace the
-corresponding scope. Changing `workdir` alone does not grant file access. The
-resulting binding must fit configured authority.
-
-The tool selection remains saved when scope narrows; only tools available under
-the current scope are offered or executed. While a model request runs, the
-backend refuses this control. Retrying an accepted request returns its original
-receipt without reapplying it over later changes.
-
-A `resolve` control names a blocked `call`, a `resolution`, and nonempty evidence in `text`.
-The resolution is `retry`, `returned`, or `failed`.
-For a returned check result, include a `check` object with `requirement` and `verdict`.
-The verdict is `pass`, `fail`, or `unknown`.
-The `text` field carries the observed details. Runtime validates the requirement against the admitted Call and configured checks.
-Other resolutions reject `check` fields. Ordinary tool results omit `check`.
-
-```json
-{"kind":"control","id":"resolve-1","control":"resolve","call":"call_<digest>","resolution":"returned","text":"The check could not observe the final output.","check":{"requirement":"tests","verdict":"unknown"}}
-```
-
-Controls decode into shared operation types before App admission.
-Malformed or unknown control fields produce a correlated request error.
-Storage failures end the backend and stop scheduling, including failures discovered by a client request.
-
-Controls and `recall` may use a selector or a Session identity.
-
-A plain message can steer ongoing work without creating a goal or interrupting
-the current model request. Use `cancel` to stop work.
-
-A **selector** is a client-chosen string that names one root Session.
-The adapter records the mapping with the first Input.
-A later message with the same selector joins the same Session. A client learns the
-Session identity from the first `session` object it receives for it.
-
-Every request has a client-generated `id`. For messages and controls, admission
-uses it as a stable Input identity for the user. Repeating
-the same request returns its original `accepted` receipt without applying it
-again, including after reconnect or restart. The backend rejects reuse of that
-identity with a different target, kind, or content. When converting a plain-text
-stdin line into a `message`, `open` assigns the ID. The executor never invents
-an ID for a client request.
-
-Every inbound object follows the same bounds and admission rules as any other
-adapter. Admission returns `accepted` only after commit. Rejection returns
-`problem`, with the request `id` if the decoder can recover it. Query responses
-echo their request `id`. Neither acceptance nor a successful HTTP write proves
-that a message has reached the model or that execution has finished.
+Clients show Withdraw for pending user input and explain conflicts without erasing the original text.
+Other windows receive the same committed withdrawal state through normal synchronization.
 
 ## Outbound objects
 
-Every outbound object carries `kind`. Session events carry `session`; correlated failures use their request's owner.
-An object that reports a record carries `sequence`, the record's `position`.
+The terminal receives typed values and asynchronous events.
+The script adapter encodes the same facts into its selected output format.
+Standalone Tui calls in-process operations; attached clients receive serialized results from the local host.
 
-| kind | when | fields |
-|---|---|---|
-| `accepted` | a message or control Input commits, or the same request is redelivered | `id`, `input`, `sequence` |
-| `control` | a context pause or oversized-input refusal commits | `input`, `sequence`, `text` |
-| `reply` | root model text commits | `call`, `sequence`, `text`; originating `turn` and `attempt` |
-| `call` | a Call changes state | `call`, `target`, `state`, `sequence`, `attempt` when reporting an Attempt, state-specific details below |
-| `session` | a Session's state or display name changes, and once on connect for every Session that has not ended | `instance`, `revision`, `state`, `selector`, `title`, `preview`, `parent`, `goal`, `binding`, `budget_owner`, `budget_limit`, `balance`, `tokens_charged`, `blocked_calls`, `running_calls`, `context` |
-| `delta` | the running turn streams text or a reasoning summary | `turn`, `attempt`, `content_kind` of `text` or `reasoning`, `text`; no `sequence` |
-| `problem` | an inbound object is rejected or a client-visible failure occurs | `text`, optional `id`, and `session` for Session-scoped runtime failures |
-| `history_limit` | protected history blocks cleanup, its retained byte count changes, cleanup recovers, or a client connects | `retained_bytes`, an integer or null |
-| `sessions`, `recall`, `workspace`, `settings`, `renamed` | a request is answered | `id` and the requested result under `items` |
+| result | meaning |
+|---|---|
+| host | Host instance and explicit `standalone` or `shared` launch mode. |
+| accepted | Input or control has committed under its request identity. |
+| quitting | The host has requested shutdown. Resource cleanup can still be running. |
+| reply | Completed model text has been recorded. |
+| operation | A model request or tool invocation has a recorded observation. |
+| session | A current Session snapshot, including its Goal and resource state. |
+| delta | Provisional model text or displayable reasoning from a specific request and stream generation. |
+| problem | A correlated refusal, execution problem, or application failure. |
+| query result | Requested history, content, workspace, settings, or Session data. |
 
-`control` projects a retained context notice into its owning Session.
-Its `input` identifies the stored Input. Clients merge it with history under `input:<input>`.
-History restores runtime context notices after reconnection. Ordinary command Inputs remain outside the conversation display.
+Send host metadata before initial Session snapshots, even when the store has no Sessions.
+Host metadata includes `protocol_version: 1`; clients reject missing or incompatible versions.
+One invocation ID associates its operation, saved result, and stream; no separate Attempt ID crosses this interface.
 
-An uncorrelated `problem` with `session` belongs to that Session, even when another conversation is selected.
-Clients retain independent conditions for different Sessions. A `problem` without `id` or `session` describes a backend-wide condition.
-Correlated failures retain their original request owner.
+Session-list replies carry complete snapshots and explicit activity and ordering fields.
+Reject duplicate Session IDs, parent cycles within a page, and invalid ordering values before updating client state.
+Malformed Session-list, capability, settings, and rename replies preserve their request ID in a problem response.
+Rename receipts must identify the requested Session.
 
-The Session snapshot is the sole goal-state notification, including waiting, completion, failure, cancellation, and reconnection.
-Clients use its `goal` field; no separate `goal` event is emitted.
-Clients and backends use the same protocol. Compatibility with earlier protocol formats is not supported.
+History replies carry `view`: `conversation`, `record_text`, or `content_bytes`.
+Decode them into typed pages or slices before client state accepts them.
+Model history carries the exact included input IDs, so incremental client updates preserve pending-input state.
+A reply must match the requested view and source; malformed replies preserve request correlation in a problem result.
 
-`history_limit` reports the current store-wide cleanup condition without a request identity.
-A nonnegative `retained_bytes` value reports the protected payload size when cleanup cannot meet its budget.
-Null clears that condition, including after reconnection.
-Clients update one condition and preserve its dismissal while the condition remains active.
+The transport supplies the actual mode; clients do not infer it from Session state or connection availability.
+Keep that mode for its host instance. On reconnect, wait for new metadata before describing the new host's lifetime.
+Host metadata never acknowledges a request or changes local drafts.
 
-For `call`, `sequence` identifies the Attempt or control that changed its state.
-Running adds an `arguments` preview. Settling adds a `result` preview or
-`problem`. Waiting to retry adds `retry_at`. Previews stay within the content
-preview limit.
+Correlate results with the original request and source Session.
+Late responses must not replace newer drafts, queries, streams, or Goal decisions.
+Session snapshots own Goal status; prose replies cannot overwrite that status.
+Use history positions for retained observations and request identities for provisional streams.
 
-Session snapshots carry the backend's `instance` identity and an increasing `revision` within that instance.
-Runtime reads each Session's durable snapshot facts in one transaction.
-App maps those facts to the protocol and numbers snapshots in publication order.
-Clients accept newer revisions for each Session and reject older snapshots from either source.
-Reconnection resets the instance binding and refreshes cached Sessions; callbacks from the old connection remain invalid.
-These versions describe observations of display state. They are separate from durable history positions.
+A committed response replaces its matching provisional text without duplication.
+Interrupted fragments may remain readable in the current view but are not confirmed history.
+A new application instance reconstructs only retained records.
+Opaque provider replay data never becomes displayable reasoning.
 
-A Session's `context` contains `estimated_tokens` and `window_tokens`. The
-estimate describes the latest prepared request, including while the Session is
-idle. It is not a fresh estimate of all pending input. It is null before
-preparation or after the preparation's binding, presentation, or cancellation
-boundary becomes stale. Reading a snapshot never reads instruction or notes
-files, starts a request, or records a presentation. Changes to the estimate also
-publish a Session snapshot.
+Bound event queues, content previews, query pages, and pending input.
+Backpressure must preserve responsive cancellation and shutdown.
+Storage failures stop new execution; they cannot be downgraded into successful tool observations.
 
-`binding` exposes the current model, reasoning effort, working directory, tools,
-and read/write scopes.
+## History and workspace
 
-`budget_owner` names the root Session whose budget applies. `budget_limit` is
-its configured total token limit, or null without a limit. Without a limit,
-`balance` is also null. Otherwise, `balance` gives the remaining amount, clamped
-at zero. `tokens_charged` includes reservations whose usage is not yet known.
+The `history` operation requires `session_id` and an explicit `view`.
+Views are `conversation`, `record_text`, and `content_bytes`; each accepts only its own fields.
+The obsolete `recall` operation is rejected.
+History queries do not start model execution.
 
-Descendant snapshots report the same root owner, limit, aggregate charge and
-balance, not independent child allocations. Missing budget metadata is
-unavailable rather than inferred from charges and balance.
+History reads retain record identity, source, byte range, completeness, and availability.
+Pagination binds scope, filters, and a fixed history boundary.
+Later commits require a new search.
+A late read cannot replace a newer observation in the same display item.
 
-`reply` carries model text. A Session snapshot's `goal` carries recorded goal state. A client can
-present them together, but must not infer goal success from text alone.
+Content reads verify authorization, digest, byte range, and size limits.
+A missing retained object is unavailable, not permission to substitute a current workspace file.
+Partial previews never count as complete source text.
+Combine bytes before decoding characters that cross page boundaries.
 
-A `delta` is presentation, not a record. It carries the text of a running turn
-Attempt as the adapter streams it. The committed reply supersedes the matching
-Attempt's provisional text. Clients keep streams separate by Session, turn, and
-Attempt. Clients ignore late deltas from ended Attempts. A retry starts a new
-stream, never appending to its predecessor.
+The `workspace` operation group provides file browsing, search, preview, Git inspection, directory creation, and capture.
+These operations use the selected working directory; they do not define another Session or grant file access.
+A request selects exactly one Session identity or absolute draft directory.
+Each operation accepts its own typed arguments; duplicate, unknown, and incorrectly typed fields fail before execution.
+Preview selects a line or byte offset, never both.
+Capture selects a file range or supplied text with provenance, never both.
 
-A new live conversation entry appends to the displayed order. Further deltas,
-delivery confirmation, and retained history update that entry in place by
-identity. Record sequence numbers do not move entries already presented. History
-pages insert previously unseen records around the existing entries without
-changing their relative order. When first opening retained history, show an
-Attempt's reasoning summary before its answer at the same record position. This
-retained grouping does not reconstruct the arrival timing of individual deltas.
+Workspace replies carry their operation name and typed result through App and client state.
+The wire envelope includes `operation` beside `kind`, `id`, and `items`.
+The operation must match the pending request before the reply can update a view.
+Malformed result fields produce a problem with the reply's request identity.
+Clients keep accepted content and drafts when a read fails.
 
-Live fragments have no retained position. Root replies publish bounded text parts in model order.
-Each `call` field identifies a presentation part; `turn` identifies the durable model Call.
-Parts share the completed Attempt position in `sequence`. Their fixed-width ordinal suffix preserves ordering when positions match.
-Retained history replaces the matching provisional entry regardless of the delivery position.
-It preserves exact content already read from that same record.
+Workspace queries use current configured file scope and the selected Session or draft directory.
+Readers and pickers retain their own paths, query identities, ranges, and observed versions.
+Reject stale or malformed results without destroying accepted content or drafts.
+Reading multiple files or pages is not an atomic workspace snapshot.
 
-Compare positions only between recorded versions of the same entry. Merge each
-history page as a batch, retaining the newest version of duplicate IDs before
-inserting new display entries. Bind exact-content reads to both the source
-record and the display identity. A late read from an earlier tool Attempt cannot
-overwrite the current result in that display entry.
+Capturing a file for a message stores observed bytes and source metadata within content limits.
+Capture and message admission recheck the necessary access and bounds.
+Browsing, viewing, or copying alone never sends model input or grants authority.
+App adapters validate serialized requests and responses.
+Terminal interaction uses typed operation values through either adapter.
 
-When a turn is cancelled, fails, or blocks, freeze the displayed text as
-`Interrupted`. Use the reason from its `call` event. It remains readable and
-copyable in that client, but is not a committed reply or model history. Runtime
-does not retain or replay these fragments or treat them as authority.
-Reconnecting preserves locally held fragments without duplicating later
-committed replies. A new client cannot reconstruct these fragments from history.
+## Settings operations
 
-A `reasoning` delta carries the provider's reasoning summary where the dialect
-offers one. It is provisional under the same Attempt lifecycle. The [confirmed
-summary](providers.md#visible-reasoning) is available through `recall` after
-reconnect, subject to retention. Replace provisional content with that recorded
-summary instead of appending a duplicate. Do not expose opaque replay data as
-reasoning text.
+A settings read returns saved defaults, effective host settings, optional project defaults, and the saved configuration version.
+Default edits include that version and field-specific values.
+An omitted field stays unchanged; a null edit removes its saved value.
+Duplicate, unknown, and incorrectly typed fields fail before a write.
+Configuration validation checks the complete candidate before atomic replacement.
+Saved defaults take effect after host restart.
 
-`call` objects cover every Call target: tools, `reply`, `delegate`, `check`,
-`timer`, turns, compaction, and goal decisions. A child Session starting or
-reporting is visible through its parent's `delegate` Call and through the
-child's own `session` and `goal` objects. Progress retains its source Session.
-
-On event subscription, the server sends one `session` object per accessible unended Session, then streams authorized changes. Older facts are read through `recall`; a
-connection does not replay history.
-
-Notifications can arrive out of order as concurrent work completes. Compare
-recorded facts by `position`, not delivery order. Ignore older Call snapshots.
-Repeated receipts and queries may refer to older records. Streamed deltas have
-no position and appear as they arrive. Each object is flushed.
+Clients retain settings as typed snapshots, including their version and model choices.
+Required response fields must be present; missing data fails instead of becoming an empty value.
+Nullable fields must be explicit.
+A failed local edit displays its reason and preserves drafts.
+A settings reply cannot satisfy a capability query, or the reverse.
 
 ## Local access
 
-The backend serves one user on the local machine.
-TUI and local scripts can inspect and control all of that user's Sessions.
-Session bindings still constrain agent tools, file access, and delegation.
+The foreground process runs with its operating-system identity and configured tool grants.
+Application files and the store use operating-system access controls.
+Standalone Tui and script handling use local process authority directly.
+Attached clients require connection authorization at the local transport boundary.
+Browser requests also require origin checks.
+Model-provider and remote-tool credentials remain necessary for those external services.
 
-The backend listens only on loopback and requires its generated access key for requests and event subscriptions.
-Clients load the key automatically from the private application directory.
-The user manages no accounts, roles, or caller credentials.
-The key protects the local endpoint; it grants no additional tool or filesystem permissions.
-Clients accept only the discovered local endpoint and never follow redirects.
-Access keys stay out of workspace files, configuration query results, logs, and model context.
-
-All client input has the `user` source, which supplies durable identity and request deduplication.
-Changing the access key does not change Session or request identities.
-Parent messages, child reports, Call results, and Runtime events retain their actual sources.
-A child report never becomes a user instruction merely because both belong to the same user.
-
-## HTTP input
-
-All clients present the local access key as a bearer credential.
-The backend verifies it before handling a request or subscribing to events.
-The HTTP transport has two endpoints:
-
-| endpoint | response |
-|---|---|
-| `POST /request` | One JSON receipt, query result, or problem for the supplied protocol object. |
-| `GET /events` | The user's Session snapshots and live notifications as NDJSON (`application/x-ndjson`). |
-
-A POST must finish reading and handling its request within ten seconds.
-HTTP 401 means authentication failed. HTTP 400 rejects malformed bodies; HTTP 413 rejects oversized bodies.
-Accepted protocol requests use HTTP 200, including a protocol `problem` that refuses an action.
-
-A receipt confirms durable admission. Later queries and events report execution progress and results.
-An event-stream failure does not determine whether an independent POST succeeded.
-
-The backend serializes subscription registration, initial snapshot enqueueing, and live publication.
-Initial snapshots precede live notifications on that stream.
-Clients compare recorded positions only for notifications that carry `sequence`.
-
-Events contain the same JSON objects as other notifications. Blank lines can be ignored.
-The server sends periodic blank lines to detect idle disconnections.
-Streams stay open until disconnection, shutdown, or a queue or write limit closes them.
-After a gap, clients use `recall` to read retained committed history.
-The stream does not replay provisional output or provide an event cursor.
-Clients mark unfinished streamed text as possibly incomplete after disconnection.
-A later committed reply replaces that provisional text.
-
-A client observes successful subscription before submitting work whose provisional output it needs to display.
-The server flushes stream headers after registering the subscriber.
-Clients process HTTP responses and events independently; either can arrive first.
-Request responses carry the request `id`; events carry their Session and record identities.
-
-Clients reuse HTTP connections and read events as they arrive.
-An event stream must leave request capacity available for controls and queries.
-Each stream has an 8 MiB output queue, including the current write.
-A full queue or a write exceeding ten seconds closes the stream.
-Request and response handling remain bounded while other streams are slow.
-Event streams and POST requests have separate admission limits, each bounded by `limits.max_clients`.
+Processes sharing an operating-system identity and readable files are not isolated merely by using separate Sessions.
+Different users or agents may still modify shared external resources independently.
+Galatea enforces its own tool boundary and records only what it observes.
 
 ## Capability inspection query
 
-`settings` with `operation: "capabilities"` is a read-only query
-for an existing authorized `session_id`. It returns a bounded snapshot of the
-effective binding, activated catalog and available-tool checks. The existing
-configuration `get` remains the source for saved defaults. A draft uses those
-defaults until it has an admitted Session. This query never creates a Session.
+Capability inspection is a bounded read of the host's configured and currently available tools.
+It never invokes a tool, calls a model, or connects to a service solely for display.
+Report names, descriptions, availability, sources, and bounded failure reasons.
+Do not expose credentials or arbitrary environment values.
 
-The request accepts `query`, `page_size` (1–100, default 30), and an opaque
-`cursor`. The response identifies `session_id`, a snapshot version, the
-effective binding, entries, and the next cursor. Each entry has a stable
-identity, kind (`tool`, `skill`, or `mcp`), name, and description. It includes
-the source when known. It also reports availability or activation state with a
-bounded reason.
-
-Tool entries also identify their retained contract key and whether the binding
-selects them. Full schemas, credentials, environment values, and arbitrary
-configuration payloads are excluded. Source descriptions follow the same
-sanitization rules as configuration output.
-
-App converts host activation records into client entries. It uses the same
-availability checks as publication and execution. The terminal does not repeat
-those checks.
-
-Pagination binds the Session, binding/catalog snapshot, availability
-projection, and query. Include availability and activation results in the
-version. Filesystem permission changes can change availability without changing
-the binding or catalog. A changed projection requires refresh instead of mixing
-pages.
-
-Each response obeys the protocol output bound. It marks descriptions that it
-shortens. A failed query remains a failure, not an empty or fully available
-list. Availability is observational and never authorizes a subsequent Call.
+Pages bind the selected Session, settings, catalog version, and query.
+A changed projection requires refresh rather than mixing pages.
+Inspection reports an observation; execution rechecks current authority.

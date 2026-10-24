@@ -1,0 +1,3777 @@
+namespace Galatea.Tui
+
+open System
+open System.IO
+open System.Text
+open System.Text.Json
+open System.Text.Json.Nodes
+open Galatea.Protocol
+open Galatea.Terminal
+
+module ClientState =
+    open ClientConversations
+    open ClientRequests
+    open ClientReads
+
+    let private directoryKey workdir path =
+        try
+            Path.GetFullPath(path, Path.GetFullPath workdir)
+        with
+        | :? ArgumentException
+        | :? NotSupportedException -> path
+
+    /// Count both deferred creation messages and sent messages awaiting admission.
+    /// Accepted messages waiting for a model reply do not consume this capacity.
+    let messageAdmissionLimit = 128
+
+    let hasPendingCapture target (state: ClientSnapshot) =
+        state.pending
+        |> Map.exists (fun _ pending -> pending.target = target && pending.operation = "capture")
+
+    let hasPendingMetadata target (state: ClientSnapshot) =
+        state.pending
+        |> Map.exists (fun _ pending ->
+            pending.current
+            && pending.operation = "session_metadata"
+            && Option.forall ((=) pending.target) target)
+
+    let hasPendingCancel target (state: ClientSnapshot) =
+        state.pending
+        |> Map.exists (fun _ pending ->
+            pending.target = target
+            && match pending.request with
+               | Request.Control(_, ControlRequest.Cancel _) -> true
+               | _ -> false)
+
+    let isRestored id (state: ClientSnapshot) =
+        state.submittedDrafts.TryFind id |> Option.exists _.recoveryPresented
+
+    let metadataFailure target (state: ClientSnapshot) =
+        state.feedback.conditions.TryFind(operationOwner target "session_metadata")
+        |> Option.map _.text
+
+    let private localAction =
+        function
+        | ClientAction.RenameSession _ -> Some "rename"
+        | ClientAction.SendMessage _
+        | ClientAction.SubmitDraft _ -> Some "message"
+        | ClientAction.BeginGoalEdit
+        | ClientAction.ReviewGoalEdit
+        | ClientAction.ApplyGoalEdit -> Some "goal"
+        | ClientAction.CopyLatest
+        | ClientAction.CopyItem _
+        | ClientAction.CopySelection _
+        | ClientAction.Copy _ -> Some "copy"
+        | ClientAction.SendControl(ControlRequest.Budget _) -> Some "budget"
+        | ClientAction.SendControl(ControlRequest.Bind _)
+        | ClientAction.SetBinding _
+        | ClientAction.ClearEffort -> Some "binding"
+        | ClientAction.RunShell _ -> Some "shell"
+        | ClientAction.RefreshSelectedSessionMetadata -> Some "session_metadata"
+        | ClientAction.RefreshCapabilities _ -> Some "capabilities"
+        | ClientAction.InspectReference _
+        | ClientAction.RemoveReference _ -> Some "references"
+        | ClientAction.RetryPending _ -> Some "retry"
+        | ClientAction.RestoreRecovered _
+        | ClientAction.ReturnNewerDraft _
+        | ClientAction.CopyRecovered _ -> Some "recovery"
+        | ClientAction.LoadContentPart _ -> Some "content_bytes"
+        | ClientAction.CreateRequest(_, operation, _)
+        | ClientAction.SendRequest(operation, _) -> Some operation
+        | _ -> None
+
+    let noticeDetails (state: ClientSnapshot) = ClientFeedback.details state.feedback
+
+    let panelModel state =
+        state.panelModels.TryFind state.selected
+        |> Option.defaultValue TerminalPanelModel.empty
+
+    let private reconcilePanels before event state =
+        let ensure target models =
+            match state.conversations.TryFind target with
+            | None -> models
+            | Some view ->
+                let model =
+                    models |> Map.tryFind target |> Option.defaultValue TerminalPanelModel.empty
+
+                models
+                |> Map.add target (TerminalPanelModel.ensureWorkspace (target + "\u0000" + view.workdir) model)
+
+        let models = ensure state.selected state.panelModels
+
+        let response =
+            match event with
+            | ClientEvent.Received(Notification.Sessions(id, data)) -> Some(id, ClientPanelData.Sessions data)
+            | ClientEvent.Received(Notification.Workspace(id, reply)) -> Some(id, ClientPanelData.ofWorkspace reply)
+            | _ -> None
+
+        let models =
+            match event, response with
+            | _, Some(id, data) when not (state.pending.ContainsKey id) ->
+                match before.pending.TryFind id with
+                | Some pending ->
+                    let target = pending.target
+                    let models = ensure target models
+                    let panel = ClientPanels.pending target id before
+
+                    let model =
+                        models |> Map.tryFind target |> Option.defaultValue TerminalPanelModel.empty
+
+                    let directory =
+                        match pending.request with
+                        | Request.Workspace(_, { action = WorkspaceAction.List _ }) ->
+                            model.directoryRequests |> Map.tryFindKey (fun _ request -> request = id)
+                        | _ -> None
+
+                    let accepted =
+                        match pending.request with
+                        | Request.Workspace(_, { action = WorkspaceAction.List _ }) -> directory.IsSome
+                        | _ -> pending.current && panel.IsSome
+
+                    if accepted then
+                        let model =
+                            TerminalPanelModel.applyResponse (panel |> Option.map _.name) pending.request data model
+
+                        let model =
+                            match directory with
+                            | Some path ->
+                                { model with
+                                    directoryRequests = model.directoryRequests.Remove path }
+                            | None -> model
+
+                        models.Add(target, model)
+                    else
+                        models
+                | None -> models
+            | ClientEvent.Received(Notification.Problem problem), _ ->
+                match problem.id |> Option.bind before.pending.TryFind with
+                | Some pending ->
+                    models
+                    |> Map.change
+                        pending.target
+                        (Option.map (fun model ->
+                            { model with
+                                directoryRequests =
+                                    model.directoryRequests |> Map.filter (fun _ id -> Some id <> problem.id) }))
+                | None -> models
+            | _ -> models
+
+        { state with panelModels = models }
+
+    let create workdir selector =
+        { selected = selector
+          requestPrefix = Guid.NewGuid().ToString("N")
+          requestSequence = 0L
+          workdir = workdir
+          machineName = Environment.MachineName
+          conversations = Map.ofList [ selector, fresh workdir ]
+          sessionInstance = None
+          host = None
+          sessions = Map.empty
+          calls = Map.empty
+          pending = Map.empty
+          queued = Map.empty
+          messageOrder = []
+          submittedDrafts = Map.empty
+          recoveredDrafts = Map.empty
+          retainedNewerDrafts = Map.empty
+          metadataRefresh = []
+          shellInputs = Map.empty
+          recordProgress = Map.empty
+          pendingCopy = None
+          configuration = None
+          capabilities = Map.empty
+          workView = ClientWorkView.Conversation
+          settings =
+            { name = "settings"
+              request = None
+              data = None
+              notice = None }
+          panel = None
+          panelModels = Map.empty
+          interaction = TerminalInteractionState.empty
+          connected = true
+          feedback = ClientFeedback.empty
+          attention = Set.empty }
+
+    let private draft state workdir =
+        let model, effort =
+            match state.configuration with
+            | Some settings ->
+                match settings.project with
+                | Some project when project.workdir = workdir -> Some project.model, project.reasoning_effort
+                | _ -> Some settings.effective.model, settings.effective.reasoning_effort
+            | None -> None, None
+
+        { fresh workdir with
+            modelChoice = BindingChoice.Inherited model
+            effortChoice = BindingChoice.Inherited effort }
+
+    let conversation state = state.conversations[state.selected]
+
+    let gitBranch state =
+        let view = conversation state
+
+        match view.gitBranchCache with
+        | Some(directory, session, branch) when directory = view.workdir && session = view.session -> branch
+        | _ -> None
+
+    let readerPanel state =
+        (conversation state).reader
+        |> Option.map (fun reader ->
+            { name = reader.kind
+              request = reader.request
+              data = reader.data
+              notice = reader.notice })
+
+    let selectedSession state =
+        match (conversation state).session with
+        | Some id -> state.sessions.TryFind id
+        | None ->
+            state.sessions
+            |> Map.toSeq
+            |> Seq.map snd
+            |> Seq.tryFind (fun s -> s.selector = state.selected)
+
+    let targetFields state =
+        match (conversation state).session with
+        | Some id -> [ "session_id", ClientJson.value id ]
+        | None -> [ "workdir", ClientJson.value (conversation state).workdir ]
+
+    let private nonempty text =
+        if String.IsNullOrEmpty text then None else Some text
+
+    let query request operation fields state =
+        let target =
+            if Request.isSettings request then
+                []
+            else
+                targetFields state
+
+        ClientAction.CreateRequest(request, operation, target @ fields)
+
+    let queryConfiguration () =
+        ClientAction.CreateRequest((RequestOperation.Settings SettingsOperation.Get), "configuration", [])
+
+    let private currentDefaults (pending: PendingRequest) state =
+        pending.current
+        && match pending.request with
+           | Request.Settings(_, SettingsRequest.Get workdir) ->
+               workdir
+               |> Option.forall (fun directory ->
+                   state.conversations.TryFind pending.target
+                   |> Option.exists (fun view -> view.session.IsNone && view.workdir = directory))
+           | _ -> false
+
+    let sessionQuery (model: TerminalPanelModel) =
+        { SessionsQuery.empty with
+            include_ended = true
+            attention_only = model.attentionOnly
+            query = Some model.sessionQuery
+            directory = nonempty model.directoryFilter
+            state = nonempty model.stateFilter }
+
+    let control create state =
+        let target = (conversation state).session |> Option.defaultValue state.selected
+
+        ClientAction.SendControl(create target)
+
+    let private send target operation request state =
+        let purpose =
+            if operation = "capture" then
+                state.interaction.referenceOrigin
+                |> Option.bind (fun (owner, start) ->
+                    state.interaction.editors.TryFind(owner + ":message")
+                    |> Option.filter (fun editor -> owner = target && start <= editor.Cursor)
+                    |> Option.map (fun editor ->
+                        let mutable ending = editor.Cursor
+
+                        while ending < editor.Length && not (Char.IsWhiteSpace editor.Text[ending]) do
+                            ending <- ending + 1
+
+                        owner + ":message", editor.Version, start, ending - start))
+                |> PendingPurpose.Capture
+            else
+                PendingPurpose.Operation operation
+
+        sendAs target purpose request state
+
+    let private requestSessionMetadata target session state =
+        let id, next = requestId state
+
+        let request =
+            Request.Sessions(
+                id,
+                { SessionsQuery.empty with
+                    session_id = Some session
+                    include_ended = true }
+            )
+
+        send target "session_metadata" request next
+
+    let private sendRequest operation request (state: ClientSnapshot) =
+        let next, effects = send state.selected operation request state
+
+        if effects.IsEmpty then
+            next, effects
+        else
+            let id = Request.id request
+
+            let next =
+                match request, next.panel with
+                | Request.Workspace(_, payload), Some panel when
+                    operation = "list" && (panel.name = "files" || panel.name = "reference")
+                    ->
+                    let owner = next.selected + "\u0000" + (conversation next).workdir
+
+                    let model =
+                        next.panelModels.TryFind next.selected
+                        |> Option.defaultValue TerminalPanelModel.empty
+                        |> TerminalPanelModel.ensureWorkspace owner
+
+                    let path =
+                        WorkspaceAction.path payload.action |> directoryKey (conversation next).workdir
+
+                    { next with
+                        panelModels =
+                            next.panelModels.Add(
+                                next.selected,
+                                { model with
+                                    directoryRequests = model.directoryRequests.Add((panel.name, path), id) }
+                            ) }
+                | _ -> next
+
+            let next =
+                match request, operation with
+                | Request.Workspace _, ("preview" | "git_diff") when
+                    next.panel |> Option.exists (fun panel -> panel.name = "reference")
+                    ->
+                    { next with
+                        panel =
+                            next.panel
+                            |> Option.map (fun panel ->
+                                { panel with
+                                    request = Some id
+                                    notice = None }) }
+                | Request.Workspace(_, payload), ("preview" | "git_diff") ->
+                    let kind = if operation = "preview" then "files" else "changes"
+                    let path = WorkspaceAction.path payload.action
+
+                    let next =
+                        { next with
+                            workView = ClientWorkView.Conversation
+                            panel = None }
+
+                    change
+                        next.selected
+                        (fun view ->
+                            let previous =
+                                view.reader
+                                |> Option.filter (fun reader -> reader.kind = kind && reader.path = path)
+
+                            { view with
+                                readerVisible = true
+                                reader =
+                                    Some
+                                        { kind = kind
+                                          path = path
+                                          request = Some id
+                                          data = previous |> Option.bind _.data
+                                          notice = None } })
+                        next
+                | Request.Settings _, ("get" | "set_defaults")
+                | Request.Control _, "control" when next.workView = ClientWorkView.Settings && next.panel.IsNone ->
+                    { next with
+                        settings =
+                            { next.settings with
+                                request = Some id
+                                notice = None } }
+                | _ ->
+                    { next with
+                        panel =
+                            if operation = "configuration" then
+                                next.panel
+                            else
+                                next.panel
+                                |> Option.map (fun panel ->
+                                    { panel with
+                                        request = Some id
+                                        notice = None }) }
+
+            next, effects
+
+    let private rename title state =
+        match (conversation state).session with
+        | None ->
+            { state with
+                feedback = localFeedback "rename" "Send a message before naming this Session." state },
+            []
+        | Some _ when String.IsNullOrWhiteSpace title ->
+            { state with
+                feedback = localFeedback "rename" "Enter a Session title." state },
+            []
+        | Some _ when
+            state.pending
+            |> Map.exists (fun _ pending -> pending.target = state.selected && pending.operation = "rename")
+            ->
+            { state with
+                feedback = localFeedback "rename" "A rename request is already pending." state },
+            []
+        | Some session ->
+            let id, state = requestId state
+
+            let payload: RenameRequest = { session_id = session; title = title }
+
+            send state.selected "rename" (Request.Rename(id, payload)) state
+
+    let private requestHistory target (query: ConversationQuery) state =
+        let view = state.conversations[target]
+
+        match view.session with
+        | None -> state, []
+        | Some _ when not state.connected || view.historyRequest.IsSome -> state, []
+        | Some session ->
+            let id, state = requestId state
+
+            let request =
+                Request.ReadHistory(
+                    id,
+                    { session = session
+                      view = HistoryReadView.Conversation query }
+                )
+
+            let next =
+                change
+                    target
+                    (fun value ->
+                        { value with
+                            historyRequest = Some(id, query.around)
+                            reveal = query.around |> Option.orElse value.reveal })
+                    state
+
+            send target "history" request next
+
+    let private historyBoundary target state =
+        state.conversations[target].session
+        |> Option.bind state.sessions.TryFind
+        |> Option.filter (fun snapshot ->
+            state.sessionInstance = Some snapshot.instance && snapshot.history_position > 0L)
+        |> Option.map _.history_position
+
+    let private synchronizeHistory target state =
+        let view = state.conversations[target]
+
+        match historyBoundary target state with
+        | Some boundary when
+            (target = state.selected || view.historyLoaded)
+            && boundary > defaultArg view.historyThrough 0L
+            ->
+            requestHistory
+                target
+                { query = None
+                  around = None
+                  record = None
+                  cursor = None
+                  after = view.historyThrough |> Option.filter (fun position -> position <= boundary)
+                  through = Some boundary
+                  pageSize = 32 }
+                state
+        | _ -> state, []
+
+    let private history target (cursor: string option) (around: string option) state =
+        if
+            cursor.IsNone
+            && around.IsNone
+            && state.conversations[target].historyThrough.IsSome
+        then
+            synchronizeHistory target state
+        else
+            requestHistory
+                target
+                { query = None
+                  around = around
+                  record = None
+                  cursor = cursor
+                  after = None
+                  through =
+                    if cursor.IsNone && around.IsNone then
+                        historyBoundary target state
+                    else
+                        None
+                  pageSize = 32 }
+                state
+
+    let private historySnapshot request (data: HistoryPage) =
+        let expected =
+            match request with
+            | Request.ReadHistory(_, { view = HistoryReadView.Conversation query }) -> query.through
+            | _ -> None
+
+        match data.snapshot with
+        | None when expected.IsNone -> Ok None
+        | None -> Error "History response omitted its snapshot boundary."
+        | Some position when expected |> Option.exists ((<>) position) ->
+            Error "History response does not match the requested snapshot boundary."
+        | Some position -> Ok(Some position)
+
+    let private finishHistory target id state =
+        match state.conversations.TryFind target with
+        | Some view when view.historyRequest |> Option.exists (fun (request, _) -> request = id) ->
+            let wanted = view.desiredHistoryTarget
+
+            let next =
+                change
+                    target
+                    (fun value ->
+                        { value with
+                            historyRequest = None
+                            desiredHistoryTarget = None })
+                    state
+
+            match wanted with
+            | Some targetId -> history target None (Some targetId) next
+            | None -> next, []
+        | _ -> state, []
+
+    let private currentHistory target id request state =
+        match state.conversations.TryFind target, request with
+        | Some view, Request.ReadHistory(_, read) ->
+            view.historyRequest |> Option.exists (fun (active, _) -> active = id)
+            && view.session = Some read.session
+        | _ -> false
+
+    let inputHistory shell state =
+        let retained =
+            (conversation state).items
+            |> Map.toSeq
+            |> Seq.map snd
+            |> Seq.choose (fun item -> item.recordPosition |> Option.map (fun position -> position, item))
+            |> Seq.sortByDescending fst
+            |> Seq.map snd
+            |> Seq.choose (fun item ->
+                if shell then
+                    item.metadata
+                    |> Option.map (ClientJson.text "command")
+                    |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                elif item.kind = "user" then
+                    item.fullText.TryFind "text"
+                    |> Option.orElseWith (fun () ->
+                        if
+                            item.availability = Some "chunked"
+                            || item.availability = Some "unavailable"
+                            || (item.parts |> List.exists (fun part -> part.kind <> "text"))
+                        then
+                            None
+                        else
+                            Some item.text)
+                else
+                    None)
+            |> Seq.toList
+
+        let local =
+            match state.interaction.shellHistory.TryFind state.selected with
+            | Some commands when shell -> commands
+            | _ -> []
+
+        local @ retained
+        |> List.filter (String.IsNullOrEmpty >> not)
+        |> List.distinct
+        |> List.toArray
+
+    let private inputNavigation direction state =
+        let shell = (conversation state).shellMode
+        let key = state.selected + (if shell then ":shell" else ":message")
+
+        let editor =
+            state.interaction.editors.TryFind key
+            |> Option.defaultWith (fun () -> TextEditor())
+
+        let navigation =
+            match state.interaction.historyPositions.TryFind key with
+            | Some(entries, index) when
+                not editor.HasSelection
+                && (if direction > 0 then
+                        editor.Cursor = 0
+                    else
+                        editor.Cursor = editor.Length)
+                && index >= 0
+                && index < entries.Length
+                && editor.Text = entries[index]
+                ->
+                Some(entries, index)
+            | _ when direction > 0 && editor.Length = 0 && not editor.HasSelection -> Some(inputHistory shell state, -1)
+            | _ -> None
+
+        navigation
+        |> Option.bind (fun (entries, index) ->
+            if entries.Length = 0 then
+                None
+            else
+                Some(key, entries, min (entries.Length - 1) (index + direction)))
+
+    let canBrowseInput direction state =
+        (inputNavigation direction state).IsSome
+
+    let private updateEditor (key: string) (change: TextEditor -> TextEditor) (state: ClientSnapshot) =
+        let current =
+            state.interaction.editors.TryFind key
+            |> Option.defaultWith (fun () -> TextEditor())
+
+        let updated = change current
+
+        if obj.ReferenceEquals(current, updated) then
+            state
+        else
+            let completion =
+                state.interaction.completions.TryFind key
+                |> Option.defaultWith (fun () -> CommandCompletion())
+
+            let textChanged = current.Text <> updated.Text
+
+            { state with
+                interaction =
+                    { state.interaction with
+                        editors = state.interaction.editors.Add(key, updated)
+                        historyPositions =
+                            if textChanged then
+                                state.interaction.historyPositions.Remove key
+                            else
+                                state.interaction.historyPositions
+                        completions =
+                            if textChanged then
+                                state.interaction.completions.Add(key, completion.TextChanged(updated.Text))
+                            else
+                                state.interaction.completions } }
+
+    let private recoverMessage target (message: Message) admission (state: ClientSnapshot) =
+        if message.context_only then
+            state
+        elif state.recoveredDrafts.ContainsKey message.id then
+            { state with
+                recoveredDrafts =
+                    state.recoveredDrafts
+                    |> Map.change message.id (Option.map (fun draft -> { draft with admission = admission })) }
+        elif isRestored message.id state then
+            state
+        else
+            let submitted = state.submittedDrafts.TryFind message.id
+
+            let editor, clearedVersion =
+                submitted
+                |> Option.bind _.editor
+                |> Option.defaultValue (TextEditor(message.text), -1L)
+
+            let references = submitted |> Option.map _.references |> Option.defaultValue []
+
+            let markRecovered state =
+                { state with
+                    submittedDrafts =
+                        state.submittedDrafts
+                        |> Map.change message.id (Option.map (fun draft -> { draft with recoveryPresented = true })) }
+
+            let key = target + ":message"
+            let current = state.interaction.editors.TryFind key
+
+            let canRestore =
+                (state.conversations.TryFind target
+                 |> Option.exists (fun view -> view.references.IsEmpty))
+                && (current
+                    |> Option.exists (fun value ->
+                        value.Version = clearedVersion && value.Text = "" && clearedVersion >= 0L))
+
+            if canRestore then
+                let interaction =
+                    { state.interaction with
+                        editors = state.interaction.editors.Add(key, editor) }
+
+                let state =
+                    change
+                        target
+                        (fun view ->
+                            { view with
+                                references = references @ view.references })
+                        state
+
+                { state with interaction = interaction } |> markRecovered
+            else
+                { state with
+                    recoveredDrafts =
+                        state.recoveredDrafts.Add(
+                            message.id,
+                            { target = target
+                              text = message.text
+                              references = references
+                              editor = editor
+                              admission = admission }
+                        ) }
+                |> markRecovered
+
+    let private markRetainedAdmission id admission (drafts: Map<string, RetainedNewerDraft>) =
+        drafts
+        |> Map.change
+            id
+            (Option.map (fun retained ->
+                { retained with
+                    recovered =
+                        { retained.recovered with
+                            admission = admission } }))
+
+    let private clearRenameDraft (target: string) (title: string) (state: ClientSnapshot) =
+        let key = target + ":message"
+
+        updateEditor
+            key
+            (fun editor ->
+                let command = editor.Text.Trim()
+
+                if
+                    command.StartsWith("/rename ", StringComparison.Ordinal)
+                    && command.Substring(8) = title
+                then
+                    editor.Replace ""
+                else
+                    editor)
+            state
+
+    let messageReason target (state: ClientSnapshot) =
+        if not state.connected then
+            Some "Disconnected; reconnect before sending."
+        elif
+            selectedSession { state with selected = target }
+            |> Option.exists (fun session -> session.state = "ended")
+        then
+            Some "This Session has ended. Start a new conversation to send a message."
+        else
+            None
+
+    let private beginMessage
+        (target: string)
+        (references: CapturedReference list)
+        (id: string)
+        (text: string)
+        (contextOnly: bool)
+        (capture: JsonElement option)
+        (state: ClientSnapshot)
+        =
+        match state.conversations.TryFind target with
+        | None ->
+            { state with
+                feedback = localFeedback "message" "The originating conversation is unavailable." state },
+            []
+        | Some _ when (messageReason target state).IsSome ->
+            { state with
+                feedback = localFeedback "message" (messageReason target state).Value state },
+            []
+        | Some _ when not contextOnly && hasPendingCapture target state ->
+            { state with
+                feedback =
+                    localFeedback
+                        "message"
+                        ("Reference capture is still in progress. The draft has been kept; send after capture finishes.")
+                        state },
+            []
+        | Some _ when String.IsNullOrWhiteSpace text && (contextOnly || references.IsEmpty) -> state, []
+        | Some _ when
+            int64 text.Length > ClientLimits.maxMessageUtf8Bytes
+            || int64 (Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes
+            ->
+            { state with
+                feedback =
+                    localFeedback
+                        "message"
+                        (if contextOnly then
+                             sprintf
+                                 "Shell output exceeds the %d-byte message limit and remains local."
+                                 ClientLimits.maxMessageUtf8Bytes
+                         else
+                             sprintf
+                                 "Message exceeds the %d-byte UTF-8 limit. Shorten it or add a file reference; the draft and references were kept."
+                                 ClientLimits.maxMessageUtf8Bytes)
+                        state },
+            []
+        | Some _ when
+            (state.pending
+             |> Map.toSeq
+             |> Seq.sumBy (fun (_, pending) ->
+                 match pending.request with
+                 | Request.Message _ -> 1
+                 | _ -> 0))
+            + (state.queued |> Map.toSeq |> Seq.sumBy (snd >> List.length))
+            >= messageAdmissionLimit
+            ->
+            { state with
+                feedback =
+                    localFeedback
+                        "message"
+                        (if contextOnly then
+                             "Too many messages are awaiting admission. Shell output remains local."
+                         else
+                             "Too many messages are awaiting admission. The draft has been kept; wait for receipts or resolve unconfirmed messages.")
+                        state },
+            []
+        | Some view ->
+            let creating =
+                state.pending
+                |> Map.exists (fun _ pending ->
+                    pending.target = target
+                    && match pending.request with
+                       | Request.Message { target = MessageTarget.Selector _ } -> true
+                       | _ -> false)
+
+            let message =
+                { id = id
+                  target =
+                    match view.session with
+                    | Some session -> MessageTarget.Session session
+                    | None ->
+                        MessageTarget.Selector(
+                            target,
+                            Some view.workdir,
+                            view.modelChoice.explicitValue,
+                            view.effortChoice.explicitValue
+                        )
+                  text = text
+                  attachments = []
+                  captures = if contextOnly then [] else references |> List.map _.token
+                  context_only = contextOnly
+                  capture = capture }
+
+            let label =
+                if contextOnly then
+                    "User shell · sharing"
+                else
+                    "You · sending"
+
+            let next =
+                match shellDisplayId message with
+                | Some displayId ->
+                    change
+                        target
+                        (fun conversation ->
+                            { conversation with
+                                items =
+                                    conversation.items
+                                    |> Map.change
+                                        displayId
+                                        (Option.map (fun entry ->
+                                            { entry with
+                                                label = entry.label + " · sharing"
+                                                state = "sharing" })) })
+                        state
+                | None -> add target (item ("pending:" + id) "user" label text ClientItemSource.Local "sending") state
+
+            let next, effects =
+                if creating then
+                    let waiting = next.queued.TryFind target |> Option.defaultValue []
+
+                    { next with
+                        queued = next.queued.Add(target, waiting @ [ message ]) },
+                    []
+                else
+                    send target "message" (Request.Message message) next
+
+            if contextOnly then
+                next, effects
+            else
+                let captured = references |> List.map _.token |> Set.ofList
+
+                let next =
+                    if references.IsEmpty then
+                        next
+                    else
+                        change
+                            target
+                            (fun view ->
+                                { view with
+                                    references =
+                                        view.references |> List.filter (fun r -> not (captured.Contains r.token)) })
+                            next
+
+                { next with
+                    submittedDrafts =
+                        next.submittedDrafts.Add(
+                            id,
+                            { references = references
+                              editor = None
+                              recoveryPresented = false }
+                        ) },
+                effects
+
+    let private reconcileFeedback event (before: ClientSnapshot) (next: ClientSnapshot) (effects: ClientEffect list) =
+        let mutable feedback = next.feedback
+
+        let report owner operation target text =
+            feedback <- ClientFeedback.report owner operation target text feedback
+
+        for effect in effects do
+            match effect with
+            | ClientEffect.Send request ->
+                next.pending.TryFind(Request.id request)
+                |> Option.iter (fun pending ->
+                    let owner = requestOwner pending
+
+                    match event with
+                    | ClientEvent.Act _ when pending.target = next.selected ->
+                        feedback <-
+                            { feedback with
+                                actionOwner = Some owner }
+                    | _ -> ())
+            | ClientEffect.SavePreferences _ ->
+                feedback <-
+                    { feedback with
+                        actionOwner = Some "preferences" }
+            | _ -> ()
+
+        match event with
+        | ClientEvent.Received(Notification.HistoryLimit retainedBytes) ->
+            match retainedBytes with
+            | Some bytes ->
+                report
+                    "history_limit"
+                    "history_limit"
+                    None
+                    (sprintf
+                        "History cleanup cannot meet its payload budget: %d bytes remain protected. Cleanup will retry."
+                        bytes)
+            | None -> feedback <- ClientFeedback.resolve "history_limit" feedback
+        | ClientEvent.PreferencesSaved(operation, result) when before.interaction.preferencesPending = Some operation ->
+            match result with
+            | Ok() -> feedback <- ClientFeedback.resolve "preferences" feedback
+            | Error text -> report "preferences" operation None ("Interface preferences were not saved: " + text)
+        | ClientEvent.Received(Notification.Problem problem) ->
+            match problem.id |> Option.bind before.pending.TryFind with
+            | Some pending ->
+                let owner = requestOwner pending
+
+                let applies =
+                    if pending.operation = "configuration" then
+                        currentDefaults pending before
+                    elif pending.operation = "preview" || pending.operation = "git_diff" then
+                        before.conversations.TryFind pending.target
+                        |> Option.bind _.reader
+                        |> Option.exists (fun reader -> reader.request = problem.id)
+                    else
+                        true
+
+                if pending.current && applies then
+                    report owner problem.id.Value (Some pending.target) problem.text
+            | None when problem.id.IsNone ->
+                let target = problem.session |> Option.map (fun session -> keyFor session next)
+
+                let owner =
+                    problem.session |> Option.map ((+) "server:") |> Option.defaultValue "server"
+
+                report owner (string (feedback.sequence + 1L)) target problem.text
+            | None -> ()
+        | ClientEvent.Act(ClientAction.ChangePreferences(_, false)) ->
+            feedback <- ClientFeedback.resolve "preferences" feedback
+        | _ -> ()
+
+        // A new submission deliberately supersedes recovered delivery failures in
+        // that draft. Unresolved operations in other drafts remain owned there.
+        match event with
+        | ClientEvent.Act(ClientAction.SubmitDraft _)
+        | ClientEvent.Act(ClientAction.SendMessage _) when not effects.IsEmpty ->
+            let target =
+                match event with
+                | ClientEvent.Act(ClientAction.SubmitDraft(_, target, _, _, _, _)) -> target
+                | _ -> next.selected
+
+            feedback <-
+                { feedback with
+                    conditions =
+                        feedback.conditions
+                        |> Map.filter (fun owner condition ->
+                            not (
+                                owner.StartsWith("message:", StringComparison.Ordinal)
+                                && condition.target = Some target
+                            )) }
+        | _ -> ()
+
+        match event with
+        | ClientEvent.Received(Notification.Accepted(id, _, _, _)) ->
+            before.pending.TryFind id
+            |> Option.iter (fun pending ->
+                let wasDraft =
+                    before.conversations.TryFind pending.target
+                    |> Option.exists (fun view -> view.session.IsNone)
+
+                let hasSession =
+                    next.conversations.TryFind pending.target
+                    |> Option.exists (fun view -> view.session.IsSome)
+
+                if wasDraft && hasSession then
+                    feedback <- ClientFeedback.resolve (localOwner pending.target "rename") feedback)
+        | _ -> ()
+
+        feedback <-
+            { feedback with
+                actionOwner =
+                    if before.selected <> next.selected then
+                        None
+                    else
+                        feedback.actionOwner }
+
+        { next with
+            feedback = ClientFeedback.select next.selected feedback }
+
+    let rec update event state =
+        if not (accepts event state) then
+            state, []
+        else
+            let event = ClientWorkspaceReads.prepare event state
+            updatePrepared event state
+
+    and internal updatePrepared event state =
+        let input =
+            match event with
+            | ClientEvent.Received(Notification.Workspace(id, _))
+            | ClientEvent.Received(Notification.Settings(id, _))
+            | ClientEvent.Received(Notification.Accepted(id, _, _, _))
+            | ClientEvent.Received(Notification.History(id, _))
+            | ClientEvent.Received(Notification.Sessions(id, _))
+            | ClientEvent.Received(Notification.Capabilities(id, _))
+            | ClientEvent.Received(Notification.Renamed(id, _)) ->
+                match state.pending.TryFind id with
+                | Some pending when pending.current ->
+                    { state with
+                        feedback = ClientFeedback.resolve (requestOwner pending) state.feedback }
+                | _ -> state
+            | ClientEvent.Act action ->
+                match localAction action with
+                | Some owner ->
+                    { state with
+                        feedback = ClientFeedback.resolve (localOwner state.selected owner) state.feedback }
+                | None -> state
+            | _ -> state
+
+        let next, effects = updateCore event input
+        let next = invalidateWorkspace state next
+
+        let rec refresh current =
+            match current.metadataRefresh with
+            | target :: rest when current.connected && not (hasPendingMetadata None current) ->
+                let current = { current with metadataRefresh = rest }
+
+                match current.conversations.TryFind target |> Option.bind _.session with
+                | Some session -> requestSessionMetadata target session current
+                | None -> refresh current
+            | _ -> current, []
+
+        let next, refreshEffects = refresh next
+        let effects = effects @ refreshEffects
+        let next = reconcileFeedback event state next effects
+        reconcilePanels state event next, effects
+
+    and private updateCore event state =
+        match event with
+        | ClientEvent.Act action ->
+            match action with
+            | ClientAction.NewSession id ->
+                let id, state =
+                    if String.IsNullOrWhiteSpace id then
+                        requestId state
+                    else
+                        id, state
+
+                let next =
+                    { state with
+                        selected = id
+                        pendingCopy = None
+                        conversations = state.conversations.Add(id, draft state state.workdir)
+                        workView = ClientWorkView.Conversation
+                        panel = None
+                        feedback = { state.feedback with transient = None } }
+
+                update (ClientEvent.Act(queryConfiguration ())) next
+            | ClientAction.SelectSession id ->
+                let key = keyFor id state
+
+                let next =
+                    if state.conversations.ContainsKey key then
+                        state
+                    else
+                        let snapshot = state.sessions.TryFind id
+
+                        let view =
+                            { draft state (snapshot |> Option.map _.binding.workdir |> Option.defaultValue "") with
+                                session = Some id }
+
+                        { state with
+                            conversations = state.conversations.Add(key, view) }
+
+                let next =
+                    { next with
+                        selected = key
+                        pendingCopy = None
+                        workView = ClientWorkView.Conversation
+                        panel = None
+                        feedback = { next.feedback with transient = None } }
+
+                let next, historyEffects = history key None None next
+
+                if
+                    next.sessions.TryFind id
+                    |> Option.exists (fun snapshot ->
+                        snapshot.state <> "ended" && next.sessionInstance = Some snapshot.instance)
+                then
+                    next, historyEffects
+                else
+                    let loading, metadataEffects =
+                        update (ClientEvent.Act ClientAction.RefreshSelectedSessionMetadata) next
+
+                    loading, historyEffects @ metadataEffects
+            | ClientAction.RefreshSelectedSessionMetadata ->
+                match (conversation state).session with
+                | None -> state, []
+                | Some session when
+                    state.sessions.TryFind session
+                    |> Option.exists (fun snapshot -> snapshot.state <> "ended")
+                    ->
+                    state, []
+                | Some _ when not state.connected ->
+                    { state with
+                        feedback = localFeedback "session_metadata" "Reconnect to load Session metadata." state },
+                    []
+                | Some _ when hasPendingMetadata (Some state.selected) state -> state, []
+                | Some session -> requestSessionMetadata state.selected session state
+            | ClientAction.RefreshGitBranch ->
+                let view = conversation state
+
+                if
+                    String.IsNullOrWhiteSpace view.workdir
+                    || not (Path.IsPathFullyQualified view.workdir)
+                then
+                    state, []
+                elif
+                    view.gitBranchRequest
+                    |> Option.exists (fun (_, directory, session) -> directory = view.workdir && session = view.session)
+                then
+                    state, []
+                else
+                    let id, next = requestId state
+
+                    change
+                        state.selected
+                        (fun view ->
+                            { view with
+                                gitBranchRequest = Some(id, view.workdir, view.session) })
+                        next,
+                    [ ClientEffect.ReadGitBranch(state.selected, id, view.workdir) ]
+            | ClientAction.VisitSession(session, destination) ->
+                let selected, firstEffects =
+                    update (ClientEvent.Act(ClientAction.SelectSession session)) state
+
+                let arrived, nextEffects = update (ClientEvent.Act destination) selected
+                arrived, firstEffects @ nextEffects
+            | ClientAction.OpenPanel name ->
+                let owner = state.selected + "\u0000" + (conversation state).workdir
+
+                let browser =
+                    state.panelModels.TryFind state.selected
+                    |> Option.filter (fun model -> model.workspaceOwner = owner)
+
+                let savedData = browser |> Option.bind (fun model -> model.browserData.TryFind name)
+                let model = panelModel state
+
+                let next =
+                    { state with
+                        panel =
+                            Some
+                                { name = name
+                                  request = None
+                                  data = savedData |> Option.map ClientPanelData.ofWorkspace
+                                  notice = None } }
+
+                let requested =
+                    match name with
+                    | "sessions" -> Some(ClientAction.QuerySessions(sessionQuery model))
+                    | "model" -> Some(query (RequestOperation.Settings SettingsOperation.Get) "get" [] next)
+                    | "files" ->
+                        let model = browser |> Option.defaultValue TerminalPanelModel.empty
+
+                        if
+                            savedData
+                            |> Option.exists (function
+                                | WorkspaceReply.Search _ -> true
+                                | _ -> false)
+                        then
+                            Some(
+                                query
+                                    (RequestOperation.Workspace WorkspaceOperation.Search)
+                                    "search"
+                                    [ "path", ClientJson.value model.fileSearchDirectory
+                                      "query", ClientJson.value model.fileSearch ]
+                                    next
+                            )
+                        else
+                            let root =
+                                if model.directoryRoot = "" then
+                                    "."
+                                else
+                                    model.directoryRoot
+
+                            Some(
+                                query
+                                    (RequestOperation.Workspace WorkspaceOperation.List)
+                                    "list"
+                                    [ "path", ClientJson.value root ]
+                                    next
+                            )
+                    | "changes" ->
+                        Some(query (RequestOperation.Workspace WorkspaceOperation.GitStatus) "git_status" [] next)
+                    | "tools" -> None
+                    | _ -> None
+
+                match requested with
+                | Some action -> update (ClientEvent.Act action) next
+                | None when name = "tools" -> update (ClientEvent.Act(ClientAction.RefreshCapabilities("", None))) next
+                | None -> next, []
+            | ClientAction.OpenAttention ->
+                let model = panelModel state
+
+                let prior =
+                    model.attentionPrevious
+                    |> Option.defaultValue (
+                        model.sessionQuery,
+                        model.directoryFilter,
+                        model.stateFilter,
+                        model.attentionOnly,
+                        model.focusedSessionId,
+                        model.listSelections.TryFind "sessions:list",
+                        (if state.panel |> Option.exists (fun panel -> panel.name = "sessions") then
+                             state.interaction.terminal.View.Scrolls.TryFind "sessions:list"
+                         else
+                             model.browserScrolls.TryFind "sessions")
+                    )
+
+                let model =
+                    { model with
+                        attentionOnly = true
+                        attentionPrevious = Some prior
+                        sessionQuery = ""
+                        directoryFilter = ""
+                        stateFilter = "" }
+
+                let next =
+                    { state with
+                        panelModels = state.panelModels.Add(state.selected, model) }
+
+                update (ClientEvent.Act(ClientAction.OpenPanel "sessions")) next
+            | ClientAction.OpenCall callId ->
+                let model =
+                    { panelModel state with
+                        selectedCall = callId }
+
+                let next =
+                    { state with
+                        panelModels = state.panelModels.Add(state.selected, model) }
+
+                let opened, effects = update (ClientEvent.Act(ClientAction.OpenPanel "call")) next
+
+                if
+                    opened.calls.ContainsKey callId
+                    || (conversation opened).toolDetails.ContainsKey callId
+                then
+                    opened, effects
+                elif (conversation opened).session.IsSome then
+                    let loading, emitted =
+                        update
+                            (ClientEvent.Act(
+                                query
+                                    RequestOperation.History
+                                    "detail"
+                                    [ "view", ClientJson.value "conversation"; "record", ClientJson.value callId ]
+                                    opened
+                            ))
+                            opened
+
+                    loading, effects @ emitted
+                else
+                    opened, effects
+            | ClientAction.OpenEvidence record ->
+                let next, _ = update (ClientEvent.Act ClientAction.ShowConversation) state
+                update (ClientEvent.Act(ClientAction.LoadHistory(None, Some record))) next
+            | ClientAction.BrowseInput direction ->
+                match inputNavigation direction state with
+                | None -> state, []
+                | Some(key, entries, index) ->
+                    let next =
+                        updateEditor key (fun editor -> editor.Replace(if index < 0 then "" else entries[index])) state
+
+                    if index < 0 then
+                        next, []
+                    else
+                        { next with
+                            interaction =
+                                { next.interaction with
+                                    historyPositions = next.interaction.historyPositions.Add(key, (entries, index)) } },
+                        []
+            | ClientAction.SetEditor(key, editor) ->
+                let next = updateEditor key (fun _ -> editor) state
+
+                match next.interaction.referenceOrigin, next.panel with
+                | Some(target, start), Some panel when
+                    panel.name = "reference" && target = next.selected && key = target + ":message"
+                    ->
+                    if
+                        editor.Cursor <= start
+                        || start >= editor.Length
+                        || editor.Text[start] <> '@'
+                        || editor.Text.Substring(start, editor.Cursor - start)
+                           |> Seq.exists Char.IsWhiteSpace
+                    then
+                        update
+                            (ClientEvent.Act ClientAction.ClosePanel)
+                            { next with
+                                interaction =
+                                    { next.interaction with
+                                        referenceOrigin = None } }
+                    else
+                        let query = editor.Text.Substring(start + 1, editor.Cursor - start - 1)
+                        let model = panelModel next
+
+                        if model.referenceQuery = query then
+                            next, []
+                        else
+                            { next with
+                                panelModels = next.panelModels.Add(target, { model with referenceQuery = query }) },
+                            [ ClientEffect.DelayReferenceSearch(target, key, editor.Version, query) ]
+                | _ -> next, []
+            | ClientAction.SearchReferences target ->
+                if target <> state.selected then
+                    state, []
+                else
+                    let model = panelModel state
+
+                    let queryText =
+                        if state.panel |> Option.exists (fun panel -> panel.name = "reference") then
+                            model.referenceQuery
+                        else
+                            model.path
+
+                    let owner = target + "\u0000" + (conversation state).workdir
+
+                    let directory =
+                        if model.workspaceOwner <> owner || model.directoryRoot = "" then
+                            "."
+                        else
+                            model.directoryRoot
+
+                    let next =
+                        { state with
+                            panelModels =
+                                state.panelModels.Add(
+                                    target,
+                                    TerminalPanelModel.update
+                                        (TerminalPanelAction.SetFileSearch(queryText, directory))
+                                        model
+                                ) }
+
+                    update
+                        (ClientEvent.Act(
+                            query
+                                (RequestOperation.Workspace WorkspaceOperation.Search)
+                                "search"
+                                [ "path", ClientJson.value directory; "query", ClientJson.value queryText ]
+                                next
+                        ))
+                        next
+            | ClientAction.SubmitComposer ->
+                let view = conversation state
+                let key = state.selected + (if view.shellMode then ":shell" else ":message")
+
+                let editor =
+                    state.interaction.editors.TryFind key
+                    |> Option.defaultWith (fun () -> TextEditor())
+
+                let text = editor.Text
+                let dispatch action next = update (ClientEvent.Act action) next
+
+                if text.EndsWith('\\') then
+                    updateEditor key (fun value -> value.DeleteBackward().Insert "\n") state, []
+                elif
+                    String.IsNullOrWhiteSpace text
+                    && view.references.IsEmpty
+                    && not (hasPendingCapture state.selected state)
+                then
+                    state, []
+                elif view.shellMode then
+                    if view.shellRunning.IsSome then
+                        state, []
+                    else
+                        let id, next = requestId state
+                        let next, effects = dispatch (ClientAction.RunShell(id, text)) next
+
+                        if next.conversations[state.selected].shellRunning = Some id then
+                            updateEditor key (fun value -> value.Replace "") next, effects
+                        else
+                            next, effects
+                else
+                    match ClientCommands.parse text with
+                    | Some action ->
+                        let action, next =
+                            match action with
+                            | ClientAction.NewSession _ ->
+                                let id, next = requestId state
+                                ClientAction.NewSession id, next
+                            | _ -> action, state
+
+                        let next, effects = dispatch action next
+
+                        match action with
+                        | ClientAction.RenameSession _ -> next, effects
+                        | _ -> updateEditor key (fun value -> value.Replace "") next, effects
+                    | None when text.StartsWith('/') ->
+                        dispatch
+                            (ClientAction.Notice "Unknown command. Edit the command or remove / to send a message.")
+                            state
+                    | None ->
+                        let id, next = requestId state
+
+                        dispatch
+                            (ClientAction.SubmitDraft(id, state.selected, key, text, editor.Version, view.references))
+                            next
+            | ClientAction.RefreshLayout -> state, []
+            | ClientAction.SetReader(key, reader) ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            readers = state.interaction.readers.Add(key, reader) } },
+                []
+            | ClientAction.SetPanelEditor(key, editor) ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            panelEditors = state.interaction.panelEditors.Add(key, editor) } },
+                []
+            | ClientAction.SetCompletion(key, completion) ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            completions = state.interaction.completions.Add(key, completion) } },
+                []
+            | ClientAction.LoadPreferences result ->
+                let interaction =
+                    match result with
+                    | Ok preferences ->
+                        { state.interaction with
+                            preferences = preferences
+                            preferencesNotice = None }
+                    | Error problem ->
+                        { state.interaction with
+                            preferencesNotice = Some problem }
+
+                { state with interaction = interaction }, []
+            | ClientAction.EditPreferences draft ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            preferencesDraft = draft } },
+                []
+            | ClientAction.SelectPreferenceAction action ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            preferenceAction = action } },
+                []
+            | ClientAction.ReadingRegionChanged region ->
+                if region = "reader" || region = "conversation" then
+                    { state with
+                        interaction =
+                            { state.interaction with
+                                lastReadingRegion = state.interaction.lastReadingRegion.Add(state.selected, region) } },
+                    []
+                else
+                    state, []
+            | ClientAction.RevealSearchResult id ->
+                let reader =
+                    state.interaction.readers.TryFind state.selected
+                    |> Option.defaultWith (fun () -> TranscriptState())
+
+                let returning =
+                    state.panel
+                    |> Option.map (fun panel -> state.selected, panel, reader.Bookmark(), (conversation state).expanded)
+
+                let next =
+                    { state with
+                        interaction =
+                            { state.interaction with
+                                searchReturn = returning } }
+
+                let next, effects = update (ClientEvent.Act ClientAction.ClosePanel) next
+
+                let next, loading =
+                    update (ClientEvent.Act(ClientAction.LoadHistory(None, Some id))) next
+
+                next, effects @ loading
+            | ClientAction.ReturnToSearch ->
+                match state.interaction.searchReturn with
+                | Some(target, panel, bookmark, _) when target = state.selected ->
+                    let next, effects = update (ClientEvent.Act(ClientAction.RestorePanel panel)) state
+
+                    let reader =
+                        next.interaction.readers.TryFind target
+                        |> Option.defaultWith (fun () -> TranscriptState())
+
+                    { next with
+                        interaction =
+                            { next.interaction with
+                                readers = next.interaction.readers.Add(target, reader.RestoreBookmark bookmark)
+                                searchReturn = None } },
+                    effects
+                | _ -> state, []
+            | ClientAction.InsertComposerText part ->
+                let view = conversation state
+                let key = state.selected + (if view.shellMode then ":shell" else ":message")
+
+                let editor =
+                    state.interaction.editors.TryFind key
+                    |> Option.defaultWith (fun () -> TextEditor())
+
+                let position = editor.Cursor
+                let before = editor.Text.Substring(0, position)
+
+                let canComplete =
+                    not editor.HasSelection
+                    && not view.shellMode
+                    && (position = 0 || Char.IsWhiteSpace before[before.Length - 1])
+                    && before.Split("```").Length % 2 = 1
+                    && before.Split('`').Length % 2 = 1
+
+                if part = "!" && position = 0 && not view.shellMode then
+                    update (ClientEvent.Act(ClientAction.SetShellMode true)) state
+                else
+                    let next, effects =
+                        update (ClientEvent.Act(ClientAction.SetEditor(key, editor.Insert part))) state
+
+                    if part = "@" && canComplete then
+                        let model = panelModel next
+
+                        let next =
+                            { next with
+                                interaction =
+                                    { next.interaction with
+                                        referenceOrigin = Some(next.selected, position) }
+                                panelModels = next.panelModels.Add(next.selected, { model with referenceQuery = "" }) }
+
+                        let next, opening =
+                            update (ClientEvent.Act(ClientAction.OpenPanel "reference")) next
+
+                        next, effects @ opening
+                    else
+                        next, effects
+            | ClientAction.UpdatePanel(target, action) ->
+                let model =
+                    state.panelModels.TryFind target |> Option.defaultValue TerminalPanelModel.empty
+
+                { state with
+                    panelModels = state.panelModels.Add(target, TerminalPanelModel.update action model) },
+                []
+            | ClientAction.ClosePanel ->
+                let model = panelModel state
+
+                let model =
+                    match state.panel, model.attentionPrevious with
+                    | Some panel, Some(query, directory, stateFilter, attention, focused, selected, scroll) when
+                        panel.name = "sessions"
+                        ->
+                        { model with
+                            sessionQuery = query
+                            directoryFilter = directory
+                            stateFilter = stateFilter
+                            attentionOnly = attention
+                            focusedSessionId = focused
+                            listSelections =
+                                match selected with
+                                | Some id -> model.listSelections.Add("sessions:list", id)
+                                | None -> model.listSelections.Remove "sessions:list"
+                            browserScrolls =
+                                match scroll with
+                                | Some offset -> model.browserScrolls.Add("sessions", offset)
+                                | None -> model.browserScrolls.Remove "sessions"
+                            attentionPrevious = None }
+                    | _ -> model
+
+                let closed =
+                    { state with
+                        panel = None
+                        panelModels = state.panelModels.Add(state.selected, model) }
+
+                let returnOwner =
+                    state.interaction.panelReturn |> Option.map (fun (owner, _, _) -> owner)
+
+                match returnOwner with
+                | Some owner when owner <> state.selected ->
+                    update (ClientEvent.Act(ClientAction.SelectSession owner)) closed
+                | _ -> closed, []
+            | ClientAction.RestorePanel saved ->
+                let state =
+                    match state.interaction.searchReturn with
+                    | Some(target, panel, _, expanded) when target = state.selected && panel.name = saved.name ->
+                        change target (fun view -> { view with expanded = expanded }) state
+                    | _ -> state
+
+                let browser = saved.name = "files" || saved.name = "changes"
+                let owner = state.selected + "\u0000" + (conversation state).workdir
+
+                let browserData =
+                    if browser then
+                        state.panelModels.TryFind state.selected
+                        |> Option.filter (fun model -> model.workspaceOwner = owner)
+                        |> Option.bind (fun model -> model.browserData.TryFind saved.name)
+                    else
+                        None
+
+                { state with
+                    panel =
+                        Some
+                            { saved with
+                                request = None
+                                data =
+                                    if browser then
+                                        browserData |> Option.map ClientPanelData.ofWorkspace
+                                    else
+                                        saved.data } },
+                []
+            | ClientAction.OpenWorkspace ->
+                let next =
+                    { state with
+                        workView = ClientWorkView.Conversation
+                        panel = None }
+
+                if (conversation next).reader.IsSome then
+                    change next.selected (fun view -> { view with readerVisible = true }) next, []
+                else
+                    update (ClientEvent.Act(ClientAction.OpenPanel "files")) next
+            | ClientAction.InspectReference token ->
+                match
+                    (conversation state).references
+                    |> List.tryFind (fun reference -> reference.token = token)
+                with
+                | None ->
+                    { state with
+                        feedback = localFeedback "references" "Reference is no longer available." state },
+                    []
+                | Some reference ->
+                    let next =
+                        { state with
+                            workView = ClientWorkView.Conversation
+                            panel = None }
+
+                    change
+                        next.selected
+                        (fun view ->
+                            { view with
+                                readerVisible = true
+                                reader =
+                                    Some
+                                        { kind = "reference"
+                                          path = reference.label
+                                          request = None
+                                          data =
+                                            Some(ClientPanelData.Workspace(WorkspaceReply.Capture reference.source))
+                                          notice = None } })
+                        next,
+                    []
+            | ClientAction.CloseReader ->
+                change state.selected (fun view -> { view with readerVisible = false }) state, []
+            | ClientAction.ShowConversation ->
+                let next =
+                    { state with
+                        workView = ClientWorkView.Conversation
+                        panel = None }
+
+                change next.selected (fun view -> { view with readerVisible = false }) next, []
+            | ClientAction.CloseSettings ->
+                { state with
+                    workView = ClientWorkView.Conversation
+                    panel = None },
+                []
+            | ClientAction.OpenSettings ->
+                let next =
+                    { state with
+                        workView = ClientWorkView.Settings
+                        panel = None
+                        settings = { state.settings with notice = None } }
+
+                update (ClientEvent.Act(query (RequestOperation.Settings SettingsOperation.Get) "get" [] next)) next
+            | ClientAction.SendMessage(id, text) ->
+                beginMessage state.selected (conversation state).references id text false None state
+            | ClientAction.SubmitDraft(id, target, editorKey, text, editorVersion, references) ->
+                let next, effects = beginMessage target references id text false None state
+
+                let accepted =
+                    next.pending.ContainsKey id
+                    || (next.queued.TryFind target
+                        |> Option.exists (List.exists (fun message -> message.id = id)))
+
+                if accepted then
+                    let editor =
+                        state.interaction.editors.TryFind editorKey
+                        |> Option.defaultWith (fun () -> TextEditor())
+
+                    let next, submittedEditor =
+                        if editor.Version = editorVersion && editor.Text = text then
+                            let cleared = updateEditor editorKey (fun current -> current.Replace "") next
+                            cleared, (editor, cleared.interaction.editors[editorKey].Version)
+                        else
+                            next, (TextEditor(text), -1L)
+
+                    { next with
+                        submittedDrafts =
+                            next.submittedDrafts
+                            |> Map.change
+                                id
+                                (Option.map (fun draft ->
+                                    { draft with
+                                        editor = Some submittedEditor })) },
+                    effects
+                else
+                    next, effects
+            | ClientAction.RetryPending id ->
+                match state.pending.TryFind id with
+                | Some pending when state.connected ->
+                    match pending.request with
+                    | Request.Message _ -> state, [ ClientEffect.Send pending.request ]
+                    | _ -> state, []
+                | _ ->
+                    { state with
+                        feedback =
+                            if state.connected then
+                                localFeedback "retry" "No unconfirmed message is available to retry." state
+                            else
+                                ClientFeedback.report
+                                    "connection"
+                                    (string (state.feedback.sequence + 1L))
+                                    None
+                                    "Reconnect before retrying admission. The request has not been resent."
+                                    state.feedback },
+                    []
+            | ClientAction.RestoreRecovered id ->
+                match state.recoveredDrafts.TryFind id with
+                | None ->
+                    { state with
+                        feedback = localFeedback "recovery" "Recovered message is unavailable." state },
+                    []
+                | Some recovered when recovered.admission = "accepted" ->
+                    { state with
+                        feedback =
+                            ClientFeedback.progress
+                                ("Admission was confirmed. The message is already in the Session history.")
+                                state.feedback },
+                    []
+                | Some recovered ->
+                    let key = recovered.target + ":message"
+
+                    match state.conversations.TryFind recovered.target with
+                    | None ->
+                        { state with
+                            feedback = localFeedback "recovery" "The originating conversation is unavailable." state },
+                        []
+                    | Some _ when
+                        state.retainedNewerDrafts
+                        |> Map.exists (fun _ retained -> retained.recovered.target = recovered.target)
+                        ->
+                        { state with
+                            feedback =
+                                localFeedback
+                                    "recovery"
+                                    ("Return the retained newer draft before restoring another message.")
+                                    state },
+                        []
+                    | Some view ->
+                        let newer =
+                            { recovered = recovered
+                              editor = state.interaction.editors.TryFind key |> Option.defaultValue (TextEditor())
+                              references = view.references }
+
+                        let state =
+                            change
+                                recovered.target
+                                (fun view ->
+                                    { view with
+                                        references = recovered.references })
+                                state
+
+                        { state with
+                            interaction =
+                                { state.interaction with
+                                    editors = state.interaction.editors.Add(key, recovered.editor) }
+                            recoveredDrafts = state.recoveredDrafts.Remove id
+                            retainedNewerDrafts = state.retainedNewerDrafts.Add(id, newer)
+                            feedback =
+                                ClientFeedback.progress
+                                    ("Recovered message restored. The newer draft can be returned.")
+                                    state.feedback },
+                        []
+            | ClientAction.ReturnNewerDraft id ->
+                match state.retainedNewerDrafts.TryFind id with
+                | None ->
+                    { state with
+                        feedback = localFeedback "recovery" "The newer draft is unavailable." state },
+                    []
+                | Some retained ->
+                    let key = retained.recovered.target + ":message"
+
+                    match state.conversations.TryFind retained.recovered.target with
+                    | None ->
+                        { state with
+                            feedback = localFeedback "recovery" "The originating conversation is unavailable." state },
+                        []
+                    | Some view ->
+                        let current =
+                            state.interaction.editors.TryFind key |> Option.defaultValue (TextEditor())
+
+                        let recovered =
+                            { retained.recovered with
+                                text = current.Text
+                                editor = current
+                                references = view.references }
+
+                        let next =
+                            change
+                                retained.recovered.target
+                                (fun value ->
+                                    { value with
+                                        references = retained.references })
+                                state
+
+                        { next with
+                            interaction =
+                                { next.interaction with
+                                    editors = next.interaction.editors.Add(key, retained.editor) }
+                            recoveredDrafts = next.recoveredDrafts.Add(id, recovered)
+                            retainedNewerDrafts = next.retainedNewerDrafts.Remove id
+                            feedback =
+                                ClientFeedback.progress
+                                    ("Newer draft returned. The recovered message remains available.")
+                                    next.feedback },
+                        []
+            | ClientAction.CopyRecovered id ->
+                match state.recoveredDrafts.TryFind id with
+                | Some recovered -> state, [ ClientEffect.Copy recovered.text ]
+                | None ->
+                    { state with
+                        feedback = localFeedback "recovery" "Recovered message is unavailable." state },
+                    []
+            | ClientAction.RefreshCapabilities(queryText, cursor) ->
+                match (conversation state).session with
+                | None ->
+                    let view =
+                        { query = queryText
+                          entries = []
+                          cursor = None
+                          version = ""
+                          sessionId = ""
+                          status = "unavailable"
+                          notice = Some "Send a message to create a Session before inspecting its capabilities." }
+
+                    { state with
+                        capabilities = state.capabilities.Add(state.selected, view) },
+                    []
+                | Some session ->
+                    let previous = state.capabilities.TryFind state.selected
+
+                    if
+                        cursor.IsSome
+                        && (previous
+                            |> Option.exists (fun view ->
+                                view.sessionId <> session
+                                || view.query <> queryText
+                                || view.cursor <> cursor
+                                || view.status <> "ready"))
+                    then
+                        { state with
+                            feedback = localFeedback "capabilities" "Capabilities changed. Refresh the list." state },
+                        []
+                    else
+                        let view =
+                            { query = queryText
+                              entries =
+                                if cursor.IsSome then
+                                    previous |> Option.map _.entries |> Option.defaultValue []
+                                else
+                                    []
+                              cursor = cursor
+                              version =
+                                if cursor.IsSome then
+                                    previous |> Option.map _.version |> Option.defaultValue ""
+                                else
+                                    ""
+                              sessionId = session
+                              status = "loading"
+                              notice = None }
+
+                        let next =
+                            { state with
+                                capabilities = state.capabilities.Add(state.selected, view) }
+
+                        update
+                            (ClientEvent.Act(
+                                ClientAction.CreateRequest(
+                                    (RequestOperation.Settings SettingsOperation.Capabilities),
+                                    "capabilities",
+                                    [ "session_id", ClientJson.value session
+                                      "query", ClientJson.value queryText
+                                      "page_size", ClientJson.integer 30L
+                                      if cursor.IsSome then
+                                          "cursor", ClientJson.value cursor.Value ]
+                                )
+                            ))
+                            next
+            | ClientAction.BeginGoalEdit ->
+                match selectedSession state with
+                | None ->
+                    { state with
+                        feedback = localFeedback "goal" "Send a message before setting a goal." state },
+                    []
+                | Some session when session.parent.IsSome ->
+                    { state with
+                        feedback = localFeedback "goal" "Child assignments are changed from their parent Session." state },
+                    []
+                | Some session ->
+                    let model = panelModel state
+                    let goal = session.goal
+
+                    let fields =
+                        model.fieldDrafts.Add(
+                            (state.selected, "goal", "", "Objective"),
+                            goal |> Option.map _.objective |> Option.defaultValue ""
+                        )
+
+                    let model =
+                        { model with
+                            fieldDrafts = fields
+                            goalEdit = GoalEdit.Editing(goal |> Option.map _.revision) }
+
+                    { state with
+                        panelModels = state.panelModels.Add(state.selected, model) },
+                    []
+            | ClientAction.ReviewGoalEdit ->
+                match selectedSession state with
+                | Some session ->
+                    let model = panelModel state
+                    let revision = session.goal |> Option.map _.revision
+
+                    if model.goalEdit.isEditing && model.goalEdit.baseRevision <> revision then
+                        let model =
+                            { model with
+                                goalEdit = GoalEdit.Editing revision }
+
+                        { state with
+                            panelModels = state.panelModels.Add(state.selected, model)
+                            feedback =
+                                ClientFeedback.progress
+                                    ("Current goal reviewed. Apply will send your complete draft.")
+                                    state.feedback },
+                        []
+                    else
+                        state, []
+                | None -> state, []
+            | ClientAction.ApplyGoalEdit ->
+                match selectedSession state with
+                | None ->
+                    { state with
+                        feedback = localFeedback "goal" "This Session is unavailable." state },
+                    []
+                | Some session when session.parent.IsSome ->
+                    { state with
+                        feedback = localFeedback "goal" "Child assignments are changed from their parent Session." state },
+                    []
+                | Some session ->
+                    let model = panelModel state
+                    let currentRevision = session.goal |> Option.map _.revision
+
+                    if not model.goalEdit.isEditing then
+                        { state with
+                            feedback = localFeedback "goal" "Open Edit goal before applying changes." state },
+                        []
+                    elif currentRevision <> model.goalEdit.baseRevision then
+                        { state with
+                            feedback =
+                                localFeedback
+                                    "goal"
+                                    ("Goal changed in another client. Review the current definition before applying this draft.")
+                                    state },
+                        []
+                    else
+                        let field name =
+                            model.fieldDrafts.TryFind(state.selected, "goal", "", name)
+                            |> Option.defaultValue ""
+
+                        let objective = (field "Objective").Trim()
+
+
+                        if objective = "" then
+                            { state with
+                                feedback = localFeedback "goal" "Enter a goal objective." state },
+                            []
+                        else
+                            let id, next = requestId state
+
+                            let request =
+                                { session = session.session
+                                  expected_revision = model.goalEdit.baseRevision |> Option.defaultValue 0L
+                                  definition = Some { objective = objective } }
+
+                            send state.selected "goal" (Request.Control(id, ControlRequest.Goal request)) next
+            | ClientAction.QuerySessions query ->
+                let id, next = requestId state
+                sendRequest "sessions" (Request.Sessions(id, query)) next
+            | ClientAction.CreateRequest(requestOperation, operation, fields) ->
+                let id, next = requestId state
+
+                let fields =
+                    if operation = "configuration" && (conversation state).session.IsNone then
+                        fields @ [ "workdir", ClientJson.value (conversation state).workdir ]
+                    else
+                        fields
+
+                try
+                    let request = Request.create id requestOperation fields
+                    update (ClientEvent.Act(ClientAction.SendRequest(operation, request))) next
+                with failure ->
+                    { next with
+                        feedback =
+                            ClientFeedback.report
+                                (localOwner next.selected operation)
+                                operation
+                                (Some next.selected)
+                                failure.Message
+                                next.feedback },
+                    []
+            | ClientAction.SendRequest(operation, request) -> sendRequest operation request state
+            | ClientAction.SendControl control ->
+                let id, next = requestId state
+                sendRequest "control" (Request.Control(id, control)) next
+            | ClientAction.RenameSession title -> rename title state
+            | ClientAction.LoadHistory(cursor, around) ->
+                let view = conversation state
+
+                match around, view.historyRequest with
+                | Some target, Some(_, activeAround) when view.session.IsSome && state.connected ->
+                    change
+                        state.selected
+                        (fun value ->
+                            { value with
+                                desiredHistoryTarget = if activeAround = Some target then None else Some target
+                                reveal = if activeAround = Some target then Some target else None })
+                        state,
+                    []
+                | _ -> history state.selected cursor around state
+            | ClientAction.LoadRecordText(displayId, field) -> ClientReads.loadText displayId field state
+            | ClientAction.LoadContentPart(displayId, index) -> ClientReads.loadPart displayId index state
+            | ClientAction.ClearReveal id ->
+                change
+                    state.selected
+                    (fun v ->
+                        { v with
+                            reveal = if v.reveal = Some id then None else v.reveal
+                            desiredHistoryTarget =
+                                if v.desiredHistoryTarget = Some id then
+                                    None
+                                else
+                                    v.desiredHistoryTarget })
+                    state,
+                []
+            | ClientAction.ToggleDetails id ->
+                let next =
+                    change
+                        state.selected
+                        (fun v ->
+                            { v with
+                                expanded =
+                                    if v.expanded.Contains id then
+                                        v.expanded.Remove id
+                                    else
+                                        v.expanded.Add id })
+                        state
+
+                let view = conversation next
+
+                match view.items.TryFind id with
+                | Some value when view.expanded.Contains id && value.kind = "tool" && value.call.IsSome ->
+                    update
+                        (ClientEvent.Act(
+                            query
+                                RequestOperation.History
+                                "detail"
+                                [ "view", ClientJson.value "conversation"
+                                  "record", ClientJson.value value.call.Value ]
+                                next
+                        ))
+                        next
+                | Some value when view.expanded.Contains id && value.availability = Some "chunked" ->
+                    update (ClientEvent.Act(ClientAction.LoadRecordText(id, "text"))) next
+                | _ -> next, []
+            | ClientAction.SetBinding(workdir, model, effort) ->
+                let view = conversation state
+
+                if view.session.IsNone then
+                    let directoryChanged = workdir |> Option.exists ((<>) view.workdir)
+
+                    let choose (current: BindingChoice) selection =
+                        let current =
+                            if directoryChanged then
+                                current.withDefault None
+                            else
+                                current
+
+                        current.choose selection
+
+                    let next =
+                        change
+                            state.selected
+                            (fun v ->
+                                { v with
+                                    workdir = defaultArg workdir v.workdir
+                                    modelChoice = choose v.modelChoice model
+                                    effortChoice = choose v.effortChoice effort })
+                            state
+
+                    if directoryChanged then
+                        update (ClientEvent.Act(queryConfiguration ())) next
+                    else
+                        next, []
+                else if workdir.IsNone && model.IsNone && effort.IsNone then
+                    state, []
+                else
+                    let change =
+                        { BindingRequest.empty with
+                            workdir = workdir
+                            model = model
+                            reasoning_effort = effort |> Option.map Some }
+
+                    update (ClientEvent.Act(control (fun session -> ControlRequest.Bind(session, change)) state)) state
+            | ClientAction.ClearEffort ->
+                if (conversation state).session.IsNone then
+                    let next =
+                        change
+                            state.selected
+                            (fun v ->
+                                { v with
+                                    effortChoice = BindingChoice.Inherited((draft state v.workdir).effort) })
+                            state
+
+                    update (ClientEvent.Act(queryConfiguration ())) next
+                else
+                    update
+                        (ClientEvent.Act(
+                            control
+                                (fun session ->
+                                    ControlRequest.Bind(
+                                        session,
+                                        { BindingRequest.empty with
+                                            reasoning_effort = Some None }
+                                    ))
+                                state
+                        ))
+                        state
+            | ClientAction.SetShellMode enabled ->
+                change state.selected (fun v -> { v with shellMode = enabled }) state, []
+            | ClientAction.SetShellSharing enabled ->
+                change state.selected (fun v -> { v with shareShell = enabled }) state, []
+            | ClientAction.RunShell(id, command) ->
+                let view = conversation state
+
+                if view.session.IsSome && (selectedSession state).IsNone then
+                    { state with
+                        feedback =
+                            localFeedback
+                                "shell"
+                                ("Session metadata is unavailable. Refresh it before running a local command.")
+                                state },
+                    []
+                elif view.shellRunning.IsSome then
+                    { state with
+                        feedback = localFeedback "shell" "A user command is already running in this conversation." state },
+                    []
+                elif String.IsNullOrWhiteSpace command then
+                    state, []
+                else
+                    let next =
+                        change
+                            state.selected
+                            (fun v ->
+                                { v with
+                                    shellMode = true
+                                    shellRunning = Some id
+                                    shellPending = false })
+                            state
+                        |> add
+                            state.selected
+                            { item
+                                  ("shell:" + id)
+                                  "shell"
+                                  ("User shell · " + command)
+                                  ""
+                                  ClientItemSource.Local
+                                  "running" with
+                                metadata =
+                                    Some(
+                                        JsonSerializer.SerializeToElement
+                                            {| command = command
+                                               directory = view.workdir
+                                               host = state.machineName
+                                               share = view.shareShell |}
+                                    ) }
+
+                    let previous =
+                        next.interaction.shellHistory.TryFind state.selected |> Option.defaultValue []
+
+                    { next with
+                        interaction =
+                            { next.interaction with
+                                shellHistory =
+                                    next.interaction.shellHistory.Add(
+                                        state.selected,
+                                        command :: (previous |> List.filter ((<>) command))
+                                    ) } },
+                    [ ClientEffect.RunShell(state.selected, id, view.workdir, command, view.shareShell) ]
+            | ClientAction.Interrupt ->
+                let view = conversation state
+
+                if view.shellMode then
+                    match view.shellRunning with
+                    | Some id when not view.shellPending ->
+                        change state.selected (fun v -> { v with shellPending = true }) state,
+                        [ ClientEffect.InterruptShell id ]
+                    | _ -> state, []
+                elif hasPendingCancel state.selected state then
+                    state, []
+                else
+                    update (ClientEvent.Act(control ControlRequest.Cancel state)) state
+            | ClientAction.RemoveReference token ->
+                change
+                    state.selected
+                    (fun v ->
+                        { v with
+                            references = v.references |> List.filter (fun r -> r.token <> token) })
+                    state,
+                []
+            | ClientAction.CopySelection key ->
+                match state.interaction.readers.TryFind key with
+                | Some reader when reader.SelectedText <> "" ->
+                    { state with pendingCopy = None }, [ ClientEffect.CopySelection(key, reader) ]
+                | _ -> state, []
+            | ClientAction.CopyLatest ->
+                let latest =
+                    ConversationItems.ordered (conversation state)
+                    |> List.tryFindBack (fun i -> i.kind = "assistant" && i.state = "complete")
+
+                match latest with
+                | Some reply -> update (ClientEvent.Act(ClientAction.CopyItem(reply.id, "text"))) state
+                | None ->
+                    { state with
+                        pendingCopy = None
+                        feedback = localFeedback "copy" "No completed reply is available to copy." state },
+                    []
+            | ClientAction.CopyItem(displayId, field) -> ClientReads.copyItem displayId field state
+            | ClientAction.Copy text -> { state with pendingCopy = None }, [ ClientEffect.Copy text ]
+            | ClientAction.ValidationFailed(action, text) ->
+                { state with
+                    feedback = localFeedback action text state },
+                []
+            | ClientAction.Notice text ->
+                { state with
+                    feedback = localFeedback "notice" text state },
+                []
+            | ClientAction.Progress text ->
+                { state with
+                    feedback = ClientFeedback.progress text state.feedback },
+                []
+            | ClientAction.DismissNotice ->
+                { state with
+                    feedback = ClientFeedback.dismiss state.feedback },
+                []
+            | ClientAction.ChangePreferences(value, persist) ->
+                match ClientPreferences.validate value with
+                | Error problem ->
+                    { state with
+                        interaction =
+                            { state.interaction with
+                                preferencesNotice = Some problem } },
+                    []
+                | Ok value ->
+                    let operation, next = requestId state
+
+                    { next with
+                        interaction =
+                            { next.interaction with
+                                preferences = value
+                                preferencesDraft = None
+                                preferencesPending = if persist then Some operation else None
+                                preferencesNotice =
+                                    Some(
+                                        if persist then
+                                            "Saving interface preferences…"
+                                        else
+                                            "Applied for this client."
+                                    ) } },
+                    (if persist then
+                         [ ClientEffect.SavePreferences(operation, value) ]
+                     else
+                         [])
+            | ClientAction.Quit -> state, [ ClientEffect.Quit ]
+            | ClientAction.QuitAgent -> state, [ ClientEffect.QuitAgent ]
+        | ClientEvent.ReferenceSearchDue(target, key, version, queryText) ->
+            let model = panelModel state
+
+            if
+                target = state.selected
+                && state.panel |> Option.exists (fun panel -> panel.name = "reference")
+                && state.interaction.referenceOrigin
+                   |> Option.exists (fun (owner, _) -> owner = target)
+                && state.interaction.editors.TryFind key
+                   |> Option.exists (fun editor -> editor.Version = version)
+                && model.referenceQuery = queryText
+                && not (
+                    model.fileSearch = queryText
+                    && (state.panel |> Option.exists (fun panel -> panel.request.IsSome)
+                        || model.fileSearchResult |> Option.exists (fun (query, _) -> query = queryText))
+                )
+            then
+                update (ClientEvent.Act(ClientAction.SearchReferences target)) state
+            else
+                state, []
+        | ClientEvent.ClipboardStarted(operation, target, selection) ->
+            let feedback = ClientFeedback.resolve (localOwner target "copy") state.feedback
+
+            { state with
+                interaction =
+                    { state.interaction with
+                        clipboardPending = Some(operation, target, selection) }
+                feedback =
+                    if target = state.selected then
+                        ClientFeedback.progress "Copying..." feedback
+                    else
+                        feedback },
+            []
+        | ClientEvent.ClipboardFinished(operation, target, result) ->
+            match state.interaction.clipboardPending with
+            | Some(current, owner, selection) when current = operation && owner = target ->
+                let feedback =
+                    match result with
+                    | Ok() -> ClientFeedback.resolve (localOwner target "copy") state.feedback
+                    | Error text ->
+                        ClientFeedback.report (localOwner target "copy") operation (Some target) text state.feedback
+
+                let next =
+                    { state with
+                        interaction =
+                            { state.interaction with
+                                clipboardPending = None }
+                        feedback =
+                            if Result.isOk result && target = state.selected then
+                                ClientFeedback.progress "Copied." feedback
+                            else
+                                feedback }
+
+                match result, selection with
+                | Ok(), Some(key, snapshot) -> updateCore (ClientEvent.SelectionCopied(key, snapshot)) next
+                | _ -> next, []
+            | _ -> state, []
+        | ClientEvent.SelectionCopied(key, snapshot) ->
+            { state with
+                interaction =
+                    { state.interaction with
+                        readers =
+                            state.interaction.readers
+                            |> Map.change key (Option.map (fun reader -> reader.ClearCopiedSelection snapshot)) } },
+            []
+        | ClientEvent.PreferencesSaved(operation, result) ->
+            if state.interaction.preferencesPending <> Some operation then
+                state, []
+            else
+                { state with
+                    interaction =
+                        { state.interaction with
+                            preferencesPending = None
+                            preferencesNotice =
+                                Some(
+                                    match result with
+                                    | Ok() -> "Saved interface preferences."
+                                    | Error text -> "Applied for this client; save failed: " + text
+                                ) } },
+                []
+        | ClientEvent.GitBranchRead(target, id, directory, branch) ->
+            match state.conversations.TryFind target with
+            | Some view when
+                view.gitBranchRequest = Some(id, directory, view.session)
+                && view.workdir = directory
+                ->
+                change
+                    target
+                    (fun view ->
+                        { view with
+                            gitBranchCache = Some(directory, view.session, branch)
+                            gitBranchRequest = None })
+                    state,
+                []
+            | _ -> state, []
+        | ClientEvent.Disconnected reason ->
+            if not state.connected then
+                state, []
+            else
+                let pendingMessages =
+                    state.messageOrder
+                    |> List.choose (fun id ->
+                        state.pending.TryFind id
+                        |> Option.bind (fun pending ->
+                            match pending.request with
+                            | Request.Message message when not message.context_only -> Some(pending.target, message)
+                            | _ -> None))
+
+                let queuedMessages =
+                    state.queued
+                    |> Map.toList
+                    |> List.collect (fun (target, messages) ->
+                        messages
+                        |> List.filter (fun message -> not message.context_only)
+                        |> List.map (fun message -> target, message))
+
+                let queuedIds =
+                    state.queued
+                    |> Map.toSeq
+                    |> Seq.collect (fun (_, messages) -> messages |> Seq.map _.id)
+                    |> Set.ofSeq
+
+                let retained =
+                    state.pending
+                    |> Map.filter (fun _ request ->
+                        match request.request with
+                        | Request.Message _ -> true
+                        | _ -> false)
+
+                let next =
+                    { state with
+                        connected = false
+                        pendingCopy = None
+                        pending = retained
+                        metadataRefresh = []
+                        capabilities =
+                            state.capabilities
+                            |> Map.map (fun _ view ->
+                                { view with
+                                    status = "unavailable"
+                                    cursor = None
+                                    notice = Some "Disconnected. Refresh capabilities after reconnecting." })
+                        queued = Map.empty
+                        feedback =
+                            ClientFeedback.report
+                                "connection"
+                                (string (state.feedback.sequence + 1L))
+                                None
+                                ("Disconnected: "
+                                 + reason
+                                 + ". Pending admission is unknown; inspect or retry the same request explicitly.")
+                                (state.pending
+                                 |> Map.fold
+                                     (fun feedback id pending ->
+                                         if pending.current && pending.operation = "session_metadata" then
+                                             ClientFeedback.report
+                                                 (requestOwner pending)
+                                                 id
+                                                 (Some pending.target)
+                                                 "Disconnected before Session metadata arrived."
+                                                 feedback
+                                         else
+                                             feedback)
+                                     state.feedback) }
+
+                let views =
+                    next.conversations
+                    |> Map.map (fun _ view ->
+                        { view with
+                            historyRequest = None
+                            desiredHistoryTarget = None
+                            reveal = None
+                            items =
+                                view.items
+                                |> Map.map (fun _ item ->
+                                    if item.state = "sharing" then
+                                        { item with
+                                            state = "unconfirmed"
+                                            label = item.label.Replace(" · sharing", " · share unconfirmed") }
+                                    elif item.state = "streaming" then
+                                        { item with
+                                            state = "interrupted"
+                                            label = "Interrupted · output may be incomplete"
+                                            availability = Some "partial" }
+                                    else
+                                        item) })
+
+                let next = { next with conversations = views }
+
+                let next =
+                    (next, pendingMessages)
+                    ||> List.fold (fun current (target, message) -> recoverMessage target message "unknown" current)
+
+                let next =
+                    (next, queuedMessages)
+                    ||> List.fold (fun current (target, message) -> recoverMessage target message "not sent" current)
+
+                { next with
+                    submittedDrafts = next.submittedDrafts |> Map.filter (fun id _ -> not (queuedIds.Contains id)) },
+                []
+        | ClientEvent.Reconnected ->
+            let next =
+                { state with
+                    connected = true
+                    sessionInstance = None
+                    host = None
+                    metadataRefresh =
+                        state.selected :: (state.conversations |> Map.keys |> Seq.toList)
+                        |> List.distinct
+                    feedback =
+                        ClientFeedback.progress
+                            ("Reconnected; refreshing Session state and retained history.")
+                            (ClientFeedback.resolve "connection" state.feedback) }
+
+            next, []
+        | ClientEvent.ShellOutput(target, id, text) ->
+            let view = state.conversations[target]
+
+            match view.items.TryFind("shell:" + id) with
+            | Some previous ->
+                let prior = previous.text
+
+                let content =
+                    if text.StartsWith(prior, StringComparison.Ordinal) then
+                        ClientText.append (text.Substring prior.Length) previous.textContent
+                    else
+                        ClientText.ofString text
+
+                add target { previous with textContent = content } state, []
+            | None -> state, []
+        | ClientEvent.ShellFinished(target, id, share, result) ->
+            let text =
+                [ if result.captured && result.output <> "" then
+                      result.output
+                  if not result.captured then
+                      "[Command output was not captured]"
+                  if result.screenOmitted then
+                      "[Screen-control output omitted]"
+                  if result.partial then
+                      "[Command output capture partial]"
+                  if result.truncated then
+                      "[Output capture limit reached]" ]
+                |> String.concat "\n"
+
+            let outcome =
+                result.problem
+                |> Option.defaultValue (
+                    if result.interrupted then
+                        "Interrupted"
+                    else
+                        result.exitCode
+                        |> Option.map (sprintf "Exit %d")
+                        |> Option.defaultValue "Outcome unknown"
+                )
+
+            // The model's sourced execution record and the displayed output have
+            // different purposes. Keep exact boundaries so reopening can project
+            // the output without parsing or removing command-produced text.
+            let prefix =
+                "User shell: "
+                + result.command
+                + "\nDirectory: "
+                + result.directory
+                + "\n"
+                + outcome
+                + "\n"
+
+            let metadata =
+                JsonSerializer.SerializeToElement
+                    {| command = result.command
+                       directory = result.directory
+                       host = state.machineName
+                       exit_code = result.exitCode
+                       interrupted = result.interrupted
+                       captured = result.captured
+                       truncated = result.truncated
+                       output_kind = "stdio"
+                       screen_omitted = result.screenOmitted
+                       partial = result.partial
+                       problem = result.problem
+                       output_offset = prefix.Length
+                       output_length = result.output.Length |}
+
+            let next =
+                change
+                    target
+                    (fun v ->
+                        { v with
+                            shellRunning = None
+                            shellPending = false })
+                    state
+                |> add
+                    target
+                    { item
+                          ("shell:" + id)
+                          "shell"
+                          ("User shell · "
+                           + result.command
+                           + " · "
+                           + outcome
+                           + (if share then "" else " · local only"))
+                          result.output
+                          ClientItemSource.Local
+                          "complete" with
+                        metadata = Some metadata }
+
+            if not share then
+                next, []
+            else
+                let sent, effects =
+                    beginMessage target [] ("shell-" + id) (prefix + text) true (Some metadata) next
+
+                let accepted =
+                    sent.pending.ContainsKey("shell-" + id)
+                    || (sent.queued.TryFind target
+                        |> Option.exists (List.exists (fun message -> message.id = "shell-" + id)))
+
+                if accepted then
+                    sent, effects
+                else
+                    change
+                        target
+                        (fun view ->
+                            { view with
+                                items =
+                                    view.items
+                                    |> Map.change
+                                        ("shell:" + id)
+                                        (Option.map (fun item ->
+                                            { item with
+                                                label = item.label + " · not shared" })) })
+                        sent,
+                    effects
+        | ClientEvent.Received notification ->
+            match notification with
+            | Notification.Quitting _ ->
+                { state with
+                    feedback =
+                        ClientFeedback.progress
+                            "Agent shutdown requested. External cleanup may still be running."
+                            state.feedback },
+                []
+            | Notification.Host host when state.sessionInstance |> Option.exists ((<>) host.instance) -> state, []
+            | Notification.Host host ->
+                { state with
+                    host = Some host
+                    sessionInstance = Some host.instance },
+                []
+            | Notification.Session snapshot when
+                state.sessionInstance |> Option.exists ((<>) snapshot.instance)
+                || (state.sessions.TryFind snapshot.session
+                    |> Option.exists (fun previous ->
+                        previous.instance = snapshot.instance && previous.revision > snapshot.revision))
+                ->
+                state, []
+            | Notification.Session snapshot ->
+                let bindingChanged =
+                    state.sessions.TryFind snapshot.session
+                    |> Option.exists (fun previous -> previous.binding <> snapshot.binding)
+
+                let key =
+                    state.conversations
+                    |> Map.tryFindKey (fun _ view -> view.session = Some snapshot.session)
+                    |> Option.defaultWith (fun () ->
+                        if state.conversations.ContainsKey snapshot.selector then
+                            snapshot.selector
+                        else
+                            snapshot.session)
+
+                let next =
+                    { state with
+                        sessionInstance = Some snapshot.instance
+                        sessions = state.sessions.Add(snapshot.session, snapshot)
+                        metadataRefresh = state.metadataRefresh |> List.filter ((<>) key)
+                        feedback = ClientFeedback.resolve (operationOwner key "session_metadata") state.feedback }
+
+                let next =
+                    change
+                        key
+                        (fun v ->
+                            { v with
+                                session = Some snapshot.session
+                                workdir = snapshot.binding.workdir
+                                modelChoice = BindingChoice.Inherited(Some snapshot.binding.model)
+                                effortChoice = BindingChoice.Inherited snapshot.binding.reasoning_effort
+                                historyThrough =
+                                    if v.session = Some snapshot.session then
+                                        v.historyThrough
+                                        |> Option.filter (fun position -> position <= snapshot.history_position)
+                                    else
+                                        None
+                                historyRequest =
+                                    if v.session = Some snapshot.session then
+                                        v.historyRequest
+                                    else
+                                        None
+                                desiredHistoryTarget =
+                                    if v.session = Some snapshot.session then
+                                        v.desiredHistoryTarget
+                                    else
+                                        None
+                                reveal = if v.session = Some snapshot.session then v.reveal else None })
+                        next
+
+                let attention =
+                    let waitingGoal =
+                        snapshot.goal |> Option.exists (fun goal -> goal.state = "waiting")
+
+                    let ended =
+                        List.contains snapshot.state [ "completed"; "failed"; "closed"; "ended" ]
+
+                    if
+                        snapshot.blocked_calls.IsEmpty
+                        && (ended
+                            || (snapshot.state <> "paused" && snapshot.state <> "stopped" && not waitingGoal))
+                    then
+                        next.attention.Remove snapshot.session
+                    else
+                        next.attention.Add snapshot.session
+
+                let capabilities =
+                    if bindingChanged then
+                        next.capabilities
+                        |> Map.change
+                            key
+                            (Option.map (fun view ->
+                                { view with
+                                    status = "unavailable"
+                                    cursor = None
+                                    notice = Some "Session binding changed. Refresh capabilities." }))
+                    else
+                        next.capabilities
+
+                let next =
+                    { next with
+                        calls =
+                            next.calls
+                            |> Map.filter (fun _ call -> call.session <> snapshot.session || call.state = "settled") }
+
+                let next, callEffects =
+                    ((next, []), snapshot.active_calls)
+                    ||> List.fold (fun (current, effects) call ->
+                        let updated, more =
+                            updateCore (ClientEvent.Received(Notification.Call call)) current
+
+                        updated, effects @ more)
+
+                let next, effects =
+                    { next with
+                        attention = attention
+                        capabilities = capabilities
+                        pending =
+                            if bindingChanged then
+                                next.pending
+                                |> Map.map (fun _ pending ->
+                                    if pending.target = key && pending.operation = "capabilities" then
+                                        { pending with current = false }
+                                    else
+                                        pending)
+                            else
+                                next.pending }
+                    |> synchronizeHistory key
+
+                next, callEffects @ effects
+            | Notification.Accepted(id, session, input, sequence) ->
+                match state.pending.TryFind id with
+                | None -> state, []
+                | Some pending ->
+                    let wasRestored = isRestored id state
+
+                    let next =
+                        { state with
+                            pending = state.pending.Remove id
+                            messageOrder = state.messageOrder |> List.filter ((<>) id)
+                            submittedDrafts = state.submittedDrafts.Remove id
+                            recoveredDrafts =
+                                state.recoveredDrafts
+                                |> Map.change id (Option.map (fun draft -> { draft with admission = "accepted" }))
+                            retainedNewerDrafts = markRetainedAdmission id "accepted" state.retainedNewerDrafts
+                            panel =
+                                state.panel
+                                |> Option.map (fun panel ->
+                                    if panel.request = Some id then
+                                        { panel with request = None }
+                                    else
+                                        panel)
+                            settings =
+                                if state.settings.request = Some id then
+                                    { state.settings with request = None }
+                                else
+                                    state.settings
+                            feedback =
+                                if wasRestored then
+                                    ClientFeedback.progress
+                                        "Admission confirmed. The restored draft remains in the composer; review it before sending again."
+                                        state.feedback
+                                else
+                                    state.feedback }
+
+                    match pending.request with
+                    | Request.Message message ->
+                        let inputId = "input:" + input
+                        let confirmedId = shellDisplayId message |> Option.defaultValue inputId
+
+                        let next =
+                            match shellDisplayId message with
+                            | Some displayId ->
+                                { next with
+                                    shellInputs = next.shellInputs.Add("input:" + input, displayId) }
+                            | None -> next
+
+                        let next =
+                            change
+                                pending.target
+                                (fun v ->
+                                    let v =
+                                        if confirmedId <> inputId then
+                                            ConversationItems.remove (Set.singleton inputId) v
+                                        else
+                                            v
+
+                                    { ConversationItems.rename ("pending:" + id) confirmedId v with
+                                        session = Some session })
+                                next
+
+                        let label =
+                            if message.context_only then
+                                "User shell · shared"
+                            else
+                                "You"
+
+                        let kind = if message.context_only then "shell" else "user"
+
+                        let next =
+                            add
+                                pending.target
+                                (item inputId kind label message.text (ClientItemSource.Record sequence) "complete")
+                                next
+
+                        let waiting = next.queued.TryFind pending.target |> Option.defaultValue []
+
+                        let next =
+                            { next with
+                                queued = next.queued.Remove pending.target }
+
+                        let next, historyEffects = history pending.target None None next
+
+                        if not next.connected then
+                            next, historyEffects
+                        else
+                            waiting
+                            |> List.fold
+                                (fun (current, effects) queued ->
+                                    let request =
+                                        { queued with
+                                            target = MessageTarget.Session session }
+
+                                    let updated, emitted =
+                                        send pending.target "message" (Request.Message request) current
+
+                                    updated, effects @ emitted)
+                                (next, historyEffects)
+                    | _ ->
+                        { next with
+                            feedback =
+                                ClientFeedback.progress "Accepted; waiting for the resulting state." next.feedback },
+                        []
+            | Notification.HistoryLimit _ -> state, []
+            | Notification.Problem problem ->
+                let pending = problem.id |> Option.bind state.pending.TryFind
+
+                let state = ClientReads.failed pending state
+
+                let next =
+                    { state with
+                        pending =
+                            problem.id
+                            |> Option.map state.pending.Remove
+                            |> Option.defaultValue state.pending
+                        messageOrder =
+                            problem.id
+                            |> Option.map (fun id -> state.messageOrder |> List.filter ((<>) id))
+                            |> Option.defaultValue state.messageOrder
+
+                        panel =
+                            state.panel
+                            |> Option.map (fun p ->
+                                if pending.IsSome && p.request = problem.id then
+                                    { p with
+                                        notice = Some problem.text
+                                        request = None }
+                                else
+                                    p)
+                        settings =
+                            if pending.IsSome && state.settings.request = problem.id then
+                                { state.settings with
+                                    request = None
+                                    notice = Some problem.text }
+                            else
+                                state.settings }
+
+                match pending with
+                | Some request ->
+                    let next =
+                        change
+                            request.target
+                            (fun v ->
+                                let failedDefaults =
+                                    request.operation = "configuration" && currentDefaults request state
+
+                                { v with
+                                    modelChoice =
+                                        if failedDefaults then
+                                            v.modelChoice.withDefault None
+                                        else
+                                            v.modelChoice
+                                    effortChoice =
+                                        if failedDefaults then
+                                            v.effortChoice.withDefault None
+                                        else
+                                            v.effortChoice
+                                    reader =
+                                        v.reader
+                                        |> Option.map (fun reader ->
+                                            if reader.request = problem.id then
+                                                { reader with
+                                                    request = None
+                                                    notice = Some problem.text }
+                                            else
+                                                reader) })
+                            next
+
+                    match request.request with
+                    | Request.Message message ->
+                        let waiting =
+                            if message.target.IsSelector then
+                                next.queued.TryFind request.target |> Option.defaultValue []
+                            else
+                                []
+
+                        let affectedIds = message.id :: (waiting |> List.map _.id)
+
+                        let next =
+                            change
+                                request.target
+                                (ConversationItems.remove (
+                                    affectedIds |> List.map (fun id -> "pending:" + id) |> Set.ofList
+                                ))
+                                next
+
+                        let next =
+                            { next with
+                                queued = next.queued.Remove request.target }
+
+                        let next, toRecover =
+                            if message.context_only then
+                                let next =
+                                    match shellDisplayId message with
+                                    | Some displayId ->
+                                        change
+                                            request.target
+                                            (fun view ->
+                                                { view with
+                                                    items =
+                                                        view.items
+                                                        |> Map.change
+                                                            displayId
+                                                            (Option.map (fun entry ->
+                                                                { entry with
+                                                                    state = "complete"
+                                                                    label =
+                                                                        entry.label
+                                                                            .Replace(" · sharing", "")
+                                                                            .Replace(" · share unconfirmed", "")
+                                                                        + " · not shared" })) })
+                                            next
+                                    | None -> next
+
+                                next, waiting
+                            else
+                                next, message :: waiting
+
+                        let next =
+                            (next, toRecover)
+                            ||> List.fold (fun current queued -> recoverMessage request.target queued "refused" current)
+
+                        { next with
+                            submittedDrafts =
+                                affectedIds
+                                |> List.fold (fun drafts id -> drafts.Remove id) next.submittedDrafts
+                            retainedNewerDrafts = markRetainedAdmission message.id "refused" next.retainedNewerDrafts },
+                        []
+                    | Request.Control(_, ControlRequest.Goal _) ->
+                        { next with
+                            metadataRefresh = (next.metadataRefresh @ [ request.target ]) |> List.distinct },
+                        []
+                    | _ when request.operation = "capabilities" ->
+                        let capabilities =
+                            if request.current then
+                                next.capabilities
+                                |> Map.change
+                                    request.target
+                                    (Option.map (fun view ->
+                                        { view with
+                                            status = "failed"
+                                            notice = Some problem.text }))
+                            else
+                                next.capabilities
+
+                        { next with
+                            capabilities = capabilities },
+                        []
+                    | _ when request.operation = "history" ->
+                        let id = problem.id.Value
+
+                        let next =
+                            change
+                                request.target
+                                (fun view ->
+                                    match view.historyRequest with
+                                    | Some(current, around) when current = id && view.reveal = around ->
+                                        { view with reveal = None }
+                                    | _ -> view)
+                                next
+
+                        finishHistory request.target id next
+                    | _ -> next, []
+                | None -> next, []
+            | Notification.Settings(id, settings) ->
+                match state.pending.TryFind id with
+                | None -> state, []
+                | Some pending ->
+                    let next =
+                        { state with
+                            pending = state.pending.Remove id }
+
+                    if not pending.current then
+                        next, []
+                    elif pending.operation = "configuration" then
+                        let projectMatches =
+                            settings.project
+                            |> Option.forall (fun project ->
+                                state.conversations.TryFind pending.target
+                                |> Option.exists (fun view -> view.workdir = project.workdir))
+
+                        if not (currentDefaults pending state) || not projectMatches then
+                            next, []
+                        else
+                            let configured =
+                                { next with
+                                    configuration = Some settings }
+
+                            let next =
+                                change
+                                    pending.target
+                                    (fun view ->
+                                        if view.session.IsSome then
+                                            view
+                                        else
+                                            let defaults = draft configured view.workdir
+
+                                            { view with
+                                                modelChoice = view.modelChoice.withDefault defaults.model
+                                                effortChoice = view.effortChoice.withDefault defaults.effort })
+                                    configured
+
+                            { next with
+                                feedback =
+                                    if
+                                        (settings.effective.kind = "stub" || settings.effective.model = "echo")
+                                        && pending.target = next.selected
+                                    then
+                                        ClientFeedback.progress "Demo echo · /settings for a real model." next.feedback
+                                    else
+                                        next.feedback },
+                            []
+                    else
+                        let receive (panel: ClientPanel) =
+                            if panel.request = Some id then
+                                { panel with
+                                    request = None
+                                    data = Some(ClientPanelData.Settings settings)
+                                    notice =
+                                        if pending.operation = "set_defaults" then
+                                            Some "Defaults saved. Restart the backend to apply them."
+                                        else
+                                            None }
+                            else
+                                panel
+
+                        { next with
+                            settings = receive next.settings
+                            panel = next.panel |> Option.map receive
+                            panelModels =
+                                next.panelModels
+                                |> Map.change pending.target (fun model ->
+                                    Some
+                                        { defaultArg model TerminalPanelModel.empty with
+                                            settingsVersion = settings.version }) },
+                        []
+            | Notification.Workspace(id, reply) ->
+                match state.pending.TryFind id with
+                | None -> state, []
+                | Some pending ->
+                    let next =
+                        { state with
+                            pending = state.pending.Remove id }
+
+                    let panelData = ClientPanelData.ofWorkspace reply
+
+                    match reply with
+                    | WorkspaceReply.Capture captured ->
+                        let next =
+                            { next with
+                                panel =
+                                    next.panel
+                                    |> Option.map (fun panel ->
+                                        if pending.target = next.selected && panel.request = Some id then
+                                            { panel with request = None }
+                                        else
+                                            panel) }
+
+                        let token = captured.token
+
+                        let matchingDraft =
+                            pending.referenceDraft
+                            |> Option.forall (fun (key, version, _, _) ->
+                                state.interaction.editors.TryFind key
+                                |> Option.exists (fun editor -> editor.Version = version))
+
+                        if not matchingDraft then
+                            { next with
+                                feedback =
+                                    requestFeedback
+                                        pending
+                                        id
+                                        ("Reference selection changed; the newer draft was kept.")
+                                        next },
+                            []
+                        else
+                            let closeReferencePanel =
+                                (state.interaction.referenceOrigin
+                                 |> Option.exists (fun (target, _) -> target = pending.target))
+                                && (state.panel
+                                    |> Option.exists (fun panel -> panel.name = "reference" && panel.request = Some id))
+
+                            let reference =
+                                { token = token
+                                  label = captured.label
+                                  source = captured }
+
+                            let next =
+                                change
+                                    pending.target
+                                    (fun v ->
+                                        { v with
+                                            references = v.references @ [ reference ] })
+                                    { next with
+                                        feedback =
+                                            if pending.target = next.selected then
+                                                ClientFeedback.progress
+                                                    ("Added " + reference.label + " to message.")
+                                                    next.feedback
+                                            else
+                                                next.feedback }
+
+                            let next =
+                                match pending.referenceDraft with
+                                | Some(key, _, start, length) ->
+                                    updateEditor
+                                        key
+                                        (fun editor ->
+                                            ((editor.SetCursor start).SetCursor(start + length, true)).Insert "")
+                                        next
+                                | None -> next
+
+                            (if closeReferencePanel then
+                                 { next with
+                                     panel = None
+                                     interaction =
+                                         { next.interaction with
+                                             referenceOrigin = None } }
+                             else
+                                 next),
+                            []
+                    | WorkspaceReply.Preview _
+                    | WorkspaceReply.GitDiff _ ->
+                        match next.panel with
+                        | Some panel when panel.request = Some id && pending.target = next.selected ->
+                            { next with
+                                panel =
+                                    Some
+                                        { panel with
+                                            request = None
+                                            data = Some panelData
+                                            notice = None } },
+                            []
+                        | _ ->
+                            change
+                                pending.target
+                                (fun view ->
+                                    { view with
+                                        reader =
+                                            view.reader
+                                            |> Option.map (fun reader ->
+                                                if reader.request = Some id then
+                                                    { reader with
+                                                        request = None
+                                                        data = Some panelData
+                                                        notice = None }
+                                                else
+                                                    reader) })
+                                next,
+                            []
+                    | _ ->
+                        let currentDirectoryRequest =
+                            if pending.operation = "list" then
+                                match pending.request with
+                                | Request.Workspace _ ->
+                                    state.panelModels.TryFind pending.target
+                                    |> Option.exists (fun model ->
+                                        model.directoryRequests |> Map.exists (fun _ request -> request = id))
+                                | _ -> false
+                            else
+                                true
+
+                        let panel =
+                            next.panel
+                            |> Option.map (fun p ->
+                                if
+                                    p.request = Some id && pending.target = next.selected && currentDirectoryRequest
+                                then
+                                    { p with
+                                        request = None
+                                        data = Some panelData
+                                        notice = None }
+                                elif p.request = Some id && pending.target = next.selected then
+                                    { p with
+                                        request = None
+                                        data = None
+                                        notice = Some "Workspace changed. Refresh to browse." }
+                                else
+                                    p)
+
+                        { next with panel = panel }, []
+            | Notification.History(id, reply) ->
+                match state.pending.TryFind id with
+                | None -> state, []
+                | Some pending ->
+                    let next =
+                        { state with
+                            pending = state.pending.Remove id }
+
+                    match reply with
+                    | HistoryReply.ContentBytes slice -> ClientReads.contentReceived pending id (Some slice) next
+                    | HistoryReply.RecordText slice -> ClientReads.textReceived pending id (Some slice) next
+                    | HistoryReply.Conversation data ->
+                        if
+                            pending.operation = "history"
+                            && not (currentHistory pending.target id pending.request next)
+                        then
+                            next, []
+                        elif
+                            pending.operation = "history"
+                            && Result.isError (historySnapshot pending.request data)
+                        then
+                            let reason =
+                                historySnapshot pending.request data
+                                |> function
+                                    | Error reason -> reason
+                                    | _ -> "Invalid history snapshot."
+
+                            { next with
+                                feedback = requestFeedback pending id reason next }
+                            |> finishHistory pending.target id
+                        elif pending.operation = "history" then
+                            let included =
+                                data.entries
+                                |> List.collect (fun entry ->
+                                    match entry.metadata with
+                                    | Some metadata when metadata.ValueKind = JsonValueKind.Object ->
+                                        match metadata.TryGetProperty "included_inputs" with
+                                        | true, values when values.ValueKind = JsonValueKind.Array ->
+                                            values.EnumerateArray()
+                                            |> Seq.choose (fun value ->
+                                                if value.ValueKind = JsonValueKind.String then
+                                                    Some("input:" + value.GetString())
+                                                else
+                                                    None)
+                                            |> Seq.toList
+                                        | _ -> []
+                                    | _ -> [])
+                                |> Set.ofList
+
+                            let next =
+                                change
+                                    pending.target
+                                    (fun view ->
+                                        { view with
+                                            includedInputs = Set.union view.includedInputs included })
+                                    next
+
+                            let entries =
+                                data.entries
+                                |> List.filter (fun entry ->
+                                    let kind = entry.kind
+
+                                    (kind = "control"
+                                     && (entry.source = Some "runtime:context"
+                                         || ((match entry.metadata with
+                                              | Some metadata when metadata.ValueKind = JsonValueKind.Object ->
+                                                  ClientJson.text "withdrawn_input" metadata <> ""
+                                              | _ -> false))))
+                                    || not (
+                                        List.contains
+                                            kind
+                                            [ "model"; "reply"; "observation"; "control"; "tool_result"; "input" ]
+                                    ))
+                                |> List.map ofHistoryItem
+
+                            let next =
+                                change
+                                    pending.target
+                                    (fun view ->
+                                        let items =
+                                            entries
+                                            |> List.fold
+                                                (fun items entry ->
+                                                    let entry = sharedShell next view entry
+                                                    let merged = mergeItem (Map.tryFind entry.id items) entry
+                                                    Map.add entry.id merged items)
+                                                view.items
+
+                                        ConversationItems.mergeHistory items view)
+                                    next
+
+                            let freshCursor = data.cursor
+
+                            let query =
+                                match pending.request with
+                                | Request.ReadHistory(_, { view = HistoryReadView.Conversation query }) -> query
+                                | _ -> invalidOp "History response has no conversation request."
+
+                            let snapshot = historySnapshot pending.request data |> Result.defaultValue None
+                            let catchingUp = query.after.IsSome
+                            let completeWindow = not catchingUp || freshCursor.IsNone
+
+                            let next =
+                                change
+                                    pending.target
+                                    (fun view ->
+                                        { view with
+                                            cursor =
+                                                if catchingUp then
+                                                    view.cursor
+                                                elif query.cursor.IsSome || not view.historyLoaded then
+                                                    freshCursor
+                                                else
+                                                    view.cursor |> Option.orElse freshCursor
+                                            historyLoaded = true
+                                            historyThrough =
+                                                if
+                                                    completeWindow
+                                                    && query.around.IsNone
+                                                    && (query.cursor.IsNone || catchingUp)
+                                                then
+                                                    snapshot |> Option.orElse view.historyThrough
+                                                else
+                                                    view.historyThrough })
+                                    next
+
+                            let next, effects = finishHistory pending.target id next
+
+                            if not effects.IsEmpty then
+                                next, effects
+                            elif catchingUp && freshCursor.IsSome then
+                                requestHistory pending.target { query with cursor = freshCursor } next
+                            elif snapshot.IsSome then
+                                synchronizeHistory pending.target next
+                            else
+                                next, []
+                        elif pending.operation = "detail" then
+                            let next =
+                                { next with
+                                    panel =
+                                        next.panel
+                                        |> Option.map (fun panel ->
+                                            if panel.request = Some id then
+                                                { panel with request = None }
+                                            else
+                                                panel) }
+
+                            let groups = data.entries |> List.map ofHistoryItem |> List.groupBy _.call
+
+                            change
+                                pending.target
+                                (fun view ->
+                                    let details =
+                                        (view.toolDetails, groups)
+                                        ||> List.fold (fun details (callId, records) ->
+                                            match callId with
+                                            | Some call -> details.Add(call, records)
+                                            | None -> details)
+
+                                    { view with toolDetails = details })
+                                next,
+                            []
+                        else
+                            let panel =
+                                next.panel
+                                |> Option.map (fun panel ->
+                                    if panel.request = Some id && pending.target = next.selected then
+                                        { panel with
+                                            request = None
+                                            data = Some(ClientPanelData.History data)
+                                            notice = None }
+                                    else
+                                        panel)
+
+                            { next with panel = panel }, []
+            | Notification.Sessions(id, data) ->
+                match state.pending.TryFind id with
+                | None -> state, []
+                | Some pending ->
+                    let next =
+                        { state with
+                            pending = state.pending.Remove id }
+
+                    if pending.operation = "session_metadata" then
+                        if not pending.current then
+                            next, []
+                        else
+                            let requestedSession =
+                                match pending.request with
+                                | Request.Sessions(_, query) -> query.session_id |> Option.defaultValue ""
+                                | _ -> ""
+
+                            let currentSession =
+                                state.conversations.TryFind pending.target |> Option.bind _.session
+
+                            if currentSession <> Some requestedSession then
+                                next, []
+                            else
+                                let snapshot =
+                                    match data.entries with
+                                    | [ entry ] when entry.snapshot.session = requestedSession -> Some entry.snapshot
+                                    | _ -> None
+
+                                match snapshot with
+                                | None ->
+                                    let reason = "Session metadata is unavailable. Refresh to try again."
+
+                                    { next with
+                                        feedback = requestFeedback pending id reason next },
+                                    []
+                                | Some snapshot -> updateCore (ClientEvent.Received(Notification.Session snapshot)) next
+                    else
+                        let panel =
+                            next.panel
+                            |> Option.map (fun panel ->
+                                if panel.request = Some id && pending.target = next.selected then
+                                    { panel with
+                                        request = None
+                                        data = Some(ClientPanelData.Sessions data)
+                                        notice = None }
+                                else
+                                    panel)
+
+                        { next with panel = panel }, []
+            | Notification.Capabilities(id, data) ->
+                match state.pending.TryFind id with
+                | None -> state, []
+                | Some pending ->
+                    let next =
+                        { state with
+                            pending = state.pending.Remove id }
+
+                    let current = state.capabilities.TryFind pending.target
+
+                    let requestQuery, requestCursor =
+                        match pending.request with
+                        | Request.Settings(_, SettingsRequest.Capabilities query) -> query.query, query.cursor
+                        | _ -> "", None
+
+                    match current with
+                    | Some view when pending.current && view.query = requestQuery ->
+                        let page =
+                            if data.session_id <> view.sessionId then
+                                Error "Capability response belongs to another Session."
+                            elif
+                                requestCursor.IsSome
+                                && (view.version <> data.version || view.cursor <> requestCursor)
+                            then
+                                Error "Capabilities changed while paging. Refresh the list."
+                            else
+                                Ok data
+
+                        let updated, feedback =
+                            match page with
+                            | Ok page ->
+                                { view with
+                                    entries = (view.entries @ page.entries) |> List.distinctBy _.id
+                                    cursor = page.cursor
+                                    version = page.version
+                                    status = "ready"
+                                    notice = None },
+                                next.feedback
+                            | Error reason ->
+                                { view with
+                                    status = "failed"
+                                    cursor = None
+                                    notice = Some reason },
+                                requestFeedback pending id reason next
+
+                        { next with
+                            feedback = feedback
+                            capabilities = next.capabilities.Add(pending.target, updated) },
+                        []
+                    | _ -> next, []
+            | Notification.Renamed(id, _) ->
+                match state.pending.TryFind id with
+                | None -> state, []
+                | Some pending ->
+                    let next =
+                        { state with
+                            pending = state.pending.Remove id }
+
+                    let title =
+                        match pending.request with
+                        | Request.Rename(_, request) -> request.title
+                        | _ -> ""
+
+                    { next with
+                        feedback = ClientFeedback.progress "Session renamed." next.feedback }
+                    |> clearRenameDraft pending.target title,
+                    []
+            | Notification.Call call when
+                state.sessions.TryFind call.session
+                |> Option.exists (fun snapshot ->
+                    snapshot.history_position > 0L
+                    && call.sequence <= snapshot.history_position
+                    && not (snapshot.active_calls |> List.exists (fun active -> active.call = call.call)))
+                ->
+                state, []
+            | Notification.Call call ->
+                match state.calls.TryFind call.call with
+                | Some prior when prior.sequence > call.sequence -> state, []
+                | _ ->
+                    let target = keyFor call.session state
+
+                    let next =
+                        { state with
+                            calls = state.calls.Add(call.call, call) }
+
+                    let preview =
+                        call.result
+                        |> Option.orElse call.problem
+                        |> Option.orElse call.arguments
+                        |> Option.defaultValue ""
+
+                    let displayState =
+                        if call.state = "blocked" then
+                            "blocked"
+                        elif call.state = "settled" && call.problem.IsSome then
+                            "failed"
+                        else
+                            call.state
+
+                    let displayLabel =
+                        if displayState = "failed" || displayState = "blocked" then
+                            call.target
+                            + (call.problem
+                               |> Option.map (fun problem ->
+                                   " · "
+                                   + (if problem.Length > 80 then
+                                          problem.Substring(0, 80) + "…"
+                                      else
+                                          problem))
+                               |> Option.defaultValue "")
+                        else
+                            call.target
+
+                    let entry =
+                        { item
+                              ("call:" + call.call)
+                              "tool"
+                              displayLabel
+                              preview
+                              (ClientItemSource.Record call.sequence)
+                              displayState with
+                            call = Some call.call
+
+                            arguments = call.arguments }
+
+                    let next =
+                        if call.target = "model" || call.target = "reply" then
+                            next
+                        else
+                            add target entry next
+
+                    let next =
+                        if state.calls.TryFind call.call = Some call then
+                            next
+                        else
+                            change
+                                target
+                                (fun view ->
+                                    { view with
+                                        toolDetails = view.toolDetails.Remove call.call })
+                                next
+
+                    let next =
+                        if call.state = "settled" && call.problem.IsSome then
+                            change
+                                target
+                                (fun view ->
+                                    let items =
+                                        view.items
+                                        |> Map.map (fun _ i ->
+                                            if i.turn = Some call.call && i.state = "streaming" then
+                                                { i with
+                                                    state = "interrupted"
+                                                    label =
+                                                        "Interrupted"
+                                                        + (call.problem
+                                                           |> Option.map (fun p -> " · " + p)
+                                                           |> Option.defaultValue "") }
+                                            else
+                                                i)
+
+                                    { view with items = items })
+                                next
+                        else
+                            next
+
+                    if
+                        call.state <> "running"
+                        && (target = next.selected || next.conversations[target].historyLoaded)
+                    then
+                        history target None None next
+                    else
+                        next, []
+            | Notification.Delta(session, turn, reasoning, text) ->
+                let current = state.calls.TryFind turn
+
+                if current |> Option.exists (fun c -> c.state <> "running") then
+                    state, []
+                else
+                    let target = keyFor session state
+                    let id = "stream:" + turn + (if reasoning then ":reasoning" else "")
+
+                    let view =
+                        state.conversations.TryFind target |> Option.defaultValue (fresh state.workdir)
+
+                    let textContent =
+                        view.items.TryFind id
+                        |> Option.map _.textContent
+                        |> Option.defaultValue (ClientText.ofString "")
+                        |> ClientText.append text
+
+                    let entry =
+                        { item
+                              id
+                              (if reasoning then "reasoning" else "assistant")
+                              (if reasoning then "Reasoning" else "Agent")
+                              ""
+                              ClientItemSource.Local
+                              "streaming" with
+                            textContent = textContent
+                            turn = Some turn }
+
+                    if
+                        view.items.TryFind id
+                        |> Option.exists (fun item ->
+                            item.source <> ClientItemSource.Local || item.state <> "streaming")
+                    then
+                        state, []
+                    else
+                        add target entry state, []
+            | Notification.Control(session, input, sequence, text) ->
+                let target = keyFor session state
+                let id = "input:" + input
+
+                if
+                    state.conversations.TryFind target
+                    |> Option.exists (fun view -> view.items.ContainsKey id)
+                then
+                    state, []
+                else
+                    let entry =
+                        { item id "control" "control" text (ClientItemSource.Record sequence) "complete" with
+                            record = Some input
+                            availability = Some "chunked" }
+
+                    add target entry state, []
+            | Notification.Reply(session, call, sequence, text, turn) ->
+                let target = keyFor session state
+
+                let id =
+                    match turn with
+                    | Some t -> "stream:" + t
+                    | _ -> "call:" + call
+
+                let previous =
+                    state.conversations.TryFind target
+                    |> Option.bind (fun view -> view.items.TryFind id)
+
+                let parts =
+                    match previous |> Option.map _.source with
+                    | Some(ClientItemSource.Reply parts) -> parts
+                    | _ -> Map.empty
+
+                if
+                    parts.ContainsKey call
+                    || (previous |> Option.exists (fun item -> item.recordPosition.IsSome))
+                then
+                    state, []
+                else
+                    let parts = parts.Add(call, (sequence, text))
+
+                    let combined =
+                        parts
+                        |> Map.toList
+                        |> List.sortBy (fun (call, (sequence, _)) -> sequence, call)
+                        |> List.map (snd >> snd)
+                        |> String.concat ""
+
+                    let exact = previous |> Option.bind (fun item -> item.fullText.TryFind "text")
+
+                    let displayed, availability =
+                        match exact, previous with
+                        | Some retained, _ -> ClientText.ofString retained, "exact"
+                        | None, Some prior when ClientText.length prior.textContent > combined.Length ->
+                            prior.textContent, "provisional"
+                        | _ -> ClientText.ofString combined, "chunked"
+
+                    let entry =
+                        { item id "assistant" "Agent" combined (ClientItemSource.Reply parts) "complete" with
+                            textContent = displayed
+                            call = turn |> Option.orElse (Some call)
+                            turn = turn
+
+                            record =
+                                turn
+                                |> Option.map (fun id -> "observation:" + id)
+                                |> Option.orElse (Some("call:" + call))
+                            // A reply event confirms execution, but its text may only be
+                            // a preview. Preserve a longer live body until the record is read.
+                            availability = Some availability
+                            fullText =
+                                exact
+                                |> Option.map (fun text -> Map.ofList [ "text", text ])
+                                |> Option.defaultValue Map.empty }
+
+                    let next = change target (ConversationItems.put entry) state
+
+                    if availability = "provisional" && next.connected && target = next.selected then
+                        loadRecordText target id (entry.record |> Option.defaultValue id) "text" 0L next
+                    else
+                        next, []

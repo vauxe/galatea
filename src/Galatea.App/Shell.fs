@@ -213,7 +213,7 @@ module Shell =
                     AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Reference reference ]
                     |> Result.mapError Failures.describe)
 
-    let private workingDirectory localLimits authority (context: AttemptContext) requested =
+    let private workingDirectory localLimits authority (context: OperationContext) requested =
         LocalFilePath.resolve
             localLimits
             (ShellAuthority.local authority)
@@ -260,56 +260,12 @@ module Shell =
                 return complete result
             }
 
-        let recover action input cancellation =
-            task {
-                let! result =
-                    match input with
-                    | Run(_, _, wait) ->
-                        let session = ShellWorker.deriveSession action
-
-                        if backend.SessionExists session then
-                            backend.SnapshotAsync(action, session, wait, cancellation)
-                        else
-                            System.Threading.Tasks.Task.FromResult(
-                                Error(ShellBackendFailure.Indeterminate "the shell session record is unavailable")
-                            )
-                    | Interact(session, bytes, eof, wait) ->
-                        match backend.OperationState(session, action) with
-                        | ShellOperationState.Applied -> backend.SnapshotAsync(action, session, wait, cancellation)
-                        | ShellOperationState.Absent
-                        | ShellOperationState.Queued ->
-                            backend.InteractAsync(action, session, bytes, eof, wait, cancellation)
-                        | ShellOperationState.Refused failure ->
-                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Refused failure))
-                        | ShellOperationState.Indeterminate failure ->
-                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Indeterminate failure))
-                        | ShellOperationState.SessionMissing ->
-                            System.Threading.Tasks.Task.FromResult(
-                                Error(ShellBackendFailure.Indeterminate "the shell session record is unavailable")
-                            )
-                    | Terminate(session, wait) ->
-                        match backend.OperationState(session, action) with
-                        | ShellOperationState.Absent
-                        | ShellOperationState.Queued
-                        | ShellOperationState.Applied -> backend.TerminateAsync(action, session, wait, cancellation)
-                        | ShellOperationState.Refused failure ->
-                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Refused failure))
-                        | ShellOperationState.Indeterminate failure ->
-                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Indeterminate failure))
-                        | ShellOperationState.SessionMissing ->
-                            System.Threading.Tasks.Task.FromResult(
-                                Error(ShellBackendFailure.Indeterminate "the shell session record is unavailable")
-                            )
-
-                return complete result
-            }
-
         let declaration =
             ToolContracts.declaration
                 "shell"
                 ("Run, interact with, or terminate a durable command session through "
                  + ShellAuthority.description authority
-                 + ". Commands use pipes, not a terminal. A running session remains addressable across turns and host restart.")
+                 + ". Commands use pipes, not a terminal. Commands remain addressable across turns while the host runs. After host exit, inspect retained state without replay.")
                 """{"type":"object","properties":{"operation":{"type":"string","enum":["run","interact","terminate"]},"command":{"type":"string"},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000},"session":{"type":"string"},"input":{"type":"string"},"eof":{"type":"boolean"}},"required":["operation"],"additionalProperties":false}"""
 
         let fullScope (binding: SessionBinding) =
@@ -318,7 +274,7 @@ module Shell =
             binding.readScope |> List.exists (fun scope -> LocalFilePath.within scope root)
             && binding.writeScope |> List.exists (fun scope -> LocalFilePath.within scope root)
 
-        let validate (context: AttemptContext) input =
+        let validate (context: OperationContext) input =
             let current =
                 store.Session context.session
                 |> Result.defaultWith invalidOp
@@ -339,29 +295,10 @@ module Shell =
                         | Ok call when call.session = context.session -> Ok()
                         | _ -> Error "The shell session belongs to another Session."
 
-        let validateRecovery (context: AttemptContext) input =
-            match store.Call context.callId with
-            | Ok original when original.session = context.session ->
-                match input with
-                | Run _ -> Ok()
-                | Interact(session, _, _, _)
-                | Terminate(session, _) ->
-                    match backend.LaunchCall session with
-                    | None -> Error(ShellBackendFailure.Indeterminate "the shell session record is unavailable")
-                    | Some launch ->
-                        match store.Call launch with
-                        | Ok owner when owner.session = context.session -> Ok()
-                        | _ -> Error(ShellBackendFailure.Refused "the shell session belongs to another Session")
-            | _ -> Error(ShellBackendFailure.Indeterminate "the original shell Call is unavailable")
-
-        let dispatch recovering context call cancellation =
+        let dispatch context call cancellation =
             task {
                 match parse call.arguments with
                 | Error reason -> return CallOutcome.Refused(diagnostic contentLimits "refused" reason)
-                | Ok input when recovering ->
-                    match validateRecovery context input with
-                    | Error failure -> return complete (Error failure)
-                    | Ok() -> return! recover context.callId input cancellation
                 | Ok input ->
                     match validate context input with
                     | Error reason -> return CallOutcome.Refused(diagnostic contentLimits "refused" reason)
@@ -370,24 +307,23 @@ module Shell =
 
         { declaration = declaration
           isAvailable = fun session -> fullScope session.binding
-          bind =
-            ToolAdapter.binding
-                (ToolContracts.fingerprint (
-                    [ declaration.contractKey
-                      "root=" + LocalAuthority.root (ShellAuthority.local authority) ]
-                    @ ShellAuthority.fingerprintMaterial authority
-                    @ LocalAuthority.excluded (ShellAuthority.local authority)
-                ))
-                ReplayPolicy.AtMostOnce
-                (fun callId call ->
-                    parse call.arguments
-                    |> Result.map (function
-                        | Run _ -> ShellWorker.deriveSession callId
-                        | Interact(session, _, _, _)
-                        | Terminate(session, _) -> session)
-                    |> Result.map (fun session -> Some("shell:" + session)))
-          reconcile = Some(dispatch true)
-          execute = dispatch false }
+          resourceKey =
+            (fun callId call ->
+                parse call.arguments
+                |> Result.map (function
+                    | Run _ -> ShellWorker.deriveSession callId
+                    | Interact(session, _, _, _)
+                    | Terminate(session, _) -> session)
+                |> Result.map (fun session -> Some("shell:" + session)))
+
+          execute = dispatch }
+
+    type Mount =
+        { adapter: ToolAdapter
+          close: unit -> unit }
+
+        interface IDisposable with
+            member this.Dispose() = this.close ()
 
     let create
         (workerLimits: ShellWorkerLimits)
@@ -416,7 +352,6 @@ module Shell =
                     store
                 )
 
-            Ok(
-                handler localLimits contentLimits authority store backend,
-                ShellCommandCheck.create localLimits contentLimits authority store backend
-            )
+            Ok
+                { adapter = handler localLimits contentLimits authority store backend
+                  close = backend.Close }

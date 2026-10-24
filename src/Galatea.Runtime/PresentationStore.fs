@@ -17,31 +17,30 @@ module private Presentation =
                        kind = reader.GetString 1
                        state = reader.GetString 2 |})
 
-        let deferred =
+        let children =
             rows
-                "SELECT call_id, kind, due_at FROM deferred_results WHERE session_id = @session AND state = 'pending' ORDER BY due_at, call_id LIMIT 33;"
+                "SELECT s.execution_call, s.id FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE c.session_id = @session AND c.cancelled <> 1 AND s.report_input IS NULL ORDER BY c.position LIMIT 33;"
                 (fun reader ->
-                    {| call = reader.GetString 0
-                       kind = reader.GetString 1
-                       due = if reader.IsDBNull 2 then None else Some(reader.GetInt64 2) |})
+                    {| handle = reader.GetString 0
+                       child = reader.GetString 1 |})
 
         let inputs =
             rows
-                "SELECT id, kind FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND kind <> 'presentation' ORDER BY position LIMIT 33;"
+                "SELECT id, kind FROM entries WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND kind <> 'presentation' ORDER BY position LIMIT 33;"
                 (fun reader ->
                     {| input = reader.GetString 0
                        kind = reader.GetString 1 |})
 
-        if calls.IsEmpty && deferred.IsEmpty then
+        if calls.IsEmpty && children.IsEmpty then
             None
         else
             Some(
-                "Work still recorded by Runtime; use status and recall for current details.\n"
+                "Unfinished operations recorded by Runtime; use status for current details.\n"
                 + (Serialization.encode
                     {| calls = List.truncate 32 calls
-                       deferred = List.truncate 32 deferred
+                       children = List.truncate 32 children
                        inputs = List.truncate 32 inputs
-                       more = calls.Length > 32 || deferred.Length > 32 || inputs.Length > 32 |}
+                       more = calls.Length > 32 || children.Length > 32 || inputs.Length > 32 |}
                    |> Utf8.decode)
             )
 
@@ -61,14 +60,8 @@ module PresentationStore =
                 if presented = box epoch then None else Some epoch)
 
         member internal this.RecordPresentationForDispatch
-            (
-                limits,
-                session,
-                epoch,
-                presentation: AgentContent option,
-                ?expectedBinding: SessionBinding,
-                ?expectedCancelPosition: int64
-            ) =
+            (limits, session, epoch, ?expectedBinding: SessionBinding, ?expectedCancelPosition: int64)
+            =
             this.TransactDispatchWithContent(fun transaction ->
                 validateCancellation transaction session expectedCancelPosition
                 expectedBinding |> Option.iter (validateBinding transaction session)
@@ -83,45 +76,51 @@ module PresentationStore =
                         [ "@session", box (SessionId.toText session) ]
 
                 if presented <> box epoch then
-                    let goal = WorkRecords.read transaction session |> Option.filter Work.isOpen
+                    let goal = GoalRecords.read transaction session
 
                     let presentations =
                         [ match sessionIn transaction session |> Option.bind _.assignment with
                           | Some assignment when
                               goal
-                              |> Option.exists (fun goal -> goal.definition = assignment.grant.definition)
+                              |> Option.exists (fun goal ->
+                                  Goal.isOpen goal && goal.definition = assignment.grant.definition)
                               ->
-                              // The goal presents the same definition with its authorization and checks.
+                              // The goal presents the same definition with its authorization.
                               yield "brief", assignment.grant.inputs
                           | Some assignment -> yield "brief", Delegation.presentation limits assignment
                           | None -> ()
                           match goal with
+                          | Some goal when not (Goal.isOpen goal) ->
+                              yield
+                                  "goal",
+                                  content
+                                      limits
+                                      ("Goal revision "
+                                       + string goal.revision
+                                       + " is "
+                                       + Goal.stateName goal.state
+                                       + ". It does not authorize automatic continuation.")
                           | Some goal ->
-                              let deadline =
-                                  goal.definition.deadline
-                                  |> Option.map (fun (Instant value) ->
-                                      DateTimeOffset.FromUnixTimeMilliseconds(value).ToString("O"))
-                                  |> Option.defaultValue "none"
-
                               let header =
-                                  (if goal.policy = WorkPolicy.ContinueUntilAccepted then
-                                       "Authorized goal revision "
-                                   else
-                                       "Assigned work revision ")
+                                  "Authorized goal revision "
                                   + string goal.revision
-                                  + " from Input "
-                                  + InputId.toText goal.source
-                                  + "\nRequired checks: "
-                                  + String.concat ", " (Set.toList goal.definition.requiredChecks)
-                                  + "\nDeadline: "
-                                  + deadline
+                                  + " from entry "
+                                  + EntryId.toText goal.source
                                   + "\nObjective:\n"
 
                               yield "goal", content limits (header + ExactText.value goal.definition.objective)
                           | None -> ()
-                          match presentation with
-                          | Some notes -> yield "notes", notes
-                          | None -> ()
+                          let stoppedAt = (dispatchControlsIn transaction session).cancelPosition
+
+                          if stoppedAt > 0L then
+                              yield
+                                  "stop",
+                                  content
+                                      limits
+                                      ("Execution stopped at history position "
+                                       + string stoppedAt
+                                       + ". Earlier pending guidance remains available. Old operations are cancelled; external effects can remain unknown.")
+
                           match Presentation.work transaction session with
                           | Some work ->
                               yield "work", this.TextContentIn(transaction, limits, "text/plain; charset=utf-8", work)
@@ -134,7 +133,7 @@ module PresentationStore =
 
                     execute
                         transaction
-                        "UPDATE inputs SET retired = 1 WHERE session_id = @session AND kind = 'presentation' AND consumed_by IS NULL;"
+                        "UPDATE entries SET retired = 1 WHERE session_id = @session AND kind = 'presentation' AND consumed_by IS NULL;"
                         [ "@session", box (SessionId.toText session) ]
                     |> ignore
 
@@ -145,7 +144,7 @@ module PresentationStore =
 
                         let input =
                             { id =
-                                InputId.derive [ "presentation"; SessionId.toText session; string position; name ]
+                                EntryId.derive [ "presentation"; SessionId.toText session; string position; name ]
                                 |> Database.require
                               session = session
                               position = position
@@ -161,8 +160,6 @@ module PresentationStore =
                         [ "@session", box (SessionId.toText session); "@epoch", box epoch ]
                     |> ignore)
 
-        member this.RecordPresentation
-            (limits, session, epoch, presentation: AgentContent option, ?expectedBinding: SessionBinding)
-            =
-            this.RecordPresentationForDispatch(limits, session, epoch, presentation, ?expectedBinding = expectedBinding)
+        member this.RecordPresentation(limits, session, epoch, ?expectedBinding: SessionBinding) =
+            this.RecordPresentationForDispatch(limits, session, epoch, ?expectedBinding = expectedBinding)
             |> Result.mapError DispatchError.message

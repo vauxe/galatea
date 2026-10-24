@@ -24,39 +24,6 @@ module internal CheckTool =
 
         name, adapter, request
 
-    let private observation name body =
-        let candidates =
-            AgentContent.parts body
-            |> List.choose (function
-                | ContentPart.Text text ->
-                    let raw = ExactText.value text
-
-                    match MachineJson.parseObject "check receipt" raw with
-                    | Ok value when value.TryGetProperty "verdict" |> fst -> Some(Ok value)
-                    | Error error when raw.TrimStart().StartsWith("{", StringComparison.Ordinal) -> Some(Error error)
-                    | _ -> None
-                | _ -> None)
-
-        let observations =
-            candidates
-            |> List.map (fun candidate ->
-                let value = Failures.require candidate
-
-                let verdict =
-                    value.GetProperty "verdict" |> JsonValue.asString |> CheckResults.parseVerdict
-
-                let requirement = JsonValue.optionalString value "requirement"
-
-                if requirement |> Option.exists ((<>) name) then
-                    invalidOp "The checker returned a different requirement."
-
-                verdict)
-            |> List.distinct
-
-        match observations with
-        | [ observation ] -> observation
-        | _ -> invalidOp "The checker must return one consistent verdict."
-
     let create
         commandCheck
         reviewCheck
@@ -101,11 +68,11 @@ module internal CheckTool =
                             invalidOp "Command checks require a configured Docker Sandbox.")
 
                     let arguments = System.Text.Json.Nodes.JsonObject()
+                    arguments.Add("operation", System.Text.Json.Nodes.JsonValue.Create "run")
                     arguments.Add("command", System.Text.Json.Nodes.JsonValue.Create(ExactText.value command))
 
                     workdir
-                    |> Option.iter (fun value ->
-                        arguments.Add("workdir", System.Text.Json.Nodes.JsonValue.Create value))
+                    |> Option.iter (fun value -> arguments.Add("cwd", System.Text.Json.Nodes.JsonValue.Create value))
 
                     { name = "shell"
                       arguments = ExactText.tryCreate 65_536L (arguments.ToJsonString()) |> Failures.require },
@@ -114,7 +81,7 @@ module internal CheckTool =
         let declaration =
             ToolContracts.declaration
                 "check"
-                ("Run a configured check for feedback. Completing a goal reruns its required checks. Available checks: "
+                ("Run a configured check for feedback. Use the returned observations when deciding progress. Available checks: "
                  + (configuration |> Map.keys |> String.concat ", "))
                 """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"""
 
@@ -123,104 +90,48 @@ module internal CheckTool =
 
         let problem text = body text |> Problem.create
 
-        let bind id call =
+        let resourceKey id call =
             try
-                let name, adapter, request = select checks call
+                let _, adapter, request = select checks call
 
-                ToolAdapter.bind id request adapter
-                |> Result.map (fun (fingerprint, policy, key) ->
-                    ToolContracts.fingerprint
-                        [ "check"; name; request.name; ExactText.value request.arguments; fingerprint ],
-                    policy,
-                    key)
+                ToolAdapter.resourceKey id request adapter
             with failure ->
                 Error failure.Message
 
-        let report name content =
-            let verdict, details =
-                match content with
-                | None -> CheckVerdict.Unknown, body "The checker returned no receipt."
-                | Some content ->
-                    try
-                        observation name content, content
-                    with failure ->
-                        let explanation =
-                            ContentPart.Text(
-                                ExactText.tryCreate
-                                    limits.maxInlineUtf8Bytes
-                                    ("The check is inconclusive: " + failure.Message)
-                                |> Failures.require
-                            )
-
-                        let details =
-                            AgentContent.tryCreate limits (explanation :: AgentContent.parts content)
-                            |> Result.defaultValue content
-
-                        CheckVerdict.Unknown, details
-
-            { checkName = name
-              verdict = verdict
-              details = details }
-
-        let dispatch reconcile (context: AttemptContext) call (cancellation: CancellationToken) =
+        let dispatch (context: OperationContext) call (cancellation: CancellationToken) =
             task {
                 let selected =
                     try
-                        let name, adapter, request = select checks call
+                        let _name, adapter, request = select checks call
 
-                        if not reconcile then
-                            let current =
-                                store.Session context.session
-                                |> Failures.require
-                                |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
+                        let current =
+                            store.Session context.session
+                            |> Failures.require
+                            |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
-                            if
-                                not (
-                                    ToolAdapter.available
-                                        { current with
-                                            binding = context.binding }
-                                        adapter
-                                    && ToolAdapter.available current adapter
-                                )
-                            then
-                                invalidOp "The Session does not grant the configured checker's authority."
+                        if
+                            not (
+                                ToolAdapter.available
+                                    { current with
+                                        binding = context.binding }
+                                    adapter
+                                && ToolAdapter.available current adapter
+                            )
+                        then
+                            invalidOp "The Session does not grant the configured checker's authority."
 
-                        Ok(name, adapter, request)
+                        Ok(adapter, request)
                     with
                     | :? StoreFailure -> reraise ()
                     | failure -> Error failure.Message
 
                 match selected with
                 | Error reason -> return CallOutcome.Refused(problem reason)
-                | Ok(name, adapter, request) ->
-                    match
-                        (if reconcile then
-                             adapter.reconcile
-                         else
-                             Some adapter.execute)
-                    with
-                    | None ->
-                        return
-                            CallOutcome.Indeterminate(
-                                problem "The configured checker cannot reconcile an unknown effect."
-                            )
-                    | Some execute ->
-                        let! outcome = execute context request cancellation
-
-                        return
-                            match outcome with
-                            | CallOutcome.Returned(ToolOutput.Content content) ->
-                                CallOutcome.Returned(ToolOutput.Check(report name content))
-                            | CallOutcome.Returned(ToolOutput.Check _) ->
-                                CallOutcome.Refused(problem "A configured checker cannot invoke another named check.")
-                            | CallOutcome.Refused reason -> CallOutcome.Refused reason
-                            | CallOutcome.Failed reason -> CallOutcome.Failed reason
-                            | CallOutcome.RetryAt(due, reason) -> CallOutcome.RetryAt(due, reason)
-                            | CallOutcome.Indeterminate reason -> CallOutcome.Indeterminate reason
+                | Ok(adapter, request) -> return! adapter.execute context request cancellation
             }
 
         { declaration = declaration
           isAvailable = fun _ -> true
-          bind = bind
-          reconcile = Some(dispatch true)
-          execute = dispatch false }
+          resourceKey = resourceKey
+
+          execute = dispatch }

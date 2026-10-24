@@ -203,7 +203,7 @@ module internal ShellWorker =
                 observations
                 |> List.filter (fun value -> value.startOffset <= consumed && value.endOffset > consumed)
                 |> List.choose (fun value ->
-                    match store.HasReturnedAttempt value.actionId with
+                    match store.HasReturnedObservation value.actionId with
                     | Ok true -> Some value.endOffset
                     | Ok false -> None
                     | Error failure -> invalidOp (sprintf "could not reconcile shell output consumption: %A" failure))
@@ -270,6 +270,113 @@ module internal ShellWorker =
         else
             ShellOperationState.Absent
 
+    let closeChild (store: Store) root (session: SessionId) (cancellation: CancellationToken) =
+        task {
+            cancellation.ThrowIfCancellationRequested()
+            // Look up retained invocation identities once. Cleanup I/O does not use the host Store afterward.
+            let handles =
+                store.CallIds session
+                |> Failures.require
+                |> List.choose (fun call ->
+                    let handle = deriveSession call
+                    let directory = sessionPath root handle
+
+                    if File.Exists(launchPath directory) then
+                        Some(call, handle, directory)
+                    else
+                        None)
+
+            use stop = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            stop.CancelAfter ResourceCleanup.timeout
+
+            let jobs =
+                handles
+                |> List.map (fun (call, handle, directory) ->
+                    let work: Task<string option> =
+                        Task.Run<string option>(fun () ->
+                            task {
+                                try
+                                    let launch = readLaunch directory
+
+                                    if launch.actionId <> call || launch.session <> handle then
+                                        invalidOp "shell ownership record does not match its invocation"
+
+                                    let operation =
+                                        CallId.derive [ "child-cleanup"; SessionId.toText session; handle ]
+                                        |> Failures.require
+                                        |> CallId.toText
+
+                                    do!
+                                        task {
+                                            use! _sessionLock = acquireClientLock stop.Token directory
+                                            let state = refreshState directory
+
+                                            if state.status = "starting" || state.status = "running" then
+                                                enqueue directory operation "close-owner" None false
+                                        }
+
+                                    let! state =
+                                        waitUntil
+                                            stop.Token
+                                            (int ResourceCleanup.timeout.TotalMilliseconds)
+                                            (fun current ->
+                                                current.status <> "starting" && current.status <> "running")
+                                            directory
+
+                                    // The final command record can precede the helper's process exit.
+                                    // Join the local owner even when external command effects stay unknown.
+                                    while workerAlive state do
+                                        do! Task.Delay(20, stop.Token)
+
+                                    if not state.ownershipComplete then
+                                        return
+                                            Some(
+                                                handle
+                                                + ": "
+                                                + Option.defaultValue "command termination is unknown" state.reason
+                                            )
+                                    else
+                                        return None
+                                with failure ->
+                                    return Some(handle + ": cleanup could not be confirmed: " + failure.Message)
+                            })
+
+                    handle, work)
+
+            let joined = jobs |> List.map snd |> Task.WhenAll
+
+            try
+                let! _ = joined.WaitAsync(ResourceCleanup.timeout, cancellation)
+                ()
+            with
+            | :? TimeoutException
+            | :? OperationCanceledException -> do! stop.CancelAsync()
+
+            let failures =
+                jobs
+                |> List.choose (fun (handle, work) ->
+                    if work.IsCompletedSuccessfully then
+                        work.Result
+                    else
+                        Some(handle + ": cleanup wait ended; command state is unknown"))
+
+            return
+                if failures.IsEmpty then
+                    Ok()
+                else
+                    let shown =
+                        failures |> List.truncate 32 |> List.map (UnicodeText.prefixUtf8Bytes 1024L)
+
+                    let extra =
+                        if failures.Length > 32 then
+                            [ "Additional unresolved shell handles are retained in worker records." ]
+                        else
+                            []
+
+                    Error(String.concat "\n" (shown @ extra))
+        }
+
+
     type Backend
         (
             root: string,
@@ -280,9 +387,40 @@ module internal ShellWorker =
 
         let root = Path.GetFullPath root
         let startGate = obj ()
+        let workers = ResizeArray<Process>()
+        let mutable closed = false
+
+        let cleanup =
+            lazy
+                (let owned =
+                    lock startGate (fun () ->
+                        closed <- true
+                        let owned = List.ofSeq workers
+                        workers.Clear()
+                        owned)
+
+                 let resources =
+                     owned
+                     |> List.map (fun worker ->
+                         "shell worker " + worker.Id.ToString(CultureInfo.InvariantCulture),
+                         (fun () ->
+                             try
+                                 worker.StandardInput.Dispose()
+                                 worker.WaitForExit()
+                             finally
+                                 worker.Dispose()))
+
+                 let failures =
+                     ResourceCleanup.close ResourceCleanup.timeout resources
+                     |> fun work -> work.GetAwaiter().GetResult()
+
+                 if not failures.IsEmpty then
+                     invalidOp (String.concat "\n" failures))
 
         let requireSession (session: string) =
-            if not (validSession session) then
+            if Volatile.Read(&closed) then
+                Error(ShellBackendFailure.Refused "shell backend is closed")
+            elif not (validSession session) then
                 Error(ShellBackendFailure.Refused "invalid shell session identity")
             else
                 let directory = sessionPath root session
@@ -325,6 +463,8 @@ module internal ShellWorker =
                 store
             )
 
+        member _.Close() = cleanup.Value
+
         member _.LaunchCall(session: string) =
             if not (validSession session) then
                 None
@@ -340,6 +480,7 @@ module internal ShellWorker =
             (actionId: CallId, workingDirectory: string, command: string, waitMs: int, cancellation: CancellationToken)
             =
             task {
+                cancellation.ThrowIfCancellationRequested()
                 let session = deriveSession actionId
                 let directory = sessionPath root session
                 let mutable workerStarted = false
@@ -351,7 +492,9 @@ module internal ShellWorker =
                 else
                     let admitted =
                         lock startGate (fun () ->
-                            if Directory.Exists directory then
+                            if closed then
+                                Error(ShellBackendFailure.Refused "shell backend is closed")
+                            elif Directory.Exists directory then
                                 Error(ShellBackendFailure.Indeterminate "the stable shell session already exists")
                             elif
                                 activeSessionCount root (ShellWorkerLimits.maximumSessions limits)
@@ -404,18 +547,36 @@ module internal ShellWorker =
                     | Error failure -> return Error failure
                     | Ok() ->
                         try
-                            use worker = new Process(StartInfo = workerProcessStartInfo directory)
+                            // Close cannot miss a process between start and ownership registration.
+                            lock startGate (fun () ->
+                                if closed then
+                                    invalidOp "shell backend is closed"
 
-                            if not (worker.Start()) then
-                                setLost directory "shell supervisor did not start"
-                                return Error(ShellBackendFailure.Refused "shell supervisor did not start")
-                            else
-                                workerStarted <- true
-                                worker.StandardInput.Dispose()
-                                worker.StandardOutput.Dispose()
-                                worker.StandardError.Dispose()
-                                let! observed = snapshot cancellation directory actionId waitMs false
-                                return Ok observed
+                                cancellation.ThrowIfCancellationRequested()
+
+                                for index in [ workers.Count - 1 .. -1 .. 0 ] do
+                                    if workers[index].HasExited then
+                                        workers[index].Dispose()
+                                        workers.RemoveAt index
+
+                                let worker = new Process(StartInfo = workerProcessStartInfo directory)
+
+                                try
+                                    if not (worker.Start()) then
+                                        invalidOp "shell supervisor did not start"
+
+                                    workers.Add worker
+                                    workerStarted <- true
+                                    worker.StandardOutput.Dispose()
+                                    worker.StandardError.Dispose()
+                                with failure ->
+                                    if not workerStarted then
+                                        worker.Dispose()
+
+                                    raise failure)
+
+                            let! observed = snapshot cancellation directory actionId waitMs false
+                            return Ok observed
                         with
                         | :? StoreFailure as failure -> return raise failure
                         | failure ->
@@ -622,7 +783,7 @@ module internal ShellWorker =
                             invalidOp "Only the launch Call can collect a command check."
 
                         if
-                            (store.HasReturnedAttempt actionId
+                            (store.HasReturnedObservation actionId
                              |> function
                                  | Ok returned -> returned
                                  | Error reason -> invalidOp reason)

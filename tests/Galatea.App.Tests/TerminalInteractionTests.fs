@@ -254,7 +254,18 @@ let private send (writer: ClientConnectionFixture) notification cancellation =
 let private sendQuery (writer: ClientConnectionFixture) kind id (json: string) cancellation =
     use value = JsonDocument.Parse json
 
-    send writer (Notification.Query(kind, id, value.RootElement)) cancellation
+    send
+        writer
+        ((if kind = "settings" && not (value.RootElement.TryGetProperty("entries") |> fst) then
+              Notification.Settings(id, SettingsFixtures.snapshot value.RootElement)
+          elif kind = "workspace" then
+              WorkspaceResponseFixtures.forRequest id None value.RootElement
+          else
+              (if kind = "history" then
+                   HistoryResponseFixtures.notification (id, value.RootElement)
+               else
+                   QueryResponseFixtures.notification (kind, id, value.RootElement))))
+        cancellation
     |> fun work -> work.GetAwaiter().GetResult()
 
 let private testSettings =
@@ -283,8 +294,8 @@ let private expectRequest
                 sendQuery writer "settings" id testSettings cancellation
 
                 loop ()
-            | RecallRequest(id, _) ->
-                sendQuery writer "recall" id """{"entries":[],"cursor":null}""" cancellation
+            | HistoryRequest(id, _) ->
+                sendQuery writer "history" id """{"entries":[],"cursor":null}""" cancellation
                 loop ()
             | other -> failtestf "Expected %s, got %A. Screen: %s" expected other presentation.Screen
 
@@ -435,7 +446,79 @@ let tests =
         [ completionTests
           testList
               "integration"
-              [ testCase "editing a draft model in Settings keeps project reasoning inherited"
+              [ testCase "standalone quit and shared quit agent bypass pending TUI admission"
+                <| fun () ->
+                    for mode, command in [ HostMode.Standalone, "/quit"; HostMode.Shared, "/quit-agent" ] do
+                        use peer = new ClientConnectionFixture()
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+
+                        let release =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let connection =
+                            { new IClientConnection with
+                                member _.Read token = peer.Connection.Read token
+                                member _.Reconnect token = peer.Connection.Reconnect token
+                                member _.Close() = peer.Connection.Close()
+
+                                member _.Send(request, token) =
+                                    task {
+                                        let! result = peer.Connection.Send(request, token)
+
+                                        match request with
+                                        | Request.Message _ -> do! release.Task.WaitAsync token
+                                        | _ -> ()
+
+                                        return result
+                                    } }
+
+                        let presentation = TestPresentation()
+
+                        let running =
+                            TerminalClient.runWith
+                                presentation.Device
+                                presentation.Attach
+                                (fun _ -> Ok())
+                                "/tmp"
+                                "main"
+                                connection
+                                cancellation.Token
+
+                        try
+                            peer
+                                .Notify(Notification.Host { instance = "test-host"; mode = mode }, cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            let label =
+                                if mode = HostMode.Standalone then
+                                    "Standalone"
+                                else
+                                    "Shared"
+
+                            presentation.WaitFor(label, cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push "pending message\r"
+
+                            expectRequest peer peer presentation cancellation.Token "held message" (function
+                                | Request.Message _ -> true
+                                | _ -> false)
+                            |> ignore
+
+                            presentation.Push(command + "\r")
+
+                            expectRequest peer peer presentation cancellation.Token "immediate host shutdown" (function
+                                | Request.QuitAgent _ -> true
+                                | _ -> false)
+                            |> ignore
+
+                            Expect.isFalse
+                                release.Task.IsCompleted
+                                "shutdown request bypassed the blocked message sender"
+                        finally
+                            release.TrySetResult() |> ignore
+                            cancellation.Cancel()
+                            running.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                testCase "editing a draft model in Settings keeps project reasoning inherited"
                 <| fun _ ->
                     if not (OperatingSystem.IsWindows()) then
                         let directory =
@@ -1650,7 +1733,7 @@ let tests =
 
                                     send
                                         writer
-                                        (Notification.Query("settings", id, settings.RootElement))
+                                        (Notification.Settings(id, SettingsFixtures.snapshot settings.RootElement))
                                         cancellation.Token
                                     |> fun task -> task.GetAwaiter().GetResult()
                                 | Request.Sessions(id, _) ->
@@ -1658,7 +1741,7 @@ let tests =
 
                                     send
                                         writer
-                                        (Notification.Query("sessions", id, sessions.RootElement))
+                                        (QueryResponseFixtures.notification ("sessions", id, sessions.RootElement))
                                         cancellation.Token
                                     |> fun task -> task.GetAwaiter().GetResult()
                                 | _ -> ()
@@ -1694,6 +1777,8 @@ let tests =
                                   balance = None
                                   instance = "fixture"
                                   revision = 0L
+                                  history_position = 0L
+                                  active_calls = []
                                   tokens_charged = 0L
                                   blocked_calls = []
                                   running_calls = 0
@@ -1706,7 +1791,7 @@ let tests =
 
                             send
                                 writer
-                                (Notification.Delta("session-id", "turn", "a", false, "partial reply"))
+                                (Notification.Delta("session-id", "turn", false, "partial reply"))
                                 cancellation.Token
                             |> fun task -> task.GetAwaiter().GetResult()
 
@@ -1871,12 +1956,12 @@ let tests =
                                     cancellation.Token
                                     "accepted message history"
                                     (function
-                                     | RecallRequest _ -> true
+                                     | HistoryRequest _ -> true
                                      | _ -> false)
 
                             sendQuery
                                 writer
-                                "recall"
+                                "history"
                                 (Request.id initialHistory)
                                 """{"entries":[],"cursor":null}"""
                                 cancellation.Token
@@ -2132,10 +2217,13 @@ let tests =
                                     |> fun work -> work.GetAwaiter().GetResult()
                                 | Request.Message value ->
                                     failtestf "Shell text was sent as an agent message: %s" value.text
-                                | RecallRequest(id, _) ->
+                                | HistoryRequest(id, _) ->
                                     use empty = System.Text.Json.JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
 
-                                    send writer (Notification.Query("recall", id, empty.RootElement)) cancellation.Token
+                                    send
+                                        writer
+                                        (HistoryResponseFixtures.notification (id, empty.RootElement))
+                                        cancellation.Token
                                     |> fun work -> work.GetAwaiter().GetResult()
                                 | _ -> ()
 
@@ -2195,10 +2283,13 @@ let tests =
                                 match request with
                                 | WorkspaceRequest(id, body) when ClientJson.text "operation" body = "search" ->
                                     referenceSearch <- Some(id, body)
-                                | RecallRequest(id, _) ->
+                                | HistoryRequest(id, _) ->
                                     use empty = System.Text.Json.JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
 
-                                    send writer (Notification.Query("recall", id, empty.RootElement)) cancellation.Token
+                                    send
+                                        writer
+                                        (HistoryResponseFixtures.notification (id, empty.RootElement))
+                                        cancellation.Token
                                     |> fun work -> work.GetAwaiter().GetResult()
                                 | Request.Message value when not value.context_only ->
                                     failtestf "Single-chunk @ query was sent as an agent message: %s" value.text
@@ -2213,7 +2304,10 @@ let tests =
 
                             send
                                 writer
-                                (Notification.Query("workspace", fst referenceSearch.Value, found.RootElement))
+                                (WorkspaceResponseFixtures.forRequest
+                                    (fst referenceSearch.Value)
+                                    None
+                                    (found.RootElement))
                                 cancellation.Token
                             |> fun work -> work.GetAwaiter().GetResult()
 
@@ -2521,6 +2615,8 @@ let tests =
                                   balance = None
                                   instance = "fixture"
                                   revision = 0L
+                                  history_position = 0L
+                                  active_calls = []
                                   tokens_charged = 0L
                                   blocked_calls = []
                                   running_calls = 0
@@ -2533,7 +2629,7 @@ let tests =
 
                             send
                                 writer
-                                (Notification.Reply("session-id", "reply-call", 2L, "review answer", None, None))
+                                (Notification.Reply("session-id", "reply-call", 2L, "review answer", None))
                                 cancellation.Token
                             |> fun work -> work.GetAwaiter().GetResult()
 
@@ -2551,11 +2647,11 @@ let tests =
                                     cancellation.Token
                                     "conversation search"
                                     (function
-                                     | RecallRequest(_, body) when ClientJson.text "query" body = "review" -> true
+                                     | HistoryRequest(_, body) when ClientJson.text "query" body = "review" -> true
                                      | _ -> false)
 
                             match searchHistory with
-                            | RecallRequest(_, body) ->
+                            | HistoryRequest(_, body) ->
                                 Expect.equal
                                     (ClientJson.text "session_id" body)
                                     "session-id"
@@ -2564,7 +2660,7 @@ let tests =
 
                             sendQuery
                                 writer
-                                "recall"
+                                "history"
                                 (Request.id searchHistory)
                                 """{"entries":[{"id":"call:reply-call","label":"Agent","text":"review answer"}],"cursor":null}"""
                                 cancellation.Token
@@ -2581,11 +2677,11 @@ let tests =
 
                             let copyRead =
                                 expectRequest reader writer presentation cancellation.Token "copy exact reply" (function
-                                    | RecallRequest(_, body) when ClientJson.text "view" body = "record_text" -> true
+                                    | HistoryRequest(_, body) when ClientJson.text "view" body = "record_text" -> true
                                     | _ -> false)
 
                             match copyRead with
-                            | RecallRequest(_, body) ->
+                            | HistoryRequest(_, body) ->
                                 Expect.equal
                                     (ClientJson.text "session_id" body)
                                     "session-id"
@@ -2596,7 +2692,7 @@ let tests =
 
                             sendQuery
                                 writer
-                                "recall"
+                                "history"
                                 (Request.id copyRead)
                                 """{"entry":"call:reply-call","field":"text","range_start":0,"range_end":13,"total_bytes":13,"complete":true,"text":"review answer"}"""
                                 cancellation.Token
@@ -2686,6 +2782,7 @@ let tests =
                             let diffBody =
                                 JsonSerializer.Serialize
                                     {| path = file
+                                       repository = Path.GetTempPath()
                                        comparison = "index to working tree"
                                        diff = diffText
                                        range_start = 0
@@ -2896,12 +2993,13 @@ let tests =
 
                             let childHistory =
                                 expectRequest reader writer presentation cancellation.Token "child history" (function
-                                    | RecallRequest(_, body) when ClientJson.text "session_id" body = "child-id" -> true
+                                    | HistoryRequest(_, body) when ClientJson.text "session_id" body = "child-id" ->
+                                        true
                                     | _ -> false)
 
                             sendQuery
                                 writer
-                                "recall"
+                                "history"
                                 (Request.id childHistory)
                                 """{"entries":[],"cursor":null}"""
                                 cancellation.Token
@@ -2933,11 +3031,10 @@ let tests =
                                   target = "demo.inspect"
                                   state = "running"
                                   sequence = 4L
-                                  attempt = Some "tool-attempt"
+
                                   arguments = Some "inspection argument marker"
                                   result = None
-                                  problem = None
-                                  retry_at = None }
+                                  problem = None }
 
                             send writer (Notification.Call call) cancellation.Token
                             |> fun work -> work.GetAwaiter().GetResult()
@@ -2948,12 +3045,12 @@ let tests =
 
                             let toolDetail =
                                 expectRequest reader writer presentation cancellation.Token "tool detail" (function
-                                    | RecallRequest(_, body) when ClientJson.text "record" body = "tool-call" -> true
+                                    | HistoryRequest(_, body) when ClientJson.text "record" body = "tool-call" -> true
                                     | _ -> false)
 
                             sendQuery
                                 writer
-                                "recall"
+                                "history"
                                 (Request.id toolDetail)
                                 """{"entries":[{"id":"call:tool-call","kind":"tool","label":"demo.inspect","text":"inspection argument marker","state":"running","call":"tool-call","sequence":4,"record":"call:tool-call","arguments":"inspection argument marker"}],"cursor":null}"""
                                 cancellation.Token

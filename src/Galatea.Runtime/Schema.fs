@@ -7,7 +7,8 @@ module internal Schema =
         [ """
           CREATE TABLE metadata (
               id INTEGER PRIMARY KEY CHECK (id = 1),
-              next_position INTEGER NOT NULL CHECK (next_position > 0)
+              next_position INTEGER NOT NULL CHECK (next_position > 0),
+              format_version INTEGER NOT NULL DEFAULT 1 CHECK (format_version = 1)
           ) STRICT;
           """
           """
@@ -15,15 +16,22 @@ module internal Schema =
               id TEXT PRIMARY KEY NOT NULL,
               root_id TEXT NOT NULL REFERENCES sessions(id),
               assignment_call TEXT UNIQUE REFERENCES calls(id),
+              assignment_digest TEXT,
+              execution_call TEXT UNIQUE REFERENCES calls(id),
+              execution_position INTEGER NOT NULL DEFAULT 0 CHECK (execution_position >= 0),
+              report_input TEXT UNIQUE REFERENCES entries(id),
               selector TEXT NOT NULL UNIQUE,
               controls BLOB NOT NULL,
               presentation_epoch TEXT,
               ended INTEGER NOT NULL DEFAULT 0 CHECK (ended IN (0, 1)),
-              payload BLOB NOT NULL
+              payload BLOB NOT NULL,
+              CHECK ((assignment_call IS NULL AND assignment_digest IS NULL AND report_input IS NULL)
+                     OR (assignment_call IS NOT NULL AND assignment_digest IS NOT NULL))
           ) STRICT;
           """
+          "CREATE INDEX sessions_pending_report ON sessions(assignment_call) WHERE assignment_call IS NOT NULL AND report_input IS NULL;"
           """
-          CREATE TABLE inputs (
+          CREATE TABLE entries (
               id TEXT PRIMARY KEY NOT NULL,
               session_id TEXT NOT NULL REFERENCES sessions(id),
               position INTEGER NOT NULL UNIQUE CHECK (position > 0),
@@ -33,8 +41,10 @@ module internal Schema =
               metadata BLOB NOT NULL,
               payload BLOB,
               consumed_by TEXT REFERENCES calls(id),
+              dispatched_by TEXT REFERENCES calls(id),
               retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
-              useful INTEGER NOT NULL DEFAULT 1 CHECK (useful IN (0, 1))
+              useful INTEGER NOT NULL DEFAULT 1 CHECK (useful IN (0, 1)),
+              CHECK (kind <> 'control' OR (retired = 1 AND useful = 0 AND consumed_by IS NULL))
           ) STRICT;
           """
           """
@@ -44,23 +54,21 @@ module internal Schema =
               position INTEGER NOT NULL UNIQUE CHECK (position > 0),
               recorded_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
               parent_id TEXT REFERENCES calls(id),
-              work_revision INTEGER,
-              cancelled INTEGER NOT NULL DEFAULT 0 CHECK (cancelled IN (0, 1)),
+              goal_revision INTEGER,
+              cancelled INTEGER NOT NULL DEFAULT 0 CHECK (cancelled IN (0, 1, 2)),
               exclusion_key TEXT,
-              eligible_at INTEGER NOT NULL DEFAULT 0,
               context_wait INTEGER NOT NULL DEFAULT 0 CHECK (context_wait IN (0, 1)),
               initial_result INTEGER NOT NULL DEFAULT 0 CHECK (initial_result IN (0, 1)),
-              kind TEXT NOT NULL CHECK (kind IN ('model', 'tool', 'reply')),
+              kind TEXT NOT NULL CHECK (kind IN ('model', 'tool')),
               state TEXT NOT NULL CHECK (state IN ('admitted', 'running', 'settled', 'blocked')),
               metadata BLOB NOT NULL,
-              payload BLOB
+              payload BLOB,
+              CHECK (kind = 'tool' OR state IN ('running', 'settled'))
           ) STRICT;
           """
           """
-          CREATE TABLE attempts (
-              id TEXT PRIMARY KEY NOT NULL,
-              call_id TEXT NOT NULL REFERENCES calls(id),
-              number INTEGER NOT NULL CHECK (number > 0),
+          CREATE TABLE observations (
+              id TEXT PRIMARY KEY NOT NULL REFERENCES calls(id),
               position INTEGER NOT NULL UNIQUE CHECK (position > 0),
               recorded_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
               completed INTEGER NOT NULL CHECK (completed IN (0, 1)),
@@ -69,15 +77,27 @@ module internal Schema =
               request_position INTEGER CHECK (request_position > 0),
               purpose TEXT CHECK (purpose IN ('respond', 'compact')),
               metadata BLOB NOT NULL,
-              payload BLOB,
-              UNIQUE (call_id, number)
+              payload BLOB
           ) STRICT;
           """
           """
-          CREATE TABLE request_context (
-              id TEXT PRIMARY KEY NOT NULL,
-              parent TEXT REFERENCES request_context(id),
-              payload BLOB NOT NULL
+          CREATE TABLE session_context (
+              session_id TEXT NOT NULL REFERENCES sessions(id),
+              ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+              input_id TEXT REFERENCES entries(id),
+              observation_id TEXT REFERENCES observations(id),
+              item_index INTEGER,
+              PRIMARY KEY (session_id, ordinal),
+              CHECK ((input_id IS NOT NULL AND observation_id IS NULL AND item_index IS NULL)
+                     OR (input_id IS NULL AND observation_id IS NOT NULL AND item_index IS NOT NULL AND item_index >= 0))
+          ) STRICT;
+          """
+          """
+          CREATE TABLE context_envelopes (
+              session_id TEXT NOT NULL REFERENCES sessions(id),
+              observation_id TEXT PRIMARY KEY NOT NULL REFERENCES observations(id),
+              start_index INTEGER NOT NULL CHECK (start_index >= 0),
+              predecessors_removed INTEGER NOT NULL CHECK (predecessors_removed IN (0, 1))
           ) STRICT;
           """
           """
@@ -125,53 +145,23 @@ module internal Schema =
           """
           "CREATE INDEX record_content_digest ON record_content(digest);"
           """
-          CREATE TABLE deferred_results (
-              call_id TEXT PRIMARY KEY NOT NULL REFERENCES calls(id),
-              session_id TEXT NOT NULL REFERENCES sessions(id),
-              kind TEXT NOT NULL CHECK (kind IN ('timer', 'child')),
-              meaning_digest TEXT NOT NULL,
-              due_at INTEGER,
-              state TEXT NOT NULL CHECK (state IN ('pending', 'delivered', 'cancelled')),
-              payload BLOB,
-              completion_id TEXT REFERENCES inputs(id)
-          ) STRICT;
-          """
-          "CREATE INDEX deferred_results_due ON deferred_results(session_id, due_at) WHERE state = 'pending';"
-          """
-          CREATE TABLE work (
+          CREATE TABLE goals (
               session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),
-              policy TEXT NOT NULL CHECK (policy IN ('return', 'continue')),
               revision INTEGER NOT NULL CHECK (revision > 0),
-              source_input TEXT NOT NULL REFERENCES inputs(id),
-              state TEXT NOT NULL CHECK (state IN ('active', 'waiting', 'verifying', 'completed', 'failed', 'cancelled')),
-              continuation_id TEXT REFERENCES inputs(id),
-              decision_id TEXT REFERENCES attempts(id),
-              payload BLOB NOT NULL
+              source_entry TEXT NOT NULL REFERENCES entries(id),
+              state TEXT NOT NULL CHECK (state IN ('active', 'waiting', 'completed', 'failed', 'cancelled')),
+              continuation_id TEXT REFERENCES entries(id),
+              decision_id TEXT REFERENCES observations(id),
+              payload BLOB
           ) STRICT;
           """
-          """
-          CREATE TABLE check_results (
-              attempt_id TEXT UNIQUE REFERENCES attempts(id),
-              input_id TEXT UNIQUE REFERENCES inputs(id),
-              check_name TEXT NOT NULL,
-              verdict TEXT NOT NULL CHECK (verdict IN ('pass', 'fail', 'unknown')),
-              adapter TEXT NOT NULL,
-              CHECK ((attempt_id IS NULL) <> (input_id IS NULL))
-          ) STRICT;
-          """
-          """
-          CREATE VIEW check_observations AS
-              SELECT r.*, a.call_id, a.position FROM check_results r JOIN attempts a ON a.id = r.attempt_id
-              UNION ALL
-              SELECT r.*, d.call_id, i.position FROM check_results r JOIN inputs i ON i.id = r.input_id JOIN deferred_results d ON d.completion_id = i.id;
-          """
-          "CREATE INDEX inputs_kind ON inputs(session_id, kind, position DESC);"
+          "CREATE INDEX inputs_kind ON entries(session_id, kind, position DESC);"
           "CREATE INDEX sessions_root ON sessions(root_id);"
-          "CREATE INDEX inputs_ready ON inputs(session_id, position) WHERE consumed_by IS NULL AND retired = 0;"
+          "CREATE INDEX inputs_ready ON entries(session_id, position) WHERE consumed_by IS NULL AND retired = 0;"
           "CREATE INDEX calls_session ON calls(session_id, position);"
           "CREATE INDEX calls_ready ON calls(session_id, position) WHERE state = 'admitted';"
-          "CREATE UNIQUE INDEX attempts_running ON attempts(call_id) WHERE completed = 0;"
-          "CREATE INDEX attempts_history ON attempts(position) WHERE completed = 1;" ]
+          "CREATE UNIQUE INDEX calls_model_running ON calls(session_id) WHERE kind = 'model' AND state = 'running';"
+          "CREATE INDEX observations_history ON observations(position) WHERE completed = 1;" ]
 
     let execute (connection: SqliteConnection) (transaction: SqliteTransaction) text =
         use command = connection.CreateCommand()
