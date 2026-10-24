@@ -6,14 +6,7 @@ open System.Text.Json.Nodes
 open Galatea.Core
 open Galatea.Runtime
 
-[<RequireQualifiedAccess>]
-type ProviderKind =
-    | Stub
-    | Responses
-    | Chat
-    | Anthropic
-    | ChatGpt
-    | ChatGptLite
+type ProviderKind = Galatea.Protocol.ProviderKind
 
 [<RequireQualifiedAccess>]
 type ReasoningReplay =
@@ -29,26 +22,13 @@ type ProviderCapabilities =
       reasoningSummary: string option }
 
 module internal ProviderKind =
-    let name =
-        function
-        | ProviderKind.Stub -> "stub"
-        | ProviderKind.Responses -> "openai-responses"
-        | ProviderKind.Chat -> "openai-chat"
-        | ProviderKind.Anthropic -> "anthropic"
-        | ProviderKind.ChatGpt -> "openai-chatgpt"
-        | ProviderKind.ChatGptLite -> "openai-chatgpt-lite"
+    let name (kind: ProviderKind) = kind.key
 
     let parse value =
-        [ ProviderKind.Stub
-          ProviderKind.Responses
-          ProviderKind.Chat
-          ProviderKind.Anthropic
-          ProviderKind.ChatGpt
-          ProviderKind.ChatGptLite ]
-        |> List.tryFind (fun kind -> name kind = value)
-        |> function
-            | Some kind -> Ok kind
-            | None -> Error "Unknown model dialect."
+        try
+            Ok(ProviderKind.ofKey value)
+        with :? InvalidOperationException ->
+            Error "Unknown model dialect."
 
     let isCodex =
         function

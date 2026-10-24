@@ -11,7 +11,7 @@ let private session id title =
       title = Some title
       preview = ""
       parent = None
-      state = "working"
+      state = SessionRunState.Working
       goal = None
       binding =
         { model = "fixture"
@@ -56,12 +56,50 @@ let tests =
         "client chrome"
         [ testList
               "unit"
-              [ testCase "host mode and quit scope remain visible without changing local input"
+              [ testCase "shell activity preserves missing backend state"
+                <| fun () ->
+                    let initial = state ()
+
+                    let running =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    { initial.conversations["main"] with
+                                        shellRunning = Some "shell" }
+                                ) }
+
+                    Expect.equal
+                        (ClientChrome.execution running)
+                        "Shell running; working"
+                        "agent activity remains visible"
+
+                    let missing = { running with sessions = Map.empty }
+
+                    Expect.equal
+                        (ClientChrome.execution missing)
+                        "Shell running; Unavailable"
+                        "missing established Session is not idle"
+
+                    let draft =
+                        { missing with
+                            conversations =
+                                missing.conversations.Add(
+                                    "main",
+                                    { missing.conversations["main"] with
+                                        session = None }
+                                ) }
+
+                    Expect.equal (ClientChrome.execution draft) "Shell running" "new draft has no backend work"
+
+                testCase "host mode and quit scope remain visible without changing local input"
                 <| fun () ->
                     let initial, _ =
                         state ()
-                        |> ClientState.update (
-                            ClientEvent.Act(ClientAction.SetEditor("main:message", TextEditor "unsent draft"))
+                        |> (ClientTransition.update 120 40) (
+                            ClientEvent.Act(
+                                ClientAction.SetEditor((EditorKey.Message "main"), TextEditor "unsent draft")
+                            )
                         )
 
                     for mode, label, purpose in
@@ -69,7 +107,7 @@ let tests =
                           HostMode.Shared, "Shared", "Disconnect; shared agent work continues" ] do
                         let current, effects =
                             initial
-                            |> ClientState.update (
+                            |> (ClientTransition.update 120 40) (
                                 ClientEvent.Received(Notification.Host { instance = "fixture"; mode = mode })
                             )
 
@@ -99,17 +137,20 @@ let tests =
 
                         let stale, _ =
                             current
-                            |> ClientState.update (
+                            |> (ClientTransition.update 120 40) (
                                 ClientEvent.Received(Notification.Host { instance = "old"; mode = mode })
                             )
 
                         Expect.equal stale.host current.host "a stale host cannot replace current ownership"
-                        let reconnecting, _ = current |> ClientState.update ClientEvent.Reconnected
+
+                        let reconnecting, _ =
+                            current |> (ClientTransition.update 120 40) ClientEvent.Reconnected
+
                         Expect.isNone reconnecting.host "reconnection waits for fresh host metadata"
 
                         let refreshed, _ =
                             reconnecting
-                            |> ClientState.update (
+                            |> (ClientTransition.update 120 40) (
                                 ClientEvent.Received(Notification.Host { instance = "new"; mode = mode })
                             )
 
@@ -171,7 +212,12 @@ let tests =
                                 { original.interaction with
                                     preferences =
                                         { original.interaction.preferences with
-                                            statusFields = [ "model"; "reasoning"; "context"; "tokens"; "budget" ] } } }
+                                            statusFields =
+                                                [ StatusFieldKind.Model
+                                                  StatusFieldKind.Reasoning
+                                                  StatusFieldKind.Context
+                                                  StatusFieldKind.Tokens
+                                                  StatusFieldKind.Budget ] } } }
 
                     let palette = TerminalTheme.createWithAppearance HighContrastDark None
                     let spans = ClientChrome.statusSpans palette 180 current
@@ -244,7 +290,7 @@ let tests =
 
                     let waiting =
                         { revision = 1L
-                          state = "waiting"
+                          state = GoalRunState.Waiting
                           objective = "Wait"
 
                           reason = ""
@@ -259,7 +305,7 @@ let tests =
                           "failed", [], None, false, "Disconnected", palette.Attention ] do
                         let snapshot =
                             { original.sessions["abcd-one"] with
-                                state = stateName
+                                state = SessionRunState.ofKey stateName
                                 blocked_calls = blockedCalls
                                 goal = goal
                                 context =
@@ -290,7 +336,7 @@ let tests =
 
                     let snapshot =
                         { original.sessions["abcd-one"] with
-                            state = "failed"
+                            state = SessionRunState.Failed
                             context =
                                 { estimated_tokens = Some 960L
                                   window_tokens = 1000L } }
@@ -517,7 +563,7 @@ let tests =
                                 current.sessions.Add(
                                     "abcd-one",
                                     { current.sessions["abcd-one"] with
-                                        state = "idle"
+                                        state = SessionRunState.Idle
                                         running_calls = 0 }
                                 ) }
 
@@ -553,7 +599,7 @@ let tests =
 
                     Expect.equal
                         ClientPreferences.defaults.statusFields
-                        [ "model"; "reasoning"; "context" ]
+                        [ StatusFieldKind.Model; StatusFieldKind.Reasoning; StatusFieldKind.Context ]
                         "the default footer shows current model metadata"
 
                     let wide = ClientChrome.statusWithActivity 160 true current
@@ -594,7 +640,7 @@ let tests =
                                 original.sessions.Add(
                                     "abcd-one",
                                     { original.sessions["abcd-one"] with
-                                        state = "failed"
+                                        state = SessionRunState.Failed
                                         context =
                                             { estimated_tokens = Some 620L
                                               window_tokens = 1000L } }
@@ -626,7 +672,10 @@ let tests =
                                 { original.interaction with
                                     preferences =
                                         { original.interaction.preferences with
-                                            statusFields = [ "context"; "model"; "reasoning" ] } } }
+                                            statusFields =
+                                                [ StatusFieldKind.Context
+                                                  StatusFieldKind.Model
+                                                  StatusFieldKind.Reasoning ] } } }
 
                     let line = ClientChrome.statusWithActivity 120 true current
 
@@ -642,7 +691,7 @@ let tests =
                                 current.sessions.Add(
                                     "abcd-one",
                                     { current.sessions["abcd-one"] with
-                                        state = "ended" }
+                                        state = SessionRunState.Ended }
                                 ) }
 
                     Expect.stringContains

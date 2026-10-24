@@ -5,7 +5,7 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let private apply action state =
-    ClientState.update (ClientEvent.Act action) state
+    (ClientTransition.update 120 40) (ClientEvent.Act action) state
 
 let private requests effects =
     effects
@@ -34,22 +34,24 @@ let tests =
                         [ Notification.Capabilities(id, QueryResponseFixtures.capabilities "s")
                           Notification.Accepted(id, "unexpected-session", "unexpected-input", 1L)
                           WorkspaceResponseFixtures.forRequest ("another-id") None (data) ] do
-                        for update in [ ClientState.update; ClientTransition.update 100 30 ] do
-                            let after, effects = update (ClientEvent.Received notification) waiting
+                        for columns, lines in [ 100, 30; 40, 12 ] do
+                            let after, effects =
+                                ClientTransition.update columns lines (ClientEvent.Received notification) waiting
+
                             Expect.isTrue (after.pending.ContainsKey id) "request remains pending"
                             Expect.equal after.feedback waiting.feedback "feedback is unchanged"
                             Expect.equal after.interaction.terminal waiting.interaction.terminal "focus is unchanged"
                             Expect.isEmpty effects "no effects follow a mismatched response"
 
                     let completed, _ =
-                        ClientState.update
+                        (ClientTransition.update 120 40)
                             (ClientEvent.Received(WorkspaceResponseFixtures.forRequest (id) None (data)))
                             waiting
 
                     Expect.isFalse (completed.pending.ContainsKey id) "matching response completes the request"
 
                     let failed, _ =
-                        ClientState.update
+                        (ClientTransition.update 120 40)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some id
@@ -63,7 +65,7 @@ let tests =
                 testCase "replaying a transition emits identical request IDs and bodies"
                 <| fun _ ->
                     let state = ClientState.create "/project" "draft"
-                    let action = ClientAction.OpenPanel "sessions"
+                    let action = ClientAction.OpenPanel PanelKind.Sessions
                     let first, firstEffects = apply action state
                     let second, secondEffects = apply action state
                     Expect.equal first.requestSequence second.requestSequence "allocation is a state transition"
@@ -102,7 +104,7 @@ let tests =
                 <| fun _ ->
                     let run () =
                         ClientState.create "/project" "draft"
-                        |> apply (ClientAction.OpenPanel "sessions")
+                        |> apply (ClientAction.OpenPanel PanelKind.Sessions)
                         |> snd
                         |> requests
                         |> List.exactlyOne

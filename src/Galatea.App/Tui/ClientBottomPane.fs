@@ -56,8 +56,8 @@ module ClientBottomPane =
               completion.Selected
               |> Option.exists (fun choice -> choice.disabledReason.IsNone)
           then
-              hint state "composer.send" "run"
-          hint state "panel.dismiss" "back"
+              hint state KeyActionId.ComposerSend "run"
+          hint state KeyActionId.PanelDismiss "back"
           if completion.Selected.IsSome && ClientComposer.tabCompletes state then
               Some "Tab complete" ]
 
@@ -145,57 +145,60 @@ module ClientBottomPane =
         | None when ClientComposer.completionVisible state -> fit None (completionActions completion state)
         | None when
             ClientComposer.focused state
-            && state.panel |> Option.exists (fun panel -> panel.name = "reference")
+            && state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
             ->
             if ClientState.hasPendingCapture state.selected state then
-                fit None [ Some "Attaching reference"; hint "panel.dismiss" "back" ]
+                fit None [ Some "Attaching reference"; hint KeyActionId.PanelDismiss "back" ]
             elif state.panel |> Option.exists (fun panel -> panel.request.IsSome) then
-                fit None [ Some "Searching references"; hint "panel.dismiss" "back" ]
+                fit None [ Some "Searching references"; hint KeyActionId.PanelDismiss "back" ]
             elif (ClientComposer.referenceCandidates state).IsEmpty then
-                fit None [ hint "composer.send" "Search"; hint "panel.dismiss" "back" ]
+                fit None [ hint KeyActionId.ComposerSend "Search"; hint KeyActionId.PanelDismiss "back" ]
             else
                 fit
                     None
-                    [ hint "composer.send" "attach"
+                    [ hint KeyActionId.ComposerSend "attach"
                       if ClientComposer.tabCompletes state then
                           Some "Tab attach"
-                      hint "panel.dismiss" "back" ]
+                      hint KeyActionId.PanelDismiss "back" ]
         | None when not conversation.shellMode && not state.connected ->
             fit (Some FooterAction.Reconnect) [ Some "Draft kept locally" ]
         | None when sendRestriction.IsSome ->
             { text = "Cannot send: " + singleLine sendRestriction.Value
               action = Some FooterAction.Status }
-        | None when region <> "composer" ->
-            fit None [ hint "panel.dismiss" "Back"; hint "application.next-region" "Next region" ]
+        | None when region <> FocusRegion.Composer ->
+            fit
+                None
+                [ hint KeyActionId.PanelDismiss "Back"
+                  hint KeyActionId.ApplicationNextRegion "Next region" ]
         | None when not (ClientComposer.focused state) ->
             let label =
-                match origin.key with
-                | Some "composer.references" -> "References"
-                | Some "composer.sharing" ->
+                match origin.composerControl with
+                | Some ComposerControl.References -> "References"
+                | Some ComposerControl.Sharing ->
                     if conversation.shareShell then
                         "Keep local"
                     else
                         "Share with agent"
-                | Some "composer.message-mode" -> "Message"
+                | Some ComposerControl.MessageMode -> "Message"
                 | _ -> "Activate"
 
-            fit None [ hint "panel.accept" label; hint "panel.dismiss" "Back" ]
+            fit None [ hint KeyActionId.PanelAccept label; hint KeyActionId.PanelDismiss "Back" ]
         | None when conversation.shellMode ->
             fit
                 None
                 [ if ClientComposer.executionActive state then
-                      hint "composer.interrupt" (if dismissesView then "Back" else "Interrupt shell")
+                      hint KeyActionId.ComposerInterrupt (if dismissesView then "Back" else "Interrupt shell")
                   elif editor.Length > 0 then
-                      hint "composer.send" "Run"
-                  hint "panel.dismiss" (if dismissesView then "Back" else "Message") ]
+                      hint KeyActionId.ComposerSend "Run"
+                  hint KeyActionId.PanelDismiss (if dismissesView then "Back" else "Message") ]
         | None ->
             fit
                 None
                 [ if ClientComposer.executionActive state then
-                      hint "composer.interrupt" (if dismissesView then "Back" else "Interrupt")
+                      hint KeyActionId.ComposerInterrupt (if dismissesView then "Back" else "Interrupt")
                   if hasDraft then
                       hint
-                          "composer.send"
+                          KeyActionId.ComposerSend
                           (if ClientComposer.executionActive state then
                                if columns < 60 then
                                    "Send later"
@@ -247,7 +250,7 @@ module ClientBottomPane =
             && reader.Follow
             && (not conversation.readerVisible
                 || layout.reader <> ReaderLayout.Single
-                || snapshot.interaction.lastReadingRegion.TryFind snapshot.selected = Some "conversation")
+                || snapshot.interaction.lastReadingRegion.TryFind snapshot.selected = Some FocusRegion.Conversation)
 
         let attentionLabel = "!" + string snapshot.attention.Count
 
@@ -267,9 +270,11 @@ module ClientBottomPane =
         let supportingAction =
             supporting.action
             |> Option.map (function
-                | FooterAction.Details -> "Details", (fun () -> actions.dispatch (ClientAction.OpenPanel "notice"))
+                | FooterAction.Details ->
+                    "Details", (fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.Notice))
                 | FooterAction.Reconnect -> "Reconnect", actions.reconnect
-                | FooterAction.Status -> "Status", (fun () -> actions.dispatch (ClientAction.OpenPanel "status")))
+                | FooterAction.Status ->
+                    "Status", (fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.Status)))
 
         let composerContent =
             if layout.composerGapRows > 0 && palette.Surface = Color.Default then
@@ -305,12 +310,14 @@ module ClientBottomPane =
                         |> Ui.key "conversation.latest"
                         |> Ui.bind (TerminalKeys.configureControl snapshot.interaction.preferences)
                         Ui.empty |> Ui.fillWidth ]
-                  |> Ui.region "conversation"
+                  |> Ui.region FocusRegion.Conversation.key
                   |> Ui.fixedHeight 1
               if not conversation.references.IsEmpty then
-                  button "composer.references" (sprintf "References (%d)" conversation.references.Length) (fun () ->
-                      actions.dispatch (ClientAction.OpenPanel "references"))
-                  |> Ui.region "composer"
+                  button
+                      ComposerControl.References.key
+                      (sprintf "References (%d)" conversation.references.Length)
+                      (fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.References))
+                  |> Ui.region FocusRegion.Composer.key
                   |> Ui.fixedHeight 1
               if conversation.shellMode then
                   let compactShell = columns < 60
@@ -328,7 +335,7 @@ module ClientBottomPane =
                           "Message"
                       else
                           "Message"
-                          + (ClientPreferences.bindingsFor snapshot.interaction.preferences "panel.dismiss"
+                          + (ClientPreferences.bindingsFor snapshot.interaction.preferences KeyActionId.PanelDismiss
                              |> List.tryHead
                              |> Option.map (sprintf " (%s)")
                              |> Option.defaultValue "")
@@ -345,14 +352,14 @@ module ClientBottomPane =
                                  + safe conversation.workdir)
                         )
                         |> Ui.fillWidth
-                        button "composer.sharing" sharingLabel (fun () ->
+                        button ComposerControl.Sharing.key sharingLabel (fun () ->
                             actions.dispatch (ClientAction.SetShellSharing(not conversation.shareShell)))
-                        button "composer.message-mode" messageLabel actions.exitShell ]
-                  |> Ui.region "composer"
+                        button ComposerControl.MessageMode.key messageLabel actions.exitShell ]
+                  |> Ui.region FocusRegion.Composer.key
                   |> Ui.fixedHeight 1
               composerContent
               |> TerminalTheme.composer palette
-              |> Ui.region "composer"
+              |> Ui.region FocusRegion.Composer.key
               |> Ui.fixedHeight (layout.composerRows + 2 * layout.composerGapRows)
               Ui.pad
                   1

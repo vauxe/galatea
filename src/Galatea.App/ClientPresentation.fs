@@ -32,7 +32,7 @@ module ClientPresentation =
         AgentContent.parts body
         |> List.map (function
             | ContentPart.Text value ->
-                { kind = "text"
+                { kind = ContentPartKind.Text
                   text = Some(ExactText.value value)
                   digest = None
                   media_type = None
@@ -42,8 +42,8 @@ module ClientPresentation =
             | ContentPart.Media value as part ->
                 let kind =
                     match part with
-                    | ContentPart.Media _ -> "media"
-                    | _ -> "reference"
+                    | ContentPart.Media _ -> ContentPartKind.Media
+                    | _ -> ContentPartKind.Reference
 
                 { kind = kind
                   text = None
@@ -57,12 +57,18 @@ module ClientPresentation =
             let contentParts = body |> Option.map parts |> Option.defaultValue []
 
             { id = record.id
-              record = record.id
+              record = Some(RecordId.create record.id)
               session = SessionId.toText session
               sequence = record.position
               recorded_at_ms = record.recordedAt
               kind = kind
               label = label
+              tool =
+                record.call
+                |> Option.bind (fun call ->
+                    match call.target with
+                    | CallTarget.Tool(tool, _) -> Some tool.name
+                    | _ -> None)
               text = body |> Option.map Content.preview
               state = None
               call = None
@@ -73,12 +79,16 @@ module ClientPresentation =
               part_count = contentParts.Length
               arguments = None
               metadata = None
-              availability = if body.IsSome then "exact" else "unavailable" }
+              availability =
+                if body.IsSome then
+                    ContentAvailability.Exact
+                else
+                    ContentAvailability.Unavailable }
 
         match record.payload with
-        | ConversationPayload.Unavailable -> baseItem record.kind record.kind None
+        | ConversationPayload.Unavailable -> baseItem (ItemKind.ofKey record.kind) record.kind None
         | ConversationPayload.Control control ->
-            { baseItem "control" "Control" None with
+            { baseItem ItemKind.Control "Control" None with
                 id = "input:" + record.id
                 source = Some(InputSource.key control.source)
                 text = Some(sprintf "%A" control.operation)
@@ -87,12 +97,12 @@ module ClientPresentation =
                     | SessionControl.WithdrawInput input ->
                         Some(JsonSerializer.SerializeToElement {| withdrawn_input = EntryId.toText input |})
                     | _ -> None
-                availability = "exact" }
+                availability = ContentAvailability.Exact }
         | ConversationPayload.Input input ->
             let kind, metadata =
                 match input.kind with
-                | InputKind.Message when input.source = InputSource.User -> "user", None
-                | InputKind.Message -> "message", None
+                | InputKind.Message when input.source = InputSource.User -> ItemKind.User, None
+                | InputKind.Message -> ItemKind.Message, None
                 | InputKind.ContextOnly value ->
                     let parsed =
                         try
@@ -101,33 +111,37 @@ module ClientPresentation =
                         with :? JsonException ->
                             None
 
-                    "context", parsed
-                | InputKind.ToolResult _ -> "tool_result", None
-                | InputKind.Notice -> "control", None
-                | _ -> "input", None
+                    ItemKind.Context, parsed
+                | InputKind.ToolResult _ -> ItemKind.ToolResult, None
+                | InputKind.Notice -> ItemKind.Control, None
+                | _ -> ItemKind.Input, None
 
             let label =
-                if kind = "user" && input.source = InputSource.User then
+                if kind = ItemKind.User && input.source = InputSource.User then
                     "You"
-                elif kind = "message" then
+                elif kind = ItemKind.Message then
                     "Agent message"
                 else
-                    kind
+                    kind.key
 
             { baseItem kind label (Some input.content) with
                 id = "input:" + record.id
                 source = Some(InputSource.key input.source)
                 metadata = metadata
-                state = if kind = "user" then record.inputState else None }
+                state =
+                    if kind = ItemKind.User then
+                        record.inputState |> Option.map ItemState.ofKey
+                    else
+                        None }
         | ConversationPayload.Call(call, state) ->
             let kind, label, body, arguments =
                 match call.target with
-                | CallTarget.Model -> "model", "Model", None, None
-                | CallTarget.Tool(tool, _) -> "tool", tool.name, None, Some(ExactText.value tool.arguments)
+                | CallTarget.Model -> ItemKind.Model, "Model", None, None
+                | CallTarget.Tool(tool, _) -> ItemKind.Tool, tool.name, None, Some(ExactText.value tool.arguments)
 
             { baseItem kind label body with
                 id = "call:" + record.id
-                state = Some state
+                state = Some(ItemState.ofKey state)
                 call = Some(CallId.toText call.id)
                 turn = call.parent |> Option.map CallId.toText
                 arguments = arguments
@@ -140,15 +154,15 @@ module ClientPresentation =
                     else
                         None
                 availability =
-                    if body.IsSome || kind <> "reply" then
-                        "exact"
+                    if body.IsSome || kind <> ItemKind.Reply then
+                        ContentAvailability.Exact
                     else
-                        "unavailable" }
+                        ContentAvailability.Unavailable }
         | ConversationPayload.CallObservation observation ->
             let kind, body, state =
                 match observation.outcome with
                 | Some(CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content body))) ->
-                    "observation", body, "returned"
+                    ItemKind.Observation, body, ItemState.Returned
                 | Some(CallOutcome.Returned(InvocationOutput.Model response)) when
                     (observation.request
                      |> Option.exists (fun request -> request.purpose = ModelPurpose.Respond))
@@ -157,16 +171,17 @@ module ClientPresentation =
                             | ModelItem.Text _ -> true
                             | _ -> false))
                     ->
-                    "assistant", None, "complete"
-                | Some(CallOutcome.Returned(InvocationOutput.Model _)) -> "observation", None, "returned"
-                | Some(CallOutcome.Failed problem) -> "observation", Some problem.detail, "failed"
-                | Some(CallOutcome.Refused problem) -> "observation", Some problem.detail, "refused"
-                | Some(CallOutcome.Indeterminate problem) -> "observation", Some problem.detail, "indeterminate"
-                | None -> "observation", None, "running"
+                    ItemKind.Assistant, None, ItemState.Complete
+                | Some(CallOutcome.Returned(InvocationOutput.Model _)) -> ItemKind.Observation, None, ItemState.Returned
+                | Some(CallOutcome.Failed problem) -> ItemKind.Observation, Some problem.detail, ItemState.Failed
+                | Some(CallOutcome.Refused problem) -> ItemKind.Observation, Some problem.detail, ItemState.Refused
+                | Some(CallOutcome.Indeterminate problem) ->
+                    ItemKind.Observation, Some problem.detail, ItemState.Indeterminate
+                | None -> ItemKind.Observation, None, ItemState.Running
 
             let modelText, modelParts =
                 match observation.outcome with
-                | Some(CallOutcome.Returned(InvocationOutput.Model response)) when kind = "assistant" ->
+                | Some(CallOutcome.Returned(InvocationOutput.Model response)) when kind = ItemKind.Assistant ->
                     let values =
                         response.items
                         |> List.choose (function
@@ -176,18 +191,19 @@ module ClientPresentation =
                     Some(values |> List.map Content.preview |> String.concat ""), values |> List.collect parts
                 | _ -> None, []
 
-            let item = baseItem kind (if kind = "assistant" then "Assistant" else "Result") body
+            let item =
+                baseItem kind (if kind = ItemKind.Assistant then "Assistant" else "Result") body
 
             { item with
                 id =
-                    if kind = "assistant" then
+                    if kind = ItemKind.Assistant then
                         "stream:" + CallId.toText observation.id
                     else
                         "observation:" + record.id
                 text = modelText |> Option.orElse item.text
-                parts = if kind = "assistant" then modelParts else item.parts
+                parts = if kind = ItemKind.Assistant then modelParts else item.parts
                 part_count =
-                    if kind = "assistant" then
+                    if kind = ItemKind.Assistant then
                         modelParts.Length
                     else
                         item.part_count
@@ -200,22 +216,27 @@ module ClientPresentation =
                         JsonSerializer.SerializeToElement
                             {| included_inputs = request.inputs |> List.map EntryId.toText |})
                 availability =
-                    if kind = "assistant" || body.IsSome then
-                        "exact"
+                    if kind = ItemKind.Assistant || body.IsSome then
+                        ContentAvailability.Exact
                     else
-                        "unavailable" }
+                        ContentAvailability.Unavailable }
 
     let private projectEntries detail record (entry: HistoryItem) =
         match record.payload, record.call with
         | ConversationPayload.CallObservation observation, Some { target = CallTarget.Tool(tool, _) } when not detail ->
             [ { entry with
                   id = "call:" + CallId.toText observation.id
-                  kind = "tool"
+                  kind = ItemKind.Tool
                   label = tool.name
+                  tool = Some tool.name
                   arguments = Some(ExactText.value tool.arguments)
                   state = entry.state
                   call = Some(CallId.toText observation.id)
-                  availability = if entry.text.IsSome then "exact" else entry.availability } ]
+                  availability =
+                      if entry.text.IsSome then
+                          ContentAvailability.Exact
+                      else
+                          entry.availability } ]
         | ConversationPayload.CallObservation observation, _ ->
             match observation.outcome with
             | Some(CallOutcome.Returned(InvocationOutput.Model response)) when
@@ -231,13 +252,13 @@ module ClientPresentation =
                               + CallId.toText observation.id
 
                               + ":reasoning"
-                          kind = "reasoning"
+                          kind = ItemKind.Reasoning
                           label = "Reasoning"
                           text = Some summary
                           parts = []
                           part_count = 0
-                          state = Some "complete"
-                          availability = "exact" } ]
+                          state = Some ItemState.Complete
+                          availability = ContentAvailability.Exact } ]
                 | _ -> [ entry ]
             | _ -> [ entry ]
         | _ -> [ entry ]
@@ -280,7 +301,7 @@ module ClientPresentation =
                     || compact.arguments <> item.arguments
                     || compact.parts <> item.parts
                 then
-                    "chunked"
+                    ContentAvailability.Chunked
                 else
                     item.availability }
 
@@ -290,7 +311,7 @@ module ClientPresentation =
             invalidOp "Record text bounds are invalid."
 
         let inlinePart text =
-            { kind = "text"
+            { kind = ContentPartKind.Text
               text = Some text
               digest = None
               media_type = None
@@ -303,23 +324,21 @@ module ClientPresentation =
 
         let parts =
             match field with
-            | "text" when not item.parts.IsEmpty -> item.parts
-            | "text" -> [ inlinePart (required item.text) ]
-            | "arguments" -> [ inlinePart (required item.arguments) ]
-            | value when value.StartsWith("part:", StringComparison.Ordinal) ->
-                match Int32.TryParse(value.Substring(5)) with
-                | true, index when index >= 0 -> [ item.parts |> List.tryItem index |> required ]
-                | _ -> invalidOp "Part index is invalid."
-            | _ -> invalidOp "Unknown record text field."
+            | RecordField.Text when not item.parts.IsEmpty -> item.parts
+            | RecordField.Text -> [ inlinePart (required item.text) ]
+            | RecordField.Arguments -> [ inlinePart (required item.arguments) ]
+            | RecordField.Part index when index >= 0 -> [ item.parts |> List.tryItem index |> required ]
+            | RecordField.Part _ -> invalidOp "Part index is invalid."
 
         let segments =
             parts
             |> List.map (fun part ->
                 match part.kind, part.text, part.byte_length with
-                | "text", Some text, _ ->
+                | ContentPartKind.Text, Some text, _ ->
                     let bytes = Utf8.encode text
                     int64 bytes.Length, fun start count -> bytes[int start .. int start + count - 1]
-                | "reference", _, Some length -> length, fun start count -> readReference part start count
+                | ContentPartKind.Reference, _, Some length ->
+                    length, fun start count -> readReference part start count
                 | _ -> invalidOp "This field contains non-text media; open its content separately.")
 
         let total = segments |> List.sumBy fst
@@ -384,9 +403,9 @@ module ClientPresentation =
             match call.target with
             | CallTarget.Model ->
                 match observation |> Option.bind _.request |> Option.map _.purpose with
-                | Some(ModelPurpose.Compact _) -> "compact"
-                | _ -> "model"
-            | CallTarget.Tool(tool, _) -> tool.name
+                | Some(ModelPurpose.Compact _) -> CallTargetView.Compaction
+                | _ -> CallTargetView.Model
+            | CallTarget.Tool(tool, _) -> CallTargetView.Tool tool.name
 
         let result, problem =
             match observation |> Option.bind _.outcome with
@@ -402,10 +421,10 @@ module ClientPresentation =
           target = target
           state =
             match state with
-            | CallState.Admitted -> "admitted"
-            | CallState.Running -> "running"
-            | CallState.Settled -> "settled"
-            | CallState.Blocked -> "blocked"
+            | CallState.Admitted -> CallRunState.Admitted
+            | CallState.Running -> CallRunState.Running
+            | CallState.Settled -> CallRunState.Settled
+            | CallState.Blocked -> CallRunState.Blocked
           sequence = observation |> Option.map _.position |> Option.defaultValue call.position
 
           arguments =
@@ -426,7 +445,7 @@ module ClientPresentation =
           parent =
             session.assignment
             |> Option.map (fun assignment -> SessionId.toText assignment.parent)
-          state = status.state
+          state = SessionRunState.ofKey status.state
           goal = status.goal |> Option.map GoalPresentation.snapshot
           binding =
             { model = session.binding.model

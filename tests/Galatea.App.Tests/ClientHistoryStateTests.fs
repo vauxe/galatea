@@ -6,7 +6,7 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let private apply action state =
-    ClientState.update (ClientEvent.Act action) state
+    (ClientTransition.update 120 40) (ClientEvent.Act action) state
 
 let private seeded key session =
     let state = ClientState.create "/project" key
@@ -22,7 +22,7 @@ let private sentHistory effects =
         | _ -> None)
 
 let private answer id state =
-    ClientState.update
+    (ClientTransition.update 120 40)
         (ClientEvent.Received(
             HistoryResponseFixtures.notification (
                 id,
@@ -40,7 +40,7 @@ let private answerWithEntry id state =
               sequence = 1L
               state = "complete" |} |]
 
-    ClientState.update
+    (ClientTransition.update 120 40)
         (ClientEvent.Received(
             HistoryResponseFixtures.notification (
                 id,
@@ -50,13 +50,15 @@ let private answerWithEntry id state =
         state
 
 let private receive notification state =
-    ClientState.update (ClientEvent.Received notification) state |> fst
+    (ClientTransition.update 120 40) (ClientEvent.Received notification) state
+    |> fst
 
 let private projectedIds state =
     let presented =
         ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 40 state
 
-    presented.interaction.readers["main"].Entries |> List.map _.id
+    presented.interaction.readers[(ReaderKey.Conversation "main")].Entries
+    |> List.map _.id
 
 let private historyPage entries continuation state =
     let cursor = state.conversations["main"].cursor
@@ -99,50 +101,97 @@ let tests =
                     let first, around = sentHistory effects
                     Expect.equal around "" "initial page has no around target"
 
-                    let queued, effects = apply (ClientAction.LoadHistory(None, Some "record")) loading
+                    let queued, effects =
+                        apply
+                            (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "record"))))
+                            loading
+
                     Expect.isEmpty effects "the active page is serialized"
-                    Expect.equal queued.conversations["main"].desiredHistoryTarget (Some "record") "jump is retained"
+
+                    Expect.equal
+                        queued.conversations["main"].desiredHistoryTarget
+                        (Some(HistoryTarget.recordOnly (RecordId.create "record")))
+                        "jump is retained"
 
                     let following, effects = answer first queued
                     let second, around = sentHistory effects
                     Expect.equal around "record" "jump runs after the first page"
-                    Expect.equal following.conversations["main"].reveal (Some "record") "target awaits reveal"
+
+                    Expect.equal
+                        following.conversations["main"].reveal
+                        (Some(HistoryTarget.recordOnly (RecordId.create "record")))
+                        "target awaits reveal"
 
                     Expect.equal
                         following.conversations["main"].historyRequest
-                        (Some(second, Some "record"))
+                        (Some(second, Some(HistoryTarget.recordOnly (RecordId.create "record"))))
                         "jump is active"
 
                 testCase "latest jump wins and an already active target cancels an older queued jump"
                 <| fun _ ->
                     let initial = seeded "main" "session"
-                    let loading, effects = apply (ClientAction.LoadHistory(None, Some "alpha")) initial
+
+                    let loading, effects =
+                        apply
+                            (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "alpha"))))
+                            initial
+
                     let first, _ = sentHistory effects
-                    let queued, _ = apply (ClientAction.LoadHistory(None, Some "beta")) loading
-                    let latest, _ = apply (ClientAction.LoadHistory(None, Some "gamma")) queued
+
+                    let queued, _ =
+                        apply
+                            (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "beta"))))
+                            loading
+
+                    let latest, _ =
+                        apply
+                            (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "gamma"))))
+                            queued
+
                     let following, effects = answer first latest
                     let second, around = sentHistory effects
                     Expect.equal around "gamma" "only the latest jump runs"
                     let _, effects = answer second following
                     Expect.isEmpty effects "completed jump does not retry"
 
-                    let loading, effects = apply (ClientAction.LoadHistory(None, Some "alpha")) initial
+                    let loading, effects =
+                        apply
+                            (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "alpha"))))
+                            initial
+
                     let first, _ = sentHistory effects
-                    let queued, _ = apply (ClientAction.LoadHistory(None, Some "beta")) loading
-                    let restored, _ = apply (ClientAction.LoadHistory(None, Some "alpha")) queued
+
+                    let queued, _ =
+                        apply
+                            (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "beta"))))
+                            loading
+
+                    let restored, _ =
+                        apply
+                            (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "alpha"))))
+                            queued
+
                     let completed, effects = answer first restored
                     Expect.isEmpty effects "returning to active target cancels the queued jump"
-                    Expect.equal completed.conversations["main"].reveal (Some "alpha") "active target remains"
+
+                    Expect.equal
+                        completed.conversations["main"].reveal
+                        (Some(HistoryTarget.recordOnly (RecordId.create "alpha")))
+                        "active target remains"
 
                 testCase "failure drains the queued jump and a failed jump does not retry"
                 <| fun _ ->
                     let initial = seeded "main" "session"
                     let loading, effects = apply (ClientAction.LoadHistory(None, None)) initial
                     let first, _ = sentHistory effects
-                    let queued, _ = apply (ClientAction.LoadHistory(None, Some "record")) loading
+
+                    let queued, _ =
+                        apply
+                            (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "record"))))
+                            loading
 
                     let following, effects =
-                        ClientState.update
+                        (ClientTransition.update 120 40)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some first
@@ -155,7 +204,7 @@ let tests =
                     Expect.equal around "record" "queued jump runs despite page failure"
 
                     let failed, effects =
-                        ClientState.update
+                        (ClientTransition.update 120 40)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some second
@@ -173,8 +222,15 @@ let tests =
                     let initial = seeded "main" "session"
                     let loading, effects = apply (ClientAction.LoadHistory(None, None)) initial
                     let first, _ = sentHistory effects
-                    let queued, _ = apply (ClientAction.LoadHistory(None, Some "record")) loading
-                    let cleared, _ = apply (ClientAction.ClearReveal "record") queued
+
+                    let queued, _ =
+                        apply
+                            (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "record"))))
+                            loading
+
+                    let cleared, _ =
+                        apply (ClientAction.ClearReveal(HistoryTarget.recordOnly (RecordId.create "record"))) queued
+
                     let completed, effects = answer first cleared
                     Expect.isEmpty effects "cleared jump is not sent"
                     Expect.isNone completed.conversations["main"].desiredHistoryTarget "intent is removed"
@@ -184,7 +240,15 @@ let tests =
                     let initial = seeded "first" "session-first"
                     let loading, effects = apply (ClientAction.LoadHistory(None, None)) initial
                     let first, _ = sentHistory effects
-                    let queued, _ = apply (ClientAction.LoadHistory(None, Some "record-first")) loading
+
+                    let queued, _ =
+                        apply
+                            (ClientAction.LoadHistory(
+                                None,
+                                Some(HistoryTarget.recordOnly (RecordId.create "record-first"))
+                            ))
+                            loading
+
                     let switched, effects = apply (ClientAction.SelectSession "session-second") queued
                     let second, around = sentHistory effects
                     Expect.equal around "" "second Session starts its own page"
@@ -209,14 +273,21 @@ let tests =
                     let initial = seeded "main" "session"
                     let loading, effects = apply (ClientAction.LoadHistory(None, None)) initial
                     let first, _ = sentHistory effects
-                    let queued, _ = apply (ClientAction.LoadHistory(None, Some "record")) loading
-                    let disconnected, _ = ClientState.update (ClientEvent.Disconnected "lost") queued
+
+                    let queued, _ =
+                        apply
+                            (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "record"))))
+                            loading
+
+                    let disconnected, _ =
+                        (ClientTransition.update 120 40) (ClientEvent.Disconnected "lost") queued
+
                     Expect.isNone disconnected.conversations["main"].historyRequest "disconnect clears active request"
                     Expect.isNone disconnected.conversations["main"].desiredHistoryTarget "disconnect clears jump"
                     let afterLate, effects = answer first disconnected
                     Expect.isEmpty effects "stale reply is ignored"
 
-                    let _, effects = ClientState.update ClientEvent.Reconnected afterLate
+                    let _, effects = (ClientTransition.update 120 40) ClientEvent.Reconnected afterLate
 
                     Expect.isFalse
                         (effects
@@ -294,7 +365,10 @@ let tests =
                             "exact retained answer"
                             "model CallObservation text replaces the later reply preview"
 
-                        Expect.equal answer.availability (Some "exact") "the answer is confirmed as exact"
+                        Expect.equal
+                            answer.availability
+                            (Some ContentAvailability.Exact)
+                            "the answer is confirmed as exact"
 
                         Expect.equal
                             reason.text
@@ -312,7 +386,7 @@ let tests =
                         |> receive (Notification.Delta("session", "turn", false, "A longer live answer"))
 
                     let replied, effects =
-                        ClientState.update
+                        (ClientTransition.update 120 40)
                             (ClientEvent.Received(Notification.Reply("session", "reply", 30L, "preview", Some "turn")))
                             streamed
 
@@ -339,7 +413,7 @@ let tests =
                         receive (HistoryResponseFixtures.notification (readId, exactResponse)) replied
 
                     Expect.equal
-                        exact.conversations["main"].items[answerId].fullText["text"]
+                        exact.conversations["main"].items[answerId].fullText[RecordField.Text]
                         exactText
                         "source read is exact"
 
@@ -357,8 +431,12 @@ let tests =
 
                     Expect.equal item.recordPosition (Some 10L) "history supplies the model CallObservation position"
                     Expect.equal item.text exactText "compact preview does not replace exact text"
-                    Expect.equal item.fullText["text"] exactText "exact source remains available"
-                    Expect.equal item.availability (Some "exact") "history does not downgrade availability"
+                    Expect.equal item.fullText[RecordField.Text] exactText "exact source remains available"
+
+                    Expect.equal
+                        item.availability
+                        (Some ContentAvailability.Exact)
+                        "history does not downgrade availability"
 
                     Expect.equal
                         (projectedIds confirmed)
@@ -421,7 +499,12 @@ let tests =
                     let afterOldPage = historyPage oldPage None retained
                     let item = afterOldPage.conversations["main"].items[answerId]
                     Expect.equal item.text "exact answer" "older page cannot replace exact text"
-                    Expect.equal item.availability (Some "exact") "older page cannot downgrade availability"
+
+                    Expect.equal
+                        item.availability
+                        (Some ContentAvailability.Exact)
+                        "older page cannot downgrade availability"
+
                     Expect.equal item.recordPosition (Some 10L) "older page cannot move the record position"
 
                 testCase "equal-position compact history cannot downgrade exact retained text"
@@ -446,7 +529,12 @@ let tests =
                     let repeated = historyPage compact None retained
                     let item = repeated.conversations["main"].items[answerId]
                     Expect.equal item.text "complete answer" "equal-position preview cannot replace exact text"
-                    Expect.equal item.availability (Some "exact") "equal-position preview cannot downgrade availability"
+
+                    Expect.equal
+                        item.availability
+                        (Some ContentAvailability.Exact)
+                        "equal-position preview cannot downgrade availability"
+
                     Expect.equal item.recordPosition (Some 10L) "record position remains stable"
 
                 testCase "reading tool arguments does not mask newer exact history text"
@@ -465,7 +553,7 @@ let tests =
                     let initial = seeded "main" "session" |> historyPage preview (Some "older")
 
                     let reading, effects =
-                        apply (ClientAction.LoadRecordText("call:open", "arguments")) initial
+                        apply (ClientAction.LoadRecordText("call:open", RecordField.Arguments)) initial
 
                     let request, body =
                         effects
@@ -506,9 +594,9 @@ let tests =
                     let merged = historyPage exactHistory None completedRead
                     let item = merged.conversations["main"].items["call:open"]
                     Expect.equal item.text "Complete output" "exact history text replaces the preview"
-                    Expect.equal item.availability (Some "exact") "the source is now exact"
+                    Expect.equal item.availability (Some ContentAvailability.Exact) "the source is now exact"
                     Expect.equal item.arguments (Some exactArguments) "the exact argument read survives"
-                    Expect.equal item.fullText["arguments"] exactArguments "argument bytes remain available"
+                    Expect.equal item.fullText[RecordField.Arguments] exactArguments "argument bytes remain available"
 
                 testCase "new tool CallObservation replaces its Call row and stale duplicate cannot reverse it"
                 <| fun _ ->
@@ -546,11 +634,11 @@ let tests =
                     let item = merged.conversations["main"].items["call:open"]
                     Expect.equal (projectedIds merged) [ "call:open" ] "the Call and CallObservation share one row"
                     Expect.equal item.text "File contents" "newer CallObservation result is visible"
-                    Expect.equal item.state "returned" "stale Call cannot restore the running state"
+                    Expect.equal item.state ItemState.Returned "stale Call cannot restore the running state"
 
                     Expect.equal
                         item.record
-                        (Some "observation-record")
+                        (Some(RecordId.create "observation-record"))
                         "the row retains the CallObservation source identity"
 
                     Expect.equal item.recordPosition (Some 20L) "newer CallObservation position wins"
@@ -630,12 +718,12 @@ let tests =
 
                         Expect.equal
                             merged.conversations["main"].items["input:selected"].state
-                            "included"
+                            ItemState.Included
                             "selected input updates"
 
                         Expect.equal
                             merged.conversations["main"].items["input:remaining"].state
-                            "pending"
+                            ItemState.Pending
                             "context overflow remains withdrawable"
 
                         Expect.equal (projectedIds merged).Length 2 "dispatch evidence adds no display row"
@@ -664,11 +752,23 @@ let tests =
                         let item = accepted.conversations["main"].items["input:new"]
                         Expect.equal (projectedIds accepted) [ "input:new" ] "late admission leaves one input row"
                         Expect.equal item.text "retained input" "retained text remains authoritative"
-                        Expect.equal item.record (Some "input-record") "retained source identity remains attached"
-                        Expect.equal item.availability (Some "exact") "late admission does not downgrade availability"
+
+                        Expect.equal
+                            item.record
+                            (Some(RecordId.create "input-record"))
+                            "retained source identity remains attached"
+
+                        Expect.equal
+                            item.availability
+                            (Some ContentAvailability.Exact)
+                            "late admission does not downgrade availability"
+
                         Expect.equal item.recordPosition (Some 20L) "late admission does not remove the record position"
 
-                        Expect.equal item.state inputState "receipt preserves the retained input state"
+                        Expect.equal
+                            item.state
+                            (ItemState.ofKey inputState)
+                            "receipt preserves the retained input state"
 
                 testCase "one history page merges unsorted entries without moving live rows"
                 <| fun _ ->

@@ -65,20 +65,23 @@ let private withSessionPanel entries check =
         let initial = ClientState.create (absolutePath "/project") "draft"
 
         let panel =
-            { name = "sessions"
+            { owner = "draft"
+              name = PanelKind.Sessions
               request = None
               data = Some(ClientPanelData.Sessions(panelResponse entries))
               notice = None }
 
         { initial with
-            panel = Some panel
+            activePanel = Some 1L
+            viewSequence = 1L
+            panels = initial.panels.Add(1L, panel)
             panelModels =
                 Map.ofList
                     [ "draft",
                       TerminalPanelModel.empty
-                      |> TerminalPanelModel.ensureWorkspace "draft\u0000/project"
+                      |> TerminalPanelModel.ensureWorkspace ("draft", "/project")
                       |> TerminalPanelModel.applyResponse
-                          (Some "sessions")
+                          (Some PanelKind.Sessions)
                           (Request.Sessions("fixture", SessionsQuery.empty))
                           (ClientPanelData.Sessions(panelResponse entries)) ] }
 
@@ -122,18 +125,20 @@ let private withSessionPanel entries check =
     let updateRows nextEntries =
         state <-
             { state with
-                panel =
-                    state.panel
-                    |> Option.map (fun panel ->
-                        { panel with
-                            request = None
-                            data = Some(ClientPanelData.Sessions(panelResponse nextEntries)) }) }
+                panels =
+                    state.panels
+                    |> Map.change
+                        state.activePanel.Value
+                        (Option.map (fun panel ->
+                            { panel with
+                                request = None
+                                data = Some(ClientPanelData.Sessions(panelResponse nextEntries)) })) }
 
         let model = ClientState.panelModel state
 
         let next =
             TerminalPanelModel.applyResponse
-                (Some "sessions")
+                (Some PanelKind.Sessions)
                 (Request.Sessions("fixture", SessionsQuery.empty))
                 (ClientPanelData.Sessions(panelResponse nextEntries))
                 model
@@ -149,12 +154,14 @@ let private withSessionPanel entries check =
     let updateStatus request notice =
         state <-
             { state with
-                panel =
-                    state.panel
-                    |> Option.map (fun panel ->
-                        { panel with
-                            request = request
-                            notice = notice }) }
+                panels =
+                    state.panels
+                    |> Map.change
+                        state.activePanel.Value
+                        (Option.map (fun panel ->
+                            { panel with
+                                request = request
+                                notice = notice })) }
 
         app.Invalidate()
         Task.Delay(50, cancellation.Token).GetAwaiter().GetResult()
@@ -215,9 +222,9 @@ let tests =
                         TranscriptState().SetEntries
                             [ { id = "file"
                                 kind = TranscriptKind.Source
-                                label = ""
+                                summary = TranscriptSummary.plain ("")
                                 text = "A completed file preview."
-                                state = "complete"
+                                state = ItemState.Complete
                                 target = None
                                 complete = true
                                 expanded = true } ]
@@ -226,7 +233,11 @@ let tests =
                         { initial with
                             interaction =
                                 { initial.interaction with
-                                    readers = initial.interaction.readers.Add("draft:reader", source) } }
+                                    readers =
+                                        initial.interaction.readers.Add(
+                                            (ReaderKey.Panel("draft", PanelKind.Reader, None)),
+                                            source
+                                        ) } }
 
                     let bounds key =
                         match key with
@@ -245,8 +256,11 @@ let tests =
                         | _ -> None
 
                     let prepared = ClientPresentation.prepareReaderLayouts bounds initial
-                    let welcome = prepared.interaction.readers["welcome"]
-                    let file = prepared.interaction.readers["draft:reader"]
+                    let welcome = prepared.interaction.readers[ReaderKey.Welcome]
+
+                    let file =
+                        prepared.interaction.readers[(ReaderKey.Panel("draft", PanelKind.Reader, None))]
+
                     let repeated = ClientPresentation.prepareReaderLayouts bounds prepared
 
                     Expect.isTrue
@@ -265,7 +279,10 @@ let tests =
                         ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 24 prepared
 
                     Expect.isTrue
-                        (obj.ReferenceEquals(file.Rows[0], updated.interaction.readers["draft:reader"].Rows[0]))
+                        (obj.ReferenceEquals(
+                            file.Rows[0],
+                            updated.interaction.readers[(ReaderKey.Panel("draft", PanelKind.Reader, None))].Rows[0]
+                        ))
                         "source reconciliation retains the prepared cache"
                 testCase "rendering panels keeps the client snapshot and emits no interaction actions"
                 <| fun () ->
@@ -284,15 +301,26 @@ let tests =
 
                     let panels = TerminalPanels actions
 
-                    for name in [ "sessions"; "search"; "reference"; "files"; "settings"; "help" ] do
+                    for name in
+                        [ PanelKind.Sessions
+                          PanelKind.Search
+                          PanelKind.Reference
+                          PanelKind.Files
+                          PanelKind.Settings
+                          PanelKind.Help ] do
                         let snapshot =
                             { initial with
-                                panel =
-                                    Some
-                                        { name = name
-                                          request = None
-                                          data = None
-                                          notice = None } }
+                                activePanel = Some 1L
+                                viewSequence = 1L
+                                panels =
+                                    Map.ofList
+                                        [ 0L, initial.settings
+                                          1L,
+                                          { owner = initial.selected
+                                            name = name
+                                            request = None
+                                            data = None
+                                            notice = None } ] }
 
                         panels.Render(snapshot, width = 80, height = 20) |> ignore
                         panels.Render(snapshot, width = 30, height = 8) |> ignore
@@ -309,21 +337,23 @@ let tests =
                     let editor = (TextEditor "draft").Insert " text"
 
                     let saved, effects =
-                        ClientState.update (ClientEvent.Act(ClientAction.SetEditor("draft:message", editor))) initial
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.Act(ClientAction.SetEditor((EditorKey.Message "draft"), editor)))
+                            initial
 
                     let switched, _ =
-                        ClientState.update (ClientEvent.Act(ClientAction.NewSession "other")) saved
+                        (ClientTransition.update 120 40) (ClientEvent.Act(ClientAction.NewSession "other")) saved
 
                     Expect.isEmpty effects "editing has no I/O"
                     Expect.isTrue initial.interaction.editors.IsEmpty "the old snapshot is unchanged"
 
                     Expect.equal
-                        switched.interaction.editors["draft:message"].Text
+                        switched.interaction.editors[(EditorKey.Message "draft")].Text
                         "draft text"
                         "session changes retain the original editor"
 
                     Expect.equal
-                        (switched.interaction.editors["draft:message"].Undo()).Text
+                        (switched.interaction.editors[(EditorKey.Message "draft")].Undo()).Text
                         "draft"
                         "retained editor includes undo history"
                 testCase "session list uses title then preview and never labels a row with selector"
@@ -381,7 +411,7 @@ let tests =
                             sessions =
                                 Map.ofList
                                     [ "one",
-                                      { snapshot "one" "idle" with
+                                      { snapshot "one" SessionRunState.Idle with
                                           title = Some "新标题" } ] }
 
                     let refreshed = SessionListPresentation.rows renamed entries Set.empty
@@ -424,8 +454,8 @@ let tests =
                     let blockedCall =
                         { session = "child-a"
                           call = "call-a"
-                          target = "shell"
-                          state = "blocked"
+                          target = (CallTargetView.Tool "shell")
+                          state = CallRunState.Blocked
                           sequence = 40L
 
                           arguments = None
@@ -437,7 +467,7 @@ let tests =
                             sessions =
                                 Map.ofList
                                     [ "child-a",
-                                      { snapshot "child-a" "idle" with
+                                      { snapshot "child-a" SessionRunState.Idle with
                                           parent = Some "root-a" } ]
                             calls = Map.ofList [ blockedCall.call, blockedCall ] }
 
@@ -467,15 +497,17 @@ let tests =
                 testCase "pagination intent is preserved until a correlated response arrives"
                 <| fun () ->
                     let opened, _ =
-                        ClientState.update
-                            (ClientEvent.Act(ClientAction.OpenPanel "sessions"))
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Sessions))
                             (ClientState.create (absolutePath "/project") "draft")
 
                     let firstId = opened.panel.Value.request.Value
                     let first = panelResponse [ item "one" None "One" "Idle" 2 1L ]
 
                     let loaded, _ =
-                        ClientState.update (ClientEvent.Received(Notification.Sessions(firstId, first))) opened
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.Received(Notification.Sessions(firstId, first)))
+                            opened
 
                     Expect.equal (ClientState.panelModel loaded).sessionRows.Count 1 "first page is reconciled"
 
@@ -484,12 +516,14 @@ let tests =
                             { SessionsQuery.empty with
                                 cursor = Some "next" }
 
-                    let pending, _ = ClientState.update (ClientEvent.Act request) loaded
+                    let pending, _ = (ClientTransition.update 120 40) (ClientEvent.Act request) loaded
                     let secondId = pending.panel.Value.request.Value
                     let second = panelResponse [ item "two" None "Two" "Idle" 2 2L ]
 
                     let appended, _ =
-                        ClientState.update (ClientEvent.Received(Notification.Sessions(secondId, second))) pending
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.Received(Notification.Sessions(secondId, second)))
+                            pending
 
                     Expect.equal
                         ((ClientState.panelModel appended).sessionRows |> Map.toList |> List.map fst)
@@ -497,7 +531,9 @@ let tests =
                         "second page joins first"
 
                     let duplicate, _ =
-                        ClientState.update (ClientEvent.Received(Notification.Sessions(secondId, second))) appended
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.Received(Notification.Sessions(secondId, second)))
+                            appended
 
                     Expect.equal
                         (ClientState.panelModel duplicate)
@@ -505,7 +541,11 @@ let tests =
                         "duplicate reply is inert"
 
                     let covered, _ =
-                        ClientTransition.update 100 40 (ClientEvent.Act(ClientAction.OpenPanel "status")) appended
+                        ClientTransition.update
+                            100
+                            40
+                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status))
+                            appended
 
                     let returned, _ =
                         ClientTransition.update 100 40 (ClientEvent.Act ClientAction.ClosePanel) covered
@@ -515,19 +555,21 @@ let tests =
                 testCase "late Session page stays with its original selector"
                 <| fun () ->
                     let opened, _ =
-                        ClientState.update
-                            (ClientEvent.Act(ClientAction.OpenPanel "sessions"))
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Sessions))
                             (ClientState.create (absolutePath "/project") "a")
 
                     let requestId = opened.panel.Value.request.Value
 
                     let switched, _ =
-                        ClientState.update (ClientEvent.Act(ClientAction.NewSession "b")) opened
+                        (ClientTransition.update 120 40) (ClientEvent.Act(ClientAction.NewSession "b")) opened
 
                     let response = panelResponse [ item "old" None "Old" "Idle" 2 1L ]
 
                     let received, _ =
-                        ClientState.update (ClientEvent.Received(Notification.Sessions(requestId, response))) switched
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.Received(Notification.Sessions(requestId, response)))
+                            switched
 
                     Expect.equal received.selected "b" "late query does not change selection"
 
@@ -545,11 +587,13 @@ let tests =
                             [ "path", JsonFixture.value "note.txt" ]
                             initial
 
-                    let reading, _ = ClientState.update (ClientEvent.Act preview) initial
+                    let reading, _ = (ClientTransition.update 120 40) (ClientEvent.Act preview) initial
                     let requestId = (ClientState.conversation reading).reader.Value.request.Value
 
                     let covered, _ =
-                        ClientState.update (ClientEvent.Act(ClientAction.OpenPanel "files")) reading
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Files))
+                            reading
 
                     let data =
                         JsonSerializer.SerializeToElement
@@ -563,11 +607,11 @@ let tests =
                                complete = true |}
 
                     let received, _ =
-                        ClientState.update
+                        (ClientTransition.update 120 40)
                             (ClientEvent.Received(WorkspaceResponseFixtures.forRequest (requestId) None (data)))
                             covered
 
-                    Expect.equal received.panel.Value.name "files" "picker remains open"
+                    Expect.equal received.panel.Value.name PanelKind.Files "picker remains open"
 
                     Expect.equal
                         ((ClientState.conversation received).reader.Value.data
@@ -583,16 +627,18 @@ let tests =
                     let actionsSeen = ConcurrentQueue<ClientAction>()
 
                     let bound, _ =
-                        ClientState.update
+                        (ClientTransition.update 120 40)
                             (ClientEvent.Received(
                                 Notification.Session
-                                    { snapshot "s" "idle" with
+                                    { snapshot "s" SessionRunState.Idle with
                                         selector = "draft" }
                             ))
                             (ClientState.create (absolutePath "/project") "draft")
 
                     let opened, _ =
-                        ClientState.update (ClientEvent.Act(ClientAction.OpenPanel "rename")) bound
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Rename))
+                            bound
 
                     let mutable state = opened
                     let mutable invalidate = ignore
@@ -675,12 +721,17 @@ let tests =
                                     { initial.conversations["draft"] with
                                         modelChoice = BindingChoice.Inherited(Some "current") }
                                 )
-                            panel =
-                                Some
-                                    { name = "model"
-                                      request = None
-                                      data = Some(ClientPanelData.Settings(SettingsFixtures.snapshot data))
-                                      notice = None } }
+                            activePanel = Some 1L
+                            viewSequence = 1L
+                            panels =
+                                Map.ofList
+                                    [ 0L, initial.settings
+                                      1L,
+                                      { owner = initial.selected
+                                        name = PanelKind.Model
+                                        request = None
+                                        data = Some(ClientPanelData.Settings(SettingsFixtures.snapshot data))
+                                        notice = None } ] }
 
                     let mutable invalidate = ignore
                     let actionsSeen = ConcurrentQueue<ClientAction>()

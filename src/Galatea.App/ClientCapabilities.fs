@@ -50,8 +50,8 @@ module ClientCapabilities =
         { value with
             shortened = entry.shortened || value <> entry }
 
-    let private source kind id name description origin activation reason =
-        { id = kind + ":" + id
+    let private source (kind: CapabilityKind) id name description origin activation reason =
+        { id = kind.key + ":" + id
           kind = kind
           name = name
           description = description
@@ -71,26 +71,34 @@ module ClientCapabilities =
         =
         let sources =
             [ for skill in skills.catalog do
-                  yield source "skill" skill.name skill.name skill.description (Some skill.source) "activated" None
+                  yield
+                      source
+                          CapabilityKind.Skill
+                          skill.name
+                          skill.name
+                          skill.description
+                          (Some skill.source)
+                          ActivationState.Activated
+                          None
               for notice in skills.notices do
                   yield
                       source
-                          "skill"
+                          CapabilityKind.Skill
                           ("notice:" + hash notice)
                           "Skill activation notice"
                           ""
                           (Some notice.source)
-                          "notice"
+                          ActivationState.Notice
                           (Some notice.reason)
               for notice in plugins.notices do
                   yield
                       source
-                          "skill"
+                          CapabilityKind.Skill
                           ("plugin-notice:" + hash notice)
                           (notice.selection + "/" + notice.subject)
                           "Plugin component activation notice"
                           (Some notice.selection)
-                          "notice"
+                          ActivationState.Notice
                           (Some notice.reason)
               for options, _ in mounts do
                   let origin =
@@ -100,22 +108,22 @@ module ClientCapabilities =
 
                   yield
                       source
-                          "mcp"
+                          CapabilityKind.Mcp
                           options.prefix
                           options.prefix
                           "Activated MCP mount; current network health is not checked."
                           (Some origin)
-                          "activated"
+                          ActivationState.Activated
                           None
               for options, reason in unavailable do
                   yield
                       source
-                          "mcp"
+                          CapabilityKind.Mcp
                           options.prefix
                           options.prefix
                           "MCP mount is unavailable."
                           None
-                          "unavailable"
+                          ActivationState.Unavailable
                           (Some reason) ]
 
         { sources = sources |> List.map bounded
@@ -170,7 +178,7 @@ module ClientCapabilities =
 
                       yield
                           { id = "tool:" + tool.declaration.contractKey
-                            kind = "tool"
+                            kind = CapabilityKind.Tool
                             name = tool.declaration.name
                             description = tool.declaration.description
                             source =
@@ -193,12 +201,12 @@ module ClientCapabilities =
                       if tools |> List.exists (fun tool -> tool.declaration.name = name) |> not then
                           yield
                               { source
-                                    "tool"
+                                    CapabilityKind.Tool
                                     ("missing:" + name)
                                     name
                                     ""
                                     None
-                                    "unavailable"
+                                    ActivationState.Unavailable
                                     (Some "No activated tool contract is registered.") with
                                   selected = Some true
                                   available = Some false }

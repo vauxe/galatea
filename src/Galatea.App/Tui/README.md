@@ -10,12 +10,17 @@ commands.
 ## Source map
 
 `ClientWorkspaceReads` validates workspace replies against their pending requests before state and navigation updates.
-Pagination comes from each saved request. Responses update accumulated rows once; navigation restores existing state.
+Pagination comes from each saved request. Response handlers update accumulated entries and their cursor together; navigation restores existing state.
+Directory reads use pending requests and page identities, without a second request index.
 Panels and readers retain typed workspace text through rendering and capture actions.
+Page results live in one table; navigation and pending requests retain page identities.
+Request supersession and feedback use typed operation keys. History and workspace searches have independent owners.
+Field editors own text and editing history. Configuration drafts identify edited fields and their reviewed version.
 
 | files | responsibility |
 |---|---|
 | [ClientTransition.fs](ClientTransition.fs) | Combine event handling, navigation, Git refresh decisions, and presentation updates in one pure transition. |
+| [ClientIdentity.fs](ClientIdentity.fs) | Define page kinds, setting fields, and local states. Keep display labels separate from their identity. |
 | [ClientModel.fs](ClientModel.fs) | Define the client snapshot, actions, effects, and local value rules. Share exact output selection between display and copy. |
 | [ClientConversations.fs](ClientConversations.fs) | Own conversation lookup and merging of local, delivered, and retained items. Preserve exact content under source identity. |
 | [ClientRequests.fs](ClientRequests.fs) | Allocate request identities, match responses, supersede requests, and assign feedback ownership. |
@@ -47,8 +52,10 @@ User action / backend notification
      terminal frames
 ```
 
-Start with `ClientTransition.update`, then `TerminalClient.runWith`. The host
-commits each transition under one gate before executing its effects. Editor and
+Start with `ClientTransition.update`, then `TerminalClient.runWith`.
+Hosts and interaction tests share this complete event entry. The host
+commits each transition under one gate before executing its effects. Synchronous
+effect results wait until those effects have been scheduled. Editor and
 reader snapshots survive redraws and Session changes. Closing a client stops its
 local commands. Admitted agent work remains with the backend.
 

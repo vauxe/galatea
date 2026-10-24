@@ -86,6 +86,8 @@ decisions, and presentation reconciliation. The caller supplies terminal
 dimensions explicitly. When the client accepts a shell command, the same
 transition records its history and returns the process effect.
 
+Hosts and interaction tests call this entry. Internal reducers accept validated events and do not repeat transport validation or navigation.
+
 Composer edits, input-history navigation, and submission use the same transition.
 Submission allocates identities from state and clears a draft only after local acceptance.
 Reference searches return delay effects. Their result events carry the editor identity, revision, query, and originating conversation.
@@ -98,9 +100,53 @@ The transition rejects stale delay events before sending a search.
 | drafts, references, editor cursor/selection/undo, filters, pages, details, focus, reading anchors | The originating conversation or control owns these values in the client snapshot. |
 
 Editors and readers expose immutable values from the client snapshot.
+Each form field owns one editor containing its text, cursor, selection, and undo history.
+Each conversation owns its field editors. Typed field keys identify their scope and purpose.
+
+Page kinds, settings scopes, and setting fields use closed types.
+Labels and terminal control keys are produced at presentation boundaries.
+Fields such as goal objectives and token budgets have dedicated keys, without string-based page and scope combinations.
+
+Reader keys store their conversation, page kind, and content slot.
+Editor keys distinguish message drafts, shell drafts, and key-binding edits.
+Focus regions, key actions, and status fields retain their identities until presentation or preference serialization.
+
+Protocol decoding converts known state and content values to explicit cases.
+Unknown response values retain their text for display.
+Retained-text selectors distinguish body text, arguments, and indexed parts.
+Shell-output copying explicitly projects the retained body.
+
+Message requests and deferred submissions retain their origin: the composer or an identified shell display entry.
+Receipts use this origin to update the corresponding entry; they do not decode request ID prefixes.
+Queued shell output remains local when Session creation fails or the connection closes before submission.
+Shell sharing state generates its display text, without editing a previous label.
+An admission receipt preserves any history already loaded at the same or a newer position.
+Input actions use the retained input identity; a display ID cannot supply a missing identity.
+
+History targets contain the record identity and an optional display entry.
+`RecordId` distinguishes retained records from display keys throughout history requests, replies, Goal evidence, and client state.
+Storage access and display formatting explicitly extract its text.
+Record-text reads require a recorded identity. Content-byte reads use their explicit digest and optional record association.
+Each item derives one `RetainedEntry` containing its record identity and display key.
+Read requests, chunk progress, and deferred copies use this value to identify their source.
+Only the retained-read module constructs requests; automatic reply completion uses the same item lookup as explicit reads.
+Tool history carries its tool name independently of its label.
+Changing a label cannot select a different tool formatter.
+
+List selections use page and slot identities, independent of terminal widget keys.
+Composer controls have explicit identities for focus-dependent behavior.
+Terminal keys encode these identities only where the client connects to the terminal framework.
+
+Session filters, capture kinds, diff comparisons, file-search kinds, and provider kinds use explicit cases.
+Configuration text and protocol strings convert to these cases at their boundaries.
+
+Setup and default settings use the same field editors within their originating conversation.
+Configuration drafts record edited field names and the reviewed version; submission reads text from those editors.
+Cursor movement alone does not stage a configuration edit.
+Refreshing settings replaces untouched field text and preserves edited fields, including their cursor and undo history.
+
 The active work view and temporary picker are independent.
-Opening a picker over a file preserves the file view. The client derives layout
-from size.
+Opening a picker over a file preserves the file view. The client derives layout from size.
 
 One interface can manage multiple Sessions with separate drafts and reading positions.
 Switching views preserves ongoing execution.
@@ -156,7 +202,10 @@ Model and connection setup panels request settings when opened. Each panel owns 
 Settings refresh replaces only the request held by the active view.
 Covered views retain their requests, including earlier instances with the same panel name.
 Panel names group feedback; they do not identify a navigation instance.
-Read responses update current and covered panels by request identity.
+Each opened panel has a client-local page identity and one entry in the page table.
+Pending requests store that identity. Read responses update the matching page, whether visible or covered.
+A dismissed page cannot receive data or be restored through its old identity.
+Reopening allocates a new identity; refreshing the visible page keeps its identity.
 
 Configuration writes belong to pending operations, not a panel's read slot.
 A successful write updates saved settings and confirmation notices in all current and covered configuration panels.
@@ -172,7 +221,7 @@ Repeated saves emit no additional write. New edits remain local and require expl
 Disconnect retires the pending write locally and preserves the draft. Reconnect does not resend the uncertain write automatically.
 
 The transition validates settings editor text before it constructs a typed `SettingEdit`.
-Default settings and connection setup share a `ConfigurationDraft` containing edited fields and their reviewed configuration version.
+Default settings and connection setup share a `ConfigurationDraft` identifying edited fields and their reviewed configuration version.
 Refreshing settings never changes that version. Explicit review can retain edits against the displayed version; discard removes the draft.
 A matching save receipt clears the submitted draft only when its version and values remain unchanged.
 Edits made while saving remain available for review, including when another conversation is selected.
@@ -200,14 +249,20 @@ Diff continuations append only to their matching owner's snapshot.
 Reader actions and context actions share capture-source construction.
 Each pending read has a typed purpose that owns its display item, source identity, and requested byte offset.
 Result handling uses those captured values.
+Callers pass the purpose directly. Request supersession and feedback ownership compare typed operation keys.
+History search and workspace search have distinct keys, even when their displayed names match.
 The captured operation supports result matching and explicit retry.
 
 Pending requests also own supersession within each operation and source.
-Session metadata, capability queries, draft defaults, and request feedback use that ownership instead of separate request tables.
+Session metadata, capability queries, draft defaults, directory reads, and request feedback use that ownership instead of separate request tables.
+Directory reads use their captured conversation, page identity, and normalized path to determine supersession.
+Different pages retain independent reads. Closing a page releases its directory reads; covered pages retain theirs.
 Superseded receipts still retire their requests.
 They cannot replace current query results or feedback.
 
-Feedback stores unresolved conditions.
+Feedback stores unresolved conditions. Each condition retains a separate occurrence identity for dismissal and repeated reports.
+Capability loading and recovered-message admission use explicit states.
+Workspace ownership uses the conversation and directory as a pair, without concatenating them.
 Metadata views derive failures from those conditions; an accepted Session snapshot resolves the corresponding failure.
 Goal editing stores its mode and base revision.
 The current Session snapshot determines whether that draft needs review.
@@ -219,15 +274,20 @@ Request identity prevents duplicate application.
 
 The saved request cursor determines whether a list response replaces or extends its accumulated rows.
 Lists do not store a separate pending pagination mode.
+Directory, Session, and Git browsers retain accumulated entries with their cursor and source metadata in one accepted page value.
+Accepted response handlers update browser state directly; no later pass interprets the same reply again.
 Covered panels receive results through the same response path as visible panels.
 Return navigation restores the saved view without applying its last response again.
 
-Panels and Settings use one navigation stack, with each frame retaining its Session, panel, and focus.
+Panels and Settings use one navigation stack, with each frame retaining its Session, page identity, and focus.
+The stack contains no response data. Navigation does not process replies.
 A Settings frame bounds panel returns.
 Closing Settings discards frames above it and restores its saved view.
+The client releases page data when no active view, navigation frame, or search return retains that page.
+When a pending request retires, its page stops showing that request as loading.
 Saved panels use the same response ownership and directory-request reconciliation as visible panels.
 
-Directory requests retain their owning panel until completion or dismissal.
+Directory requests record their owning page identity until completion or dismissal.
 After navigation, the client retires directory requests whose panels have no current or saved view.
 This rule covers every exit path and preserves requests from covered panels.
 Refreshing the same panel and directory retires its superseded request.
@@ -245,6 +305,7 @@ The snapshot does not store a separate notice cache.
 Command output display and copying share one range-selection rule. Malformed coordinates produce unavailable output, without replacing the source text.
 
 Response validation failures retain the request identity and originating Session until a successful retry resolves them.
+Feedback owners use typed operation and source keys. Internal routing does not serialize or hash these keys.
 Directory paths, capture sources, and content fields own separate feedback, so independent failures remain visible.
 Repeated requests for the same source share retry ownership; superseded responses cannot clear newer failures.
 Preview versions and captured text do not change that ownership.
@@ -294,6 +355,9 @@ It reconciles affected interactions, commits the snapshot, and then schedules
 effects. During the commit, do not expose intermediate state or dispatch events
 recursively. Allocate request identities from state. Capture external values
 at initialization, or supply them as event data.
+Queue synchronous effect results until all effects from the triggering event have been scheduled.
+Process those results before returning to the next input or backend event.
+Stopping the host discards queued results and refuses later events.
 
 Route decoded terminal input in order. Apply focus, dismissal, and mode changes
 before the next key in the batch. Synchronous input follows the same commit
@@ -398,6 +462,11 @@ batched stream updates together. It draws nothing while idle. Tool lifecycle
 updates change existing entries. They do not show incomplete argument JSON as
 prose. Streaming shows output and visible reasoning without exposing live request
 context.
+
+Transcript summaries retain separate status, action, subject, and outcome parts.
+Layout uses these roles for elision and records character offsets for selection.
+Formatting inserts separators between parts. Separators inside paths, commands, or results remain literal text.
+Changing summary roles invalidates cached layout even when the formatted text stays unchanged.
 
 The client owns scrolling and selection. Paged history, source anchors, and
 visible-row drawing work independently of terminal scrollback.

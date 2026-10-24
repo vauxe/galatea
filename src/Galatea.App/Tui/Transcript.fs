@@ -4,6 +4,7 @@ open System
 open System.Collections.Generic
 open System.Globalization
 open System.Text.Json
+open Galatea.Protocol
 open Galatea.Terminal
 open Markdig
 open Markdig.Syntax
@@ -19,16 +20,38 @@ type TranscriptKind =
     | Notice
     | Source
 
+type SummaryRole =
+    | StatusPart
+    | ActionPart
+    | SubjectPart
+    | OutcomePart
+    | GenericPart
+
+/// Semantic parts precede formatting; punctuation inside a part remains literal.
+type TranscriptSummary =
+    { parts: (SummaryRole * string) list }
+
+    member this.text =
+        this.parts |> List.map snd |> List.filter ((<>) "") |> String.concat " · "
+
+    member this.mapText transform =
+        { parts = this.parts |> List.map (fun (role, text) -> role, transform text) }
+
+    static member plain text =
+        { parts = if text = "" then [] else [ GenericPart, text ] }
+
 /// The caller owns ordering and stable IDs. Reuse an ID when confirming a stream.
 type TranscriptEntry =
     { id: string
       kind: TranscriptKind
-      label: string
+      summary: TranscriptSummary
       text: string
-      state: string
+      state: ItemState
       target: string option
       complete: bool
       expanded: bool }
+
+    member this.label = this.summary.text
 
 type TranscriptStatePolicy =
     { badge: string option
@@ -36,93 +59,89 @@ type TranscriptStatePolicy =
       needsAttention: bool }
 
 module TranscriptPresentation =
-    let statePolicy (state: string) =
+    let statePolicy (state: ItemState) =
         match state with
-        | ""
-        | "complete"
-        | "returned"
-        | "settled"
-        | "admitted" ->
+        | ItemState.None
+        | ItemState.Complete
+        | ItemState.Shared
+        | ItemState.LocalOnly
+        | ItemState.NotShared
+        | ItemState.Returned
+        | ItemState.Settled
+        | ItemState.Admitted ->
             { badge = None
               active = false
               needsAttention = false }
-        | "pending"
-        | "included"
-        | "withdrawn" ->
-            { badge = Some state
+        | ItemState.Pending
+        | ItemState.Included
+        | ItemState.Withdrawn ->
+            { badge = Some state.key
               active = false
               needsAttention = false }
-        | "running" ->
-            { badge = Some state
+        | ItemState.Running ->
+            { badge = Some state.key
               active = true
               needsAttention = false }
         // Growing output and local delivery labels need no extra status badge.
-        | "streaming"
-        | "sending"
-        | "sharing" ->
+        | ItemState.Streaming
+        | ItemState.Sending
+        | ItemState.Sharing ->
             { badge = None
               active = true
               needsAttention = false }
-        | "unconfirmed" ->
+        | ItemState.Unconfirmed ->
             { badge = None
               active = false
               needsAttention = true }
-        | "interrupted"
-        | "failed"
-        | "blocked"
-        | "waiting"
-        | "unknown"
-        | "refused"
-        | "indeterminate"
-        | "needs_attention" ->
+        | ItemState.Interrupted
+        | ItemState.Failed
+        | ItemState.Blocked
+        | ItemState.Waiting
+        | ItemState.Unknown
+        | ItemState.Refused
+        | ItemState.Indeterminate
+        | ItemState.NeedsAttention ->
             { badge =
                 Some(
-                    if state = "needs_attention" then
+                    if state = ItemState.NeedsAttention then
                         "needs attention"
                     else
-                        state
+                        state.key
                 )
               active = false
               needsAttention = true }
         | _ ->
             // An unrecognized state is still visible and warrants inspection.
-            { badge = Some state
+            { badge = Some state.key
               active = false
               needsAttention = true }
 
-    let label (label: string) (state: string) =
-        match (statePolicy state).badge with
-        | Some badge when String.IsNullOrEmpty label -> badge
-        | Some badge -> sprintf "%s · %s" label badge
-        | None -> label
+    let label (label: string) (state: ItemState) =
+        { parts =
+            [ if label <> "" then
+                  yield GenericPart, label
+              match (statePolicy state).badge with
+              | Some badge -> yield StatusPart, badge
+              | None -> () ] }
 
     let summaryBadge state =
         let policy = statePolicy state
 
         match policy.badge with
         | Some badge -> Some badge
-        | None when policy.needsAttention && not (String.IsNullOrEmpty state) ->
+        | None when policy.needsAttention && not (state = ItemState.None) ->
             Some(
-                if state = "needs_attention" then
+                if state = ItemState.NeedsAttention then
                     "needs attention"
                 else
-                    state
+                    state.key
             )
         | None -> None
-
-    let private summaryLabel title state =
-        match summaryBadge state with
-        | Some badge when String.IsNullOrEmpty title -> badge
-        | Some badge -> sprintf "%s · %s" badge title
-        | None -> title
 
     let private excerpt limit (value: string) =
         let singleLine =
             value
-            |> Seq.map (fun c ->
-                if Char.IsWhiteSpace c || Char.IsControl c then ' '
-                elif c = '·' then ':'
-                else c)
+            |> Seq.map (fun c -> if Char.IsWhiteSpace c || Char.IsControl c then ' ' else c)
             |> Seq.toArray
             |> String
             |> fun text -> text.Split(' ', StringSplitOptions.RemoveEmptyEntries) |> String.concat " "
@@ -266,10 +285,17 @@ module TranscriptPresentation =
                     |> Option.map (excerpt 100)))
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
 
-        let title =
-            [ Some action; subject; outcome ] |> List.choose id |> String.concat " · "
-
-        summaryLabel title state
+        { parts =
+            [ match summaryBadge state with
+              | Some badge -> yield StatusPart, badge
+              | None -> ()
+              yield ActionPart, action
+              match subject with
+              | Some text when text <> "" -> yield SubjectPart, text
+              | _ -> ()
+              match outcome with
+              | Some text -> yield OutcomePart, text
+              | None -> () ] }
 
 
 type TextPosition = { entryId: string; offset: int }
@@ -1047,13 +1073,6 @@ module internal TranscriptLayout =
 
     let private summarySeparator = " · "
 
-    type private SummaryRole =
-        | StatusPart
-        | ActionPart
-        | SubjectPart
-        | OutcomePart
-        | GenericPart
-
     type private SummaryPart =
         { role: SummaryRole
           text: string
@@ -1064,39 +1083,8 @@ module internal TranscriptLayout =
           sourceStart: int
           sourceEnd: int }
 
-    let private splitSummary (value: string) =
-        value.Split([| summarySeparator |], StringSplitOptions.None) |> Array.toList
-
     let private model (entry: TranscriptEntry) =
-        let pieces = splitSummary entry.label
-        let badge = TranscriptPresentation.summaryBadge entry.state
-
-        let described =
-            if entry.kind = Tool || entry.kind = Shell then
-                let status, details =
-                    match badge, pieces with
-                    | Some expected, first :: rest when first = expected -> Some first, rest
-                    | Some expected, _ ->
-                        match List.rev pieces with
-                        | last :: rest when last = expected -> Some last, List.rev rest
-                        | _ -> Some expected, pieces
-                    | None, _ -> None, pieces
-
-                let action, content =
-                    match details with
-                    | first :: rest -> Some first, rest
-                    | [] -> None, []
-
-                [ yield! status |> Option.map (fun text -> StatusPart, text) |> Option.toList
-                  yield! action |> Option.map (fun text -> ActionPart, text) |> Option.toList
-                  match content with
-                  | [] -> ()
-                  | [ subject ] -> yield SubjectPart, subject
-                  | subject :: outcomes ->
-                      yield SubjectPart, subject
-                      yield OutcomePart, String.concat summarySeparator outcomes ]
-            else
-                [ GenericPart, entry.label ]
+        let described = entry.summary.parts
 
         let mutable offset = 0
 
@@ -1117,14 +1105,11 @@ module internal TranscriptLayout =
     let summarySource (entry: TranscriptEntry) = model entry |> snd
 
     let summaryStatusRange (entry: TranscriptEntry) =
-        let parts, source = model entry
+        let parts, _ = model entry
 
-        match parts |> List.tryFind (fun part -> part.role = StatusPart) with
-        | Some part -> Some(part.start, part.start + part.text.Length)
-        | None ->
-            TranscriptPresentation.summaryBadge entry.state
-            |> Option.filter (fun badge -> source.EndsWith(badge, StringComparison.Ordinal))
-            |> Option.map (fun badge -> source.Length - badge.Length, source.Length)
+        parts
+        |> List.tryFind (fun part -> part.role = StatusPart)
+        |> Option.map (fun part -> part.start, part.start + part.text.Length)
 
     let private elements (part: SummaryPart) =
         let enumerator = StringInfo.GetTextElementEnumerator part.text
@@ -1316,10 +1301,10 @@ module internal TranscriptLayout =
         let parts, _ = model entry
 
         let specs =
-            if entry.kind = Tool || entry.kind = Shell then
+            if parts |> List.exists (fun part -> part.role = ActionPart) then
                 fitTool simpleSymbols width marker parts
             else
-                parts |> List.collect elements
+                parts |> List.map (fun part -> part, elements part) |> joinParts simpleSymbols
 
         specs
         |> List.map (fun spec ->
@@ -2503,7 +2488,7 @@ module internal TranscriptLayout =
         let samePresentation =
             before.id = entry.id
             && before.kind = entry.kind
-            && before.label = entry.label
+            && before.summary = entry.summary
             && before.expanded = entry.expanded
             && before.target = entry.target
 
@@ -2597,7 +2582,7 @@ module internal TranscriptLayout =
         else
             let suffixEntry =
                 { entry with
-                    label = ""
+                    summary = TranscriptSummary.plain ""
                     text = entry.text.Substring initialCut }
 
             // This is bounded by the unstable tail, not the original transcript.

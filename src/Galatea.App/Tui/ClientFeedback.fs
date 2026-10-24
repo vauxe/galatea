@@ -1,17 +1,77 @@
 namespace Galatea.Tui
 
+open Galatea.Protocol
+
+/// Semantic operation identity, independent of display text and request IDs.
+[<RequireQualifiedAccess>]
+type ClientOperation =
+    | Message
+    | Sessions
+    | Rename
+    | Control
+    | History
+    | Configuration
+    | SessionMetadata
+    | Search
+    | Detail
+    | Goal
+    | QuitAgent
+    | RecordText
+    | ContentBytes
+    | Copy
+    | Budget
+    | Binding
+    | Shell
+    | References
+    | Retry
+    | Recovery
+    | Notice
+    | Settings of SettingsOperation
+    | Workspace of WorkspaceOperation
+
+    static member ofRequest request =
+        match request with
+        | Request.Message _ -> ClientOperation.Message
+        | Request.Sessions _ -> ClientOperation.Sessions
+        | Request.Rename _ -> ClientOperation.Rename
+        | Request.Control _ -> ClientOperation.Control
+        | Request.ReadHistory _ -> ClientOperation.History
+        | Request.Settings(_, request) -> ClientOperation.Settings(SettingsRequest.operation request)
+        | Request.Workspace(_, request) -> ClientOperation.Workspace(WorkspaceAction.operation request.action)
+        | Request.QuitAgent _ -> ClientOperation.QuitAgent
+
+[<RequireQualifiedAccess>]
+type RequestSource =
+    | Operation
+    | SettingsPanel of PanelKind
+    | RecordText of record: RecordId * entry: string option * field: RecordField
+    | Content of digest: string
+    | Directory of path: string
+    | TextCapture of CaptureSource
+    | FileCapture of path: string * offset: int64 * maximum: int option
+
+[<RequireQualifiedAccess>]
+type FeedbackOwner =
+    | Connection
+    | Preferences
+    | HistoryLimit
+    | Server of session: string option
+    | Local of target: string * action: ClientOperation
+    | Message of target: string * id: string
+    | Request of target: string * operation: ClientOperation * source: RequestSource
+
 /// One unresolved condition per owning operation surface, not a notification history.
 type ClientCondition =
-    { operation: string
+    { occurrence: string
       target: string option
       text: string
       dismissed: bool
       order: int64 }
 
 type ClientFeedback =
-    { conditions: Map<string, ClientCondition>
-      actionOwner: string option
-      current: string option
+    { conditions: Map<FeedbackOwner, ClientCondition>
+      actionOwner: FeedbackOwner option
+      current: FeedbackOwner option
       transient: string option
       sequence: int64 }
 
@@ -30,15 +90,15 @@ module ClientFeedback =
           transient = None
           sequence = 0L }
 
-    let report owner operation target text feedback =
+    let report owner occurrence target text feedback =
         let same =
             feedback.conditions.TryFind owner
-            |> Option.filter (fun condition -> condition.operation = operation)
+            |> Option.filter (fun condition -> condition.occurrence = occurrence)
 
         let sequence = feedback.sequence + 1L
 
         let condition =
-            { operation = operation
+            { occurrence = occurrence
               target = target
               text = text
               dismissed = same |> Option.exists _.dismissed
@@ -67,7 +127,7 @@ module ClientFeedback =
 
     let select target feedback =
         let priority owner condition =
-            if owner = "connection" then
+            if owner = FeedbackOwner.Connection then
                 0
             elif
                 feedback.actionOwner = Some owner

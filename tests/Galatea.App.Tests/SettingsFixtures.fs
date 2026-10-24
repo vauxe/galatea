@@ -6,7 +6,7 @@ open Galatea.Protocol
 
 let defaults: SettingsSnapshot =
     let provider: ProviderSettings =
-        { kind = "stub"
+        { kind = ProviderKind.Stub
           model = "echo"
           base_url = ""
           key_env = None

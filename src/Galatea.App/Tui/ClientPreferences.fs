@@ -8,9 +8,93 @@ open System.Text
 open System.Text.Json
 open System.Threading
 
+[<RequireQualifiedAccess>]
+type KeyActionId =
+    | ApplicationNextRegion
+    | ApplicationPreviousRegion
+    | ApplicationActions
+    | ApplicationNew
+    | ApplicationSessions
+    | ApplicationSearch
+    | ApplicationModel
+    | ApplicationCopy
+    | ApplicationSettings
+    | ApplicationHelp
+    | ApplicationQuit
+    | ComposerSend
+    | ComposerNewline
+    | ComposerInterrupt
+    | ComposerExit
+    | ComposerStartLine
+    | ComposerEndLine
+    | ComposerDeleteBefore
+    | ComposerDeleteAfter
+    | ComposerDeleteWord
+    | ComposerUndo
+    | PanelAccept
+    | PanelDismiss
+    | PanelNextControl
+    | PanelPreviousControl
+    | ConversationSelect
+    | ConversationClearSelection
+
+    member this.key =
+        match this with
+        | KeyActionId.ApplicationNextRegion -> "application.next-region"
+        | KeyActionId.ApplicationPreviousRegion -> "application.previous-region"
+        | KeyActionId.ApplicationActions -> "application.actions"
+        | KeyActionId.ApplicationNew -> "application.new"
+        | KeyActionId.ApplicationSessions -> "application.sessions"
+        | KeyActionId.ApplicationSearch -> "application.search"
+        | KeyActionId.ApplicationModel -> "application.model"
+        | KeyActionId.ApplicationCopy -> "application.copy"
+        | KeyActionId.ApplicationSettings -> "application.settings"
+        | KeyActionId.ApplicationHelp -> "application.help"
+        | KeyActionId.ApplicationQuit -> "application.quit"
+        | KeyActionId.ComposerSend -> "composer.send"
+        | KeyActionId.ComposerNewline -> "composer.newline"
+        | KeyActionId.ComposerInterrupt -> "composer.interrupt"
+        | KeyActionId.ComposerExit -> "composer.exit"
+        | KeyActionId.ComposerStartLine -> "composer.start-line"
+        | KeyActionId.ComposerEndLine -> "composer.end-line"
+        | KeyActionId.ComposerDeleteBefore -> "composer.delete-before"
+        | KeyActionId.ComposerDeleteAfter -> "composer.delete-after"
+        | KeyActionId.ComposerDeleteWord -> "composer.delete-word"
+        | KeyActionId.ComposerUndo -> "composer.undo"
+        | KeyActionId.PanelAccept -> "panel.accept"
+        | KeyActionId.PanelDismiss -> "panel.dismiss"
+        | KeyActionId.PanelNextControl -> "panel.next-control"
+        | KeyActionId.PanelPreviousControl -> "panel.previous-control"
+        | KeyActionId.ConversationSelect -> "conversation.select"
+        | KeyActionId.ConversationClearSelection -> "conversation.clear-selection"
+
+[<RequireQualifiedAccess>]
+type KeyScope =
+    | Application
+    | Composer
+    | Panel
+    | Conversation
+
+[<RequireQualifiedAccess>]
+type StatusFieldKind =
+    | Model
+    | Reasoning
+    | Context
+    | Tokens
+    | Budget
+
+    member this.key =
+        match this with
+        | StatusFieldKind.Model -> "model"
+        | StatusFieldKind.Reasoning -> "reasoning"
+        | StatusFieldKind.Context -> "context"
+        | StatusFieldKind.Tokens -> "tokens"
+        | StatusFieldKind.Budget -> "budget"
+
+
 type ClientKeyAction =
-    { id: string
-      scope: string
+    { id: KeyActionId
+      scope: KeyScope
       label: string
       defaultKeys: string list }
 
@@ -20,130 +104,143 @@ type ClientAppearance =
     | HighContrastLight
 
 type ClientPreferences =
-    { statusFields: string list
+    { statusFields: StatusFieldKind list
       mouseAutoCopy: bool
       appearance: ClientAppearance
       colorEnabled: bool
       simpleSymbols: bool
-      bindings: Map<string, string list> }
+      bindings: Map<KeyActionId, string list> }
 
 /// Local presentation preferences. Callers choose the exact path; this module
 /// neither looks up application data nor changes backend configuration.
 module ClientPreferences =
-    let statusOptions = [ "model"; "reasoning"; "context"; "tokens"; "budget" ]
+    [<RequireQualifiedAccess>]
+    type private KeyContext =
+        | Composer
+        | PanelEditor
+        | PanelControl
+        | Panel
+        | Conversation
+
+    let statusOptions =
+        [ StatusFieldKind.Model
+          StatusFieldKind.Reasoning
+          StatusFieldKind.Context
+          StatusFieldKind.Tokens
+          StatusFieldKind.Budget ]
 
     let actions =
-        [ { id = "application.next-region"
-            scope = "application"
+        [ { id = KeyActionId.ApplicationNextRegion
+            scope = KeyScope.Application
             label = "Next region"
             defaultKeys = [] }
-          { id = "application.previous-region"
-            scope = "application"
+          { id = KeyActionId.ApplicationPreviousRegion
+            scope = KeyScope.Application
             label = "Previous region"
             defaultKeys = [] }
-          { id = "application.actions"
-            scope = "application"
+          { id = KeyActionId.ApplicationActions
+            scope = KeyScope.Application
             label = "Actions for focused item"
             defaultKeys = [] }
-          { id = "application.new"
-            scope = "application"
+          { id = KeyActionId.ApplicationNew
+            scope = KeyScope.Application
             label = "New conversation"
             defaultKeys = [] }
-          { id = "application.sessions"
-            scope = "application"
+          { id = KeyActionId.ApplicationSessions
+            scope = KeyScope.Application
             label = "Sessions"
             defaultKeys = [] }
-          { id = "application.search"
-            scope = "application"
+          { id = KeyActionId.ApplicationSearch
+            scope = KeyScope.Application
             label = "Search conversation"
             defaultKeys = [] }
-          { id = "application.model"
-            scope = "application"
+          { id = KeyActionId.ApplicationModel
+            scope = KeyScope.Application
             label = "Choose model"
             defaultKeys = [] }
-          { id = "application.copy"
-            scope = "application"
+          { id = KeyActionId.ApplicationCopy
+            scope = KeyScope.Application
             label = "Copy latest reply"
             defaultKeys = [] }
-          { id = "application.settings"
-            scope = "application"
+          { id = KeyActionId.ApplicationSettings
+            scope = KeyScope.Application
             label = "Settings"
             defaultKeys = [] }
-          { id = "application.help"
-            scope = "application"
+          { id = KeyActionId.ApplicationHelp
+            scope = KeyScope.Application
             label = "Help"
             defaultKeys = [] }
-          { id = "application.quit"
-            scope = "application"
+          { id = KeyActionId.ApplicationQuit
+            scope = KeyScope.Application
             label = "Quit client"
             defaultKeys = [] }
-          { id = "composer.send"
-            scope = "composer"
+          { id = KeyActionId.ComposerSend
+            scope = KeyScope.Composer
             label = "Send or execute"
             defaultKeys = [ "Enter" ] }
-          { id = "composer.newline"
-            scope = "composer"
+          { id = KeyActionId.ComposerNewline
+            scope = KeyScope.Composer
             label = "Insert newline"
             defaultKeys = [ "Alt+Enter" ] }
-          { id = "composer.interrupt"
-            scope = "composer"
+          { id = KeyActionId.ComposerInterrupt
+            scope = KeyScope.Composer
             label = "Interrupt, clear input, or quit"
             defaultKeys = [ "Ctrl+C" ] }
-          { id = "composer.exit"
-            scope = "composer"
+          { id = KeyActionId.ComposerExit
+            scope = KeyScope.Composer
             label = "Exit or delete forward"
             defaultKeys = [ "Ctrl+D" ] }
-          { id = "composer.start-line"
-            scope = "composer"
+          { id = KeyActionId.ComposerStartLine
+            scope = KeyScope.Composer
             label = "Start of line"
             defaultKeys = [ "Ctrl+A" ] }
-          { id = "composer.end-line"
-            scope = "composer"
+          { id = KeyActionId.ComposerEndLine
+            scope = KeyScope.Composer
             label = "End of line"
             defaultKeys = [ "Ctrl+E" ] }
-          { id = "composer.delete-before"
-            scope = "composer"
+          { id = KeyActionId.ComposerDeleteBefore
+            scope = KeyScope.Composer
             label = "Delete before cursor"
             defaultKeys = [ "Ctrl+U" ] }
-          { id = "composer.delete-after"
-            scope = "composer"
+          { id = KeyActionId.ComposerDeleteAfter
+            scope = KeyScope.Composer
             label = "Delete after cursor"
             defaultKeys = [ "Ctrl+K" ] }
-          { id = "composer.delete-word"
-            scope = "composer"
+          { id = KeyActionId.ComposerDeleteWord
+            scope = KeyScope.Composer
             label = "Delete previous word"
             defaultKeys = [ "Ctrl+W" ] }
-          { id = "composer.undo"
-            scope = "composer"
+          { id = KeyActionId.ComposerUndo
+            scope = KeyScope.Composer
             label = "Undo editor change"
             defaultKeys = [ "Ctrl+_" ] }
-          { id = "panel.accept"
-            scope = "panel"
+          { id = KeyActionId.PanelAccept
+            scope = KeyScope.Panel
             label = "Apply focused action"
             defaultKeys = [ "Enter" ] }
-          { id = "panel.dismiss"
-            scope = "panel"
+          { id = KeyActionId.PanelDismiss
+            scope = KeyScope.Panel
             label = "Dismiss panel"
             defaultKeys = [ "Esc" ] }
-          { id = "panel.next-control"
-            scope = "panel"
+          { id = KeyActionId.PanelNextControl
+            scope = KeyScope.Panel
             label = "Next control"
             defaultKeys = [ "Tab" ] }
-          { id = "panel.previous-control"
-            scope = "panel"
+          { id = KeyActionId.PanelPreviousControl
+            scope = KeyScope.Panel
             label = "Previous control"
             defaultKeys = [ "Shift+Tab" ] }
-          { id = "conversation.select"
-            scope = "conversation"
+          { id = KeyActionId.ConversationSelect
+            scope = KeyScope.Conversation
             label = "Start or finish selection"
             defaultKeys = [ "Space" ] }
-          { id = "conversation.clear-selection"
-            scope = "conversation"
+          { id = KeyActionId.ConversationClearSelection
+            scope = KeyScope.Conversation
             label = "Clear selection"
             defaultKeys = [ "Esc" ] } ]
 
     let defaults =
-        { statusFields = [ "model"; "reasoning"; "context" ]
+        { statusFields = [ StatusFieldKind.Model; StatusFieldKind.Reasoning; StatusFieldKind.Context ]
           mouseAutoCopy = true
           appearance = Auto
           colorEnabled = true
@@ -236,42 +333,49 @@ module ClientPreferences =
     let validate preferences =
         try
             if
-                preferences.statusFields
-                |> List.exists (fun field -> not (List.contains field statusOptions))
-            then
-                invalidOp "Unknown status field."
-
-            if
                 preferences.statusFields.Length
                 <> (preferences.statusFields |> List.distinct |> List.length)
             then
                 invalidOp "Status fields must not repeat."
 
             let actionMap = actions |> List.map (fun action -> action.id, action) |> Map.ofList
-            let occupied = Dictionary<string * string, string>()
+            let occupied = Dictionary<KeyContext * string, KeyActionId>()
 
             // Root handlers see keys from every focused region. Composer
             // editing is also installed in panel editors, and panel dismiss
             // bubbles from controls to the panel container.
             let allContexts =
-                [ "composer"; "panel-editor"; "panel-control"; "panel"; "conversation" ]
+                [ KeyContext.Composer
+                  KeyContext.PanelEditor
+                  KeyContext.PanelControl
+                  KeyContext.Panel
+                  KeyContext.Conversation ]
 
             let contexts action =
                 if
-                    action.scope = "application"
-                    || List.contains action.id [ "composer.interrupt"; "panel.next-control"; "panel.previous-control" ]
+                    action.scope = KeyScope.Application
+                    || List.contains
+                        action.id
+                        [ KeyActionId.ComposerInterrupt
+                          KeyActionId.PanelNextControl
+                          KeyActionId.PanelPreviousControl ]
                 then
                     allContexts
                 else
                     match action.id with
-                    | "composer.send" -> [ "composer" ]
-                    | "panel.accept" -> [ "panel-editor"; "panel-control" ]
-                    | "panel.dismiss" -> [ "composer"; "panel-editor"; "panel-control"; "panel" ]
+                    | KeyActionId.ComposerSend -> [ KeyContext.Composer ]
+                    | KeyActionId.PanelAccept -> [ KeyContext.PanelEditor; KeyContext.PanelControl ]
+                    | KeyActionId.PanelDismiss ->
+                        [ KeyContext.Composer
+                          KeyContext.PanelEditor
+                          KeyContext.PanelControl
+                          KeyContext.Panel ]
                     | _ ->
                         match action.scope with
-                        | "composer" -> [ "composer"; "panel-editor" ]
-                        | "conversation" -> [ "conversation" ]
-                        | scope -> [ scope ]
+                        | KeyScope.Composer -> [ KeyContext.Composer; KeyContext.PanelEditor ]
+                        | KeyScope.Conversation -> [ KeyContext.Conversation ]
+                        | KeyScope.Panel -> [ KeyContext.Panel ]
+                        | KeyScope.Application -> allContexts
 
             for KeyValue(actionId, keys) in preferences.bindings do
                 let action =
@@ -293,12 +397,12 @@ module ClientPreferences =
 
                         match occupied.TryGetValue key with
                         | true, prior when prior <> actionId ->
-                            invalidOp ("Shortcut " + chord + " conflicts with " + prior + ".")
+                            invalidOp ("Shortcut " + chord + " conflicts with " + prior.key + ".")
                         | _ -> occupied[key] <- actionId
 
-            for essential in [ "composer.send"; "composer.interrupt" ] do
+            for essential in [ KeyActionId.ComposerSend; KeyActionId.ComposerInterrupt ] do
                 if bindingsFor preferences essential |> List.isEmpty then
-                    invalidOp (essential + " needs a shortcut.")
+                    invalidOp (essential.key + " needs a shortcut.")
 
             Ok preferences
         with failure ->
@@ -390,12 +494,23 @@ module ClientPreferences =
                                 if not (seenActions.Add entry.Name) then
                                     invalidOp ("Duplicate key action: " + entry.Name)
 
-                                state |> Map.add entry.Name (strings entry.Value))
+                                let action =
+                                    actions
+                                    |> List.tryFind (fun action -> action.id.key = entry.Name)
+                                    |> Option.defaultWith (fun () -> invalidOp "Unknown key action.")
+
+                                state |> Map.add action.id (strings entry.Value))
                             defaults.bindings
 
                 { statusFields =
                     field "status_fields"
-                    |> Option.map strings
+                    |> Option.map (
+                        strings
+                        >> List.map (fun name ->
+                            statusOptions
+                            |> List.tryFind (fun field -> field.key = name)
+                            |> Option.defaultWith (fun () -> invalidOp "Unknown status field."))
+                    )
                     |> Option.defaultValue defaults.statusFields
                   mouseAutoCopy =
                     field "mouse_auto_copy"
@@ -438,11 +553,11 @@ module ClientPreferences =
             let bindingValues = Dictionary<string, string array>()
 
             for KeyValue(action, keys) in preferences.bindings do
-                bindingValues[action] <- List.toArray keys
+                bindingValues[action.key] <- List.toArray keys
 
             let bytes =
                 JsonSerializer.SerializeToUtf8Bytes
-                    {| status_fields = preferences.statusFields
+                    {| status_fields = preferences.statusFields |> List.map _.key
                        mouse_auto_copy = preferences.mouseAutoCopy
                        appearance = appearanceName preferences.appearance
                        color_enabled = preferences.colorEnabled

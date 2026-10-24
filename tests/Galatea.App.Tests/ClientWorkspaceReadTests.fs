@@ -314,7 +314,11 @@ let tests =
                     let loaded = first ()
 
                     let opened, _ =
-                        ClientTransition.update 100 40 (ClientEvent.Act(ClientAction.OpenPanel "reference")) loaded
+                        ClientTransition.update
+                            100
+                            40
+                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Reference))
+                            loaded
 
                     let id, loading = request WorkspaceOperation.Preview [ "path", json "a.fs" ] opened
                     let received = receive id (preview 0L 5L 5L (Some "other")) loading
@@ -328,7 +332,7 @@ let tests =
                     Expect.equal selected.text (Some "other") "picker owns its preview"
 
                     let context, _ =
-                        ClientTransition.update 100 40 (ClientEvent.Act(ClientAction.OpenPanel "item")) received
+                        ClientTransition.update 100 40 (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Item)) received
 
                     Expect.equal
                         (ItemCaptureSource.contextWorkspace context)
@@ -336,7 +340,8 @@ let tests =
                         "context capture uses its originating picker"
 
                     Expect.equal
-                        received.interaction.readers["draft:reader"].Entries.Head.text
+                        received.interaction.readers[(ReaderKey.Panel("draft", PanelKind.Reader, None))]
+                            .Entries.Head.text
                         "你"
                         "presentation retains the underlying diff"
 
@@ -352,12 +357,20 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "draft"
 
                     let opened, _ =
-                        ClientTransition.update 100 40 (ClientEvent.Act(ClientAction.OpenPanel "reference")) initial
+                        ClientTransition.update
+                            100
+                            40
+                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Reference))
+                            initial
 
                     let id, loading = request WorkspaceOperation.Preview [ "path", json "a.fs" ] opened
 
                     let covered, _ =
-                        ClientTransition.update 100 40 (ClientEvent.Act(ClientAction.OpenPanel "status")) loading
+                        ClientTransition.update
+                            100
+                            40
+                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status))
+                            loading
 
                     let failed =
                         receive
@@ -370,7 +383,7 @@ let tests =
                     let restored, _ =
                         ClientTransition.update 100 40 (ClientEvent.Act ClientAction.ClosePanel) failed
 
-                    Expect.equal restored.panel.Value.name "reference" "return to originating picker"
+                    Expect.equal restored.panel.Value.name PanelKind.Reference "return to originating picker"
                     Expect.isNone restored.panel.Value.data "invalid data cannot bypass validation through navigation"
                     Expect.isSome restored.panel.Value.notice "saved owner retains failure"
                     Expect.isNone restored.panel.Value.request "saved request retired"
@@ -380,18 +393,20 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "draft"
 
                     let editing =
-                        act (ClientAction.SetEditor("draft:message", Galatea.Terminal.TextEditor("unsent"))) initial
+                        act
+                            (ClientAction.SetEditor((EditorKey.Message "draft"), Galatea.Terminal.TextEditor("unsent")))
+                            initial
 
-                    let source = ItemCaptureSource.fromContext "input:record" None true false
+                    let source = ItemCaptureSource.fromContext "input:record" None true None
 
                     for invalid in
                         [ { source with id = "" }
-                          { source with kind = "diff" }
+                          { source with kind = CaptureKind.Diff }
                           { source with rangeStart = Some -1L }
                           { source with
                               path = Some(String.replicate 4096 "x") } ] do
                         let next, effects =
-                            ClientState.update
+                            (ClientTransition.update 120 40)
                                 (ClientEvent.Act(
                                     ClientState.workspace (WorkspaceAction.CaptureText("selection", invalid)) editing
                                 ))
@@ -400,7 +415,11 @@ let tests =
                         Expect.isEmpty effects "invalid source never reaches either transport"
                         Expect.isEmpty next.pending "no request is admitted locally"
                         Expect.isSome next.notice "the invalid source is visible"
-                        Expect.equal next.interaction.editors["draft:message"].Text "unsent" "draft remains available"
+
+                        Expect.equal
+                            next.interaction.editors[(EditorKey.Message "draft")].Text
+                            "unsent"
+                            "draft remains available"
 
                 testCase "captured selection uses supported provenance and the displayed version"
                 <| fun () ->
@@ -423,7 +442,7 @@ let tests =
                     Expect.isNone (ClientJson.field "comparison" source) "unsupported source fields are not sent"
 
                     let selected =
-                        ItemCaptureSource.fromContext page.path (Some page) true false
+                        ItemCaptureSource.fromContext page.path (Some page) true None
                         |> CaptureSource.toJson
 
                     Expect.isNone
@@ -433,7 +452,7 @@ let tests =
                     Expect.isNone (ClientJson.field "range_end" selected) "unknown selection end stays absent"
 
                     let context =
-                        ItemCaptureSource.fromContext page.path (Some page) false false
+                        ItemCaptureSource.fromContext page.path (Some page) false None
                         |> CaptureSource.toJson
 
                     Expect.equal
@@ -443,7 +462,9 @@ let tests =
                 testCase "Changes pages survive Back and duplicate receipts"
                 <| fun () ->
                     let opened =
-                        act (ClientAction.OpenPanel "changes") (ClientState.create (absolutePath "/project") "draft")
+                        act
+                            (ClientAction.OpenPanel PanelKind.Changes)
+                            (ClientState.create (absolutePath "/project") "draft")
 
                     let firstId = opened.panel.Value.request.Value
                     let firstPage = statusPage "v1" "next" 2 [ "a.fs" ]
@@ -453,7 +474,7 @@ let tests =
                         request WorkspaceOperation.GitStatus [ "cursor", json "next" ] loaded
 
                     let completed = receive id (statusPage "v1" "" 2 [ "b.fs" ]) loading
-                    let covered = act (ClientAction.OpenPanel "status") completed
+                    let covered = act (ClientAction.OpenPanel PanelKind.Status) completed
                     let returned = act ClientAction.ClosePanel covered
                     Expect.equal (ClientState.panelModel returned).gitStatusEntries.Count 2 "Back retains all pages"
                     let duplicate = receive id (statusPage "v1" "" 2 [ "b.fs" ]) returned
@@ -467,17 +488,19 @@ let tests =
                 <| fun () ->
                     for path in [ "sub"; "." ] do
                         let files =
-                            act (ClientAction.OpenPanel "files") (ClientState.create (absolutePath "/project") "draft")
+                            act
+                                (ClientAction.OpenPanel PanelKind.Files)
+                                (ClientState.create (absolutePath "/project") "draft")
 
                         let filesId = files.panel.Value.request.Value
-                        let picker = act (ClientAction.OpenPanel "reference") files
+                        let picker = act (ClientAction.OpenPanel PanelKind.Reference) files
                         let firstId, first = request WorkspaceOperation.List [ "path", json path ] picker
 
                         let secondId, loading =
                             request WorkspaceOperation.List [ "path", json "other" ] first
 
                         let closed = act ClientAction.ClosePanel loading
-                        Expect.equal closed.panel.Value.name "files" "restore covered Files"
+                        Expect.equal closed.panel.Value.name PanelKind.Files "restore covered Files"
                         Expect.isTrue (closed.pending.ContainsKey filesId) "Files request remains owned"
                         Expect.isFalse (closed.pending.ContainsKey firstId) "earlier picker read retired"
                         Expect.isFalse (closed.pending.ContainsKey secondId) "latest picker read retired"
@@ -504,11 +527,13 @@ let tests =
                 testCase "closed picker cannot set the root of a newly opened Files browser"
                 <| fun () ->
                     let picker =
-                        act (ClientAction.OpenPanel "reference") (ClientState.create (absolutePath "/project") "draft")
+                        act
+                            (ClientAction.OpenPanel PanelKind.Reference)
+                            (ClientState.create (absolutePath "/project") "draft")
 
                     let id, loading = request WorkspaceOperation.List [ "path", json "sub" ] picker
                     let closed = act ClientAction.ClosePanel loading
-                    let files = act (ClientAction.OpenPanel "files") closed
+                    let files = act (ClientAction.OpenPanel PanelKind.Files) closed
 
                     let stale =
                         change "path" (Some(json (absolutePath "/project/sub"))) (directoryPage "" [])
@@ -542,7 +567,6 @@ let tests =
                         let oldId, loading = request WorkspaceOperation.List [ "path", json "sub" ] picker
                         let abandoned = act leave loading
                         Expect.isFalse (abandoned.pending.ContainsKey oldId) "leaving retires the read"
-                        Expect.isEmpty abandoned.panelModels["draft"].directoryRequests "no abandoned directory owners"
                         Expect.isNone abandoned.interaction.referenceOrigin "leaving clears picker insertion ownership"
 
                         let returned =
@@ -551,7 +575,7 @@ let tests =
                             else
                                 act (ClientAction.SelectSession "draft") abandoned
 
-                        let files = act (ClientAction.OpenPanel "files") returned
+                        let files = act (ClientAction.OpenPanel PanelKind.Files) returned
 
                         let stale =
                             change "path" (Some(json (absolutePath "/project/sub"))) (directoryPage "" [])
@@ -586,7 +610,7 @@ let tests =
                 testCase "covered picker retains directory reads and insertion ownership until navigation abandons it"
                 <| fun () ->
                     for cover, uncover in
-                        [ ClientAction.OpenPanel "status", ClientAction.ClosePanel
+                        [ ClientAction.OpenPanel PanelKind.Status, ClientAction.ClosePanel
                           ClientAction.OpenSettings, ClientAction.CloseSettings ] do
                         let picker =
                             ClientState.create (absolutePath "/project") "draft"
@@ -625,32 +649,63 @@ let tests =
                             abandoned.interaction.referenceOrigin
                             "abandoning the return path clears insertion owner"
 
-                testCase "a refreshed directory retires the superseded read without losing its owner"
+                testCase "equivalent directory paths replace only the same page's read"
                 <| fun () ->
-                    let opened =
-                        act (ClientAction.OpenPanel "files") (ClientState.create (absolutePath "/project") "draft")
+                    for path in [ "."; absolutePath "/project"; absolutePath "/project/" ] do
+                        for newestFirst in [ false; true ] do
+                            let opened =
+                                act
+                                    (ClientAction.OpenPanel PanelKind.Files)
+                                    (ClientState.create (absolutePath "/project") "draft")
 
-                    let firstId = opened.panel.Value.request.Value
+                            let firstId = opened.panel.Value.request.Value
 
-                    let secondId, refreshed =
-                        request WorkspaceOperation.List [ "path", json "." ] opened
+                            let secondId, refreshed =
+                                request WorkspaceOperation.List [ "path", json path ] opened
 
-                    Expect.isFalse (refreshed.pending.ContainsKey firstId) "superseded read is retired"
-                    Expect.isTrue (refreshed.pending.ContainsKey secondId) "replacement remains owned"
-                    let ignored = receive firstId (directoryPage "" [ "old.fs" ]) refreshed
-                    let loaded = receive secondId (directoryPage "" [ "new.fs" ]) ignored
+                            Expect.isFalse
+                                (refreshed.pending.ContainsKey firstId)
+                                "equivalent path retires the old read"
 
-                    let entries =
-                        (ClientState.panelModel loaded).directories[(absolutePath "/project")] |> fst
+                            Expect.isTrue (refreshed.pending.ContainsKey secondId) "replacement remains owned"
+                            let replies = [ firstId, "old.fs"; secondId, "new.fs" ]
+                            let replies = if newestFirst then List.rev replies else replies
 
-                    Expect.equal (entries |> List.map _.name) [ "new.fs" ] "only current response is installed"
+                            let loaded =
+                                (refreshed, replies)
+                                ||> List.fold (fun state (id, name) -> receive id (directoryPage "" [ name ]) state)
+
+                            let entries =
+                                (ClientState.panelModel loaded).directories[(absolutePath "/project")].items
+
+                            Expect.equal
+                                (entries |> List.map _.name)
+                                [ "new.fs" ]
+                                "reply order cannot replace current content"
+
+                    let files =
+                        act
+                            (ClientAction.OpenPanel PanelKind.Files)
+                            (ClientState.create (absolutePath "/project") "draft")
+
+                    let filesId = files.panel.Value.request.Value
+                    let reference = act (ClientAction.OpenPanel PanelKind.Reference) files
+
+                    let referenceId, waiting =
+                        request WorkspaceOperation.List [ "path", json (absolutePath "/project") ] reference
+
+                    Expect.isTrue waiting.pending[filesId].current "another page cannot supersede covered Files"
+                    Expect.isTrue waiting.pending[referenceId].current "picker owns its independent read"
+                    let closed = act ClientAction.ClosePanel waiting
+                    Expect.isTrue (closed.pending.ContainsKey filesId) "covered read survives Back"
+                    Expect.isFalse (closed.pending.ContainsKey referenceId) "dismissed picker read is retired"
 
                 testCase "workdir changes retire workspace reads even after changing back"
                 <| fun () ->
                     for covered in [ false; true ] do
                         let opened =
                             act
-                                (ClientAction.OpenPanel "changes")
+                                (ClientAction.OpenPanel PanelKind.Changes)
                                 (ClientState.create (absolutePath "/project") "draft")
 
                         let id = opened.panel.Value.request.Value
@@ -683,7 +738,7 @@ let tests =
 
                         Expect.isNone visible.panel.Value.request "saved panel no longer waits for retired request"
                         Expect.isNone visible.panel.Value.data "saved panel cannot restore stale results"
-                        let refreshed = act (ClientAction.OpenPanel "changes") visible
+                        let refreshed = act (ClientAction.OpenPanel PanelKind.Changes) visible
 
                         let loaded =
                             receive refreshed.panel.Value.request.Value (statusPage "v2" "" 1 [ "new.fs" ]) refreshed
@@ -722,28 +777,28 @@ let tests =
                 testCase "covered directory response is applied before Back"
                 <| fun () ->
                     let opened =
-                        act (ClientAction.OpenPanel "files") (ClientState.create (absolutePath "/project") "draft")
+                        act
+                            (ClientAction.OpenPanel PanelKind.Files)
+                            (ClientState.create (absolutePath "/project") "draft")
 
                     let id = opened.panel.Value.request.Value
-                    let covered = act (ClientAction.OpenPanel "status") opened
+                    let covered = act (ClientAction.OpenPanel PanelKind.Status) opened
                     let loaded = receive id (directoryPage "next" [ "a.fs" ]) covered
 
                     Expect.equal
-                        ((ClientState.panelModel loaded).directories[(absolutePath "/project")]
-                         |> fst
+                        ((ClientState.panelModel loaded).directories[(absolutePath "/project")].items
                          |> List.length)
                         1
                         "covered owner receives page"
 
                     let returned = act ClientAction.ClosePanel loaded
                     let id, loading = request WorkspaceOperation.List [ "cursor", json "next" ] returned
-                    let covered = act (ClientAction.OpenPanel "status") loading
+                    let covered = act (ClientAction.OpenPanel PanelKind.Status) loading
                     let completed = receive id (directoryPage "" [ "b.fs" ]) covered
                     let returned = act ClientAction.ClosePanel completed
 
                     Expect.equal
-                        ((ClientState.panelModel returned).directories[(absolutePath "/project")]
-                         |> fst
+                        ((ClientState.panelModel returned).directories[(absolutePath "/project")].items
                          |> List.length)
                         2
                         "Back retains both pages"
@@ -751,7 +806,9 @@ let tests =
                 testCase "Git continuation rejects changed version repository total cursor and repeated entries"
                 <| fun () ->
                     let opened =
-                        act (ClientAction.OpenPanel "changes") (ClientState.create (absolutePath "/project") "draft")
+                        act
+                            (ClientAction.OpenPanel PanelKind.Changes)
+                            (ClientState.create (absolutePath "/project") "draft")
 
                     let loaded =
                         receive opened.panel.Value.request.Value (statusPage "v1" "next" 2 [ "a.fs" ]) opened
@@ -780,7 +837,9 @@ let tests =
                 testCase "malformed directory and wrong path preserve accepted listing"
                 <| fun () ->
                     let opened =
-                        act (ClientAction.OpenPanel "files") (ClientState.create (absolutePath "/project") "draft")
+                        act
+                            (ClientAction.OpenPanel PanelKind.Files)
+                            (ClientState.create (absolutePath "/project") "draft")
 
                     let loaded =
                         receive opened.panel.Value.request.Value (directoryPage "" [ "a.fs" ]) opened
@@ -804,7 +863,9 @@ let tests =
                 testCase "directory identity ignores an optional trailing separator"
                 <| fun () ->
                     let opened =
-                        act (ClientAction.OpenPanel "files") (ClientState.create (absolutePath "/project/") "draft")
+                        act
+                            (ClientAction.OpenPanel PanelKind.Files)
+                            (ClientState.create (absolutePath "/project/") "draft")
 
                     let response =
                         change "path" (Some(json (absolutePath "/project/"))) (directoryPage "" [ "a.fs" ])
@@ -816,7 +877,9 @@ let tests =
                 testCase "directory continuation requires its originating cursor"
                 <| fun () ->
                     let opened =
-                        act (ClientAction.OpenPanel "files") (ClientState.create (absolutePath "/project") "draft")
+                        act
+                            (ClientAction.OpenPanel PanelKind.Files)
+                            (ClientState.create (absolutePath "/project") "draft")
 
                     let loaded =
                         receive opened.panel.Value.request.Value (directoryPage "next" [ "a.fs" ]) opened

@@ -71,24 +71,79 @@ let tests =
         "client browser state"
         [ testList
               "unit"
-              [ testCase "attention opened inside Sessions returns to its prior results and filters"
+              [ testCase "search results without provenance remain visible without inventing a jump target"
+                <| fun () ->
+                    use wire =
+                        JsonDocument.Parse """{"id":"stream:display","label":"Found text","text":"preview"}"""
+
+                    let result = HistoryItem.ofJson wire.RootElement
+                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let opened = ClientPanels.openPanel PanelKind.Search None initial
+
+                    let page =
+                        { snapshot = Some 1L
+                          entries = [ result ]
+                          cursor = None }
+
+                    let mutable state =
+                        { opened with
+                            panels =
+                                opened.panels.Add(
+                                    opened.activePanel.Value,
+                                    { opened.panel.Value with
+                                        data = Some(ClientPanelData.History page) }
+                                ) }
+
+                    let mutable revealed = None
+
+                    let actions =
+                        { target = "main"
+                          current = (fun () -> state)
+                          dispatch = (fun action -> state <- act action state |> fst)
+                          append = (fun _ _ -> ())
+                          palette = (fun () -> TerminalTheme.create None)
+                          openLink = ignore
+                          reconnect = ignore
+                          revealResult = (fun target -> revealed <- Some target) }
+
+                    let list =
+                        TerminalPanels(actions).Render(state)
+                        |> findList "search:list"
+                        |> Option.defaultWith (fun () -> failtest "missing results")
+
+                    Expect.equal list.Items.Length 1 "legacy result remains visible"
+                    list.OnActivate 0
+                    Expect.isNone revealed "no record is inferred from the display key"
+                    Expect.isSome state.notice "missing provenance is explained"
+                    Expect.isEmpty state.pending "no read is sent"
+
+                testCase "attention opened inside Sessions returns to its prior results and filters"
                 <| fun _ ->
                     let original =
                         ClientState.create (absolutePath "/project") "draft"
-                        |> act (ClientAction.OpenPanel "sessions")
+                        |> act (ClientAction.OpenPanel PanelKind.Sessions)
                         |> fst
 
                     let original =
                         original
-                        |> act (ClientAction.UpdatePanel("draft", TerminalPanelAction.SetSessionQuery "original"))
+                        |> act (
+                            ClientAction.UpdatePanel(
+                                "draft",
+                                TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "original")
+                            )
+                        )
                         |> fst
 
                     let previousModel =
-                        { ClientState.panelModel original with
-                            directoryFilter = (absolutePath "/project")
-                            stateFilter = "idle"
+                        { (ClientState.panelModel original
+                           |> TerminalPanelModel.setText PanelField.DirectoryFilter (absolutePath "/project")) with
+                            stateFilter = Some SessionRunState.Idle
                             focusedSessionId = Some "session-a"
-                            listSelections = Map.ofList [ "sessions:list", "session-a" ] }
+                            listSelections =
+                                Map.ofList
+                                    [ { panel = PanelKind.Sessions
+                                        slot = PanelListSlot.Main },
+                                      "session-a" ] }
 
                     let original =
                         { original with
@@ -102,7 +157,12 @@ let tests =
                     let attention = original |> act ClientAction.OpenAttention |> fst
                     Expect.isTrue (ClientState.panelModel attention).attentionOnly "attention filter active"
                     let restored = attention |> act ClientAction.ClosePanel |> fst
-                    Expect.equal (restored.panel |> Option.map _.name) (Some "sessions") "original browser remains open"
+
+                    Expect.equal
+                        (restored.panel |> Option.map _.name)
+                        (Some PanelKind.Sessions)
+                        "original browser remains open"
+
                     Expect.equal (ClientState.panelModel restored).sessionQuery "original" "original query returns"
                     Expect.isFalse (ClientState.panelModel restored).attentionOnly "original filter returns"
 
@@ -111,7 +171,10 @@ let tests =
                         (absolutePath "/project")
                         "directory returns"
 
-                    Expect.equal (ClientState.panelModel restored).stateFilter "idle" "state filter returns"
+                    Expect.equal
+                        (ClientState.panelModel restored).stateFilter
+                        (Some SessionRunState.Idle)
+                        "state filter returns"
 
                     Expect.equal
                         (ClientState.panelModel restored).focusedSessionId
@@ -119,7 +182,8 @@ let tests =
                         "selected Session returns"
 
                     Expect.equal
-                        (ClientState.panelModel restored).listSelections["sessions:list"]
+                        (ClientState.panelModel restored).listSelections[{ panel = PanelKind.Sessions
+                                                                           slot = PanelListSlot.Main }]
                         "session-a"
                         "selection identity returns"
 
@@ -127,16 +191,26 @@ let tests =
                 testCase "nested source pages return one level at a time across Settings"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "draft"
-                    let status = initial |> act (ClientAction.OpenPanel "status") |> fst
-                    let goal = status |> act (ClientAction.OpenPanel "goal") |> fst
+                    let status = initial |> act (ClientAction.OpenPanel PanelKind.Status) |> fst
+                    let goal = status |> act (ClientAction.OpenPanel PanelKind.Goal) |> fst
                     let call = goal |> act (ClientAction.OpenCall "call-id") |> fst
                     let settings = call |> act ClientAction.OpenSettings |> fst
                     let backCall = settings |> act ClientAction.CloseSettings |> fst
-                    Expect.equal (backCall.panel |> Option.map _.name) (Some "call") "settings returns to source"
+
+                    Expect.equal
+                        (backCall.panel |> Option.map _.name)
+                        (Some PanelKind.Call)
+                        "settings returns to source"
+
                     let backGoal = backCall |> act ClientAction.ClosePanel |> fst
-                    Expect.equal (backGoal.panel |> Option.map _.name) (Some "goal") "Call returns to Goal"
+                    Expect.equal (backGoal.panel |> Option.map _.name) (Some PanelKind.Goal) "Call returns to Goal"
                     let backStatus = backGoal |> act ClientAction.ClosePanel |> fst
-                    Expect.equal (backStatus.panel |> Option.map _.name) (Some "status") "Goal returns to Status"
+
+                    Expect.equal
+                        (backStatus.panel |> Option.map _.name)
+                        (Some PanelKind.Status)
+                        "Goal returns to Status"
+
                     let composer = backStatus |> act ClientAction.ClosePanel |> fst
                     Expect.isNone composer.panel "final Back reaches conversation"
                 testCase "goal evidence retains a source bookmark and the preceding page"
@@ -145,21 +219,23 @@ let tests =
 
                     let goal =
                         initial
-                        |> act (ClientAction.OpenPanel "status")
+                        |> act (ClientAction.OpenPanel PanelKind.Status)
                         |> fst
-                        |> act (ClientAction.OpenPanel "goal")
+                        |> act (ClientAction.OpenPanel PanelKind.Goal)
                         |> fst
 
-                    let evidence = goal |> act (ClientAction.OpenEvidence "record") |> fst
+                    let evidence =
+                        goal |> act (ClientAction.OpenEvidence(RecordId.create "record")) |> fst
+
                     Expect.isNone evidence.panel "evidence reads conversation"
                     let _, saved, _, _ = evidence.interaction.searchReturn.Value
-                    Expect.equal saved.name "goal" "source can be restored"
+                    Expect.equal evidence.panels[saved].name PanelKind.Goal "source can be restored"
                     let restored = evidence |> act (ClientAction.RestorePanel saved) |> fst
                     let parent = restored |> act ClientAction.ClosePanel |> fst
 
                     Expect.equal
                         (parent.panel |> Option.map _.name)
-                        (Some "status")
+                        (Some PanelKind.Status)
                         "original navigation stack remains intact"
                 testCase "opening Sessions omits inactive filters and preserves explicit filters on reopen"
                 <| fun _ ->
@@ -171,32 +247,42 @@ let tests =
                             | ClientEffect.Send(Request.Sessions(_, body)) -> Some body
                             | _ -> None)
 
-                    let opened, effects = act (ClientAction.OpenPanel "sessions") initial
+                    let opened, effects = act (ClientAction.OpenPanel PanelKind.Sessions) initial
                     let first = payload effects
                     Expect.isNone (first.state) "all states means no state filter"
                     Expect.isNone (first.directory) "all directories means no exact path filter"
 
                     let filtered =
                         opened
-                        |> act (ClientAction.UpdatePanel("draft", TerminalPanelAction.SetSessionQuery "hello"))
+                        |> act (
+                            ClientAction.UpdatePanel(
+                                "draft",
+                                TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "hello")
+                            )
+                        )
                         |> fst
                         |> act (
                             ClientAction.UpdatePanel(
                                 "draft",
-                                TerminalPanelAction.SetDirectoryFilter(absolutePath "/project")
+                                TerminalPanelAction.SetFieldText(PanelField.DirectoryFilter, absolutePath "/project")
                             )
                         )
                         |> fst
-                        |> act (ClientAction.UpdatePanel("draft", TerminalPanelAction.SetStateFilter "idle"))
+                        |> act (
+                            ClientAction.UpdatePanel(
+                                "draft",
+                                TerminalPanelAction.SetStateFilter(Some SessionRunState.Idle)
+                            )
+                        )
                         |> fst
                         |> act ClientAction.ClosePanel
                         |> fst
 
-                    let _, effects = act (ClientAction.OpenPanel "sessions") filtered
+                    let _, effects = act (ClientAction.OpenPanel PanelKind.Sessions) filtered
                     let reopened = payload effects
                     Expect.equal reopened.query (Some "hello") "retains the Session query"
                     Expect.equal reopened.directory (Some(absolutePath "/project")) "retains exact directory"
-                    Expect.equal reopened.state (Some "idle") "retains active state filter"
+                    Expect.equal reopened.state (Some SessionRunState.Idle) "retains active state filter"
                 testCase "duplicate display labels keep the selected reference identity through refresh"
                 <| fun _ ->
                     let first =
@@ -220,12 +306,17 @@ let tests =
                                     { conversation with
                                         references = [ first; second ] }
                                 )
-                            panel =
-                                Some
-                                    { name = "references"
-                                      request = None
-                                      data = None
-                                      notice = None } }
+                            activePanel = Some 1L
+                            viewSequence = 1L
+                            panels =
+                                Map.ofList
+                                    [ 0L, state.settings
+                                      1L,
+                                      { owner = state.selected
+                                        name = PanelKind.References
+                                        request = None
+                                        data = None
+                                        notice = None } ] }
 
                     let actions =
                         { target = "draft"
@@ -249,7 +340,8 @@ let tests =
                     original.OnFocus 1
 
                     Expect.equal
-                        (ClientState.panelModel state).listSelections["references:list"]
+                        (ClientState.panelModel state).listSelections[{ panel = PanelKind.References
+                                                                        slot = PanelListSlot.Main }]
                         "second"
                         "selection stores token"
 
@@ -280,7 +372,7 @@ let tests =
                 testCase "Files reopen after reading with its query, selection, tree and scroll"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
-                    let opened, effects = act (ClientAction.OpenPanel "files") initial
+                    let opened, effects = act (ClientAction.OpenPanel PanelKind.Files) initial
 
                     let listed =
                         reply
@@ -329,7 +421,11 @@ let tests =
                         act
                             (ClientAction.UpdatePanel(
                                 "first",
-                                TerminalPanelAction.SelectList("files:list", "src/One.fs")
+                                TerminalPanelAction.SelectList(
+                                    { panel = PanelKind.Files
+                                      slot = PanelListSlot.Main },
+                                    "src/One.fs"
+                                )
                             ))
                             child
 
@@ -358,9 +454,15 @@ let tests =
                                    text = "module One" |})
                             reading
 
-                    let reopened, reopenEffects = act (ClientAction.OpenPanel "files") reading
+                    let reopened, reopenEffects = act (ClientAction.OpenPanel PanelKind.Files) reading
                     let model = ClientState.panelModel reopened
-                    Expect.equal model.listSelections["files:list"] "src/One.fs" "row ID remains selected"
+
+                    Expect.equal
+                        model.listSelections[{ panel = PanelKind.Files
+                                               slot = PanelListSlot.Main }]
+                        "src/One.fs"
+                        "row ID remains selected"
+
                     Expect.isTrue (model.expandedDirectories.Contains "src") "directory stays expanded"
                     Expect.isTrue (model.directories.ContainsKey "src") "child listing remains loaded"
                     Expect.equal reopened.interaction.terminal.View.Scrolls["files:list"] 4 "scroll returns"
@@ -392,14 +494,19 @@ let tests =
                         "late result does not add a browser to second Session"
 
                     let returned, _ = act (ClientAction.SelectSession "first") late
-                    let restoredPanel, _ = act (ClientAction.RestorePanel reopened.panel.Value) returned
-                    Expect.isNone restoredPanel.panel.Value.request "restored browser does not reattach an old request"
-                    Expect.isSome restoredPanel.panel.Value.data "restored browser keeps its list"
 
-                    let restored, _ = act (ClientAction.OpenPanel "files") restoredPanel
+                    let restoredPanel, _ =
+                        act (ClientAction.RestorePanel reopened.activePanel.Value) returned
+
+                    Expect.isNone restoredPanel.panel "a dismissed page identity cannot reopen an old request"
+
+                    let restored, _ = act (ClientAction.OpenPanel PanelKind.Files) restoredPanel
+                    Expect.isSome restored.panel.Value.data "reopening keeps the cached list"
+                    Expect.notEqual restored.activePanel reopened.activePanel "reopening allocates a fresh page"
 
                     Expect.equal
-                        (ClientState.panelModel restored).listSelections["files:list"]
+                        (ClientState.panelModel restored).listSelections[{ panel = PanelKind.Files
+                                                                           slot = PanelListSlot.Main }]
                         "src/One.fs"
                         "first Session selection survives"
 
@@ -412,7 +519,7 @@ let tests =
                 testCase "Files search query and result identity survive a reader"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
-                    let opened, _ = act (ClientAction.OpenPanel "files") initial
+                    let opened, _ = act (ClientAction.OpenPanel PanelKind.Files) initial
 
                     let searching, _ =
                         act
@@ -450,7 +557,14 @@ let tests =
 
                     let selected, _ =
                         act
-                            (ClientAction.UpdatePanel("first", TerminalPanelAction.SelectList("files:list", hitId)))
+                            (ClientAction.UpdatePanel(
+                                "first",
+                                TerminalPanelAction.SelectList(
+                                    { panel = PanelKind.Files
+                                      slot = PanelListSlot.Main },
+                                    hitId
+                                )
+                            ))
                             result
 
                     let preview =
@@ -460,7 +574,7 @@ let tests =
                             selected
 
                     let reading, _ = act preview selected
-                    let reopened, effects = act (ClientAction.OpenPanel "files") reading
+                    let reopened, effects = act (ClientAction.OpenPanel PanelKind.Files) reading
                     let payload = workspacePayload effects
 
                     Expect.equal (ClientJson.text "operation" payload) "search" "reopen refreshes search mode"
@@ -476,13 +590,14 @@ let tests =
                         "saved hits remain visible"
 
                     Expect.equal
-                        (ClientState.panelModel reopened).listSelections["files:list"]
+                        (ClientState.panelModel reopened).listSelections[{ panel = PanelKind.Files
+                                                                           slot = PanelListSlot.Main }]
                         hitId
                         "hit identity remains selected"
                 testCase "overlapping directory expansions keep both child listings"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
-                    let opened, rootEffects = act (ClientAction.OpenPanel "files") initial
+                    let opened, rootEffects = act (ClientAction.OpenPanel PanelKind.Files) initial
 
                     let listed =
                         reply
@@ -611,8 +726,8 @@ let tests =
                                           git = (None: obj option) |} |] |})
                             waitingBothPages
 
-                    let aItems, _ =
-                        (ClientState.panelModel appended).directories[(absolutePath "/project/a")]
+                    let aItems =
+                        (ClientState.panelModel appended).directories[(absolutePath "/project/a")].items
 
                     Expect.equal
                         aItems.Length
@@ -621,7 +736,7 @@ let tests =
                 testCase "superseded and closed directory requests cannot refill the browser"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
-                    let opened, rootEffects = act (ClientAction.OpenPanel "files") initial
+                    let opened, rootEffects = act (ClientAction.OpenPanel PanelKind.Files) initial
 
                     let listed =
                         reply
@@ -683,7 +798,7 @@ let tests =
                         "an older request for the same path is superseded"
 
                     let closed, _ = act ClientAction.ClosePanel oldResult
-                    let reopened, _ = act (ClientAction.OpenPanel "files") closed
+                    let reopened, _ = act (ClientAction.OpenPanel PanelKind.Files) closed
 
                     let lateResult =
                         reply
@@ -707,7 +822,7 @@ let tests =
                 testCase "directory responses from an old workdir cannot populate the new browser"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
-                    let opened, rootEffects = act (ClientAction.OpenPanel "files") initial
+                    let opened, rootEffects = act (ClientAction.OpenPanel PanelKind.Files) initial
                     let requestId = sentId rootEffects
 
                     let moved, _ =
@@ -738,7 +853,7 @@ let tests =
                 testCase "Files identifies retained search hits while a newer search waits or fails"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
-                    let opened, _ = act (ClientAction.OpenPanel "files") initial
+                    let opened, _ = act (ClientAction.OpenPanel PanelKind.Files) initial
 
                     let searching, _ =
                         act
@@ -826,7 +941,7 @@ let tests =
                 testCase "Files restores the previous focused control after a reader"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
-                    let opened, _ = act (ClientAction.OpenPanel "files") initial
+                    let opened, _ = act (ClientAction.OpenPanel PanelKind.Files) initial
 
                     let focused =
                         { opened with
@@ -844,7 +959,7 @@ let tests =
                             focused
 
                     let reading, _ = act preview focused
-                    let reopened, _ = act (ClientAction.OpenPanel "files") reading
+                    let reopened, _ = act (ClientAction.OpenPanel PanelKind.Files) reading
 
                     Expect.equal reopened.interaction.terminal.FocusedKey "files:list" "list focus is restored"
                     Expect.equal reopened.interaction.terminal.FocusedRegion "panel" "focus stays in browser"
@@ -861,11 +976,8 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
 
-                    let saved =
-                        { name = "search"
-                          request = None
-                          data = None
-                          notice = None }
+                    let initial = ClientPanels.openPanel PanelKind.Search None initial
+                    let saved = initial.activePanel.Value
 
                     let returning =
                         { initial with
@@ -876,12 +988,12 @@ let tests =
                     let restored, _ = act (ClientAction.RestorePanel saved) returning
                     Expect.isSome restored.interaction.searchReturn "explicit return still owns its bookmark"
 
-                    let files, _ = act (ClientAction.OpenPanel "files") returning
+                    let files, _ = act (ClientAction.OpenPanel PanelKind.Files) returning
                     Expect.isNone files.interaction.searchReturn "new Files navigation supersedes the old return"
                 testCase "Changes reopen with selection and replace removed status rows on refresh"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
-                    let opened, effects = act (ClientAction.OpenPanel "changes") initial
+                    let opened, effects = act (ClientAction.OpenPanel PanelKind.Changes) initial
 
                     let listed =
                         reply
@@ -905,7 +1017,11 @@ let tests =
                         act
                             (ClientAction.UpdatePanel(
                                 "first",
-                                TerminalPanelAction.SelectList("changes:list", "src/One.fs")
+                                TerminalPanelAction.SelectList(
+                                    { panel = PanelKind.Changes
+                                      slot = PanelListSlot.Main },
+                                    "src/One.fs"
+                                )
                             ))
                             listed
 
@@ -924,10 +1040,18 @@ let tests =
                             selected
 
                     let reading, _ = act diff selected
-                    let reopened, refreshEffects = act (ClientAction.OpenPanel "changes") reading
+
+                    let reopened, refreshEffects =
+                        act (ClientAction.OpenPanel PanelKind.Changes) reading
+
                     let model = ClientState.panelModel reopened
 
-                    Expect.equal model.listSelections["changes:list"] "src/One.fs" "change path remains selected"
+                    Expect.equal
+                        model.listSelections[{ panel = PanelKind.Changes
+                                               slot = PanelListSlot.Main }]
+                        "src/One.fs"
+                        "change path remains selected"
+
                     Expect.equal reopened.interaction.terminal.View.Scrolls["changes:list"] 3 "Changes scroll returns"
 
                     Expect.isTrue

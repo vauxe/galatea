@@ -21,7 +21,52 @@ let private awaitTask (work: Task) =
 let tests =
     testList
         "client effects/unit"
-        [ testCase "ordered sender stays off the dispatcher and rejects a full queue"
+        [ testCase "synchronous effect results wait for the triggering event's remaining effects"
+          <| fun () ->
+              let observed = ResizeArray<string>()
+              let mutable emit: ClientEvent -> unit = ignore
+              let mutable committed = ""
+
+              let handle =
+                  function
+                  | ClientEvent.Act(ClientAction.Progress name) ->
+                      committed <- name
+                      observed.Add("commit " + name)
+
+                      if name = "first" then
+                          emit (ClientEvent.Act(ClientAction.Progress "failure"))
+                          Expect.equal committed "first" "a synchronous failure cannot reenter the current event"
+                          observed.Add "second effect"
+                  | _ -> failtest "unexpected event"
+
+              emit <- TerminalClient.eventHandler (obj ()) (fun () -> true) handle (fun () -> observed.Add "frame")
+              emit (ClientEvent.Act(ClientAction.Progress "first"))
+
+              Expect.sequenceEqual
+                  observed
+                  [ "commit first"; "second effect"; "commit failure"; "frame" ]
+                  "effects precede their results"
+
+          testCase "stopping the host rejects queued and later effect results"
+          <| fun () ->
+              let mutable running = true
+              let observed = ResizeArray<string>()
+              let mutable emit: ClientEvent -> unit = ignore
+
+              let handle =
+                  function
+                  | ClientEvent.Act(ClientAction.Progress name) ->
+                      observed.Add name
+                      emit (ClientEvent.Act(ClientAction.Progress "queued"))
+                      running <- false
+                  | _ -> failtest "unexpected event"
+
+              emit <- TerminalClient.eventHandler (obj ()) (fun () -> running) handle ignore
+              emit (ClientEvent.Act(ClientAction.Progress "stop"))
+              emit (ClientEvent.Act(ClientAction.Progress "late"))
+              Expect.sequenceEqual observed [ "stop" ] "shutdown prevents further commits"
+
+          testCase "ordered sender stays off the dispatcher and rejects a full queue"
           <| fun () ->
               let entered =
                   TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)

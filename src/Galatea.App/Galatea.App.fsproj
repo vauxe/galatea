@@ -9,6 +9,7 @@
     <Compile Include="LinuxChildProcesses.fs" />
     <Compile Include="HelperProcess.fs" />
     <Compile Include="OwnedProcess.fs" />
+    <Compile Include="Protocol/ClientValues.fs" />
     <Compile Include="Protocol/ClientContracts.fs" />
     <Compile Include="Protocol/HistorySlices.fs" />
     <Compile Include="Protocol/HistoryResponse.fs" />
@@ -42,6 +43,7 @@
     <Compile Include="Tui/TerminalKeys.fs" />
     <Compile Include="Tui/TerminalTheme.fs" />
     <Compile Include="Tui/ElementExtensions.fs" />
+    <Compile Include="Tui/ClientIdentity.fs" />
     <Compile Include="Tui/TerminalLayout.fs" />
     <Compile Include="Tui/CommandCompletion.fs" />
     <Compile Include="Tui/CodeHighlight.fs" />

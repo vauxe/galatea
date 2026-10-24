@@ -28,7 +28,7 @@ module SettingsOperation =
 /// None removes the saved field and restores its configured default.
 [<RequireQualifiedAccess>]
 type SettingEdit =
-    | Kind of string option
+    | Kind of ProviderKind option
     | Model of string option
     | BaseUrl of string option
     | KeyEnvironment of string option
@@ -108,7 +108,7 @@ module SettingEdit =
                     result
 
                 match item.Name with
-                | "kind" -> SettingEdit.Kind(optional text)
+                | "kind" -> SettingEdit.Kind(optional (text >> ProviderKind.ofKey))
                 | "model" -> SettingEdit.Model(optional text)
                 | "base_url" -> SettingEdit.BaseUrl(optional text)
                 | "key_env" -> SettingEdit.KeyEnvironment(optional text)
@@ -200,7 +200,7 @@ module SettingsRequest =
         JsonSerializer.SerializeToElement root
 
 type ProviderSettings =
-    { kind: string
+    { kind: ProviderKind
       model: string
       base_url: string
       key_env: string option
@@ -273,7 +273,7 @@ module SettingsSnapshot =
                       "reasoning_effort" ]
                     value
 
-                { kind = required value "kind"
+                { kind = ProviderKind.ofKey (required value "kind")
                   model = required value "model"
                   base_url = WireJson.text value "base_url"
                   key_env = WireJson.optionalText value "key_env"

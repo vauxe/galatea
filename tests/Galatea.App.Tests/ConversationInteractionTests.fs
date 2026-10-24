@@ -12,12 +12,28 @@ open Galatea.Terminal
 let private entry id kind label text complete =
     { id = id
       kind = kind
-      label = label
+      summary = TranscriptSummary.plain label
       text = text
-      state = if complete then "complete" else "streaming"
+      state =
+        if complete then
+            Galatea.Protocol.ItemState.Complete
+        else
+            Galatea.Protocol.ItemState.Streaming
       target = None
       complete = complete
       expanded = true }
+
+let private toolEntry id action subject outcome state text =
+    { entry id Tool "" text true with
+        state = state
+        summary =
+            { parts =
+                [ match TranscriptPresentation.summaryBadge state with
+                  | Some badge -> yield StatusPart, badge
+                  | None -> ()
+                  yield ActionPart, action
+                  yield SubjectPart, subject
+                  yield OutcomePart, outcome ] } }
 
 let private waitUntil (presentation: TestPresentation) (cancellation: CancellationToken) description condition =
     while not (condition ()) do
@@ -482,15 +498,15 @@ let tests =
                         entry "answer" AssistantMessage "" "A **bold** [link](https://example.org)\n# Heading" true
 
                     let reason = entry "reason" Reasoning "Thinking" "**quiet**" true
-                    let tool = entry "tool" Tool "Read · src/A.fs · 1 result" "result" true
+
+                    let tool =
+                        toolEntry "tool" "Read" "src/A.fs" "1 result" Galatea.Protocol.ItemState.Complete "result"
 
                     let refused =
-                        { entry "refused" Tool "refused · Read · secret.txt · denied" "denied" true with
-                            state = "refused" }
+                        toolEntry "refused" "Read" "secret.txt" "denied" Galatea.Protocol.ItemState.Refused "denied"
 
                     let waiting =
-                        { entry "waiting" Tool "waiting · Run · test · approval" "pending" true with
-                            state = "waiting" }
+                        toolEntry "waiting" "Run" "test" "approval" Galatea.Protocol.ItemState.Waiting "pending"
 
                     withConversationActionsWithPalette
                         palette
@@ -503,7 +519,7 @@ let tests =
                           refused
                           waiting
                           { entry "notice" Notice "" "# **Failure notice**" true with
-                              state = "failed" } ]
+                              state = Galatea.Protocol.ItemState.Failed } ]
                         "approval"
                         false
                         true
@@ -590,15 +606,15 @@ let tests =
 
                     let user = entry "user" UserMessage "" "Request" true
                     let reason = entry "reason" Reasoning "Thinking" "check" true
-                    let tool = entry "tool" Tool "Read · src/A.fs · 1 result" "result" true
+
+                    let tool =
+                        toolEntry "tool" "Read" "src/A.fs" "1 result" Galatea.Protocol.ItemState.Complete "result"
 
                     let refused =
-                        { entry "refused" Tool "refused · Read · secret.txt · denied" "denied" true with
-                            state = "refused" }
+                        toolEntry "refused" "Read" "secret.txt" "denied" Galatea.Protocol.ItemState.Refused "denied"
 
                     let waiting =
-                        { entry "waiting" Tool "waiting · Run · test · approval" "pending" true with
-                            state = "waiting" }
+                        toolEntry "waiting" "Run" "test" "approval" Galatea.Protocol.ItemState.Waiting "pending"
 
                     let answer = entry "answer" AssistantMessage "" "Done" true
 

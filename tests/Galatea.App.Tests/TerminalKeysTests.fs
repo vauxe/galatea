@@ -37,7 +37,7 @@ let tests =
 
               let selected =
                   { ClientPreferences.defaults with
-                      bindings = ClientPreferences.defaults.bindings.Add("panel.accept", [ "Ctrl+P"; "F9" ]) }
+                      bindings = ClientPreferences.defaults.bindings.Add(KeyActionId.PanelAccept, [ "Ctrl+P"; "F9" ]) }
 
               TerminalKeys.configureControl selected target
               Expect.isFalse (has Key.Enter none target) "old Enter activation removed"
@@ -58,8 +58,8 @@ let tests =
                   { ClientPreferences.defaults with
                       bindings =
                           ClientPreferences.defaults.bindings
-                              .Add("composer.undo", [ "Ctrl+Q" ])
-                              .Add("panel.next-control", [ "Ctrl+N" ]) }
+                              .Add(KeyActionId.ComposerUndo, [ "Ctrl+Q" ])
+                              .Add(KeyActionId.PanelNextControl, [ "Ctrl+N" ]) }
 
               let editor = TextEditor "abc"
               TerminalKeys.configureEditing selected editor ignore ignore ignore ignore target
@@ -77,8 +77,8 @@ let tests =
                   { ClientPreferences.defaults with
                       bindings =
                           ClientPreferences.defaults.bindings
-                              .Add("panel.accept", [ "Ctrl+M" ])
-                              .Add("panel.next-control", [ "Ctrl+I" ]) }
+                              .Add(KeyActionId.PanelAccept, [ "Ctrl+M" ])
+                              .Add(KeyActionId.PanelNextControl, [ "Ctrl+I" ]) }
 
               let mutable accepted = false
               let editorBindings = bindings ()
@@ -96,7 +96,7 @@ let tests =
 
                   TerminalKeys.configureEditorAccept
                       { selected with
-                          bindings = selected.bindings.Add("panel.accept", [ chord ]) }
+                          bindings = selected.bindings.Add(KeyActionId.PanelAccept, [ chord ]) }
                       ignore
                       target
 
@@ -105,7 +105,7 @@ let tests =
           <| fun () ->
               let selected =
                   { ClientPreferences.defaults with
-                      bindings = ClientPreferences.defaults.bindings.Add("application.help", [ "Ctrl+Y" ]) }
+                      bindings = ClientPreferences.defaults.bindings.Add(KeyActionId.ApplicationHelp, [ "Ctrl+Y" ]) }
 
               let target = bindings ()
               target.Bind(KeyPress.Of(Key.Character "Y", ctrl), ignore)

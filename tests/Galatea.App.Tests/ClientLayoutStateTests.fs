@@ -7,7 +7,7 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let private act action state =
-    ClientState.update (ClientEvent.Act action) state
+    (ClientTransition.update 120 40) (ClientEvent.Act action) state
 
 let private sentId effects =
     effects
@@ -30,7 +30,8 @@ let private reply kind id data state =
              else
                  QueryResponseFixtures.notification (kind, id, data))
 
-    ClientState.update (ClientEvent.Received notification) state |> fst
+    (ClientTransition.update 120 40) (ClientEvent.Received notification) state
+    |> fst
 
 let private json value = JsonSerializer.SerializeToElement value
 
@@ -107,7 +108,7 @@ let tests =
                     Expect.isTrue (ClientState.conversation requested).readerVisible "reader becomes active"
                     Expect.equal (ClientState.conversation requested).reader.Value.path "src/One.fs" "path retained"
 
-                    let picker, _ = act (ClientAction.OpenPanel "sessions") requested
+                    let picker, _ = act (ClientAction.OpenPanel PanelKind.Sessions) requested
                     let dismissed, _ = act ClientAction.ClosePanel picker
 
                     let data = previewData "src/One.fs" "module One"
@@ -166,10 +167,10 @@ let tests =
                 testCase "an old picker reply cannot overwrite a newly opened picker"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
-                    let opened, oldEffects = act (ClientAction.OpenPanel "files") initial
+                    let opened, oldEffects = act (ClientAction.OpenPanel PanelKind.Files) initial
                     let oldId = sentId oldEffects
                     let dismissed, _ = act ClientAction.ClosePanel opened
-                    let reopened, newEffects = act (ClientAction.OpenPanel "files") dismissed
+                    let reopened, newEffects = act (ClientAction.OpenPanel PanelKind.Files) dismissed
                     let newId = sentId newEffects
                     let late = reply "workspace" oldId (json {| path = "stale" |}) reopened
 
@@ -186,7 +187,7 @@ let tests =
                         act (workspace WorkspaceOperation.Preview "src/Two.fs" first) first
 
                     let failed, _ =
-                        ClientState.update
+                        (ClientTransition.update 120 40)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some(sentId firstEffects)
@@ -204,14 +205,14 @@ let tests =
                 testCase "attachment preview stays in its reference picker"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
-                    let opened, _ = act (ClientAction.OpenPanel "reference") initial
+                    let opened, _ = act (ClientAction.OpenPanel PanelKind.Reference) initial
 
                     let preview, effects =
                         act (workspace WorkspaceOperation.Preview "src/One.fs" opened) opened
 
                     let id = sentId effects
 
-                    Expect.equal preview.panel.Value.name "reference" "attachment picker remains open"
+                    Expect.equal preview.panel.Value.name PanelKind.Reference "attachment picker remains open"
                     Expect.equal preview.panel.Value.request (Some id) "picker owns request"
 
                     Expect.isNone
@@ -234,7 +235,7 @@ let tests =
                     Expect.equal settings.workView ClientWorkView.Settings "settings owns work area"
                     Expect.isNone settings.panel "settings is not a picker"
 
-                    let picker, _ = act (ClientAction.OpenPanel "sessions") settings
+                    let picker, _ = act (ClientAction.OpenPanel PanelKind.Sessions) settings
                     let dismissed, _ = act ClientAction.ClosePanel picker
                     let conversation, _ = act ClientAction.ShowConversation dismissed
                     let received = reply "settings" requestId (json {| version = "1" |}) conversation
@@ -281,7 +282,7 @@ let tests =
                     Expect.isNone retrying.settings.notice "another save clears the previous confirmation"
 
                     let failed, _ =
-                        ClientState.update
+                        (ClientTransition.update 120 40)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some(sentId retryEffects)
@@ -334,7 +335,7 @@ let tests =
 
                     Expect.equal
                         (ClientState.conversation inspected).reader.Value.kind
-                        "reference"
+                        PanelKind.Reference
                         "reference reader is selected"
 
                     Expect.equal
@@ -391,44 +392,54 @@ let tests =
                 testCase "uncreated and ended Sessions explain unavailable controls"
                 <| fun _ ->
                     let draft = ClientState.create (absolutePath "/project") "first"
-                    let ended = withSession "ended" 0 []
+                    let ended = withSession SessionRunState.Ended 0 []
 
-                    for name in [ "pause"; "resume"; "cancel"; "close"; "goal"; "budget"; "compact" ] do
+                    for name in
+                        [ PanelKind.Pause
+                          PanelKind.Resume
+                          PanelKind.Cancel
+                          PanelKind.Close
+                          PanelKind.Goal
+                          PanelKind.Budget
+                          PanelKind.Compact ] do
                         let action = ClientAction.OpenPanel name
 
                         Expect.equal
                             (CommandAvailability.reason draft action)
                             (Some "Send the first message to create this Session.")
-                            (name + " needs a Session")
+                            (name.key + " needs a Session")
 
                         Expect.equal
                             (CommandAvailability.reason ended action)
-                            (if name = "goal" || name = "budget" then
+                            (if name = PanelKind.Goal || name = PanelKind.Budget then
                                  None
                              else
                                  Some "This Session has ended.")
-                            (name + " distinguishes inspection from mutation on an ended Session")
+                            (name.key + " distinguishes inspection from mutation on an ended Session")
                 testCase "resume requires a paused or blocked Session"
                 <| fun _ ->
-                    let resume = ClientAction.OpenPanel "resume"
+                    let resume = ClientAction.OpenPanel PanelKind.Resume
 
                     for sessionState in [ "idle"; "runnable"; "running" ] do
                         Expect.equal
-                            (CommandAvailability.reason (withSession sessionState 0 []) resume)
+                            (CommandAvailability.reason (withSession (SessionRunState.ofKey sessionState) 0 []) resume)
                             (Some "This Session is not paused.")
                             (sessionState + " has no pause to lift")
 
                     for sessionState in [ "paused"; "blocked" ] do
                         Expect.isNone
-                            (CommandAvailability.reason (withSession sessionState 1 [ "call-1" ]) resume)
+                            (CommandAvailability.reason
+                                (withSession (SessionRunState.ofKey sessionState) 1 [ "call-1" ])
+                                resume)
                             (sessionState + " may also carry a pause")
                 testCase "pause and stop stay available for future or outstanding work"
                 <| fun _ ->
                     for sessionState, runningCalls, blockedCalls in
                         [ "idle", 0, []; "paused", 1, []; "blocked", 0, [ "call-1" ] ] do
-                        let state = withSession sessionState runningCalls blockedCalls
+                        let state =
+                            withSession (SessionRunState.ofKey sessionState) runningCalls blockedCalls
 
-                        for name in [ "pause"; "cancel" ] do
+                        for name in [ PanelKind.Pause; PanelKind.Cancel ] do
                             Expect.isNone
                                 (CommandAvailability.reason state (ClientAction.OpenPanel name))
-                                (name + " remains meaningful for " + sessionState) ] ]
+                                (name.key + " remains meaningful for " + sessionState) ] ]

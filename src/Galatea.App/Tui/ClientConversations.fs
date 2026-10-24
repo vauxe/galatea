@@ -76,6 +76,7 @@ module internal ClientConversations =
         { id = id
           kind = kind
           label = label
+          tool = None
           textContent = ClientText.ofString text
           source = source
           state = state
@@ -91,14 +92,18 @@ module internal ClientConversations =
           contentSlices = Map.empty
           metadata = None }
 
-    let shellDisplayId (message: Message) =
-        if
-            message.context_only
-            && message.id.StartsWith("shell-", StringComparison.Ordinal)
-        then
-            Some("shell:" + message.id.Substring("shell-".Length))
-        else
-            None
+    let shellDelivery target origin delivery state =
+        match origin with
+        | MessageOrigin.Composer -> state
+        | MessageOrigin.Shell displayId ->
+            change
+                target
+                (fun view ->
+                    { view with
+                        items =
+                            view.items
+                            |> Map.change displayId (Option.map (fun item -> { item with state = delivery })) })
+                state
 
     let sharedShell (state: ClientSnapshot) (view: Conversation) (entry: ClientItem) =
         match state.shellInputs.TryFind entry.id with
@@ -107,14 +112,13 @@ module internal ClientConversations =
             | Some existing ->
                 { existing with
                     source = entry.source
-                    state = "complete"
-                    label =
-                        existing.label.Replace(" · sharing", " · shared").Replace(" · share unconfirmed", " · shared") }
+                    state = ItemState.Shared }
             | None ->
                 { entry with
                     id = displayId
-                    kind = "shell"
-                    label = "User shell · shared" }
+                    kind = ItemKind.Shell
+                    state = ItemState.Shared
+                    label = "User shell" }
         | None -> entry
 
     let mergeItem (previous: ClientItem option) (entry: ClientItem) =
@@ -135,8 +139,8 @@ module internal ClientConversations =
                 // that a newer tool CallObservation can reuse.
                 let sameRecord =
                     (prior.record.IsSome && prior.record = entry.record)
-                    || prior.kind = "assistant"
-                    || prior.kind = "reasoning"
+                    || prior.kind = ItemKind.Assistant
+                    || prior.kind = ItemKind.Reasoning
 
                 let samePosition =
                     prior.recordPosition.IsSome && prior.recordPosition = entry.recordPosition
@@ -146,38 +150,31 @@ module internal ClientConversations =
                         { entry with
                             fullText = prior.fullText
                             contentSlices = prior.contentSlices
-                            arguments = prior.fullText.TryFind "arguments" |> Option.orElse entry.arguments }
+                            arguments = prior.fullText.TryFind RecordField.Arguments |> Option.orElse entry.arguments }
                     else
                         entry
 
-                if sameRecord && prior.fullText.ContainsKey "text" then
+                if sameRecord && prior.fullText.ContainsKey RecordField.Text then
                     { entry with
                         textContent = prior.textContent
-                        availability = Some "exact" }
+                        availability = Some ContentAvailability.Exact }
                 elif
                     samePosition
-                    && prior.kind = "user"
-                    && prior.record.IsSome
-                    && entry.record.IsNone
-                then
-                    prior
-                elif
-                    samePosition
-                    && prior.state = "complete"
-                    && (prior.availability = Some "exact"
+                    && prior.state = ItemState.Complete
+                    && (prior.availability = Some ContentAvailability.Exact
                         || entry.availability.IsNone
-                        || entry.availability = Some "chunked"
-                        || entry.availability = Some "unavailable")
+                        || entry.availability = Some ContentAvailability.Chunked
+                        || entry.availability = Some ContentAvailability.Unavailable)
                 then
                     prior
                 elif
                     sameRecord
-                    && prior.availability = Some "provisional"
-                    && entry.availability = Some "chunked"
+                    && prior.availability = Some ContentAvailability.Provisional
+                    && entry.availability = Some ContentAvailability.Chunked
                 then
                     { entry with
                         textContent = prior.textContent
-                        availability = Some "provisional" }
+                        availability = Some ContentAvailability.Provisional }
                 else
                     entry
 
@@ -197,17 +194,27 @@ module internal ClientConversations =
         { id = entry.id
           kind = entry.kind
           label = entry.label
+          tool = entry.tool
           textContent = entry.text |> Option.defaultValue "" |> ClientText.ofString
           source = ClientItemSource.Record entry.sequence
-          state = entry.state |> Option.defaultValue ""
+          state = entry.state |> Option.defaultValue ItemState.None
           call = entry.call |> Option.bind nonempty
           turn = entry.turn |> Option.bind nonempty
 
-          record = entry.record |> nonempty
+          record = entry.record
           arguments = entry.arguments |> Option.bind nonempty
           parts = entry.parts
-          availability = entry.availability |> nonempty
+          availability =
+            if entry.availability = ContentAvailability.Other "" then
+                None
+            else
+                Some entry.availability
           partCount = Some(int64 entry.part_count)
           fullText = Map.empty
           contentSlices = Map.empty
           metadata = entry.metadata }
+        |> fun item ->
+            if ClientItem.isShell item then
+                { item with state = ItemState.Shared }
+            else
+                item

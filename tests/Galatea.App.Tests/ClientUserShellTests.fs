@@ -137,12 +137,12 @@ let tests =
                     problem = None }
 
               let sharing, _ =
-                  ClientState.update (ClientEvent.ShellFinished("main", "local", true, result)) initial
+                  (ClientTransition.update 120 40) (ClientEvent.ShellFinished("main", "local", true, result)) initial
 
               let shell = sharing.conversations["main"].items["shell:local"]
 
               let loading, effects =
-                  ClientState.update (ClientEvent.Act(ClientAction.LoadHistory(None, None))) sharing
+                  (ClientTransition.update 120 40) (ClientEvent.Act(ClientAction.LoadHistory(None, None))) sharing
 
               let request =
                   effects
@@ -161,7 +161,7 @@ let tests =
                         availability = "exact" |} |]
 
               let loaded, _ =
-                  ClientState.update
+                  (ClientTransition.update 120 40)
                       (ClientEvent.Received(
                           HistoryResponseFixtures.notification (
                               request,
@@ -173,7 +173,7 @@ let tests =
               Expect.isTrue (loaded.conversations["main"].items.ContainsKey "input:record") "history arrived first"
 
               let accepted, _ =
-                  ClientState.update
+                  (ClientTransition.update 120 40)
                       (ClientEvent.Received(Notification.Accepted("shell-local", "session", "record", 20L)))
                       loaded
 
@@ -187,4 +187,4 @@ let tests =
                   (ClientJson.number "output_length" shell.metadata.Value)
                   "output metadata stays attached"
 
-              Expect.stringContains view.items["shell:local"].label "shared" "admission confirms sharing" ]
+              Expect.equal view.items["shell:local"].state ItemState.Shared "admission confirms sharing" ]

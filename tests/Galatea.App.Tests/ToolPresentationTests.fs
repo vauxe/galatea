@@ -13,13 +13,14 @@ let private item id kind sequence state text =
     { id = id
       kind = kind
       label = id
+      tool = None
       textContent = ClientText.ofString text
       source = ClientItemSource.Record sequence
       state = state
       call = Some "call-1"
       turn = None
 
-      record = Some("record:" + id)
+      record = Some(RecordId.create ("record:" + id))
       arguments = None
       parts = []
       availability = None
@@ -74,7 +75,8 @@ let tests =
                             (Some """{"path":"sample.txt"}""")
                             (Some raw)
                             None
-                            "returned")
+                            ItemState.Returned)
+                            .text
                         "Read · sample.txt"
                         "a successful read does not fall back to a raw JSON header"
 
@@ -109,7 +111,8 @@ let tests =
                             (Some """{"path":"sample.txt"}""")
                             (Some failed)
                             None
-                            "returned")
+                            ItemState.Returned)
+                            .text
                         "Read · sample.txt · storage full"
                         "a recorded problem is not hidden with metadata"
                 testCase "read conversation keeps unknown results inspectable"
@@ -151,7 +154,7 @@ let tests =
                         )
 
                     let value =
-                        { item "parts" "user" 1L "complete" "" with
+                        { item "parts" ItemKind.User 1L ItemState.Complete "" with
                             parts =
                                 [ first.RootElement.Deserialize<HistoryPart>() |> nonNull
                                   second.RootElement.Deserialize<HistoryPart>() |> nonNull
@@ -199,7 +202,7 @@ let tests =
                                text = "separate content" |}
 
                     let value =
-                        { item "read" "observation" 1L "returned" raw with
+                        { item "read" ItemKind.Observation 1L ItemState.Returned raw with
                             parts =
                                 [ metadata; reference; extra ]
                                 |> List.map (fun part -> part.Deserialize<HistoryPart>() |> nonNull) }
@@ -234,7 +237,7 @@ let tests =
                     let shown raw referencePart =
                         let metadata = JsonSerializer.SerializeToElement {| kind = "text"; text = raw |}
 
-                        { item "read" "observation" 1L "returned" raw with
+                        { item "read" ItemKind.Observation 1L ItemState.Returned raw with
                             parts =
                                 [ metadata; referencePart ]
                                 |> List.map (fun part -> part.Deserialize<HistoryPart>() |> nonNull) }
@@ -280,7 +283,7 @@ let tests =
                 testCase "displayed capture keeps real identity without claiming raw tool provenance"
                 <| fun _ ->
                     let displayed =
-                        ItemCaptureSource.fromContext "call:record-1" None true true
+                        ItemCaptureSource.fromContext "call:record-1" None true None
                         |> CaptureSource.toJson
 
                     Expect.equal
@@ -291,13 +294,25 @@ let tests =
                     Expect.equal (ClientJson.text "id" displayed) "call:record-1" "record identity is preserved"
 
                     let rawCall =
-                        ItemCaptureSource.fromContext "call:record-1" None false false
+                        ItemCaptureSource.fromContext
+                            "opaque-record-1"
+                            None
+                            false
+                            (Some
+                                { ClientConversations.item
+                                      "opaque-record-1"
+                                      ItemKind.Observation
+                                      ""
+                                      ""
+                                      ClientItemSource.Local
+                                      ItemState.Complete with
+                                    call = Some "call-id" })
                         |> CaptureSource.toJson
 
                     Expect.equal (ClientJson.text "kind" rawCall) "log" "whole raw Call retains log provenance"
 
                     let rawMessage =
-                        ItemCaptureSource.fromContext "input:record-2" None false false
+                        ItemCaptureSource.fromContext "input:record-2" None false None
                         |> CaptureSource.toJson
 
                     Expect.equal
@@ -368,12 +383,17 @@ let tests =
                 testCase "explicit tool diagnostics preserve arguments and ordered source records"
                 <| fun _ ->
                     let call =
-                        { item "call:call-1" "tool" 1L "failed" "" with
+                        { item "call:call-1" ItemKind.Tool 1L ItemState.Failed "" with
                             arguments = Some "{\"command\":\"git status\"}" }
 
-                    let latest = item "observation:2" "observation" 3L "failed" "latest failure"
-                    let diagnostic = item "diagnostic:1" "diagnostic" 2L "failed" "worker exited"
-                    let previous = item "observation:1" "observation" 1L "returned" "earlier result"
+                    let latest =
+                        item "observation:2" ItemKind.Observation 3L ItemState.Failed "latest failure"
+
+                    let diagnostic =
+                        item "diagnostic:1" (ItemKind.Other "diagnostic") 2L ItemState.Failed "worker exited"
+
+                    let previous =
+                        item "observation:1" ItemKind.Observation 1L ItemState.Returned "earlier result"
 
                     let projection =
                         ToolPresentation.detailProjection "shell" call [ latest; diagnostic; previous ]
@@ -390,11 +410,11 @@ let tests =
 
                     Expect.equal
                         projection.records[1].record
-                        (Some "record:diagnostic:1")
+                        (Some(RecordId.create "record:diagnostic:1"))
                         "diagnostic identity remains accessible"
                 testCase "details body reflects record loading, progress, and failures"
                 <| fun _ ->
-                    let call = item "call:call-1" "tool" 1L "running" ""
+                    let call = item "call:call-1" ItemKind.Tool 1L ItemState.Running ""
                     let empty = ToolPresentation.detailProjection "shell" call []
 
                     let loading = ToolPresentation.detailText "shell" call empty false None None
@@ -412,14 +432,14 @@ let tests =
                     contains "No execution records were retained" loaded "loaded empty records are distinct"
                     contains "Command `exited` (exit 0)" loaded "call result is readable"
 
-                    let waiting = item "observation:1" "observation" 2L "waiting" ""
+                    let waiting = item "observation:1" ItemKind.Observation 2L ItemState.Waiting ""
                     let pending = ToolPresentation.detailProjection "shell" call [ waiting ]
                     let pendingText = ToolPresentation.detailText "shell" call pending true None None
                     contains "outcome remains unresolved" pendingText "new progress is visible"
 
                     let failed =
                         { waiting with
-                            state = "failed"
+                            state = ItemState.Failed
                             textContent = ClientText.ofString "worker exited" }
 
                     let finished = ToolPresentation.detailProjection "shell" call [ failed ]
